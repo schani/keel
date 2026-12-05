@@ -12,6 +12,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sqlite3.h>
@@ -24,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -212,6 +214,18 @@ void keel_defer_push(KeelDeferNode *node, KeelDeferFn fn, void *ctx) {
     node->fn = fn;
     node->ctx = ctx;
     node->next = t->defers;
+    node->heap_owned = false;
+    t->defers = node;
+}
+
+void keel_defer_push_heap(KeelDeferFn fn, void *ctx) {
+    KeelDeferNode *node = (KeelDeferNode *)malloc(sizeof(KeelDeferNode));
+    if (!node) keel_trap("out of memory");
+    KeelTask *t = cur_task();
+    node->fn = fn;
+    node->ctx = ctx;
+    node->next = t->defers;
+    node->heap_owned = true;
     t->defers = node;
 }
 
@@ -226,7 +240,14 @@ void keel_defer_run_until(KeelDeferNode *mark) {
     while (t->defers != mark && t->defers != NULL) {
         KeelDeferNode *n = t->defers;
         t->defers = n->next;
-        if (n->fn) n->fn(n->ctx);
+        KeelDeferFn fn = n->fn;
+        void *ctx = n->ctx;
+        bool heap = n->heap_owned;
+        if (fn) fn(ctx);
+        if (heap) {
+            free(ctx);
+            free(n);
+        }
     }
     t->in_defer_shield = prev_shield;
 }
@@ -259,10 +280,8 @@ _Noreturn void keel_trap_str(KeelStr msg) {
     exit(1);
 }
 
-void keel_bounds_check(int64_t idx, int64_t len) {
-    if (idx < 0 || idx >= len) {
-        keel_trap("index out of bounds");
-    }
+_Noreturn void keel_bounds_trap(void) {
+    keel_trap("index out of bounds");
 }
 
 int64_t keel_div_i64(int64_t a, int64_t b) {
@@ -1197,6 +1216,25 @@ KeelStr keel_str_copy(KeelStr s) {
     return (KeelStr){ .ptr = buf, .len = s.len };
 }
 
+KeelStr keel_str_persist(KeelStr s) {
+    if (s.len <= 0) return (KeelStr){ .ptr = "", .len = 0 };
+    char *buf = (char *)malloc((size_t)s.len + 1);
+    if (!buf) keel_trap("out of memory");
+    memcpy(buf, s.ptr, (size_t)s.len);
+    buf[s.len] = '\0';
+    return (KeelStr){ .ptr = buf, .len = s.len };
+}
+
+void keel_str_free_persist(KeelStr s) {
+    if (s.len > 0 && s.ptr) free((void *)s.ptr);
+}
+
+void keel_str_replace_persist(KeelStr *dst, KeelStr src) {
+    KeelStr next = keel_str_persist(src);
+    keel_str_free_persist(*dst);
+    *dst = next;
+}
+
 KeelStr keel_str_concat(KeelStr a, KeelStr b) {
     if (a.len == 0) return b;
     if (b.len == 0) return a;
@@ -1208,19 +1246,6 @@ KeelStr keel_str_concat(KeelStr a, KeelStr b) {
     return (KeelStr){ .ptr = buf, .len = n };
 }
 
-KeelStr keel_str_slice(KeelStr s, int64_t start, int64_t end) {
-    if (start < 0) start = 0;
-    if (end > s.len) end = s.len;
-    if (start >= end) return (KeelStr){ .ptr = "", .len = 0 };
-    return (KeelStr){ .ptr = s.ptr + start, .len = end - start };
-}
-
-bool keel_str_eq(KeelStr a, KeelStr b) {
-    if (a.len != b.len) return false;
-    if (a.len == 0) return true;
-    return memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
-}
-
 int64_t keel_str_cmp(KeelStr a, KeelStr b) {
     int64_t m = a.len < b.len ? a.len : b.len;
     int r = m > 0 ? memcmp(a.ptr, b.ptr, (size_t)m) : 0;
@@ -1228,37 +1253,6 @@ int64_t keel_str_cmp(KeelStr a, KeelStr b) {
     if (a.len < b.len) return -1;
     if (a.len > b.len) return 1;
     return 0;
-}
-
-int64_t keel_str_index_of(KeelStr haystack, KeelStr needle, int64_t from) {
-    if (from < 0) from = 0;
-    if (needle.len == 0) return from <= haystack.len ? from : -1;
-    if (needle.len > haystack.len - from) return -1;
-    const char *base = haystack.ptr + from;
-    size_t rem = (size_t)(haystack.len - from - needle.len + 1);
-    unsigned char first = (unsigned char)needle.ptr[0];
-    while (rem > 0) {
-        const char *hit = (const char *)memchr(base, first, rem);
-        if (!hit) return -1;
-        if (needle.len == 1 || memcmp(hit, needle.ptr, (size_t)needle.len) == 0) {
-            return (int64_t)(hit - haystack.ptr);
-        }
-        size_t adv = (size_t)(hit - base) + 1;
-        base += adv;
-        rem -= adv;
-    }
-    return -1;
-}
-
-bool keel_str_starts_with(KeelStr s, KeelStr prefix) {
-    if (prefix.len > s.len) return false;
-    return prefix.len == 0 || memcmp(s.ptr, prefix.ptr, (size_t)prefix.len) == 0;
-}
-
-bool keel_str_ends_with(KeelStr s, KeelStr suffix) {
-    if (suffix.len > s.len) return false;
-    return suffix.len == 0 ||
-           memcmp(s.ptr + (s.len - suffix.len), suffix.ptr, (size_t)suffix.len) == 0;
 }
 
 KeelStr keel_str_trim(KeelStr s) {
@@ -1357,11 +1351,6 @@ double keel_str_to_float(KeelStr s, bool *ok) {
     return v;
 }
 
-uint8_t keel_str_byte_at(KeelStr s, int64_t idx) {
-    keel_bounds_check(idx, s.len);
-    return (uint8_t)s.ptr[idx];
-}
-
 const char *keel_str_to_cstr(KeelStr s) {
     char *buf = (char *)keel_alloc((size_t)s.len + 1);
     if (s.len > 0) memcpy(buf, s.ptr, (size_t)s.len);
@@ -1379,7 +1368,7 @@ KeelBuf *keel_buf_new(int64_t initial_cap) {
     return b;
 }
 
-static void buf_grow(KeelBuf *b, int64_t need) {
+void keel_buf_grow(KeelBuf *b, int64_t need) {
     if (b->len + need + 1 <= b->cap) return;
     int64_t ncap = b->cap * 2;
     while (ncap < b->len + need + 1) ncap *= 2;
@@ -1389,28 +1378,16 @@ static void buf_grow(KeelBuf *b, int64_t need) {
     b->cap = ncap;
 }
 
-void keel_buf_push_str(KeelBuf *b, KeelStr s) {
-    if (s.len <= 0) return;
-    buf_grow(b, s.len);
-    memcpy(b->buf + b->len, s.ptr, (size_t)s.len);
-    b->len += s.len;
-}
-
-void keel_buf_push_byte(KeelBuf *b, uint8_t c) {
-    buf_grow(b, 1);
-    b->buf[b->len++] = (char)c;
-}
-
 void keel_buf_push_int(KeelBuf *b, int64_t v) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
-    buf_grow(b, n);
+    keel_buf_grow(b, n);
     memcpy(b->buf + b->len, tmp, (size_t)n);
     b->len += n;
 }
 
 KeelStr keel_buf_finish(KeelBuf *b) {
-    buf_grow(b, 1);
+    keel_buf_grow(b, 1);
     b->buf[b->len] = '\0';
     return (KeelStr){ .ptr = b->buf, .len = b->len };
 }
@@ -1465,22 +1442,12 @@ static void list_ensure_unique(KeelList *l, int64_t min_cap) {
     }
 }
 
-int64_t keel_list_len(KeelList l) {
-    return l.hdr ? l.hdr->len : 0;
-}
-
 void keel_list_push(KeelList *l, const void *elem) {
     int64_t cur_len = l->hdr ? l->hdr->len : 0;
     list_ensure_unique(l, cur_len + 1);
     KeelListHdr *h = l->hdr;
     memcpy(h->data + (size_t)h->len * (size_t)h->elem_size, elem, (size_t)h->elem_size);
     h->len++;
-}
-
-void *keel_list_get_ptr(KeelList l, int64_t idx) {
-    int64_t len = l.hdr ? l.hdr->len : 0;
-    keel_bounds_check(idx, len);
-    return l.hdr->data + (size_t)idx * (size_t)l.hdr->elem_size;
 }
 
 void keel_list_set(KeelList *l, int64_t idx, const void *elem) {
@@ -2274,41 +2241,11 @@ void keel_rwlock_wunlock(int64_t h) {
 }
 
 int64_t keel_atomic_new(int64_t init) {
-    _Atomic int64_t *a = (_Atomic int64_t *)malloc(sizeof(_Atomic int64_t));
+    int64_t *a = (int64_t *)malloc(sizeof(int64_t));
     if (!a) keel_trap("out of memory");
-    atomic_init(a, init);
+    __atomic_store_n(a, init, __ATOMIC_RELAXED);
     return (int64_t)(uintptr_t)a;
 }
-
-int64_t keel_atomic_load(int64_t h) {
-    if (!h) return 0;
-    return atomic_load_explicit((_Atomic int64_t *)(uintptr_t)h, memory_order_acquire);
-}
-
-int64_t keel_atomic_load_relaxed(int64_t h) {
-    if (!h) return 0;
-    return atomic_load_explicit((_Atomic int64_t *)(uintptr_t)h, memory_order_relaxed);
-}
-
-void keel_atomic_store(int64_t h, int64_t val) {
-    if (h) atomic_store_explicit((_Atomic int64_t *)(uintptr_t)h, val, memory_order_release);
-}
-
-int64_t keel_atomic_add(int64_t h, int64_t delta) {
-    if (!h) return 0;
-    return atomic_fetch_add_explicit((_Atomic int64_t *)(uintptr_t)h, delta, memory_order_acq_rel) + delta;
-}
-
-int64_t keel_atomic_add_relaxed(int64_t h, int64_t delta) {
-    if (!h) return 0;
-    return atomic_fetch_add_explicit((_Atomic int64_t *)(uintptr_t)h, delta, memory_order_relaxed) + delta;
-}
-
-typedef struct {
-    int64_t *data;
-    int64_t len;
-    int64_t cap;
-} KeelIntVec;
 
 int64_t keel_intvec_new(void) {
     KeelIntVec *v = (KeelIntVec *)calloc(1, sizeof(KeelIntVec));
@@ -2327,25 +2264,6 @@ void keel_intvec_push(int64_t h, int64_t val) {
         v->cap = ncap;
     }
     v->data[v->len++] = val;
-}
-
-int64_t keel_intvec_get(int64_t h, int64_t idx) {
-    if (!h) return 0;
-    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
-    keel_bounds_check(idx, v->len);
-    return v->data[idx];
-}
-
-void keel_intvec_set(int64_t h, int64_t idx, int64_t val) {
-    if (!h) return;
-    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
-    keel_bounds_check(idx, v->len);
-    v->data[idx] = val;
-}
-
-int64_t keel_intvec_len(int64_t h) {
-    if (!h) return 0;
-    return ((KeelIntVec *)(uintptr_t)h)->len;
 }
 
 void keel_intvec_remove_swap(int64_t h, int64_t idx) {
@@ -2623,6 +2541,7 @@ void keel_strmap_free(int64_t h) {
  * ========================================================================= */
 
 #define KEEL_OUTBUF_SLOTS 65536
+#define KEEL_DRAIN_SHARDS 4
 
 typedef struct {
     _Atomic bool mu_init;
@@ -2631,9 +2550,10 @@ typedef struct {
     int fd;
     char *buf;
     size_t head;
-    size_t tail;
-    size_t cap;
+    size_t len;
+    size_t cap; /* always power of 2 when non-zero */
     size_t max_pending;
+    uint64_t total_sent;
     bool closed;
     bool armed;
     bool in_use;
@@ -2643,7 +2563,12 @@ static KeelOutBuf g_outbufs[KEEL_OUTBUF_SLOTS];
 static pthread_mutex_t g_outbuf_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_outbuf_next = 0;
 static pthread_once_t g_drain_once = PTHREAD_ONCE_INIT;
-static int g_drain_kq = -1;
+static int g_drain_kqs[KEEL_DRAIN_SHARDS] = { -1, -1, -1, -1 };
+
+static inline int outbuf_kq_for_fd(int fd) {
+    if (fd < 0) return -1;
+    return g_drain_kqs[fd & (KEEL_DRAIN_SHARDS - 1)];
+}
 
 static KeelOutBuf *outbuf_lock(int64_t h) {
     if (h <= 0) return NULL;
@@ -2660,27 +2585,77 @@ static KeelOutBuf *outbuf_lock(int64_t h) {
 }
 
 static void outbuf_arm_locked(KeelOutBuf *ob, int64_t h) {
-    if (!ob->armed && !ob->closed && ob->fd >= 0 && g_drain_kq >= 0) {
+    int kq = outbuf_kq_for_fd(ob->fd);
+    if (!ob->armed && !ob->closed && ob->fd >= 0 && kq >= 0) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)ob->fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, (void *)(intptr_t)h);
-        if (kevent(g_drain_kq, &ev, 1, NULL, 0, NULL) == 0) {
+        if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) {
             ob->armed = true;
         }
     }
 }
 
+static inline void outbuf_ring_write(KeelOutBuf *ob, const char *p, size_t n) {
+    if (n == 0) return;
+    size_t mask = ob->cap - 1;
+    size_t tail = (ob->head + ob->len) & mask;
+    size_t first = ob->cap - tail;
+    if (first > n) first = n;
+    memcpy(ob->buf + tail, p, first);
+    if (n > first) {
+        memcpy(ob->buf, p + first, n - first);
+    }
+    ob->len += n;
+}
+
+static bool outbuf_grow_locked(KeelOutBuf *ob, size_t needed) {
+    size_t ncap = ob->cap ? ob->cap * 2 : 8192;
+    while (ncap < needed) ncap *= 2;
+    char *nb = (char *)malloc(ncap);
+    if (!nb) return false;
+    if (ob->len > 0) {
+        size_t first = ob->cap - ob->head;
+        if (first > ob->len) first = ob->len;
+        memcpy(nb, ob->buf + ob->head, first);
+        if (ob->len > first) {
+            memcpy(nb + first, ob->buf, ob->len - first);
+        }
+    }
+    free(ob->buf);
+    ob->buf = nb;
+    ob->head = 0;
+    ob->cap = ncap;
+    return true;
+}
+
 static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
-    while (ob->head < ob->tail && !ob->closed) {
-        size_t rem = ob->tail - ob->head;
-        ssize_t n = send(ob->fd, ob->buf + ob->head, rem, MSG_DONTWAIT);
+    while (ob->len > 0 && !ob->closed) {
+        size_t first = ob->cap - ob->head;
+        ssize_t n;
+        if (first >= ob->len) {
+            n = send(ob->fd, ob->buf + ob->head, ob->len, MSG_DONTWAIT);
+        } else {
+            struct iovec iov[2];
+            iov[0].iov_base = ob->buf + ob->head;
+            iov[0].iov_len = first;
+            iov[1].iov_base = ob->buf;
+            iov[1].iov_len = ob->len - first;
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = iov;
+            msg.msg_iovlen = 2;
+            n = sendmsg(ob->fd, &msg, MSG_DONTWAIT);
+        }
         if (n > 0) {
-            ob->head += (size_t)n;
-            if (ob->head == ob->tail) {
+            ob->total_sent += (uint64_t)n;
+            ob->head = (ob->head + (size_t)n) & (ob->cap - 1);
+            ob->len -= (size_t)n;
+            if (ob->len == 0) {
                 ob->head = 0;
-                ob->tail = 0;
-                if (ob->cap > 262144) {
-                    char *shrunk = (char *)realloc(ob->buf, 65536);
+                if (ob->cap > 65536) {
+                    char *shrunk = (char *)malloc(65536);
                     if (shrunk) {
+                        free(ob->buf);
                         ob->buf = shrunk;
                         ob->cap = 65536;
                     }
@@ -2694,7 +2669,7 @@ static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
         } else {
             ob->closed = true;
             ob->head = 0;
-            ob->tail = 0;
+            ob->len = 0;
             if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
             break;
         }
@@ -2702,13 +2677,13 @@ static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
 }
 
 static void *outbuf_drain_thread(void *arg) {
-    (void)arg;
+    int kq = (int)(intptr_t)arg;
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
     struct kevent evs[64];
     for (;;) {
-        int n = kevent(g_drain_kq, NULL, 0, evs, 64, NULL);
+        int n = kevent(kq, NULL, 0, evs, 64, NULL);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
@@ -2720,7 +2695,7 @@ static void *outbuf_drain_thread(void *arg) {
             KeelOutBuf *ob = outbuf_lock(h);
             if (!ob) continue;
             ob->armed = false;
-            if ((evs[i].flags & EV_EOF) && ob->head == ob->tail) {
+            if ((evs[i].flags & EV_EOF) && ob->len == 0) {
                 ob->closed = true;
             } else {
                 outbuf_drain_locked(ob, h);
@@ -2732,15 +2707,17 @@ static void *outbuf_drain_thread(void *arg) {
 }
 
 static void outbuf_drain_start(void) {
-    g_drain_kq = kqueue();
-    if (g_drain_kq >= 0) {
-        pthread_t th;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_create(&th, &attr, outbuf_drain_thread, NULL);
-        pthread_attr_destroy(&attr);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (int i = 0; i < KEEL_DRAIN_SHARDS; i++) {
+        g_drain_kqs[i] = kqueue();
+        if (g_drain_kqs[i] >= 0) {
+            pthread_t th;
+            pthread_create(&th, &attr, outbuf_drain_thread, (void *)(intptr_t)g_drain_kqs[i]);
+        }
     }
+    pthread_attr_destroy(&attr);
 }
 
 int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
@@ -2761,7 +2738,7 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
             if (ob->gen == 0) ob->gen = 1;
             ob->fd = (int)fd;
             ob->head = 0;
-            ob->tail = 0;
+            ob->len = 0;
             ob->max_pending = max_pending > 0 ? (size_t)max_pending : (64u * 1024u * 1024u);
             ob->closed = false;
             ob->armed = false;
@@ -2798,17 +2775,34 @@ static bool outbuf_append_parts(int64_t h,
         pthread_mutex_unlock(&ob->mu);
         return true;
     }
-    size_t pending = ob->tail - ob->head;
-    if (pending == 0 && s2 == 0 && s3 == 0 && s1 >= 4096) {
-        ssize_t n = send(ob->fd, p1, s1, MSG_DONTWAIT);
-        if (n == (ssize_t)s1) {
+
+    /* Direct zero-copy scatter-gather send only for already-batched writes (>= 64KB) */
+    if (ob->len == 0 && total >= 65536) {
+        ssize_t n;
+        if (s2 == 0 && s3 == 0) {
+            n = send(ob->fd, p1, s1, MSG_DONTWAIT);
+        } else {
+            struct iovec iov[3];
+            int iovcnt = 0;
+            if (s1 > 0) { iov[iovcnt].iov_base = (void *)p1; iov[iovcnt].iov_len = s1; iovcnt++; }
+            if (s2 > 0) { iov[iovcnt].iov_base = (void *)p2; iov[iovcnt].iov_len = s2; iovcnt++; }
+            if (s3 > 0) { iov[iovcnt].iov_base = (void *)p3; iov[iovcnt].iov_len = s3; iovcnt++; }
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = iov;
+            msg.msg_iovlen = iovcnt;
+            n = sendmsg(ob->fd, &msg, MSG_DONTWAIT);
+        }
+        if (n == (ssize_t)total) {
             pthread_mutex_unlock(&ob->mu);
             return true;
         }
         if (n > 0) {
-            p1 += n;
-            s1 -= (size_t)n;
-            total = s1;
+            size_t sent = (size_t)n;
+            if (sent >= s1) { sent -= s1; s1 = 0; } else { p1 += sent; s1 -= sent; sent = 0; }
+            if (sent >= s2) { sent -= s2; s2 = 0; } else { p2 += sent; s2 -= sent; sent = 0; }
+            if (sent >= s3) { s3 = 0; } else { p3 += sent; s3 -= sent; }
+            total = s1 + s2 + s3;
         } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             ob->closed = true;
             if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
@@ -2816,42 +2810,38 @@ static bool outbuf_append_parts(int64_t h,
             return false;
         }
     }
-    if (pending + total > ob->max_pending) {
+
+    /* Drain before growing the ring buffer to keep memory small */
+    if (ob->len > 0 && ob->len + total > ob->cap) {
         outbuf_drain_locked(ob, h);
-        pending = ob->tail - ob->head;
-        if (ob->closed || pending + total > ob->max_pending) {
+        if (ob->closed) {
+            pthread_mutex_unlock(&ob->mu);
+            return false;
+        }
+    }
+    if (ob->len + total > ob->max_pending) {
+        outbuf_drain_locked(ob, h);
+        if (ob->closed || ob->len + total > ob->max_pending) {
             ob->closed = true;
             ob->head = 0;
-            ob->tail = 0;
+            ob->len = 0;
             if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
             pthread_mutex_unlock(&ob->mu);
             return false;
         }
     }
-    if (ob->cap - ob->tail < total) {
-        if (ob->head > 0) {
-            if (pending > 0) memmove(ob->buf, ob->buf + ob->head, pending);
-            ob->head = 0;
-            ob->tail = pending;
-        }
-        if (ob->cap - ob->tail < total) {
-            size_t ncap = ob->cap ? ob->cap * 2 : 8192;
-            while (ncap < pending + total) ncap *= 2;
-            char *nb = (char *)realloc(ob->buf, ncap);
-            if (!nb) {
-                ob->closed = true;
-                if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
-                pthread_mutex_unlock(&ob->mu);
-                return false;
-            }
-            ob->buf = nb;
-            ob->cap = ncap;
+    if (ob->len + total > ob->cap) {
+        if (!outbuf_grow_locked(ob, ob->len + total)) {
+            ob->closed = true;
+            if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
+            pthread_mutex_unlock(&ob->mu);
+            return false;
         }
     }
-    if (s1 > 0) { memcpy(ob->buf + ob->tail, p1, s1); ob->tail += s1; }
-    if (s2 > 0) { memcpy(ob->buf + ob->tail, p2, s2); ob->tail += s2; }
-    if (s3 > 0) { memcpy(ob->buf + ob->tail, p3, s3); ob->tail += s3; }
-    if (ob->tail - ob->head >= 131072) {
+    outbuf_ring_write(ob, p1, s1);
+    outbuf_ring_write(ob, p2, s2);
+    outbuf_ring_write(ob, p3, s3);
+    if (ob->len >= 65536) {
         outbuf_drain_locked(ob, h);
     }
     bool ok = !ob->closed;
@@ -2874,8 +2864,23 @@ bool keel_net_outbuf_append3(int64_t h, KeelStr a, KeelStr b, KeelStr c) {
 bool keel_net_outbuf_flush(int64_t h) {
     KeelOutBuf *ob = outbuf_lock(h);
     if (!ob) return false;
-    if (!ob->closed && ob->head < ob->tail) {
+    if (!ob->closed && ob->len > 0) {
         outbuf_drain_locked(ob, h);
+        /* Bounded backpressure for live consumers: keep ring <= ~512KB without stalling on dead peers */
+        for (int tries = 0; tries < 32 && !ob->closed && ob->len > 256 * 1024; tries++) {
+            int fd = ob->fd;
+            uint64_t sent_before = ob->total_sent;
+            pthread_mutex_unlock(&ob->mu);
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, 5);
+            ob = outbuf_lock(h);
+            if (!ob) return false;
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                break;
+            }
+            outbuf_drain_locked(ob, h);
+            if (ob->total_sent == sent_before) break;
+        }
     }
     bool ok = !ob->closed;
     pthread_mutex_unlock(&ob->mu);
@@ -2885,7 +2890,7 @@ bool keel_net_outbuf_flush(int64_t h) {
 int64_t keel_net_outbuf_pending(int64_t h) {
     KeelOutBuf *ob = outbuf_lock(h);
     if (!ob) return 0;
-    int64_t p = (int64_t)(ob->tail - ob->head);
+    int64_t p = (int64_t)ob->len;
     pthread_mutex_unlock(&ob->mu);
     return p;
 }
@@ -2901,17 +2906,18 @@ bool keel_net_outbuf_is_closed(int64_t h) {
 void keel_net_outbuf_close(int64_t h) {
     KeelOutBuf *ob = outbuf_lock(h);
     if (!ob) return;
-    if (ob->armed && ob->fd >= 0 && g_drain_kq >= 0) {
+    int kq = outbuf_kq_for_fd(ob->fd);
+    if (ob->armed && ob->fd >= 0 && kq >= 0) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)ob->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent(g_drain_kq, &ev, 1, NULL, 0, NULL);
+        kevent(kq, &ev, 1, NULL, 0, NULL);
         ob->armed = false;
     }
     ob->closed = true;
     ob->in_use = false;
     ob->fd = -1;
     ob->head = 0;
-    ob->tail = 0;
+    ob->len = 0;
     if (ob->cap > 65536 && ob->buf) {
         free(ob->buf);
         ob->buf = NULL;

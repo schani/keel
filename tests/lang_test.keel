@@ -1,5 +1,7 @@
 module lang_test
 
+import std.os
+
 schema UserReq {
     email: String @format(email) @max_len(100)
     age: Int @range(13..=120)
@@ -133,3 +135,70 @@ test "lexical capabilities with block" {
     }
     assert_eq(res, 1700000000)
 }
+
+struct SharedNode {
+    label: String
+    count: Int
+    next: Shared[SharedNode]
+}
+
+impl SharedNode {
+    fn bump(mut self, delta: Int) -> Int {
+        self.count += delta
+        self.count
+    }
+}
+
+fn defer_across_reset(counter: Shared[SharedNode]) {
+    defer {
+        counter.count += 10
+        counter.label = "cleaned"
+    }
+    // Allocate arena memory and reset multiple times; defer must survive intact
+    for i in 0..8 {
+        let mut b = Buf.new(512)
+        b.push("scratch-payload-" + i.to_string())
+        let _ = b.finish()
+        os.arena_reset_current()
+    }
+    counter.count += 5
+}
+
+test "Shared[T] heap pointers, string persistence across arena resets, and impl methods" {
+    let dynamic_str = "hello-" + (40 + 2).to_string()
+    let child = Shared.new(SharedNode { label: "child", count: 1, next: Shared.null() })
+    let root = Shared.new(SharedNode { label: dynamic_str, count: 10, next: child })
+    assert(!root.is_null())
+    assert(child.next.is_null())
+
+    // Reset task arena and clobber slab 0 to prove Shared strings live on global heap
+    os.arena_reset_current()
+    let mut junk = Buf.new(4096)
+    for i in 0..256 { junk.push("XXXXXXXX") }
+    let _ = junk.finish()
+
+    assert_eq(root.label, "hello-42")
+    assert_eq(root.next.label, "child")
+    assert_eq(root.bump(5), 15)
+    assert_eq(root.count, 15)
+
+    // Mutate string field & roundtrip through raw Int handle
+    root.label = "updated-" + root.count.to_string()
+    os.arena_reset_current()
+    let h = root.handle()
+    let alias: Shared[SharedNode] = Shared.from_handle(h)
+    assert_eq(alias.label, "updated-15")
+    assert(alias == root)
+
+    child.free()
+    root.free()
+}
+
+test "defer survives os.arena_reset_current" {
+    let st = Shared.new(SharedNode { label: "init", count: 0, next: Shared.null() })
+    defer_across_reset(st)
+    assert_eq(st.count, 15)
+    assert_eq(st.label, "cleaned")
+    st.free()
+}
+

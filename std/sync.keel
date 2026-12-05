@@ -77,6 +77,10 @@ impl AtomicInt {
     pub fn add_relaxed(self, delta: Int) -> Int {
         os.atomic_add_relaxed(self.handle, delta)
     }
+
+    pub fn free(self) {
+        os.atomic_free(self.handle)
+    }
 }
 
 pub struct IntVec {

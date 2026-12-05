@@ -17,6 +17,14 @@ KEEL_BIN = ROOT / "build" / "keel-nats"
 GO_BIN = Path("/opt/homebrew/bin/nats-server")
 NATS_CLI = Path("/opt/homebrew/bin/nats")
 
+CLI_SCENARIOS = [
+    ("cli_1p_1s", 1, 1, 1_000_000),
+    ("cli_1p_4s", 1, 4, 500_000),
+    ("cli_1p_8s", 1, 8, 500_000),
+    ("cli_1p_16s", 1, 16, 250_000),
+    ("cli_4p_4s", 4, 4, 500_000),
+]
+
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -67,49 +75,83 @@ class RssMonitor:
         return self.peak_kb / 1024.0
 
 
-def run_nats_cli_bench(port: int) -> dict:
+def parse_nats_cli_stats(txt: str) -> float:
+    m = re.search(r"(?:aggregated\s+)?stats:\s*([\d,]+)\s+msgs/sec", txt)
+    if m:
+        return float(m.group(1).replace(",", ""))
+    m = re.search(r"([\d,]+)\s+msgs/sec", txt)
+    return float(m.group(1).replace(",", "")) if m else 0.0
+
+
+def run_cli_rtt(port: int) -> float:
     url = f"nats://127.0.0.1:{port}"
-    # RTT (5 probes)
-    rtt_samples = []
-    for _ in range(5):
+    samples = []
+    for _ in range(7):
         out = subprocess.check_output([str(NATS_CLI), "-s", url, "rtt"], text=True)
         m = re.search(r":\s*([\d.]+)(µs|us|ms)", out)
         if m:
             val = float(m.group(1))
             if m.group(2) == "ms":
                 val *= 1000.0
-            rtt_samples.append(val)
+            samples.append(val)
+    return statistics.median(samples) if samples else 0.0
 
-    # Official nats bench sub + nats bench pub (300,000 msgs, 128B)
-    sub_p = subprocess.Popen(
-        [str(NATS_CLI), "-s", url, "bench", "sub", "--no-progress", "--msgs=300000", "--size=128B", "cli.bench"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(0.25)
-    pub_out = subprocess.check_output(
-        [str(NATS_CLI), "-s", url, "bench", "pub", "--no-progress", "--msgs=300000", "--size=128B", "cli.bench"],
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    sub_stdout, sub_stderr = sub_p.communicate(timeout=20)
+
+def run_cli_scenario_once(bin_path: Path, extra_args: list[str], pubs: int, subs: int, msgs: int) -> dict:
+    port = free_port()
+    cmd = [str(bin_path), "-a", "127.0.0.1", "-p", str(port)] + extra_args
+    srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_port(port)
+        url = f"nats://127.0.0.1:{port}"
+        sub_p = subprocess.Popen(
+            [
+                str(NATS_CLI), "-s", url, "bench", "sub", "--no-progress",
+                f"--clients={subs}", f"--msgs={msgs}", "--size=128B", "cli.bench",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.30)
+        t0 = time.perf_counter()
+        pub_out = subprocess.check_output(
+            [
+                str(NATS_CLI), "-s", url, "bench", "pub", "--no-progress",
+                f"--clients={pubs}", f"--msgs={msgs}", "--size=128B", "cli.bench",
+            ],
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        sub_stdout, sub_stderr = sub_p.communicate(timeout=45)
+        wall = time.perf_counter() - t0
+    finally:
+        srv.terminate()
+        try:
+            _, _, ru = os.wait4(srv.pid, 0)
+        except ChildProcessError:
+            ru = None
+
     sub_out = (sub_stdout or "") + "\n" + (sub_stderr or "")
-
-    def parse_rate(txt: str) -> float:
-        m = re.search(r"([\d,]+)\s+msgs/sec", txt)
-        if not m:
-            return 0.0
-        return float(m.group(1).replace(",", ""))
-
+    deliveries = msgs * subs
+    user_ns = (ru.ru_utime * 1e9 / deliveries) if ru else 0.0
+    sys_ns = (ru.ru_stime * 1e9 / deliveries) if ru else 0.0
     return {
-        "rtt_median_us": statistics.median(rtt_samples) if rtt_samples else 0.0,
-        "cli_pub_msgs_sec": parse_rate(pub_out),
-        "cli_sub_msgs_sec": parse_rate(sub_out),
+        "pubs": pubs,
+        "subs": subs,
+        "msgs": msgs,
+        "deliveries": deliveries,
+        "cli_pub_msgs_sec": parse_nats_cli_stats(pub_out),
+        "cli_sub_agg_msgs_sec": parse_nats_cli_stats(sub_out),
+        "wall_sec": wall,
+        "user_ns_per_del": user_ns,
+        "sys_ns_per_del": sys_ns,
+        "total_ns_per_del": user_ns + sys_ns,
     }
 
 
 def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int = 3) -> dict:
+    # 1. Run Go nats.go benchmark suite + RTT under a single monitored server
     port = free_port()
     cmd = [str(bin_path), "-a", "127.0.0.1", "-p", str(port)] + extra_args
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -119,10 +161,10 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
         mon.start()
         url = f"nats://127.0.0.1:{port}"
         all_rounds = []
-        for r in range(rounds):
+        for _ in range(rounds):
             out = subprocess.check_output([str(BENCH_BIN), "-url", url], text=True)
             all_rounds.append(json.loads(out))
-        cli_res = run_nats_cli_bench(port)
+        rtt_us = run_cli_rtt(port)
     finally:
         peak_mb = mon.stop()
         proc.terminate()
@@ -132,7 +174,6 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
             proc.kill()
             proc.wait()
 
-    # Median across rounds per scenario
     scenarios = {}
     for entry in all_rounds[0]:
         sc = entry["scenario"]
@@ -146,11 +187,31 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
             "p99_us": statistics.median(e.get("p99_us", 0.0) for e in entries),
         }
 
+    # 2. Run official `nats bench` CLI multi-subscriber suite with fresh-process wait4 CPU accounting
+    cli_scenarios = {}
+    for sc_name, pubs, subs, msgs in CLI_SCENARIOS:
+        runs = [run_cli_scenario_once(bin_path, extra_args, pubs, subs, msgs) for _ in range(rounds)]
+        cli_scenarios[sc_name] = {
+            "pubs": pubs,
+            "subs": subs,
+            "msgs": msgs,
+            "deliveries": msgs * subs,
+            "cli_pub_msgs_sec": statistics.median(r["cli_pub_msgs_sec"] for r in runs),
+            "cli_sub_agg_msgs_sec": statistics.median(r["cli_sub_agg_msgs_sec"] for r in runs),
+            "wall_sec": statistics.median(r["wall_sec"] for r in runs),
+            "user_ns_per_del": statistics.median(r["user_ns_per_del"] for r in runs),
+            "sys_ns_per_del": statistics.median(r["sys_ns_per_del"] for r in runs),
+            "total_ns_per_del": statistics.median(r["total_ns_per_del"] for r in runs),
+        }
+
     return {
         "name": name,
         "binary_bytes": bin_path.stat().st_size,
         "peak_rss_mb": peak_mb,
-        "cli": cli_res,
+        "cli": {
+            "rtt_median_us": rtt_us,
+            "scenarios": cli_scenarios,
+        },
         "scenarios": scenarios,
     }
 
@@ -173,7 +234,7 @@ def main():
     out_path = ROOT / "benchmarks" / "nats_go" / "results.json"
     out_path.write_text(json.dumps(summary, indent=2))
 
-    print("\n=== HEAD-TO-HEAD NATS BENCHMARK RESULTS (median of", rounds, "rounds) ===")
+    print(f"\n=== 1. Go nats.go Benchmark Suite (deliveries/sec, median of {rounds} rounds) ===")
     print(f"{'Scenario':<22} | {'Go nats-server':>16} | {'Keel keel-nats':>16} | {'Speedup':>9}")
     print("-" * 74)
     for sc in go_res["scenarios"]:
@@ -185,11 +246,31 @@ def main():
             extra = f"  (p50: Go {go_res['scenarios'][sc]['p50_us']:.0f}us vs Keel {keel_res['scenarios'][sc]['p50_us']:.0f}us)"
         print(f"{sc:<22} | {g:>12,.0f}/s | {k:>12,.0f}/s | {ratio:>8.2f}x{extra}")
 
-    print("-" * 74)
-    gc = go_res["cli"]
-    kc = keel_res["cli"]
-    print(f"{'nats bench sub (CLI)':<22} | {gc['cli_sub_msgs_sec']:>12,.0f}/s | {kc['cli_sub_msgs_sec']:>12,.0f}/s | {kc['cli_sub_msgs_sec']/max(gc['cli_sub_msgs_sec'],1):>8.2f}x")
-    print(f"{'nats rtt (CLI)':<22} | {gc['rtt_median_us']:>13.1f} us | {kc['rtt_median_us']:>13.1f} us | {gc['rtt_median_us']/max(kc['rtt_median_us'],0.1):>8.2f}x")
+    print(f"\n=== 2. Official `nats bench` CLI Multi-Sub Suite + Server CPU (median of {rounds} rounds) ===")
+    print(f"{'Scenario':<12} | {'Go Agg Sub/s':>14} | {'Keel Agg Sub/s':>14} | {'Speedup':>7} | {'Go CPU/del':>12} | {'Keel CPU/del':>12} | {'CPU Eff':>7}")
+    print("-" * 96)
+    for sc, g in go_res["cli"]["scenarios"].items():
+        k = keel_res["cli"]["scenarios"][sc]
+        gr = g["cli_sub_agg_msgs_sec"]
+        kr = k["cli_sub_agg_msgs_sec"]
+        sp = kr / gr if gr > 0 else 0.0
+        gc = g["total_ns_per_del"]
+        kc = k["total_ns_per_del"]
+        ce = gc / kc if kc > 0 else 0.0
+        print(
+            f"{sc:<12} | {gr:>12,.0f}/s | {kr:>12,.0f}/s | {sp:>6.2f}x | "
+            f"{gc:>9.1f} ns | {kc:>9.1f} ns | {ce:>6.2f}x"
+        )
+        print(
+            f"{'  (user/sys)':<12} | {'':>14} | {'':>14} | {'':>7} | "
+            f"{g['user_ns_per_del']:>4.0f}u/{g['sys_ns_per_del']:>4.0f}s | "
+            f"{k['user_ns_per_del']:>4.0f}u/{k['sys_ns_per_del']:>4.0f}s |"
+        )
+
+    print("\n=== 3. Latency, Memory & Binary ===")
+    g_rtt = go_res["cli"]["rtt_median_us"]
+    k_rtt = keel_res["cli"]["rtt_median_us"]
+    print(f"{'nats rtt (CLI)':<22} | {g_rtt:>13.1f} us | {k_rtt:>13.1f} us | {g_rtt/max(k_rtt,0.1):>8.2f}x")
     print(f"{'Peak RSS':<22} | {go_res['peak_rss_mb']:>13.2f} MB | {keel_res['peak_rss_mb']:>13.2f} MB | {go_res['peak_rss_mb']/max(keel_res['peak_rss_mb'],0.01):>7.2f}x less")
     print(f"{'Binary Size':<22} | {go_res['binary_bytes']/1e6:>13.2f} MB | {keel_res['binary_bytes']/1e6:>13.2f} MB | {go_res['binary_bytes']/max(keel_res['binary_bytes'],1):>6.1f}x smaller")
 

@@ -85,6 +85,7 @@ pub extern "C" fn atomic_load_relaxed(h: Int) -> Int = "keel_atomic_load_relaxed
 pub extern "C" fn atomic_store(h: Int, val: Int) -> Unit = "keel_atomic_store"
 pub extern "C" fn atomic_add(h: Int, delta: Int) -> Int = "keel_atomic_add"
 pub extern "C" fn atomic_add_relaxed(h: Int, delta: Int) -> Int = "keel_atomic_add_relaxed"
+pub extern "C" fn atomic_free(h: Int) -> Unit = "keel_atomic_free"
 
 pub extern "C" fn intvec_new() -> Int = "keel_intvec_new"
 pub extern "C" fn intvec_push(h: Int, val: Int) -> Unit = "keel_intvec_push"

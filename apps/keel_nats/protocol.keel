@@ -150,6 +150,62 @@ pub fn cmd_eq(s: String, start: Int, end: Int, upper_cmd: String) -> Bool {
     true
 }
 
+pub struct PubFast {
+    ok: Bool
+    subj_start: Int
+    subj_end: Int
+    size_start: Int
+    body_start: Int
+    nbytes: Int
+}
+
+// Single-pass fast parser for canonical "PUB <subject> <bytes>\r\n" frames (no reply-to).
+// Returns ok=false for reply-to, lowercase, extra whitespace, or other commands so the
+// general parser handles all edge cases uniformly.
+pub fn parse_pub_fast(buf: String, pos: Int, blen: Int) -> PubFast {
+    let fail = PubFast { ok: false, subj_start: 0, subj_end: 0, size_start: 0, body_start: 0, nbytes: 0 }
+    if pos + 7 >= blen { return fail }
+    if (buf.byte_at(pos) as Int) != 80 || (buf.byte_at(pos + 1) as Int) != 85 ||
+       (buf.byte_at(pos + 2) as Int) != 66 || (buf.byte_at(pos + 3) as Int) != 32 {
+        return fail
+    }
+    let s1 = pos + 4
+    let mut i = s1
+    while i < blen {
+        let ch = buf.byte_at(i) as Int
+        if ch <= 32 {
+            if ch != 32 || i == s1 { return fail }
+            break
+        }
+        i += 1
+    }
+    if i >= blen { return fail }
+    let e1 = i
+    let s2 = i + 1
+    i = s2
+    let mut nbytes = 0
+    while i < blen {
+        let ch = buf.byte_at(i) as Int
+        if ch >= 48 && ch <= 57 {
+            nbytes = nbytes * 10 + (ch - 48)
+            if nbytes > 2147483647 { return fail }
+            i += 1
+        } else if ch == 13 && i > s2 && i + 1 < blen && (buf.byte_at(i + 1) as Int) == 10 {
+            return PubFast {
+                ok: true,
+                subj_start: s1,
+                subj_end: e1,
+                size_start: s2,
+                body_start: i + 2,
+                nbytes: nbytes
+            }
+        } else {
+            return fail
+        }
+    }
+    fail
+}
+
 pub fn is_valid_pub_subject(s: String) -> Bool {
     let n = s.len()
     if n == 0 { return false }

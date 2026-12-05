@@ -69,6 +69,7 @@ pub fn ty_is_opt(t: String) -> Bool { t.starts_with("Option:") }
 pub fn ty_is_res(t: String) -> Bool { t.starts_with("Result:") }
 pub fn ty_is_sec(t: String) -> Bool { t.starts_with("Secret:") }
 pub fn ty_is_box(t: String) -> Bool { t.starts_with("Box:") }
+pub fn ty_is_shared(t: String) -> Bool { t.starts_with("Shared:") }
 
 pub fn ty_inner(t: String) -> String {
     let idx = t.index_of(":", 0)

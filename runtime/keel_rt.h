@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include <setjmp.h>
 
 #ifdef __cplusplus
@@ -86,6 +88,7 @@ typedef struct KeelDeferNode {
     KeelDeferFn fn;
     void *ctx;
     struct KeelDeferNode *next;
+    bool heap_owned;
 } KeelDeferNode;
 
 typedef struct {
@@ -98,12 +101,20 @@ typedef struct {
 typedef struct KeelTask KeelTask;
 
 void keel_defer_push(KeelDeferNode *node, KeelDeferFn fn, void *ctx);
+void keel_defer_push_heap(KeelDeferFn fn, void *ctx);
 void keel_defer_run_until(KeelDeferNode *mark);
 KeelDeferNode *keel_defer_mark(void);
 
 _Noreturn void keel_trap(const char *msg);
 _Noreturn void keel_trap_str(KeelStr msg);
-void keel_bounds_check(int64_t idx, int64_t len);
+_Noreturn void keel_bounds_trap(void);
+
+static inline void keel_bounds_check(int64_t idx, int64_t len) {
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)len, 0)) {
+        keel_bounds_trap();
+    }
+}
+
 int64_t keel_div_i64(int64_t a, int64_t b);
 int64_t keel_mod_i64(int64_t a, int64_t b);
 
@@ -147,13 +158,57 @@ void            keel_scope_end(KeelScope *scope);
 
 KeelStr keel_str_from_cstr(const char *s);
 KeelStr keel_str_copy(KeelStr s);
+KeelStr keel_str_persist(KeelStr s);
+void    keel_str_free_persist(KeelStr s);
+void    keel_str_replace_persist(KeelStr *dst, KeelStr src);
 KeelStr keel_str_concat(KeelStr a, KeelStr b);
-KeelStr keel_str_slice(KeelStr s, int64_t start, int64_t end);
-bool    keel_str_eq(KeelStr a, KeelStr b);
+
+static inline KeelStr keel_str_slice(KeelStr s, int64_t start, int64_t end) {
+    if (start < 0) start = 0;
+    if (end > s.len) end = s.len;
+    if (start >= end) return (KeelStr){ .ptr = "", .len = 0 };
+    return (KeelStr){ .ptr = s.ptr + start, .len = end - start };
+}
+
+static inline bool keel_str_eq(KeelStr a, KeelStr b) {
+    if (a.len != b.len) return false;
+    if (a.len == 0) return true;
+    return memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
+}
+
 int64_t keel_str_cmp(KeelStr a, KeelStr b);
-int64_t keel_str_index_of(KeelStr haystack, KeelStr needle, int64_t from);
-bool    keel_str_starts_with(KeelStr s, KeelStr prefix);
-bool    keel_str_ends_with(KeelStr s, KeelStr suffix);
+
+static inline int64_t keel_str_index_of(KeelStr haystack, KeelStr needle, int64_t from) {
+    if (from < 0) from = 0;
+    if (needle.len == 0) return from <= haystack.len ? from : -1;
+    if (needle.len > haystack.len - from) return -1;
+    const char *base = haystack.ptr + from;
+    size_t rem = (size_t)(haystack.len - from - needle.len + 1);
+    unsigned char first = (unsigned char)needle.ptr[0];
+    while (rem > 0) {
+        const char *hit = (const char *)memchr(base, first, rem);
+        if (!hit) return -1;
+        if (needle.len == 1 || memcmp(hit, needle.ptr, (size_t)needle.len) == 0) {
+            return (int64_t)(hit - haystack.ptr);
+        }
+        size_t adv = (size_t)(hit - base) + 1;
+        base += adv;
+        rem -= adv;
+    }
+    return -1;
+}
+
+static inline bool keel_str_starts_with(KeelStr s, KeelStr prefix) {
+    if (prefix.len > s.len) return false;
+    return prefix.len == 0 || memcmp(s.ptr, prefix.ptr, (size_t)prefix.len) == 0;
+}
+
+static inline bool keel_str_ends_with(KeelStr s, KeelStr suffix) {
+    if (suffix.len > s.len) return false;
+    return suffix.len == 0 ||
+           memcmp(s.ptr + (s.len - suffix.len), suffix.ptr, (size_t)suffix.len) == 0;
+}
+
 KeelStr keel_str_trim(KeelStr s);
 KeelStr keel_str_to_lower(KeelStr s);
 KeelStr keel_str_to_upper(KeelStr s);
@@ -164,7 +219,12 @@ KeelStr keel_str_from_bool(bool v);
 KeelStr keel_str_from_byte(uint8_t b);
 int64_t keel_str_to_int(KeelStr s, bool *ok);
 double  keel_str_to_float(KeelStr s, bool *ok);
-uint8_t keel_str_byte_at(KeelStr s, int64_t idx);
+
+static inline uint8_t keel_str_byte_at(KeelStr s, int64_t idx) {
+    keel_bounds_check(idx, s.len);
+    return (uint8_t)s.ptr[idx];
+}
+
 const char *keel_str_to_cstr(KeelStr s);
 
 /* StringBuilder (fast arena-backed string buffer) */
@@ -175,17 +235,43 @@ typedef struct {
 } KeelBuf;
 
 KeelBuf *keel_buf_new(int64_t initial_cap);
-void     keel_buf_push_str(KeelBuf *b, KeelStr s);
-void     keel_buf_push_byte(KeelBuf *b, uint8_t c);
+void     keel_buf_grow(KeelBuf *b, int64_t need);
+
+static inline void keel_buf_push_str(KeelBuf *b, KeelStr s) {
+    if (s.len <= 0) return;
+    if (__builtin_expect(b->len + s.len + 1 > b->cap, 0)) {
+        keel_buf_grow(b, s.len);
+    }
+    memcpy(b->buf + b->len, s.ptr, (size_t)s.len);
+    b->len += s.len;
+}
+
+static inline void keel_buf_push_byte(KeelBuf *b, uint8_t c) {
+    if (__builtin_expect(b->len + 2 > b->cap, 0)) {
+        keel_buf_grow(b, 1);
+    }
+    b->buf[b->len++] = (char)c;
+}
+
 void     keel_buf_push_int(KeelBuf *b, int64_t v);
 KeelStr  keel_buf_finish(KeelBuf *b);
 
 /* CoW Lists */
 KeelList keel_list_new(int32_t elem_size, int64_t initial_cap);
 KeelList keel_list_clone_shallow(KeelList l);
-int64_t  keel_list_len(KeelList l);
+
+static inline int64_t keel_list_len(KeelList l) {
+    return l.hdr ? l.hdr->len : 0;
+}
+
 void     keel_list_push(KeelList *l, const void *elem);
-void    *keel_list_get_ptr(KeelList l, int64_t idx);
+
+static inline void *keel_list_get_ptr(KeelList l, int64_t idx) {
+    int64_t len = l.hdr ? l.hdr->len : 0;
+    keel_bounds_check(idx, len);
+    return l.hdr->data + (size_t)idx * (size_t)l.hdr->elem_size;
+}
+
 void     keel_list_set(KeelList *l, int64_t idx, const void *elem);
 void     keel_list_pop(KeelList *l, void *out_elem);
 
@@ -323,17 +409,63 @@ void    keel_rwlock_wlock(int64_t h);
 void    keel_rwlock_wunlock(int64_t h);
 
 int64_t keel_atomic_new(int64_t init);
-int64_t keel_atomic_load(int64_t h);
-int64_t keel_atomic_load_relaxed(int64_t h);
-void    keel_atomic_store(int64_t h, int64_t val);
-int64_t keel_atomic_add(int64_t h, int64_t delta);
-int64_t keel_atomic_add_relaxed(int64_t h, int64_t delta);
+
+static inline int64_t keel_atomic_load(int64_t h) {
+    if (!h) return 0;
+    return __atomic_load_n((int64_t *)(uintptr_t)h, __ATOMIC_ACQUIRE);
+}
+
+static inline int64_t keel_atomic_load_relaxed(int64_t h) {
+    if (!h) return 0;
+    return __atomic_load_n((int64_t *)(uintptr_t)h, __ATOMIC_RELAXED);
+}
+
+static inline void keel_atomic_store(int64_t h, int64_t val) {
+    if (h) __atomic_store_n((int64_t *)(uintptr_t)h, val, __ATOMIC_RELEASE);
+}
+
+static inline int64_t keel_atomic_add(int64_t h, int64_t delta) {
+    if (!h) return 0;
+    return __atomic_add_fetch((int64_t *)(uintptr_t)h, delta, __ATOMIC_ACQ_REL);
+}
+
+static inline int64_t keel_atomic_add_relaxed(int64_t h, int64_t delta) {
+    if (!h) return 0;
+    return __atomic_add_fetch((int64_t *)(uintptr_t)h, delta, __ATOMIC_RELAXED);
+}
+
+static inline void keel_atomic_free(int64_t h) {
+    if (h) free((void *)(uintptr_t)h);
+}
+
+typedef struct {
+    int64_t *data;
+    int64_t len;
+    int64_t cap;
+} KeelIntVec;
 
 int64_t keel_intvec_new(void);
 void    keel_intvec_push(int64_t h, int64_t val);
-int64_t keel_intvec_get(int64_t h, int64_t idx);
-void    keel_intvec_set(int64_t h, int64_t idx, int64_t val);
-int64_t keel_intvec_len(int64_t h);
+
+static inline int64_t keel_intvec_get(int64_t h, int64_t idx) {
+    if (!h) return 0;
+    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
+    keel_bounds_check(idx, v->len);
+    return v->data[idx];
+}
+
+static inline void keel_intvec_set(int64_t h, int64_t idx, int64_t val) {
+    if (!h) return;
+    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
+    keel_bounds_check(idx, v->len);
+    v->data[idx] = val;
+}
+
+static inline int64_t keel_intvec_len(int64_t h) {
+    if (!h) return 0;
+    return ((KeelIntVec *)(uintptr_t)h)->len;
+}
+
 void    keel_intvec_remove_swap(int64_t h, int64_t idx);
 void    keel_intvec_clear(int64_t h);
 void    keel_intvec_free(int64_t h);

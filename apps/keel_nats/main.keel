@@ -14,6 +14,10 @@ const DEFAULT_MAX_PAYLOAD: Int = 1048576
 const DEFAULT_MAX_PENDING: Int = 67108864
 const READ_CHUNK_BYTES: Int = 262144
 
+struct ConnCarry {
+    tail: String
+}
+
 fn flush_touched(touched: sync.IntVec) {
     let n = touched.len()
     for i in 0..n {
@@ -22,16 +26,7 @@ fn flush_touched(touched: sync.IntVec) {
     touched.clear()
 }
 
-fn push_unique_ob(touched: sync.IntVec, ob_h: Int) {
-    let n = touched.len()
-    if n > 0 && touched.get(n - 1) == ob_h { return }
-    for i in 0..n {
-        if touched.get(i) == ob_h { return }
-    }
-    touched.push(ob_h)
-}
-
-fn finish_rlock_batch(b: broker.Broker, holding_rlock: Bool,
+fn finish_rlock_batch(b: Shared[broker.Broker], holding_rlock: Bool,
                       touched: sync.IntVec, exhausted: sync.IntVec) -> Bool {
     if holding_rlock {
         b.rw.runlock()
@@ -40,42 +35,46 @@ fn finish_rlock_batch(b: broker.Broker, holding_rlock: Bool,
         flush_touched(touched)
     }
     if exhausted.len() > 0 {
-        b.cleanup_exhausted(exhausted)
+        broker.cleanup_exhausted(b, exhausted)
     }
     false
 }
 
-fn handle_conn(fd: Int) {
-    let b = broker.from_handle(Cap.get_int("Broker"))
-    let reg = b.register_client(fd, DEFAULT_MAX_PENDING)
+fn send_fatal_err(ob: net.OutBuf, msg: String) {
+    let _ = ob.append(protocol.err_line(msg))
+    let _ = ob.flush()
+}
 
-    let ob = net.outbuf_from_handle(reg.ob_handle)
-    let mut flags = reg.flags
+fn handle_conn(fd: Int) {
+    let b: Shared[broker.Broker] = Shared.from_handle(Cap.get_int("Broker"))
+    let cli = broker.register_client(b, fd, DEFAULT_MAX_PENDING)
+    defer { broker.remove_client(b, cli) }
+
+    let ob = cli.out
+    let mut flags = cli.flags
 
     // Send NATS server greeting INFO immediately on connect
-    let info = b.info_for_client(reg.cid)
-    if !ob.append(info) || !ob.flush() {
-        b.remove_client(reg.cslot)
+    if !ob.append(broker.info_for_client(b, cli.cid)) || !ob.flush() {
         return
     }
 
-    // Heap-owned per-connection scratch vectors survive per-chunk arena resets
-    let rem_vec = sync.strvec()
-    rem_vec.push("")
+    // Heap-owned per-connection scratch state (survives per-chunk arena resets)
+    let carry = Shared.new(ConnCarry { tail: "" })
     let touched = sync.intvec()
     let exhausted = sync.intvec()
+    defer {
+        carry.free()
+        touched.free()
+        exhausted.free()
+    }
 
     os.arena_reset_current()
 
-    let mut running = true
-    while running {
-        if ob.is_closed() { break }
-
-        let rem = rem_vec.get(0)
-        let buf = if rem.len() == 0 {
+    while !ob.is_closed() {
+        let buf = if carry.tail.len() == 0 {
             net.read(fd, READ_CHUNK_BYTES)
         } else {
-            net.read_append(fd, rem, READ_CHUNK_BYTES)
+            net.read_append(fd, carry.tail, READ_CHUNK_BYTES)
         }
         if buf.len() == 0 { break }
 
@@ -90,13 +89,43 @@ fn handle_conn(fd: Int) {
         let mut b_out_b = 0
 
         while pos < blen {
+            // Single-pass fast path for canonical "PUB <subject> <bytes>\r\n" frames
+            if (flags & (protocol.FLAG_AUTHED | protocol.FLAG_PEDANTIC | protocol.FLAG_VERBOSE)) == protocol.FLAG_AUTHED {
+                let pf = protocol.parse_pub_fast(buf, pos, blen)
+                if pf.ok && pf.nbytes <= b.max_payload {
+                    let frame_end = pf.body_start + pf.nbytes + 2
+                    if frame_end > blen {
+                        break
+                    }
+                    if (buf.byte_at(pf.body_start + pf.nbytes) as Int) == 13 &&
+                       (buf.byte_at(pf.body_start + pf.nbytes + 1) as Int) == 10 {
+                        let subject = buf.slice(pf.subj_start, pf.subj_end)
+                        let fast_tail = buf.slice(pf.size_start, frame_end)
+                        let payload_and_crlf = buf.slice(pf.body_start, frame_end)
+                        pos = frame_end
+                        if !holding_rlock {
+                            b.rw.rlock()
+                            holding_rlock = true
+                        }
+                        let step = broker.publish_rlocked(b, cli, flags, subject, "",
+                                                          0, fast_tail, payload_and_crlf, pf.nbytes,
+                                                          touched, exhausted, stage)
+                        stage = step.stage
+                        b_in_m += 1
+                        b_in_b += pf.nbytes
+                        b_out_m += step.delivered
+                        b_out_b += step.out_bytes
+                        continue
+                    }
+                }
+            }
+
             let eol = buf.index_of("\r\n", pos)
             if eol < 0 {
                 if blen - pos > 65536 {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Maximum Control Line Exceeded"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Maximum Control Line Exceeded")
                     close_conn = true
                 }
                 break
@@ -117,8 +146,7 @@ fn handle_conn(fd: Int) {
                     if (flags & protocol.FLAG_AUTHED) == 0 {
                         stage = broker.flush_stage(stage, touched)
                         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                        let _ = ob.append(protocol.err_line("Authorization Violation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Authorization Violation")
                         close_conn = true
                         break
                     }
@@ -130,8 +158,7 @@ fn handle_conn(fd: Int) {
                     if s1 >= e1 || s2 >= e2 {
                         stage = broker.flush_stage(stage, touched)
                         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                        let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Unknown Protocol Operation")
                         close_conn = true
                         break
                     }
@@ -156,16 +183,14 @@ fn handle_conn(fd: Int) {
                     if !trailing_ok || nbytes < 0 {
                         stage = broker.flush_stage(stage, touched)
                         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                        let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Unknown Protocol Operation")
                         close_conn = true
                         break
                     }
                     if nbytes > b.max_payload {
                         stage = broker.flush_stage(stage, touched)
                         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                        let _ = ob.append(protocol.err_line("Maximum Payload Violation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Maximum Payload Violation")
                         close_conn = true
                         break
                     }
@@ -173,15 +198,13 @@ fn handle_conn(fd: Int) {
                     let body_start = eol + 2
                     let frame_end = body_start + nbytes + 2
                     if frame_end > blen {
-                        // Partial payload — wait for next recv() chunk
                         break
                     }
                     if (buf.byte_at(body_start + nbytes) as Int) != 13 ||
                        (buf.byte_at(body_start + nbytes + 1) as Int) != 10 {
                         stage = broker.flush_stage(stage, touched)
                         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                        let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Unknown Protocol Operation")
                         close_conn = true
                         break
                     }
@@ -193,7 +216,7 @@ fn handle_conn(fd: Int) {
                         if !protocol.is_valid_pub_subject(subject) ||
                            (reply.len() > 0 && !protocol.is_valid_pub_subject(reply)) {
                             let _ = ob.append(protocol.err_line("Invalid Subject"))
-                            push_unique_ob(touched, reg.ob_handle)
+                            broker.push_touched_unique(touched, ob.handle)
                             continue
                         }
                     }
@@ -204,9 +227,9 @@ fn handle_conn(fd: Int) {
                     }
                     let fast_tail = if can_fast_tail { buf.slice(s2, frame_end) } else { "" }
                     let payload_and_crlf = buf.slice(body_start, frame_end)
-                    let step = b.publish_rlocked(reg.cslot, reg.ob_handle, flags, subject, reply,
-                                                 0, fast_tail, payload_and_crlf, nbytes,
-                                                 touched, exhausted, stage)
+                    let step = broker.publish_rlocked(b, cli, flags, subject, reply,
+                                                      0, fast_tail, payload_and_crlf, nbytes,
+                                                      touched, exhausted, stage)
                     stage = step.stage
                     b_in_m += 1
                     b_in_b += nbytes
@@ -215,7 +238,7 @@ fn handle_conn(fd: Int) {
 
                     if (flags & protocol.FLAG_VERBOSE) != 0 {
                         let _ = ob.append(protocol.OK_LINE)
-                        push_unique_ob(touched, reg.ob_handle)
+                        broker.push_touched_unique(touched, ob.handle)
                     }
                     continue
                 } else if protocol.cmd_eq(buf, line_start, cmd_end, "PING") {
@@ -236,8 +259,7 @@ fn handle_conn(fd: Int) {
                 if (flags & protocol.FLAG_AUTHED) == 0 {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Authorization Violation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Authorization Violation")
                     close_conn = true
                     break
                 }
@@ -251,8 +273,7 @@ fn handle_conn(fd: Int) {
                 if s1 >= e1 || s2 >= e2 || s3 >= e3 {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
@@ -277,16 +298,14 @@ fn handle_conn(fd: Int) {
                 if !trailing_ok || hdr_bytes < 0 || total_bytes < hdr_bytes {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
                 if total_bytes > b.max_payload {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Maximum Payload Violation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Maximum Payload Violation")
                     close_conn = true
                     break
                 }
@@ -300,8 +319,7 @@ fn handle_conn(fd: Int) {
                    (buf.byte_at(body_start + total_bytes + 1) as Int) != 10 {
                     stage = broker.flush_stage(stage, touched)
                     holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
@@ -313,7 +331,7 @@ fn handle_conn(fd: Int) {
                     if !protocol.is_valid_pub_subject(subject) ||
                        (reply.len() > 0 && !protocol.is_valid_pub_subject(reply)) {
                         let _ = ob.append(protocol.err_line("Invalid Subject"))
-                        push_unique_ob(touched, reg.ob_handle)
+                        broker.push_touched_unique(touched, ob.handle)
                         continue
                     }
                 }
@@ -323,9 +341,9 @@ fn handle_conn(fd: Int) {
                     holding_rlock = true
                 }
                 let payload_and_crlf = buf.slice(body_start, frame_end)
-                let step = b.publish_rlocked(reg.cslot, reg.ob_handle, flags, subject, reply,
-                                             hdr_bytes, "", payload_and_crlf, total_bytes,
-                                             touched, exhausted, stage)
+                let step = broker.publish_rlocked(b, cli, flags, subject, reply,
+                                                  hdr_bytes, "", payload_and_crlf, total_bytes,
+                                                  touched, exhausted, stage)
                 stage = step.stage
                 b_in_m += 1
                 b_in_b += total_bytes
@@ -334,15 +352,14 @@ fn handle_conn(fd: Int) {
 
                 if (flags & protocol.FLAG_VERBOSE) != 0 {
                     let _ = ob.append(protocol.OK_LINE)
-                    push_unique_ob(touched, reg.ob_handle)
+                    broker.push_touched_unique(touched, ob.handle)
                 }
                 continue
             } else if c0 == 83 && protocol.cmd_eq(buf, line_start, cmd_end, "SUB") {
                 stage = broker.flush_stage(stage, touched)
                 holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
                 if (flags & protocol.FLAG_AUTHED) == 0 {
-                    let _ = ob.append(protocol.err_line("Authorization Violation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Authorization Violation")
                     close_conn = true
                     break
                 }
@@ -352,8 +369,7 @@ fn handle_conn(fd: Int) {
                 let s2 = protocol.skip_spaces(buf, e1, eol)
                 let e2 = protocol.find_space(buf, s2, eol)
                 if s1 >= e1 || s2 >= e2 {
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
@@ -361,23 +377,16 @@ fn handle_conn(fd: Int) {
                 let s3 = protocol.skip_spaces(buf, e2, eol)
                 let e3 = protocol.find_space(buf, s3, eol)
                 let subject = buf.slice(s1, e1)
-                let mut queue = ""
-                let mut sid = ""
-                if s3 < e3 {
-                    queue = buf.slice(s2, e2)
-                    sid = buf.slice(s3, e3)
-                } else {
-                    sid = buf.slice(s2, e2)
-                }
+                let queue = if s3 < e3 { buf.slice(s2, e2) } else { "" }
+                let sid = if s3 < e3 { buf.slice(s3, e3) } else { buf.slice(s2, e2) }
 
                 pos = eol + 2
                 if !protocol.is_valid_sub_subject(subject) {
-                    let _ = ob.append(protocol.err_line("Invalid Subject"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Invalid Subject")
                     continue
                 }
 
-                b.subscribe(reg.cslot, reg.ob_handle, subject, queue, sid)
+                broker.subscribe(b, cli, subject, queue, sid)
                 if (flags & protocol.FLAG_VERBOSE) != 0 {
                     let _ = ob.append(protocol.OK_LINE)
                     let _ = ob.flush()
@@ -387,8 +396,7 @@ fn handle_conn(fd: Int) {
                 stage = broker.flush_stage(stage, touched)
                 holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
                 if (flags & protocol.FLAG_AUTHED) == 0 {
-                    let _ = ob.append(protocol.err_line("Authorization Violation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Authorization Violation")
                     close_conn = true
                     break
                 }
@@ -396,8 +404,7 @@ fn handle_conn(fd: Int) {
                 let s1 = protocol.skip_spaces(buf, cmd_end, eol)
                 let e1 = protocol.find_space(buf, s1, eol)
                 if s1 >= e1 {
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
@@ -408,15 +415,14 @@ fn handle_conn(fd: Int) {
                 if s2 < e2 {
                     max_msgs = protocol.parse_uint(buf, s2, e2)
                     if max_msgs < 0 {
-                        let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                        let _ = ob.flush()
+                        send_fatal_err(ob, "Unknown Protocol Operation")
                         close_conn = true
                         break
                     }
                 }
 
                 pos = eol + 2
-                b.unsubscribe(reg.cslot, sid, max_msgs)
+                broker.unsubscribe(b, cli, sid, max_msgs)
                 if (flags & protocol.FLAG_VERBOSE) != 0 {
                     let _ = ob.append(protocol.OK_LINE)
                     let _ = ob.flush()
@@ -426,18 +432,15 @@ fn handle_conn(fd: Int) {
                 stage = broker.flush_stage(stage, touched)
                 holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
                 let js = protocol.skip_spaces(buf, cmd_end, eol)
-                let raw_json = buf.slice(js, eol)
-                let opts_r = protocol.parse_connect(raw_json)
+                let opts_r = protocol.parse_connect(buf.slice(js, eol))
                 if opts_r.is_err() {
-                    let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-                    let _ = ob.flush()
+                    send_fatal_err(ob, "Unknown Protocol Operation")
                     close_conn = true
                     break
                 }
                 let opts = opts_r.unwrap()
-                if !b.check_auth(opts) {
-                    let _ = ob.append(protocol.err_line("Authorization Violation"))
-                    let _ = ob.flush()
+                if !broker.check_auth(b, opts) {
+                    send_fatal_err(ob, "Authorization Violation")
                     close_conn = true
                     break
                 }
@@ -449,7 +452,7 @@ fn handle_conn(fd: Int) {
                 if opts.verbose { nf = nf | protocol.FLAG_VERBOSE }
                 if opts.pedantic { nf = nf | protocol.FLAG_PEDANTIC }
                 flags = nf
-                b.set_client_flags(reg.cslot, flags)
+                broker.set_client_flags(b, cli, flags)
 
                 pos = eol + 2
                 if (flags & protocol.FLAG_VERBOSE) != 0 {
@@ -459,11 +462,9 @@ fn handle_conn(fd: Int) {
                 continue
             }
 
-            // Unknown protocol operation
             stage = broker.flush_stage(stage, touched)
             holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
-            let _ = ob.append(protocol.err_line("Unknown Protocol Operation"))
-            let _ = ob.flush()
+            send_fatal_err(ob, "Unknown Protocol Operation")
             close_conn = true
             break
         }
@@ -471,26 +472,14 @@ fn handle_conn(fd: Int) {
         stage = broker.flush_stage(stage, touched)
         holding_rlock = finish_rlock_batch(b, holding_rlock, touched, exhausted)
         if b_in_m > 0 {
-            b.add_stats(b_in_m, b_out_m, b_in_b, b_out_b)
+            broker.add_stats(b, b_in_m, b_out_m, b_in_b, b_out_b)
         }
-        if close_conn {
-            running = false
-            break
-        }
+        if close_conn { break }
 
-        if pos < blen {
-            rem_vec.set(0, buf.slice(pos, blen))
-        } else {
-            rem_vec.set(0, "")
-        }
+        carry.tail = if pos < blen { buf.slice(pos, blen) } else { "" }
         // O(1) bump-arena reset on every recv() chunk keeps RSS rock-flat forever
         os.arena_reset_current()
     }
-
-    rem_vec.free()
-    touched.free()
-    exhausted.free()
-    b.remove_client(reg.cslot)
 }
 
 fn main() {
@@ -544,7 +533,7 @@ fn main() {
                 ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
     }
 
-    with (Broker = b.handle) {
+    with (Broker = b.handle()) {
         let rc = net.serve(host, port, workers, handle_conn)
         if rc != 0 {
             eprintln("fatal: keel-nats failed to bind " + host + ":" + port.to_string())
@@ -613,7 +602,7 @@ test "sublist exact, queue bucket, and wildcard routing (* and >)" {
     sl.remove(">", "", 5)
     assert(!sl.has_wildcards())
     let bkt = sl.exact_bucket("orders.created")
-    assert(bkt >= 0)
-    assert_eq(sync.intvec_from_handle(sl.bucket_normal(bkt)).len(), 1)
-    assert_eq(sync.intvec_from_handle(sl.bucket_qvecs(bkt)).len(), 1)
+    assert(!bkt.is_null())
+    assert_eq(bkt.normal.len(), 1)
+    assert_eq(bkt.qvecs.len(), 1)
 }

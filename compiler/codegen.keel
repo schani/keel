@@ -198,6 +198,10 @@ impl Codegen {
             let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
             return "Box:" + inner
         }
+        if nm == "Shared" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
+            return "Shared:" + inner
+        }
         // Qualified module.Type
         let dot = nm.index_of(".", 0)
         if dot > 0 {
@@ -238,7 +242,7 @@ impl Codegen {
         if ty_is_map(ty) { return "KeelMap" }
         if ty_is_struct(ty) { return ty.slice(7, ty.len()) }
         if ty_is_enum(ty) { return ty.slice(5, ty.len()) }
-        if ty_is_box(ty) {
+        if ty_is_box(ty) || ty_is_shared(ty) {
             let ict = self.c_type(ty_inner(ty))
             return ict + " *"
         }
@@ -1024,6 +1028,51 @@ impl Codegen {
         }
         if st.kind == STMT_ASSIGN {
             let tgt_node = self.prog.pool.exprs.get(st.target_id)
+            if tgt_node.kind == EXPR_FIELD {
+                let eo = self.emit_expr(tgt_node.a, "")?
+                let mut fty = ""
+                let mut is_ptr_obj = false
+                let mut is_shared_obj = false
+                if ty_is_shared(eo.ty) || ty_is_box(eo.ty) {
+                    is_ptr_obj = true
+                    is_shared_obj = ty_is_shared(eo.ty)
+                    let inner = ty_inner(eo.ty)
+                    if ty_is_struct(inner) {
+                        let cn = inner.slice(7, inner.len())
+                        if self.structs.has(cn) {
+                            let si = self.structs.get(cn).unwrap()
+                            for fi in si.fields {
+                                if fi.name == tgt_node.s1 { fty = fi.ty; break }
+                            }
+                        }
+                    }
+                } else if ty_is_struct(eo.ty) {
+                    let cn = eo.ty.slice(7, eo.ty.len())
+                    if self.structs.has(cn) {
+                        let si = self.structs.get(cn).unwrap()
+                        for fi in si.fields {
+                            if fi.name == tgt_node.s1 { fty = fi.ty; break }
+                        }
+                    }
+                }
+                let ev = self.emit_expr(st.expr_id, fty)?
+                let vc = if fty.len() > 0 { self.coerce(ev.code, ev.ty, fty) } else { ev.code }
+                let fnm = sanitize_ident(tgt_node.s1)
+                if is_shared_obj && fty == "String" {
+                    let shv = "__shs_" + self.next_tmp().to_string()
+                    let ct = self.c_type(eo.ty)
+                    if st.op == 2 {
+                        return eo.pre + ev.pre + ct + " " + shv + " = " + eo.code + ";\nkeel_str_replace_persist(&(" + shv + "->" + fnm + "), keel_str_concat(" + shv + "->" + fnm + ", " + vc + "));\n"
+                    }
+                    return eo.pre + ev.pre + ct + " " + shv + " = " + eo.code + ";\nkeel_str_replace_persist(&(" + shv + "->" + fnm + "), " + vc + ");\n"
+                }
+                let acc = if is_ptr_obj { "(" + eo.code + ")->" + fnm } else { "(" + eo.code + ")." + fnm }
+                if fty == "String" && st.op == 2 {
+                    return eo.pre + ev.pre + acc + " = keel_str_concat(" + acc + ", " + vc + ");\n"
+                }
+                let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
+                return eo.pre + ev.pre + acc + " " + ops + " " + vc + ";\n"
+            }
             if tgt_node.kind == EXPR_INDEX {
                 let eo = self.emit_expr(tgt_node.a, "")?
                 let ei = self.emit_expr(tgt_node.b, "Int")?
@@ -1162,12 +1211,11 @@ impl Codegen {
 
             let ev = "__denv_" + id
             let mut init = Buf.new(256)
-            init.push(env_ty + " *" + ev + " = (" + env_ty + " *)keel_alloc(sizeof(" + env_ty + "));\n")
+            init.push(env_ty + " *" + ev + " = (" + env_ty + " *)keel_alloc_global(sizeof(" + env_ty + "));\n")
             for lv in vars {
                 init.push(ev + "->" + lv.c_name + " = " + lv.c_name + ";\n")
             }
-            init.push("KeelDeferNode *__dnode_" + id + " = (KeelDeferNode *)keel_alloc(sizeof(KeelDeferNode));\n")
-            init.push("keel_defer_push(__dnode_" + id + ", " + fn_name + ", " + ev + ");\n")
+            init.push("keel_defer_push_heap(" + fn_name + ", " + ev + ");\n")
             return init.finish()
         }
         ""
@@ -1441,6 +1489,20 @@ impl Codegen {
                     for fi in si.fields {
                         if fi.name == e.s1 {
                             return ExprRes { pre: eo.pre, code: "(" + eo.code + ")." + sanitize_ident(e.s1), ty: fi.ty }
+                        }
+                    }
+                }
+            }
+            if ty_is_box(eo.ty) || ty_is_shared(eo.ty) {
+                let inner = ty_inner(eo.ty)
+                if ty_is_struct(inner) {
+                    let cn = inner.slice(7, inner.len())
+                    if self.structs.has(cn) {
+                        let si = self.structs.get(cn).unwrap()
+                        for fi in si.fields {
+                            if fi.name == e.s1 {
+                                return ExprRes { pre: eo.pre, code: "(" + eo.code + ")->" + sanitize_ident(e.s1), ty: fi.ty }
+                            }
                         }
                     }
                 }
@@ -2008,6 +2070,41 @@ impl Codegen {
                     let pre = ev.pre + ict + " *" + bv + " = (" + ict + " *)keel_alloc(sizeof(" + ict + "));\n*" + bv + " = " + ev.code + ";\n"
                     return ExprRes { pre: pre, code: bv, ty: bty }
                 }
+                if base == "Shared" && field == "new" {
+                    let ev = self.emit_expr(e.kids.get(0), "")?
+                    let sty = "Shared:" + ev.ty
+                    let ict = self.c_type(ev.ty)
+                    let sv = "__sh_" + self.next_tmp().to_string()
+                    let mut pre = Buf.new(256)
+                    pre.push(ev.pre)
+                    pre.push(ict + " *" + sv + " = (" + ict + " *)keel_alloc_global(sizeof(" + ict + "));\n*" + sv + " = " + ev.code + ";\n")
+                    if ev.ty == "String" {
+                        pre.push("*" + sv + " = keel_str_persist(*" + sv + ");\n")
+                    } else if ty_is_struct(ev.ty) {
+                        let cn = ev.ty.slice(7, ev.ty.len())
+                        if self.structs.has(cn) {
+                            let si = self.structs.get(cn).unwrap()
+                            for fi in si.fields {
+                                if fi.ty == "String" {
+                                    let fnm = sanitize_ident(fi.name)
+                                    pre.push(sv + "->" + fnm + " = keel_str_persist(" + sv + "->" + fnm + ");\n")
+                                }
+                            }
+                        }
+                    }
+                    return ExprRes { pre: pre.finish(), code: sv, ty: sty }
+                }
+                if base == "Shared" && field == "null" {
+                    let inner = if ty_is_shared(expected) { ty_inner(expected) } else { "Int" }
+                    let ict = self.c_type(inner)
+                    return ExprRes { pre: "", code: "((" + ict + " *)NULL)", ty: "Shared:" + inner }
+                }
+                if base == "Shared" && field == "from_handle" {
+                    let inner = if ty_is_shared(expected) { ty_inner(expected) } else { "Int" }
+                    let ict = self.c_type(inner)
+                    let ev = self.emit_expr(e.kids.get(0), "Int")?
+                    return ExprRes { pre: ev.pre, code: "((" + ict + " *)(intptr_t)(" + ev.code + "))", ty: "Shared:" + inner }
+                }
                 if base == "Decimal" && field == "from_int" {
                     let ev = self.emit_expr(e.kids.get(0), "Int")?
                     return ExprRes { pre: ev.pre, code: "((" + ev.code + ") * 1000000LL)", ty: "Decimal" }
@@ -2284,6 +2381,11 @@ impl Codegen {
                 pre.push("keel_buf_push_int(" + oc + ", " + e1.code + ");\n")
                 return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
             }
+            if method == "len" { return ExprRes { pre: pre.finish(), code: "((" + oc + ")->len)", ty: "Int" } }
+            if method == "clear" {
+                pre.push("(" + oc + ")->len = 0;\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
             if method == "finish" { return ExprRes { pre: pre.finish(), code: "keel_buf_finish(" + oc + ")", ty: "String" } }
         }
 
@@ -2410,6 +2512,53 @@ impl Codegen {
         }
         if ty_is_box(ot) && method == "unbox" {
             return ExprRes { pre: pre.finish(), code: "(*(" + oc + "))", ty: ty_inner(ot) }
+        }
+        if ty_is_shared(ot) {
+            let inner = ty_inner(ot)
+            if method == "handle" { return ExprRes { pre: pre.finish(), code: "((int64_t)(intptr_t)(" + oc + "))", ty: "Int" } }
+            if method == "is_null" { return ExprRes { pre: pre.finish(), code: "((" + oc + ") == NULL)", ty: "Bool" } }
+            if method == "get" { return ExprRes { pre: pre.finish(), code: "(*(" + oc + "))", ty: inner } }
+            if method == "free" {
+                let fv = "__sf_" + self.next_tmp().to_string()
+                let ict = self.c_type(inner)
+                pre.push(ict + " *" + fv + " = " + oc + ";\nif (" + fv + " != NULL) {\n")
+                if inner == "String" {
+                    pre.push("    keel_str_free_persist(*" + fv + ");\n")
+                } else if ty_is_struct(inner) {
+                    let cn = inner.slice(7, inner.len())
+                    if self.structs.has(cn) {
+                        let si = self.structs.get(cn).unwrap()
+                        for fi in si.fields {
+                            if fi.ty == "String" {
+                                pre.push("    keel_str_free_persist(" + fv + "->" + sanitize_ident(fi.name) + ");\n")
+                            }
+                        }
+                    }
+                }
+                pre.push("    free(" + fv + ");\n}\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if ty_is_struct(inner) || ty_is_enum(inner) {
+                let cn = if ty_is_struct(inner) { inner.slice(7, inner.len()) } else { inner.slice(5, inner.len()) }
+                let mkey = cn + "::" + method
+                if self.methods.has(mkey) {
+                    let sig = self.methods.get(mkey).unwrap()
+                    let mut cargs: List[String] = List.new()
+                    let self_mut = sig.params.len() > 0 && sig.params.get(0).is_mut
+                    if self_mut { cargs.push(oc) }
+                    else { cargs.push("(*(" + oc + "))") }
+                    let mut i = 0
+                    while i < arg_ids.len() {
+                        let exp = if i + 1 < sig.params.len() { sig.params.get(i + 1).ty } else { "" }
+                        let ea = self.emit_expr(arg_ids.get(i), exp)?
+                        pre.push(ea.pre)
+                        let cv = if exp.len() > 0 { self.coerce(ea.code, ea.ty, exp) } else { ea.code }
+                        cargs.push(cv)
+                        i += 1
+                    }
+                    return ExprRes { pre: pre.finish(), code: sig.c_name + "(" + cargs.join(", ") + ")", ty: sig.ret }
+                }
+            }
         }
         if ot == "Decimal" {
             if method == "to_string" { return ExprRes { pre: pre.finish(), code: "keel_decimal_to_str(" + oc + ")", ty: "String" } }
