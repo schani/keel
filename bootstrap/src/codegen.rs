@@ -1237,11 +1237,18 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         let mut fn_c = format!("{} {{\n    KeelDeferNode *{} = keel_defer_mark();\n", header, mark_var);
         fn_c.push_str(&blk_code);
         if let Some(te) = tail_expr {
-            let final_val = self.coerce_ret(te, &tail_ty, &sig.ret);
-            fn_c.push_str(&format!(
-                "    {} __ret_val = {};\n    keel_defer_run_until({});\n    return __ret_val;\n",
-                ret_c, final_val, mark_var
-            ));
+            if sig.ret == Ty::Unit {
+                fn_c.push_str(&format!(
+                    "    (void)({});\n    keel_defer_run_until({});\n    return 0;\n",
+                    te, mark_var
+                ));
+            } else {
+                let final_val = self.coerce_ret(te, &tail_ty, &sig.ret);
+                fn_c.push_str(&format!(
+                    "    {} __ret_val = {};\n    keel_defer_run_until({});\n    return __ret_val;\n",
+                    ret_c, final_val, mark_var
+                ));
+            }
         } else {
             fn_c.push_str(&format!("    keel_defer_run_until({});\n", mark_var));
             if sig.ret == Ty::Unit {
@@ -2534,7 +2541,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             return self.emit_method_call(po, oc, ot, field, args, expected);
         }
 
-        Err(format!("line {}: unsupported call target", line))
+        Err(format!(
+            "{}:{}: unsupported call target {:?}",
+            self.prog.modules[self.cur_mod].file.path, line, callee
+        ))
     }
 
     fn emit_enum_ctor(
@@ -2580,7 +2590,12 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             };
             c_args.push(coerced);
         }
-        Ok((pre, format!("{}({})", sig.c_name, c_args.join(", ")), sig.ret.clone()))
+        let call_c = format!("{}({})", sig.c_name, c_args.join(", "));
+        if sig.is_extern && sig.ret == Ty::Unit {
+            pre.push_str(&format!("    {};\n", call_c));
+            return Ok((pre, "0".to_string(), Ty::Unit));
+        }
+        Ok((pre, call_c, sig.ret.clone()))
     }
 
     fn emit_method_call(

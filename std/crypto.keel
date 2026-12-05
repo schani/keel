@@ -1,0 +1,261 @@
+module std.crypto
+
+// Pure Keel SHA-256, HMAC-SHA256, Base64URL, constant-time compare, and HS256 JWT!
+
+fn u32_mask(x: Int) -> Int {
+    x & 0xFFFFFFFF
+}
+
+fn rotr32(x: Int, n: Int) -> Int {
+    let v = x & 0xFFFFFFFF
+    ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+}
+
+fn hex_byte(b: Int) -> String {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+}
+
+pub fn sha256_bytes(msg: List[Int]) -> List[Int] {
+    let k: List[Int] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+
+    let mut h0 = 0x6a09e667
+    let mut h1 = 0xbb67ae85
+    let mut h2 = 0x3c6ef372
+    let mut h3 = 0xa54ff53a
+    let mut h4 = 0x510e527f
+    let mut h5 = 0x9b05688c
+    let mut h6 = 0x1f83d9ab
+    let mut h7 = 0x5be0cd19
+
+    let orig_len = msg.len()
+    let bit_len = orig_len * 8
+
+    let mut padded: List[Int] = List.new()
+    for i in 0..orig_len {
+        padded.push(msg.get(i) & 0xFF)
+    }
+    padded.push(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push(0)
+    }
+    let mut bi = 56
+    while bi >= 0 {
+        padded.push((bit_len >> bi) & 0xFF)
+        bi -= 8
+    }
+
+    let mut w: List[Int] = List.new()
+    for i in 0..64 { w.push(0) }
+
+    let total = padded.len()
+    let mut chunk = 0
+    while chunk < total {
+        for i in 0..16 {
+            let off = chunk + i * 4
+            let word = (padded.get(off) << 24) | (padded.get(off + 1) << 16) | (padded.get(off + 2) << 8) | padded.get(off + 3)
+            w.set(i, u32_mask(word))
+        }
+        for i in 16..64 {
+            let w15 = w.get(i - 15)
+            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+            let w2 = w.get(i - 2)
+            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            w.set(i, u32_mask(w.get(i - 16) + s0 + w.get(i - 7) + s1))
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut hh = h7
+
+        for i in 0..64 {
+            let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+            let t1 = u32_mask(hh + s1 + ch + k.get(i) + w.get(i))
+            let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = u32_mask(s0 + maj)
+
+            hh = g
+            g = f
+            f = e
+            e = u32_mask(d + t1)
+            d = c
+            c = b
+            b = a
+            a = u32_mask(t1 + t2)
+        }
+
+        h0 = u32_mask(h0 + a)
+        h1 = u32_mask(h1 + b)
+        h2 = u32_mask(h2 + c)
+        h3 = u32_mask(h3 + d)
+        h4 = u32_mask(h4 + e)
+        h5 = u32_mask(h5 + f)
+        h6 = u32_mask(h6 + g)
+        h7 = u32_mask(h7 + hh)
+
+        chunk += 64
+    }
+
+    let hs: List[Int] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let mut out: List[Int] = List.new()
+    for i in 0..8 {
+        let hv = hs.get(i)
+        out.push((hv >> 24) & 0xFF)
+        out.push((hv >> 16) & 0xFF)
+        out.push((hv >> 8) & 0xFF)
+        out.push(hv & 0xFF)
+    }
+    out
+}
+
+fn str_to_bytes(s: String) -> List[Int] {
+    let mut out: List[Int] = List.new()
+    let n = s.len()
+    for i in 0..n {
+        out.push(s.byte_at(i) as Int)
+    }
+    out
+}
+
+pub fn sha256_hex(s: String) -> String {
+    let digest = sha256_bytes(str_to_bytes(s))
+    let mut b = Buf.new()
+    for i in 0..32 {
+        b.push(hex_byte(digest.get(i)))
+    }
+    b.finish()
+}
+
+pub fn hmac_sha256_bytes(key: String, msg: String) -> List[Int] {
+    let mut kbytes = str_to_bytes(key)
+    if kbytes.len() > 64 {
+        kbytes = sha256_bytes(kbytes)
+    }
+    while kbytes.len() < 64 {
+        kbytes.push(0)
+    }
+    let mut ipad: List[Int] = List.new()
+    let mut opad: List[Int] = List.new()
+    for i in 0..64 {
+        let kb = kbytes.get(i)
+        ipad.push(kb ^ 0x36)
+        opad.push(kb ^ 0x5c)
+    }
+    let mbytes = str_to_bytes(msg)
+    for i in 0..mbytes.len() {
+        ipad.push(mbytes.get(i))
+    }
+    let inner = sha256_bytes(ipad)
+    for i in 0..32 {
+        opad.push(inner.get(i))
+    }
+    sha256_bytes(opad)
+}
+
+pub fn base64url_encode_bytes(data: List[Int]) -> String {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let mut b = Buf.new()
+    let n = data.len()
+    let mut i = 0
+    while i < n {
+        let b0 = data.get(i)
+        let b1 = if i + 1 < n { data.get(i + 1) } else { 0 }
+        let b2 = if i + 2 < n { data.get(i + 2) } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        let c0 = (triple >> 18) & 63
+        let c1 = (triple >> 12) & 63
+        let c2 = (triple >> 6) & 63
+        let c3 = triple & 63
+        b.push(tbl.slice(c0, c0 + 1))
+        b.push(tbl.slice(c1, c1 + 1))
+        if i + 1 < n { b.push(tbl.slice(c2, c2 + 1)) }
+        if i + 2 < n { b.push(tbl.slice(c3, c3 + 1)) }
+        i += 3
+    }
+    b.finish()
+}
+
+pub fn base64url_encode(s: String) -> String {
+    base64url_encode_bytes(str_to_bytes(s))
+}
+
+fn b64_val(ch: Int) -> Int {
+    if ch >= 65 && ch <= 90 { return ch - 65 }
+    if ch >= 97 && ch <= 122 { return ch - 97 + 26 }
+    if ch >= 48 && ch <= 57 { return ch - 48 + 52 }
+    if ch == 45 { return 62 }
+    if ch == 95 { return 63 }
+    -1
+}
+
+pub fn base64url_decode(s: String) -> String {
+    let mut b = Buf.new()
+    let n = s.len()
+    let mut i = 0
+    while i < n {
+        let v0 = b64_val(s.byte_at(i) as Int)
+        let v1 = if i + 1 < n { b64_val(s.byte_at(i + 1) as Int) } else { 0 }
+        let v2 = if i + 2 < n { b64_val(s.byte_at(i + 2) as Int) } else { -1 }
+        let v3 = if i + 3 < n { b64_val(s.byte_at(i + 3) as Int) } else { -1 }
+        if v0 < 0 || v1 < 0 { break }
+        b.push_byte(((v0 << 2) | (v1 >> 4)) & 0xFF)
+        if v2 >= 0 {
+            b.push_byte((((v1 & 15) << 4) | (v2 >> 2)) & 0xFF)
+        }
+        if v3 >= 0 {
+            b.push_byte((((v2 & 3) << 6) | v3) & 0xFF)
+        }
+        i += 4
+    }
+    b.finish()
+}
+
+pub fn constant_time_eq(a: String, b: String) -> Bool {
+    if a.len() != b.len() { return false }
+    let mut diff = 0
+    let n = a.len()
+    for i in 0..n {
+        diff = diff | ((a.byte_at(i) as Int) ^ (b.byte_at(i) as Int))
+    }
+    diff == 0
+}
+
+// HS256 JWT Sign & Verify in pure Keel!
+pub fn jwt_sign(payload_json: String, secret: String) -> String {
+    let header_b64 = base64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let payload_b64 = base64url_encode(payload_json)
+    let signing_input = header_b64 + "." + payload_b64
+    let sig = base64url_encode_bytes(hmac_sha256_bytes(secret, signing_input))
+    signing_input + "." + sig
+}
+
+pub fn jwt_verify(token: String, secret: String) -> String ! Err {
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return err(http_err(401, "INVALID_TOKEN", "malformed JWT token"))
+    }
+    let signing_input = parts.get(0) + "." + parts.get(1)
+    let expected_sig = base64url_encode_bytes(hmac_sha256_bytes(secret, signing_input))
+    if !constant_time_eq(parts.get(2), expected_sig) {
+        return err(http_err(401, "INVALID_SIGNATURE", "JWT signature verification failed"))
+    }
+    ok(base64url_decode(parts.get(1)))
+}

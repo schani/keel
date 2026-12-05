@@ -1,0 +1,38 @@
+module std.time
+
+import std.os
+
+// Capability-aware wall clock: respects `with (Clock = fake_ms) { ... }` in deterministic tests!
+pub fn now_ms() -> Int {
+    if Cap.has("Clock") {
+        let v = Cap.get_int("Clock")
+        if v > 0 {
+            return v
+        }
+    }
+    os.clock_wall_ms()
+}
+
+pub fn mono_ns() -> Int {
+    os.clock_mono_ns()
+}
+
+pub fn elapsed_ms(start_ns: Int) -> Int {
+    (os.clock_mono_ns() - start_ns) / 1000000
+}
+
+pub fn elapsed_us(start_ns: Int) -> Int {
+    (os.clock_mono_ns() - start_ns) / 1000
+}
+
+pub fn sleep_ms(ms: Int) {
+    os.sleep_ms(ms)
+}
+
+pub fn seconds(n: Int) -> Int {
+    n * 1000
+}
+
+pub fn millis(n: Int) -> Int {
+    n
+}

@@ -1,0 +1,313 @@
+module std.http
+
+import std.os
+import std.json
+
+// Pure Keel HTTP/1.1 Keep-Alive Server, Parser, Route Matcher & Client
+// Runs over Keel's ARM64 kqueue SO_REUSEPORT fiber scheduler with per-request arenas!
+
+pub struct Request {
+    method: String
+    path: String
+    raw_query: String
+    headers: Map[String, String]
+    params: Map[String, String]
+    body: String
+    keep_alive: Bool
+}
+
+pub struct Response {
+    status: Int
+    content_type: String
+    body: String
+    extra_headers: String
+}
+
+pub fn status_text(code: Int) -> String {
+    match code {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        409 => "Conflict"
+        422 => "Unprocessable Entity"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        503 => "Service Unavailable"
+        _ => "OK"
+    }
+}
+
+pub fn ok_json(body: String) -> Response {
+    Response { status: 200, content_type: "application/json", body: body, extra_headers: "" }
+}
+
+pub fn json_resp(status: Int, body: String) -> Response {
+    Response { status: status, content_type: "application/json", body: body, extra_headers: "" }
+}
+
+pub fn text_resp(status: Int, body: String) -> Response {
+    Response { status: status, content_type: "text/plain; charset=utf-8", body: body, extra_headers: "" }
+}
+
+// Automatically translates KeelErr into safe HTTP JSON response (never leaks @internal messages!)
+pub fn err_resp(e: Err) -> Response {
+    let mut b = json.ObjBuilder.new()
+    b.str_field("error", e.code)
+    b.str_field("message", e.public_msg)
+    let status = if e.http_status > 0 { e.http_status } else { 500 }
+    Response { status: status, content_type: "application/json", body: b.finish(), extra_headers: "" }
+}
+
+pub fn not_found() -> Response {
+    json_resp(404, "{\"error\":\"NOT_FOUND\",\"message\":\"route not found\"}")
+}
+
+impl Request {
+    pub fn header(self, name: String) -> String {
+        self.headers.get(name.to_lower()) ?? ""
+    }
+
+    pub fn bearer_token(self) -> Option[String] {
+        let auth = self.header("authorization")
+        if auth.starts_with("Bearer ") {
+            return Some(auth.slice(7, auth.len()).trim())
+        }
+        None
+    }
+
+    pub fn query_param(self, key: String) -> Option[String] {
+        if self.raw_query.len() == 0 { return None }
+        let pairs = self.raw_query.split("&")
+        for i in 0..pairs.len() {
+            let p = pairs.get(i)
+            let eq = p.index_of("=", 0)
+            if eq > 0 && p.slice(0, eq) == key {
+                return Some(p.slice(eq + 1, p.len()))
+            }
+        }
+        None
+    }
+}
+
+// Fast route pattern matcher supporting `:param` segments (e.g. "/orders/:id")
+pub fn match_route(pattern: String, path: String, out_params: Map[String, String]) -> Bool {
+    if pattern == path {
+        return true
+    }
+    let psegs = pattern.split("/")
+    let rsegs = path.split("/")
+    if psegs.len() != rsegs.len() {
+        return false
+    }
+    let mut m = out_params
+    for i in 0..psegs.len() {
+        let ps = psegs.get(i)
+        let rs = rsegs.get(i)
+        if ps.starts_with(":") {
+            m.set(ps.slice(1, ps.len()), rs)
+        } else if ps != rs {
+            return false
+        }
+    }
+    true
+}
+
+pub fn extract_param(pattern: String, path: String, param_name: String) -> Option[String] {
+    let psegs = pattern.split("/")
+    let rsegs = path.split("/")
+    if psegs.len() != rsegs.len() {
+        return None
+    }
+    let needle = ":" + param_name
+    for i in 0..psegs.len() {
+        let ps = psegs.get(i)
+        let rs = rsegs.get(i)
+        if ps == needle {
+            return Some(rs)
+        }
+        if !ps.starts_with(":") && ps != rs {
+            return None
+        }
+    }
+    None
+}
+
+// Parse a single HTTP/1.1 request from raw socket buffer
+pub fn parse_request(raw: String) -> Option[Request] {
+    let header_end = raw.index_of("\r\n\r\n", 0)
+    if header_end < 0 {
+        return None
+    }
+    let head = raw.slice(0, header_end)
+    let body = raw.slice(header_end + 4, raw.len())
+    let lines = head.split("\r\n")
+    if lines.len() == 0 {
+        return None
+    }
+    let req_line = lines.get(0)
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        return None
+    }
+    let method = parts.get(0)
+    let full_target = parts.get(1)
+    let q_idx = full_target.index_of("?", 0)
+    let path = if q_idx >= 0 { full_target.slice(0, q_idx) } else { full_target }
+    let raw_query = if q_idx >= 0 { full_target.slice(q_idx + 1, full_target.len()) } else { "" }
+
+    let mut headers: Map[String, String] = Map.new()
+    for i in 1..lines.len() {
+        let line = lines.get(i)
+        let colon = line.index_of(":", 0)
+        if colon > 0 {
+            let k = line.slice(0, colon).trim().to_lower()
+            let v = line.slice(colon + 1, line.len()).trim()
+            headers.set(k, v)
+        }
+    }
+
+    let conn_hdr = (headers.get("connection") ?? "").to_lower()
+    let keep_alive = conn_hdr != "close"
+    let params: Map[String, String] = Map.new()
+
+    Some(Request {
+        method: method,
+        path: path,
+        raw_query: raw_query,
+        headers: headers,
+        params: params,
+        body: body,
+        keep_alive: keep_alive,
+    })
+}
+
+pub fn read_request(fd: Int) -> Option[Request] {
+    let first = os.net_read(fd, 8192)
+    if first.len() == 0 {
+        return None
+    }
+    let mut raw = first
+    // Ensure full header is received
+    while raw.index_of("\r\n\r\n", 0) < 0 {
+        let more = os.net_read(fd, 8192)
+        if more.len() == 0 { return None }
+        raw = raw + more
+    }
+    let header_end = raw.index_of("\r\n\r\n", 0)
+    let req_opt = parse_request(raw)
+    match req_opt {
+        None => None
+        Some(req) => {
+            let cl_str = req.header("content-length")
+            if cl_str.len() > 0 {
+                let want = cl_str.to_int() ?? 0
+                let mut body = req.body
+                while body.len() < want {
+                    let chunk = os.net_read(fd, want - body.len())
+                    if chunk.len() == 0 { break }
+                    body = body + chunk
+                }
+                if body.len() > want {
+                    body = body.slice(0, want)
+                }
+                return Some(Request {
+                    method: req.method,
+                    path: req.path,
+                    raw_query: req.raw_query,
+                    headers: req.headers,
+                    params: req.params,
+                    body: body,
+                    keep_alive: req.keep_alive,
+                })
+            }
+            Some(req)
+        }
+    }
+}
+
+pub fn write_response(fd: Int, resp: Response, keep_alive: Bool) -> Bool {
+    let mut b = Buf.new()
+    b.push("HTTP/1.1 ")
+    b.push_int(resp.status)
+    b.push(" ")
+    b.push(status_text(resp.status))
+    b.push("\r\nContent-Type: ")
+    b.push(resp.content_type)
+    b.push("\r\nContent-Length: ")
+    b.push_int(resp.body.len())
+    if keep_alive {
+        b.push("\r\nConnection: keep-alive")
+    } else {
+        b.push("\r\nConnection: close")
+    }
+    if resp.extra_headers.len() > 0 {
+        b.push("\r\n")
+        b.push(resp.extra_headers)
+    }
+    b.push("\r\n\r\n")
+    b.push(resp.body)
+    let wire = b.finish()
+    os.net_write(fd, wire) >= 0
+}
+
+pub fn serve(host: String, port: Int, workers: Int, conn_handler: fn(Int) -> Unit) -> Int {
+    os.net_serve_fn(host, port, workers, conn_handler)
+}
+
+pub fn stop() {
+    os.net_stop_all()
+}
+
+// Pure Keel HTTP/1.1 client
+pub fn client_request(host: String, port: Int, method: String, path: String, body: String, auth_token: String) -> Response ! Err {
+    let fd = os.net_connect(host, port)
+    if fd < 0 {
+        return err(http_err(503, "CONNECT_FAILED", "upstream connection failed"))
+    }
+    defer os.net_close(fd)
+
+    let mut b = Buf.new()
+    b.push(method)
+    b.push(" ")
+    b.push(path)
+    b.push(" HTTP/1.1\r\nHost: ")
+    b.push(host)
+    b.push("\r\nConnection: close")
+    if auth_token.len() > 0 {
+        b.push("\r\nAuthorization: Bearer ")
+        b.push(auth_token)
+    }
+    if body.len() > 0 {
+        b.push("\r\nContent-Type: application/json\r\nContent-Length: ")
+        b.push_int(body.len())
+    }
+    b.push("\r\n\r\n")
+    b.push(body)
+
+    if os.net_write(fd, b.finish()) < 0 {
+        return err(http_err(503, "WRITE_FAILED", "upstream write failed"))
+    }
+
+    let mut resp_buf = Buf.new()
+    while true {
+        let chunk = os.net_read(fd, 8192)
+        if chunk.len() == 0 { break }
+        resp_buf.push(chunk)
+    }
+    let raw = resp_buf.finish()
+    let he = raw.index_of("\r\n\r\n", 0)
+    if he < 0 {
+        return err(http_err(502, "BAD_RESPONSE", "malformed upstream response"))
+    }
+    let head = raw.slice(0, he)
+    let resp_body = raw.slice(he + 4, raw.len())
+    let first_line = head.split("\r\n").get(0)
+    let fl_parts = first_line.split(" ")
+    let code = if fl_parts.len() >= 2 { fl_parts.get(1).to_int() ?? 200 } else { 200 }
+    ok(Response { status: code, content_type: "application/json", body: resp_body, extra_headers: "" })
+}

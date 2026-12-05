@@ -1,0 +1,117 @@
+module stdlib_test
+
+import std.json
+import std.crypto
+import std.uuid
+import std.sql
+import std.http
+import std.time
+
+test "std.crypto SHA-256 NIST vectors, Base64URL, and HS256 JWT" {
+    // Official NIST SHA-256 test vector for "abc"
+    let h_abc = crypto.sha256_hex("abc")
+    assert_eq(h_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    // Empty string SHA-256 vector
+    let h_empty = crypto.sha256_hex("")
+    assert_eq(h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    // JWT sign & verify
+    let secret = "keel-super-secret-signing-key"
+    let payload = "{\"sub\":\"user_42\",\"role\":\"admin\"}"
+    let token = crypto.jwt_sign(payload, secret)
+    let verified = crypto.jwt_verify(token, secret)
+    assert(verified.is_ok())
+    assert_eq(verified.unwrap(), payload)
+
+    // Tampered token MUST fail with HTTP 401
+    let bad = crypto.jwt_verify(token + "x", secret)
+    assert(bad.is_err())
+    assert_eq(bad.error().http_status, 401)
+}
+
+test "std.json parser, stringify, and ObjBuilder" {
+    let raw = "{\"name\":\"Keel\",\"year\":2026,\"fast\":true,\"tags\":[\"aot\",\"arena\"]}"
+    let parsed = json.parse(raw).unwrap()
+    let name_v = json.obj_get(parsed, "name").unwrap()
+    assert_eq(json.as_str(name_v).unwrap(), "Keel")
+    let yr_v = json.obj_get(parsed, "year").unwrap()
+    assert_eq(json.as_int(yr_v).unwrap(), 2026)
+
+    let mut ob = json.ObjBuilder.new()
+    ob.str_field("lang", "keel")
+    ob.int_field("ms", 12)
+    ob.bool_field("safe", true)
+    assert_eq(ob.finish(), "{\"lang\":\"keel\",\"ms\":12,\"safe\":true}")
+}
+
+test "std.uuid v7 and v4 formatting" {
+    let u7 = uuid.v7()
+    assert_eq(u7.len(), 36)
+    assert_eq(u7.slice(14, 15), "7")
+
+    let u4 = uuid.v4()
+    assert_eq(u4.len(), 36)
+    assert_eq(u4.slice(14, 15), "4")
+    assert(u7 != u4)
+}
+
+fn failing_tx_insert(db: sql.Db) -> Unit ! Err {
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+    let name = "should_rollback"
+    tx.exec(sql"""INSERT INTO items (id, name) VALUES (99, {name})""")?
+    // Simulate downstream failure before commit!
+    err(http_err(503, "UPSTREAM_FAIL", "payment failed"))
+}
+
+test "std.sql typed queries and defer transaction rollback" {
+    let db = sql.open(":memory:").unwrap()
+    defer db.close()
+    db.exec_raw("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)").unwrap()
+
+    let item_name = "widget'; DROP TABLE items; --"
+    db.exec(sql"""INSERT INTO items (id, name) VALUES (1, {item_name})""").unwrap()
+
+    // Verify SQL injection attempt was safely bound as a literal string!
+    let row = db.query_one(sql"""SELECT id, name FROM items WHERE id = {1}""").unwrap().unwrap()
+    assert_eq(row.get_int(0), 1)
+    assert_eq(row.get_str(1), item_name)
+
+    // Verify defer tx.rollback_if_open() rolled back uncommitted row on error
+    let r = failing_tx_insert(db)
+    assert(r.is_err())
+    let rows = db.query(sql"""SELECT id, name FROM items""").unwrap()
+    assert_eq(rows.len(), 1)
+}
+
+test "std.http request parsing, route params, and internal error redaction" {
+    let wire = "POST /orders/ord_99?dry_run=1 HTTP/1.1\r\nHost: api.keel.dev\r\nAuthorization: Bearer tok123\r\nContent-Length: 11\r\n\r\n{\"qty\":100}"
+    let req = http.parse_request(wire).unwrap()
+    assert_eq(req.method, "POST")
+    assert_eq(req.path, "/orders/ord_99")
+    assert_eq(req.header("host"), "api.keel.dev")
+    assert_eq(req.bearer_token() ?? "", "tok123")
+    assert_eq(req.query_param("dry_run") ?? "", "1")
+    assert_eq(req.body, "{\"qty\":100}")
+
+    let oid = http.extract_param("/orders/:id", req.path, "id") ?? ""
+    assert_eq(oid, "ord_99")
+
+    // Ensure @internal error detail is NEVER leaked in HTTP JSON response
+    let e = http_err(500, "DB_FAILURE", "service unavailable", "pq: password auth failed for secret_db")
+    let resp = http.err_resp(e)
+    assert_eq(resp.status, 500)
+    assert(resp.body.contains("service unavailable"))
+    assert(!resp.body.contains("secret_db"))
+}
+
+test "std.time deterministic Clock capability override" {
+    let real_ms = time.now_ms()
+    assert(real_ms > 1700000000000)
+
+    let fake_ms = with (Clock = 1234567890000) {
+        time.now_ms()
+    }
+    assert_eq(fake_ms, 1234567890000)
+}

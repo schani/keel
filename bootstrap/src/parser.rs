@@ -992,8 +992,9 @@ impl Parser {
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
         loop {
+            let prev_line = if self.pos > 0 { self.tokens[self.pos - 1].line } else { 0 };
             let line = self.peek().line;
-            if self.eat(&TokenKind::LParen) {
+            if line == prev_line && self.eat(&TokenKind::LParen) {
                 let mut args = Vec::new();
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
                     let is_named = matches!(self.peek().kind, TokenKind::Ident(_))
@@ -1023,7 +1024,7 @@ impl Parser {
                     field,
                     line,
                 };
-            } else if self.eat(&TokenKind::LBracket) {
+            } else if line == prev_line && self.eat(&TokenKind::LBracket) {
                 let idx = self.parse_expr()?;
                 self.expect(&TokenKind::RBracket, "']'")?;
                 expr = Expr::Index {

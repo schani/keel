@@ -1,0 +1,60 @@
+module std.log
+
+import std.time
+
+fn json_esc(s: String) -> String {
+    let mut b = Buf.new()
+    b.push_byte(34)
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte_at(i)
+        if ch == 34 {
+            b.push("\\\"")
+        } else if ch == 92 {
+            b.push("\\\\")
+        } else if ch == 10 {
+            b.push("\\n")
+        } else if ch == 13 {
+            b.push("\\r")
+        } else if ch == 9 {
+            b.push("\\t")
+        } else {
+            b.push_byte(ch as Int)
+        }
+    }
+    b.push_byte(34)
+    b.finish()
+}
+
+pub fn emit(level: String, event: String, fields_json: String) {
+    if Cap.has("Log") && Cap.get_int("Log") == 0 {
+        // Silent NullLog capability mode for clean deterministic tests
+        return
+    }
+    let ts = time.now_ms()
+    let mut b = Buf.new()
+    b.push("{\"ts\":")
+    b.push_int(ts)
+    b.push(",\"level\":")
+    b.push(json_esc(level))
+    b.push(",\"event\":")
+    b.push(json_esc(event))
+    if fields_json.len() > 0 {
+        b.push(",")
+        b.push(fields_json)
+    }
+    b.push("}")
+    println(b.finish())
+}
+
+pub fn info(event: String, fields_json: String) {
+    emit("info", event, fields_json)
+}
+
+pub fn warn(event: String, fields_json: String) {
+    emit("warn", event, fields_json)
+}
+
+pub fn error(event: String, fields_json: String) {
+    emit("error", event, fields_json)
+}

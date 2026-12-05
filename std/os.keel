@@ -1,0 +1,55 @@
+module std.os
+
+// Low-level C runtime substrate bindings (libkeel_rt.a)
+
+pub extern "C" fn argc() -> Int = "keel_argc"
+pub extern "C" fn argv(idx: Int) -> String = "keel_argv"
+pub extern "C" fn env_get_or(name: String, fallback: String) -> String = "keel_env_get_or"
+pub extern "C" fn exit_code(code: Int) -> Unit = "keel_exit"
+
+pub extern "C" fn fs_read(path: String) -> String = "keel_fs_read_or_empty"
+pub extern "C" fn fs_write(path: String, content: String) -> Bool = "keel_fs_write"
+pub extern "C" fn fs_exists(path: String) -> Bool = "keel_fs_exists"
+pub extern "C" fn fs_mkdir_all(path: String) -> Bool = "keel_fs_mkdir_all"
+pub extern "C" fn fs_list_dir(path: String) -> List[String] = "keel_fs_list_dir_simple"
+pub extern "C" fn fs_remove(path: String) -> Bool = "keel_fs_remove"
+
+pub extern "C" fn proc_exec(cmd: String) -> Int = "keel_proc_exec"
+pub extern "C" fn proc_capture(cmd: String) -> String = "keel_proc_capture"
+pub extern "C" fn proc_last_stderr() -> String = "keel_proc_last_stderr"
+
+pub extern "C" fn clock_wall_ms() -> Int = "keel_clock_wall_ms"
+pub extern "C" fn clock_mono_ns() -> Int = "keel_clock_mono_ns"
+pub extern "C" fn sleep_ms(ms: Int) -> Unit = "keel_sleep_ms"
+
+pub extern "C" fn rand_hex(num_bytes: Int) -> String = "keel_rand_hex"
+pub extern "C" fn rand_u64() -> Int = "keel_rand_u64"
+pub extern "C" fn cpu_count() -> Int = "keel_cpu_count"
+pub extern "C" fn rss_bytes() -> Int = "keel_rss_bytes"
+
+pub extern "C" fn net_serve_fn(host: String, port: Int, workers: Int, handler: fn(Int) -> Unit) -> Int = "keel_net_serve_fn"
+pub extern "C" fn net_stop_all() -> Unit = "keel_net_stop_all"
+pub extern "C" fn net_connect(host: String, port: Int) -> Int = "keel_net_connect"
+pub extern "C" fn net_read(fd: Int, max_bytes: Int) -> String = "keel_net_read"
+pub extern "C" fn net_write(fd: Int, data: String) -> Int = "keel_net_write"
+pub extern "C" fn net_close(fd: Int) -> Unit = "keel_net_close"
+
+pub extern "C" fn sql_open(path: String) -> Int = "keel_sql_open"
+pub extern "C" fn sql_close(db: Int) -> Unit = "keel_sql_close"
+pub extern "C" fn sql_last_error(db: Int) -> String = "keel_sql_last_error"
+pub extern "C" fn sql_exec(db: Int, sql: String) -> Int = "keel_sql_exec"
+pub extern "C" fn sql_prepare(db: Int, sql: String) -> Int = "keel_sql_prepare"
+pub extern "C" fn sql_prepare_query(db: Int, q: SqlQuery) -> Int = "keel_sql_prepare_query"
+pub extern "C" fn sql_bind_int(stmt: Int, idx: Int, val: Int) -> Unit = "keel_sql_bind_int"
+pub extern "C" fn sql_bind_float(stmt: Int, idx: Int, val: Float) -> Unit = "keel_sql_bind_float"
+pub extern "C" fn sql_bind_text(stmt: Int, idx: Int, val: String) -> Unit = "keel_sql_bind_text"
+pub extern "C" fn sql_bind_null(stmt: Int, idx: Int) -> Unit = "keel_sql_bind_null"
+pub extern "C" fn sql_step(stmt: Int) -> Int = "keel_sql_step"
+pub extern "C" fn sql_col_count(stmt: Int) -> Int = "keel_sql_col_count"
+pub extern "C" fn sql_col_name(stmt: Int, idx: Int) -> String = "keel_sql_col_name"
+pub extern "C" fn sql_col_int(stmt: Int, idx: Int) -> Int = "keel_sql_col_int"
+pub extern "C" fn sql_col_float(stmt: Int, idx: Int) -> Float = "keel_sql_col_float"
+pub extern "C" fn sql_col_text(stmt: Int, idx: Int) -> String = "keel_sql_col_text"
+pub extern "C" fn sql_col_is_null(stmt: Int, idx: Int) -> Bool = "keel_sql_col_is_null"
+pub extern "C" fn sql_finalize(stmt: Int) -> Unit = "keel_sql_finalize"
+pub extern "C" fn sql_changes(db: Int) -> Int = "keel_sql_changes"

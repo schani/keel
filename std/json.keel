@@ -1,0 +1,301 @@
+module std.json
+
+// Pure Keel RFC 8259 JSON parser, AST, escaping, and builder
+
+pub enum JsonVal {
+    Null
+    Bool(v: Bool)
+    Int(v: Int)
+    Str(v: String)
+    Arr(items: List[JsonVal])
+    Obj(keys: List[String], vals: List[JsonVal])
+}
+
+pub fn escape(s: String) -> String {
+    let mut b = Buf.new()
+    b.push_byte(34)
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 34 {
+            b.push("\\\"")
+        } else if ch == 92 {
+            b.push("\\\\")
+        } else if ch == 10 {
+            b.push("\\n")
+        } else if ch == 13 {
+            b.push("\\r")
+        } else if ch == 9 {
+            b.push("\\t")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+    b.finish()
+}
+
+pub fn stringify(v: JsonVal) -> String {
+    match v {
+        JsonVal.Null => "null"
+        JsonVal.Bool(b) => if b { "true" } else { "false" }
+        JsonVal.Int(n) => str(n)
+        JsonVal.Str(s) => escape(s)
+        JsonVal.Arr(items) => {
+            let mut b = Buf.new()
+            b.push_byte(91) // '['
+            let n = items.len()
+            for i in 0..n {
+                if i > 0 { b.push_byte(44) }
+                b.push(stringify(items.get(i)))
+            }
+            b.push_byte(93) // ']'
+            b.finish()
+        }
+        JsonVal.Obj(keys, vals) => {
+            let mut b = Buf.new()
+            b.push_byte(123) // '{'
+            let n = keys.len()
+            for i in 0..n {
+                if i > 0 { b.push_byte(44) }
+                b.push(escape(keys.get(i)))
+                b.push_byte(58)
+                b.push(stringify(vals.get(i)))
+            }
+            b.push_byte(125) // '}'
+            b.finish()
+        }
+    }
+}
+
+pub fn obj_get(v: JsonVal, key: String) -> Option[JsonVal] {
+    match v {
+        JsonVal.Obj(keys, vals) => {
+            let n = keys.len()
+            for i in 0..n {
+                if keys.get(i) == key {
+                    return Some(vals.get(i))
+                }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+pub fn as_str(v: JsonVal) -> Option[String] {
+    match v {
+        JsonVal.Str(s) => Some(s)
+        _ => None
+    }
+}
+
+pub fn as_int(v: JsonVal) -> Option[Int] {
+    match v {
+        JsonVal.Int(n) => Some(n)
+        _ => None
+    }
+}
+
+struct ParseState {
+    src: String
+    pos: Int
+}
+
+fn skip_ws(s: String, start: Int) -> Int {
+    let mut p = start
+    let n = s.len()
+    while p < n {
+        let ch = s.byte_at(p) as Int
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+struct ParseRes {
+    val: JsonVal
+    next_pos: Int
+}
+
+fn parse_str_raw(s: String, start: Int) -> ParseRes ! Err {
+    let mut p = start + 1
+    let n = s.len()
+    let mut b = Buf.new()
+    while p < n {
+        let ch = s.byte_at(p) as Int
+        if ch == 34 {
+            return ok(ParseRes { val: JsonVal.Str(b.finish()), next_pos: p + 1 })
+        }
+        if ch == 92 && p + 1 < n {
+            p += 1
+            let esc = s.byte_at(p) as Int
+            if esc == 110 { b.push_byte(10) }
+            else if esc == 114 { b.push_byte(13) }
+            else if esc == 116 { b.push_byte(9) }
+            else if esc == 34 { b.push_byte(34) }
+            else if esc == 92 { b.push_byte(92) }
+            else if esc == 47 { b.push_byte(47) }
+            else { b.push_byte(esc) }
+            p += 1
+        } else {
+            b.push_byte(ch)
+            p += 1
+        }
+    }
+    err(http_err(400, "JSON_ERROR", "unterminated json string"))
+}
+
+fn parse_value(s: String, start: Int) -> ParseRes ! Err {
+    let p = skip_ws(s, start)
+    let n = s.len()
+    if p >= n {
+        return err(http_err(400, "JSON_ERROR", "unexpected end of json"))
+    }
+    let ch = s.byte_at(p) as Int
+    if ch == 34 {
+        return parse_str_raw(s, p)
+    }
+    if ch == 123 {
+        // Object
+        let mut cur = skip_ws(s, p + 1)
+        let mut keys: List[String] = List.new()
+        let mut vals: List[JsonVal] = List.new()
+        if cur < n && (s.byte_at(cur) as Int) == 125 {
+            return ok(ParseRes { val: JsonVal.Obj(keys, vals), next_pos: cur + 1 })
+        }
+        while cur < n {
+            cur = skip_ws(s, cur)
+            if cur >= n || (s.byte_at(cur) as Int) != 34 {
+                return err(http_err(400, "JSON_ERROR", "expected string key in json object"))
+            }
+            let kr = parse_str_raw(s, cur)?
+            let key_s = match kr.val {
+                JsonVal.Str(ks) => ks
+                _ => ""
+            }
+            cur = skip_ws(s, kr.next_pos)
+            if cur >= n || (s.byte_at(cur) as Int) != 58 {
+                return err(http_err(400, "JSON_ERROR", "expected ':' in json object"))
+            }
+            let vr = parse_value(s, cur + 1)?
+            keys.push(key_s)
+            vals.push(vr.val)
+            cur = skip_ws(s, vr.next_pos)
+            if cur < n && (s.byte_at(cur) as Int) == 44 {
+                cur += 1
+            } else if cur < n && (s.byte_at(cur) as Int) == 125 {
+                return ok(ParseRes { val: JsonVal.Obj(keys, vals), next_pos: cur + 1 })
+            } else {
+                return err(http_err(400, "JSON_ERROR", "expected ',' or '}' in json object"))
+            }
+        }
+        return err(http_err(400, "JSON_ERROR", "unterminated json object"))
+    }
+    if ch == 91 {
+        // Array
+        let mut cur = skip_ws(s, p + 1)
+        let mut items: List[JsonVal] = List.new()
+        if cur < n && (s.byte_at(cur) as Int) == 93 {
+            return ok(ParseRes { val: JsonVal.Arr(items), next_pos: cur + 1 })
+        }
+        while cur < n {
+            let er = parse_value(s, cur)?
+            items.push(er.val)
+            cur = skip_ws(s, er.next_pos)
+            if cur < n && (s.byte_at(cur) as Int) == 44 {
+                cur += 1
+            } else if cur < n && (s.byte_at(cur) as Int) == 93 {
+                return ok(ParseRes { val: JsonVal.Arr(items), next_pos: cur + 1 })
+            } else {
+                return err(http_err(400, "JSON_ERROR", "expected ',' or ']' in json array"))
+            }
+        }
+        return err(http_err(400, "JSON_ERROR", "unterminated json array"))
+    }
+    if s.slice(p, p + 4) == "true" {
+        return ok(ParseRes { val: JsonVal.Bool(true), next_pos: p + 4 })
+    }
+    if s.slice(p, p + 5) == "false" {
+        return ok(ParseRes { val: JsonVal.Bool(false), next_pos: p + 5 })
+    }
+    if s.slice(p, p + 4) == "null" {
+        return ok(ParseRes { val: JsonVal.Null, next_pos: p + 4 })
+    }
+    // Number (int)
+    let mut end = p
+    if end < n && (s.byte_at(end) as Int) == 45 { end += 1 }
+    while end < n {
+        let d = s.byte_at(end) as Int
+        if (d >= 48 && d <= 57) || d == 46 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end == p {
+        return err(http_err(400, "JSON_ERROR", "unexpected token in json"))
+    }
+    let num_s = s.slice(p, end)
+    let iv = num_s.to_int() ?? 0
+    ok(ParseRes { val: JsonVal.Int(iv), next_pos: end })
+}
+
+pub fn parse(raw: String) -> JsonVal ! Err {
+    let r = parse_value(raw, 0)?
+    ok(r.val)
+}
+
+// Ergonomic zero-overhead JSON object builder
+pub struct ObjBuilder {
+    buf: Buf
+    count: Int
+}
+
+impl ObjBuilder {
+    pub fn new() -> ObjBuilder {
+        let mut b = Buf.new()
+        b.push_byte(123)
+        ObjBuilder { buf: b, count: 0 }
+    }
+
+    pub fn str_field(mut self, k: String, v: String) {
+        if self.count > 0 { self.buf.push_byte(44) }
+        self.buf.push(escape(k))
+        self.buf.push_byte(58)
+        self.buf.push(escape(v))
+        self.count += 1
+    }
+
+    pub fn int_field(mut self, k: String, v: Int) {
+        if self.count > 0 { self.buf.push_byte(44) }
+        self.buf.push(escape(k))
+        self.buf.push_byte(58)
+        self.buf.push_int(v)
+        self.count += 1
+    }
+
+    pub fn bool_field(mut self, k: String, v: Bool) {
+        if self.count > 0 { self.buf.push_byte(44) }
+        self.buf.push(escape(k))
+        self.buf.push_byte(58)
+        if v { self.buf.push("true") } else { self.buf.push("false") }
+        self.count += 1
+    }
+
+    pub fn raw_field(mut self, k: String, raw_json: String) {
+        if self.count > 0 { self.buf.push_byte(44) }
+        self.buf.push(escape(k))
+        self.buf.push_byte(58)
+        self.buf.push(raw_json)
+        self.count += 1
+    }
+
+    pub fn finish(mut self) -> String {
+        self.buf.push_byte(125)
+        self.buf.finish()
+    }
+}
