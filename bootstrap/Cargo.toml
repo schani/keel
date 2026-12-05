@@ -1,0 +1,12 @@
+[package]
+name = "keel0"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "keel0"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

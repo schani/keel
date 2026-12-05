@@ -1,0 +1,135 @@
+module lang_test
+
+schema UserReq {
+    email: String @format(email) @max_len(100)
+    age: Int @range(13..=120)
+    password: Secret[String] @min_len(8)
+    role: String = "member"
+}
+
+enum Status {
+    Pending
+    Active(since: Int)
+    Failed(reason: String)
+}
+
+enum AppErr {
+    @http(404) NotFound(msg: String)
+    @http(402) PaymentFailed(@public msg: String)
+    @http(500) Internal(@internal detail: String)
+}
+
+fn fallible_div(a: Int, b: Int) -> Int ! AppErr {
+    if b == 0 {
+        return err(AppErr.NotFound("cannot divide by zero"))
+    }
+    ok(a / b)
+}
+
+fn composed_math(x: Int) -> Int ! AppErr {
+    let v = fallible_div(100, x)?
+    ok(v + 5)
+}
+
+test "schema validation, json roundtrip, and Secret redaction" {
+    let raw = "{\"email\":\"ada@keel.dev\",\"age\":32,\"password\":\"supersecret123\"}"
+    let res = UserReq.from_json(raw)
+    assert(res.is_ok())
+    let u = res.unwrap()
+    assert_eq(u.email, "ada@keel.dev")
+    assert_eq(u.age, 32)
+    assert_eq(u.role, "member")
+    assert_eq(u.password.expose(), "supersecret123")
+    assert_eq(u.password.to_string(), "[REDACTED]")
+
+    let encoded = u.to_json()
+    assert(encoded.contains("[REDACTED]"))
+    assert(!encoded.contains("supersecret123"))
+
+    // Invalid email must fail validation with HTTP 422
+    let bad = UserReq.from_json("{\"email\":\"not-an-email\",\"age\":32,\"password\":\"supersecret123\"}")
+    assert(bad.is_err())
+    assert_eq(bad.error().http_status, 422)
+
+    // Out of range age must fail validation
+    let young = UserReq.from_json("{\"email\":\"kid@keel.dev\",\"age\":9,\"password\":\"supersecret123\"}")
+    assert(young.is_err())
+    assert_eq(young.error().http_status, 422)
+}
+
+test "exact Decimal arithmetic" {
+    let price = 19.99d
+    let qty = Decimal.from_int(3)
+    let total = price * qty
+    assert_eq(total.to_string(), "59.97")
+    let discounted = total - 0.97d
+    assert_eq(discounted.to_string(), "59.0")
+}
+
+test "enums and exhaustive match" {
+    let s1 = Status.Active(2026)
+    let msg = match s1 {
+        Status.Pending => "pending"
+        Status.Active(yr) => "active since {yr}"
+        Status.Failed(r) => "failed: {r}"
+    }
+    assert_eq(msg, "active since 2026")
+}
+
+test "error unions, propagation ?, catch, and HTTP status metadata" {
+    let r1 = composed_math(4)
+    assert(r1.is_ok())
+    assert_eq(r1.unwrap(), 30)
+
+    let r2 = composed_math(0)
+    assert(r2.is_err())
+    assert_eq(r2.error().http_status, 404)
+
+    let recovered = composed_math(0) catch { e =>
+        assert_eq(e.http_status, 404)
+        999
+    }
+    assert_eq(recovered, 999)
+}
+
+test "Option and coalescing ??" {
+    let mut m: Map[String, Int] = Map.new()
+    m.set("alpha", 42)
+    assert_eq(m.get("alpha") ?? 0, 42)
+    assert_eq(m.get("missing") ?? 7, 7)
+}
+
+test "structured concurrency scope fan-out" {
+    let total = scope { s ->
+        let h1 = s.spawn(|| 10 + 5)
+        let h2 = s.spawn(|| 20 + 7)
+        h1.await() + h2.await()
+    }
+    assert_eq(total, 42)
+}
+
+test "fault isolation try_task catches panic and per-task OOM" {
+    let panicked = try_task(4) {
+        panic("simulated request crash")
+        0
+    }
+    assert(panicked.is_err())
+    assert_eq(panicked.error().http_status, 500)
+
+    let oomed = try_task(1) {
+        let mut big = Buf.new()
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for i in 0..50000 {
+            big.push(chunk)
+        }
+        0
+    }
+    assert(oomed.is_err())
+}
+
+test "lexical capabilities with block" {
+    let res = with (Clock = 1700000000) {
+        Cap.get_int("Clock")
+    }
+    assert_eq(res, 1700000000)
+}

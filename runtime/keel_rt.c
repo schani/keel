@@ -1841,3 +1841,66 @@ int64_t keel_rss_bytes(void) {
     }
     return 0;
 }
+
+static void net_serve_fn_bridge(int fd, void *ctx) {
+    KeelNetConnFn fn = (KeelNetConnFn)(intptr_t)ctx;
+    if (fn) fn((int64_t)fd);
+}
+
+int64_t keel_net_serve_fn(KeelStr host, int64_t port, int64_t workers, KeelNetConnFn handler) {
+    return keel_net_serve(host, port, workers, net_serve_fn_bridge, (void *)(intptr_t)handler);
+}
+
+int64_t keel_sql_prepare_query(int64_t db, KeelSqlQuery q) {
+    int64_t stmt = keel_sql_prepare(db, q.sql);
+    if (!stmt) return 0;
+    int64_t n = keel_list_len(q.params);
+    for (int64_t i = 0; i < n; i++) {
+        KeelSqlParam *p = (KeelSqlParam *)keel_list_get_ptr(q.params, i);
+        int64_t bind_idx = i + 1;
+        if (p->tag == 0) keel_sql_bind_int(stmt, bind_idx, p->i_val);
+        else if (p->tag == 1) keel_sql_bind_float(stmt, bind_idx, p->f_val);
+        else if (p->tag == 2) keel_sql_bind_text(stmt, bind_idx, p->s_val);
+        else keel_sql_bind_null(stmt, bind_idx);
+    }
+    return stmt;
+}
+
+KeelStr keel_env_get_or(KeelStr name, KeelStr fallback) {
+    bool found = false;
+    KeelStr v = keel_env_get(name, &found);
+    return found ? v : fallback;
+}
+
+void keel_exit(int64_t code) {
+    exit((int)code);
+}
+
+KeelStr keel_fs_read_or_empty(KeelStr path) {
+    bool ok = false;
+    return keel_fs_read(path, &ok);
+}
+
+KeelList keel_fs_list_dir_simple(KeelStr path) {
+    bool ok = false;
+    return keel_fs_list_dir(path, &ok);
+}
+
+static _Thread_local KeelStr tls_last_proc_stderr = { "", 0 };
+
+int64_t keel_proc_exec(KeelStr cmd) {
+    KeelProcResult r = keel_proc_run(cmd);
+    tls_last_proc_stderr = r.stderr_str;
+    return r.exit_code;
+}
+
+KeelStr keel_proc_capture(KeelStr cmd) {
+    KeelProcResult r = keel_proc_run(cmd);
+    tls_last_proc_stderr = r.stderr_str;
+    return r.stdout_str;
+}
+
+KeelStr keel_proc_last_stderr(void) {
+    return tls_last_proc_stderr;
+}
+

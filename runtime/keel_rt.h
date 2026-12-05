@@ -209,6 +209,10 @@ int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
                        KeelConnHandler handler, void *user_ctx);
 void    keel_net_stop_all(void);
 
+typedef int64_t (*KeelNetConnFn)(int64_t fd);
+
+int64_t keel_net_serve_fn(KeelStr host, int64_t port, int64_t workers, KeelNetConnFn handler);
+
 int64_t keel_net_connect(KeelStr host, int64_t port);
 KeelStr keel_net_read(int64_t fd, int64_t max_bytes);
 int64_t keel_net_write(int64_t fd, KeelStr data);
@@ -218,11 +222,24 @@ void    keel_net_close(int64_t fd);
  * SQLite3 Native Substrate (used by std/sql.keel)
  * ========================================================================= */
 
+typedef struct {
+    int32_t tag; /* 0 = int, 1 = float, 2 = text, 3 = null */
+    int64_t i_val;
+    double  f_val;
+    KeelStr s_val;
+} KeelSqlParam;
+
+typedef struct {
+    KeelStr sql;
+    KeelList params; /* List of KeelSqlParam */
+} KeelSqlQuery;
+
 int64_t keel_sql_open(KeelStr path);
 void    keel_sql_close(int64_t db);
 KeelStr keel_sql_last_error(int64_t db);
 int64_t keel_sql_exec(int64_t db, KeelStr sql);
 int64_t keel_sql_prepare(int64_t db, KeelStr sql);
+int64_t keel_sql_prepare_query(int64_t db, KeelSqlQuery q);
 void    keel_sql_bind_int(int64_t stmt, int64_t idx, int64_t val);
 void    keel_sql_bind_float(int64_t stmt, int64_t idx, double val);
 void    keel_sql_bind_text(int64_t stmt, int64_t idx, KeelStr val);
@@ -245,15 +262,19 @@ void    keel_rt_init(int argc, char **argv);
 int64_t keel_argc(void);
 KeelStr keel_argv(int64_t idx);
 KeelStr keel_env_get(KeelStr name, bool *found);
+KeelStr keel_env_get_or(KeelStr name, KeelStr fallback);
 void    keel_print(KeelStr s);
 void    keel_println(KeelStr s);
 void    keel_eprintln(KeelStr s);
+void    keel_exit(int64_t code);
 
 KeelStr keel_fs_read(KeelStr path, bool *ok);
+KeelStr keel_fs_read_or_empty(KeelStr path);
 bool    keel_fs_write(KeelStr path, KeelStr content);
 bool    keel_fs_exists(KeelStr path);
 bool    keel_fs_mkdir_all(KeelStr path);
 KeelList keel_fs_list_dir(KeelStr path, bool *ok);
+KeelList keel_fs_list_dir_simple(KeelStr path);
 bool    keel_fs_remove(KeelStr path);
 
 typedef struct {
@@ -263,6 +284,9 @@ typedef struct {
 } KeelProcResult;
 
 KeelProcResult keel_proc_run(KeelStr cmd);
+int64_t keel_proc_exec(KeelStr cmd);
+KeelStr keel_proc_capture(KeelStr cmd);
+KeelStr keel_proc_last_stderr(void);
 
 int64_t keel_clock_wall_ms(void);
 int64_t keel_clock_mono_ns(void);
