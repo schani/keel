@@ -235,11 +235,19 @@ typedef struct {
 } KeelSqlQuery;
 
 int64_t keel_sql_open(KeelStr path);
+int64_t keel_sql_open_worker(KeelStr path);
+int64_t keel_sql_thread_db(KeelStr path);
 void    keel_sql_close(int64_t db);
 KeelStr keel_sql_last_error(int64_t db);
 int64_t keel_sql_exec(int64_t db, KeelStr sql);
 int64_t keel_sql_prepare(int64_t db, KeelStr sql);
 int64_t keel_sql_prepare_query(int64_t db, KeelSqlQuery q);
+int64_t keel_sql_prepare_query_cached(int64_t db, KeelSqlQuery q);
+void    keel_sql_reset(int64_t stmt);
+int64_t keel_sql_tx_begin(int64_t db);
+int64_t keel_sql_tx_commit(int64_t db);
+void    keel_sql_tx_rollback(int64_t db);
+KeelStr keel_sql_col_text_fast(int64_t stmt, int64_t idx);
 void    keel_sql_bind_int(int64_t stmt, int64_t idx, int64_t val);
 void    keel_sql_bind_float(int64_t stmt, int64_t idx, double val);
 void    keel_sql_bind_text(int64_t stmt, int64_t idx, KeelStr val);
@@ -272,6 +280,8 @@ KeelStr keel_fs_read(KeelStr path, bool *ok);
 KeelStr keel_fs_read_or_empty(KeelStr path);
 bool    keel_fs_write(KeelStr path, KeelStr content);
 bool    keel_fs_exists(KeelStr path);
+bool    keel_fs_is_dir(KeelStr path);
+int64_t keel_fs_size(KeelStr path);
 bool    keel_fs_mkdir_all(KeelStr path);
 KeelList keel_fs_list_dir(KeelStr path, bool *ok);
 KeelList keel_fs_list_dir_simple(KeelStr path);
@@ -292,10 +302,14 @@ KeelStr keel_proc_last_stderr(void);
 int64_t keel_clock_wall_ms(void);
 int64_t keel_clock_mono_ns(void);
 void    keel_sleep_ms(int64_t ms);
+KeelStr keel_http_date(void);
 KeelStr keel_rand_hex(int64_t num_bytes);
 uint64_t keel_rand_u64(void);
+int64_t keel_fast_rand_range(int64_t lo, int64_t hi);
 int64_t keel_cpu_count(void);
+int64_t keel_worker_id(void);
 int64_t keel_rss_bytes(void);
+void    keel_arena_reset_current(void);
 
 #ifdef __cplusplus
 }

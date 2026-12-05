@@ -418,6 +418,7 @@ struct KeelFiber {
     const char *trap_msg;
     int64_t wake_ns;
     int wait_fd;
+    int reg_read_fd;
     KeelFiber *joiner;
     KeelFiber *next_ready;
     KeelFiber *next_timer;
@@ -508,6 +509,7 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
     f->task.in_defer_shield = false;
     f->task.cap_count = 0;
     f->active_task = &f->task;
+    f->reg_read_fd = -1;
     f->has_trap = false;
     f->trap_msg = NULL;
     f->result = 0;
@@ -567,10 +569,21 @@ static void sched_yield_current(void) {
 static bool sched_wait_fd(int fd, int16_t filter) {
     KeelSched *s = tls_sched;
     KeelFiber *f = s->current;
-    struct kevent ev;
-    EV_SET(&ev, (uintptr_t)fd, filter, EV_ADD | EV_ONESHOT, 0, 0, f);
-    if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
-        return false;
+    if (filter == EVFILT_READ) {
+        if (f->reg_read_fd != fd) {
+            struct kevent ev;
+            EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, f);
+            if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
+                return false;
+            }
+            f->reg_read_fd = fd;
+        }
+    } else {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)fd, filter, EV_ADD | EV_ONESHOT, 0, 0, f);
+        if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
+            return false;
+        }
     }
     f->state = FIBER_WAITING_IO;
     f->wait_fd = fd;
@@ -903,8 +916,11 @@ static int make_listen_socket(const char *host, int port) {
     return fd;
 }
 
+static _Thread_local int64_t tls_worker_id = 0;
+
 static void *worker_thread_main(void *arg) {
     WorkerArgs *wa = (WorkerArgs *)arg;
+    tls_worker_id = (int64_t)wa->worker_id;
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
@@ -1764,6 +1780,18 @@ bool keel_fs_exists(KeelStr path) {
     return stat(keel_str_to_cstr(path), &st) == 0;
 }
 
+bool keel_fs_is_dir(KeelStr path) {
+    struct stat st;
+    if (stat(keel_str_to_cstr(path), &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+}
+
+int64_t keel_fs_size(KeelStr path) {
+    struct stat st;
+    if (stat(keel_str_to_cstr(path), &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
 bool keel_fs_mkdir_all(KeelStr path) {
     char *p = (char *)keel_str_to_cstr(path);
     size_t n = strlen(p);
@@ -1985,4 +2013,187 @@ KeelStr keel_proc_capture(KeelStr cmd) {
 KeelStr keel_proc_last_stderr(void) {
     return tls_last_proc_stderr;
 }
+
+int64_t keel_worker_id(void) {
+    return tls_worker_id;
+}
+
+void keel_arena_reset_current(void) {
+    KeelTask *t = cur_task();
+    keel_arena_reset(&t->arena);
+}
+
+static _Thread_local time_t tls_http_date_sec = 0;
+static _Thread_local char   tls_http_date_buf[64];
+static _Thread_local int64_t tls_http_date_len = 0;
+
+KeelStr keel_http_date(void) {
+    time_t now = time(NULL);
+    if (now != tls_http_date_sec || tls_http_date_len == 0) {
+        struct tm gmt;
+        gmtime_r(&now, &gmt);
+        size_t n = strftime(tls_http_date_buf, sizeof(tls_http_date_buf),
+                            "%a, %d %b %Y %H:%M:%S GMT", &gmt);
+        tls_http_date_sec = now;
+        tls_http_date_len = (int64_t)n;
+    }
+    return (KeelStr){ .ptr = tls_http_date_buf, .len = tls_http_date_len };
+}
+
+static _Thread_local uint64_t tls_rng_state = 0;
+
+int64_t keel_fast_rand_range(int64_t lo, int64_t hi) {
+    if (hi <= lo) return lo;
+    uint64_t x = tls_rng_state;
+    if (x == 0) {
+        x = keel_rand_u64() ^ ((uint64_t)(uintptr_t)&tls_rng_state * 0x9e3779b97f4a7c15ULL);
+        if (x == 0) x = 0xdeadbeefcafebabeULL;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    tls_rng_state = x;
+    uint64_t r = x * 0x2545F4914F6CDD1DULL;
+    uint64_t span = (uint64_t)(hi - lo) + 1ULL;
+    return lo + (int64_t)(r % span);
+}
+
+int64_t keel_sql_open_worker(KeelStr path) {
+    sqlite3 *db = NULL;
+    const char *p = keel_str_to_cstr(path);
+    int rc = sqlite3_open_v2(p, &db,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
+    if (rc != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return 0;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_exec(db,
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=67108864;",
+        NULL, NULL, NULL);
+    return (int64_t)(uintptr_t)db;
+}
+
+typedef struct {
+    int64_t db;
+    const char *sql_ptr;
+    int64_t sql_len;
+    sqlite3_stmt *stmt;
+} KeelStmtCacheEntry;
+
+#define KEEL_STMT_CACHE_SIZE 32
+static _Thread_local KeelStmtCacheEntry tls_stmt_cache[KEEL_STMT_CACHE_SIZE];
+static _Thread_local int tls_stmt_cache_next = 0;
+
+int64_t keel_sql_prepare_query_cached(int64_t db, KeelSqlQuery q) {
+    if (!db) return 0;
+    sqlite3_stmt *stmt = NULL;
+    for (int i = 0; i < KEEL_STMT_CACHE_SIZE; i++) {
+        KeelStmtCacheEntry *e = &tls_stmt_cache[i];
+        if (e->stmt && e->db == db && e->sql_len == q.sql.len &&
+            (e->sql_ptr == q.sql.ptr || memcmp(e->sql_ptr, q.sql.ptr, (size_t)q.sql.len) == 0)) {
+            stmt = e->stmt;
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            break;
+        }
+    }
+    if (!stmt) {
+        int rc = sqlite3_prepare_v2((sqlite3 *)(uintptr_t)db, q.sql.ptr, (int)q.sql.len, &stmt, NULL);
+        if (rc != SQLITE_OK || !stmt) return 0;
+        int slot = tls_stmt_cache_next;
+        tls_stmt_cache_next = (tls_stmt_cache_next + 1) % KEEL_STMT_CACHE_SIZE;
+        if (tls_stmt_cache[slot].stmt) {
+            sqlite3_finalize(tls_stmt_cache[slot].stmt);
+            free((void *)tls_stmt_cache[slot].sql_ptr);
+        }
+        char *sql_dup = (char *)malloc((size_t)q.sql.len + 1);
+        memcpy(sql_dup, q.sql.ptr, (size_t)q.sql.len);
+        sql_dup[q.sql.len] = '\0';
+        tls_stmt_cache[slot].db = db;
+        tls_stmt_cache[slot].sql_ptr = sql_dup;
+        tls_stmt_cache[slot].sql_len = q.sql.len;
+        tls_stmt_cache[slot].stmt = stmt;
+    }
+    int64_t n = keel_list_len(q.params);
+    for (int64_t i = 0; i < n; i++) {
+        KeelSqlParam *p = (KeelSqlParam *)keel_list_get_ptr(q.params, i);
+        int bind_idx = (int)(i + 1);
+        if (p->tag == 0) sqlite3_bind_int64(stmt, bind_idx, (sqlite3_int64)p->i_val);
+        else if (p->tag == 1) sqlite3_bind_double(stmt, bind_idx, p->f_val);
+        else if (p->tag == 2) sqlite3_bind_text(stmt, bind_idx, p->s_val.ptr, (int)p->s_val.len, SQLITE_TRANSIENT);
+        else sqlite3_bind_null(stmt, bind_idx);
+    }
+    return (int64_t)(uintptr_t)stmt;
+}
+
+void keel_sql_reset(int64_t stmt) {
+    if (stmt) sqlite3_reset((sqlite3_stmt *)(uintptr_t)stmt);
+}
+
+static _Thread_local int64_t tls_db_handle = 0;
+static _Thread_local char    tls_db_path[512];
+
+int64_t keel_sql_thread_db(KeelStr path) {
+    size_t n = (size_t)path.len < sizeof(tls_db_path) - 1 ? (size_t)path.len : sizeof(tls_db_path) - 1;
+    if (tls_db_handle != 0 && tls_db_path[n] == '\0' && memcmp(tls_db_path, path.ptr, n) == 0) {
+        return tls_db_handle;
+    }
+    if (tls_db_handle != 0) {
+        keel_sql_close(tls_db_handle);
+        tls_db_handle = 0;
+    }
+    int64_t h = keel_sql_open_worker(path);
+    if (h != 0) {
+        memcpy(tls_db_path, path.ptr, n);
+        tls_db_path[n] = '\0';
+        tls_db_handle = h;
+    }
+    return h;
+}
+
+/* Process-local SQLite WAL write mutex eliminates 100ms SQLITE_BUSY backoff sleeps */
+static pthread_mutex_t g_sql_write_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int64_t keel_sql_tx_begin(int64_t db) {
+    if (!db) return -1;
+    pthread_mutex_lock(&g_sql_write_mu);
+    int rc = sqlite3_exec((sqlite3 *)(uintptr_t)db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        pthread_mutex_unlock(&g_sql_write_mu);
+        return (int64_t)rc;
+    }
+    return 0;
+}
+
+int64_t keel_sql_tx_commit(int64_t db) {
+    int rc = db ? sqlite3_exec((sqlite3 *)(uintptr_t)db, "COMMIT", NULL, NULL, NULL) : -1;
+    pthread_mutex_unlock(&g_sql_write_mu);
+    return (int64_t)rc;
+}
+
+void keel_sql_tx_rollback(int64_t db) {
+    if (db) {
+        sqlite3_exec((sqlite3 *)(uintptr_t)db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    pthread_mutex_unlock(&g_sql_write_mu);
+}
+
+KeelStr keel_sql_col_text_fast(int64_t stmt, int64_t idx) {
+    if (!stmt) return KEEL_STR("");
+    sqlite3_stmt *s = (sqlite3_stmt *)(uintptr_t)stmt;
+    int t = sqlite3_column_type(s, (int)idx);
+    if (t != SQLITE_TEXT && t != SQLITE_BLOB) {
+        return KEEL_STR("");
+    }
+    const unsigned char *txt = sqlite3_column_text(s, (int)idx);
+    int n = sqlite3_column_bytes(s, (int)idx);
+    if (!txt || n <= 0) return KEEL_STR("");
+    char *copy = (char *)keel_alloc((size_t)n + 1);
+    memcpy(copy, txt, (size_t)n);
+    copy[n] = '\0';
+    return (KeelStr){ .ptr = copy, .len = (int64_t)n };
+}
+
+
 

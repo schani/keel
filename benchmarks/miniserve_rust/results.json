@@ -1,0 +1,59 @@
+{
+  "meta": {
+    "duration": "4s",
+    "threads": 4,
+    "connections": 64
+  },
+  "servers": {
+    "keel": {
+      "name": "Keel (keelserve)",
+      "binary_kb": 95.7,
+      "tests": {
+        "file_1kb": {
+          "rps": 66200.7,
+          "avg_ms": 2.48,
+          "p99_ms": 58.35,
+          "errors": 0
+        },
+        "file_32kb": {
+          "rps": 58595.0,
+          "avg_ms": 2.48,
+          "p99_ms": 56.25,
+          "errors": 0
+        },
+        "dir_listing": {
+          "rps": 16212.3,
+          "avg_ms": 5.58,
+          "p99_ms": 62.52,
+          "errors": 0
+        }
+      },
+      "peak_rss_mb": 7.73
+    },
+    "rust_miniserve": {
+      "name": "Rust (miniserve 0.35.0 / Actix-web)",
+      "binary_kb": 5394.4,
+      "tests": {
+        "file_1kb": {
+          "rps": 49832.2,
+          "avg_ms": 1.31,
+          "p99_ms": 3.15,
+          "errors": 0
+        },
+        "file_32kb": {
+          "rps": 44475.6,
+          "avg_ms": 1.42,
+          "p99_ms": 3.02,
+          "errors": 0
+        },
+        "dir_listing": {
+          "rps": 9997.1,
+          "avg_ms": 6.34,
+          "p99_ms": 11.32,
+          "errors": 0
+        }
+      },
+      "peak_rss_mb": 23.98
+    }
+  }
+}

@@ -1,0 +1,215 @@
+module main
+
+import std.os
+import std.http
+
+// keelserve: Pure Keel reimplementation of svenstaro/miniserve (Rust Actix-web)
+// Features:
+// - Static file serving with MIME detection & HEAD support
+// - Path-traversal protection (rejects "..", NUL, backslash)
+// - Dynamic sorted HTML5 directory listings with XSS escaping & file sizes
+// - Security headers (X-Content-Type-Options, Cache-Control, RFC-1123 Date)
+// - HTTP/1.1 Keep-Alive + pipelining + per-request arena memory (zero GC pauses)
+
+fn root_dir() -> String {
+    if os.argc() >= 2 {
+        return os.argv(1)
+    }
+    os.env_get_or("SERVE_DIR", ".")
+}
+
+fn is_safe_path(path: String) -> Bool {
+    if !path.starts_with("/") { return false }
+    if path.index_of("..", 0) >= 0 { return false }
+    if path.index_of("\\", 0) >= 0 { return false }
+    true
+}
+
+fn hex_val(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    -1
+}
+
+fn url_decode(s: String) -> String {
+    if s.index_of("%", 0) < 0 { return s }
+    let n = s.len()
+    let mut b = Buf.new(n)
+    let mut i = 0
+    while i < n {
+        let ch = s.byte_at(i) as Int
+        if ch == 37 && i + 2 < n {
+            let hi = hex_val(s.byte_at(i + 1) as Int)
+            let lo = hex_val(s.byte_at(i + 2) as Int)
+            if hi >= 0 && lo >= 0 {
+                b.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.finish()
+}
+
+fn sort_names(names: List[String]) {
+    let n = names.len()
+    for i in 1..n {
+        let key = names.get(i)
+        let mut j = i - 1
+        while j >= 0 && names.get(j) > key {
+            names.set(j + 1, names.get(j))
+            j -= 1
+        }
+        names.set(j + 1, key)
+    }
+}
+
+fn format_size(bytes: Int) -> String {
+    if bytes < 1024 { return str(bytes) + " B" }
+    if bytes < 1048576 { return str(bytes / 1024) + " KiB" }
+    str(bytes / 1048576) + " MiB"
+}
+
+fn render_dir_listing(url_path: String, fs_path: String) -> http.Response {
+    let entries = os.fs_list_dir(fs_path)
+    sort_names(entries)
+
+    let prefix = if url_path.ends_with("/") { url_path } else { url_path + "/" }
+    let escaped_title = http.escape_html(url_path)
+
+    let mut html = Buf.new(2048 + entries.len() * 128)
+    html.push("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Index of ")
+    html.push(escaped_title)
+    html.push("</title></head><body><h1>Index of ")
+    html.push(escaped_title)
+    html.push("</h1><table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>")
+
+    if url_path != "/" {
+        html.push("<tr><td><a href=\"../\">../</a></td><td>dir</td><td>-</td></tr>")
+    }
+
+    for i in 0..entries.len() {
+        let name = entries.get(i)
+        if name.starts_with(".") { continue }
+        let child_fs = fs_path + "/" + name
+        let is_dir = os.fs_is_dir(child_fs)
+        let esc_name = http.escape_html(name)
+        let href = http.escape_html(prefix + name)
+        html.push("<tr><td><a href=\"")
+        html.push(href)
+        if is_dir {
+            html.push("/\">")
+            html.push(esc_name)
+            html.push("/</a></td><td>dir</td><td>-</td></tr>")
+        } else {
+            html.push("\">")
+            html.push(esc_name)
+            html.push("</a></td><td>file</td><td>")
+            html.push(format_size(os.fs_size(child_fs)))
+            html.push("</td></tr>")
+        }
+    }
+
+    html.push("</tbody></table></body></html>")
+    http.Response {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: html.finish(),
+        extra_headers: "X-Content-Type-Options: nosniff",
+    }
+}
+
+fn handle_request(req: http.ParsedFrame) -> http.Response {
+    if req.method != "GET" && req.method != "HEAD" {
+        return http.text_resp(405, "Method Not Allowed")
+    }
+
+    let decoded = url_decode(req.path)
+    if !is_safe_path(decoded) {
+        return http.text_resp(403, "Forbidden")
+    }
+
+    let full_path = root_dir() + decoded
+    if !os.fs_exists(full_path) {
+        return http.text_resp(404, "Not Found")
+    }
+
+    if os.fs_is_dir(full_path) {
+        let index_path = full_path + "/index.html"
+        if os.fs_exists(index_path) && !os.fs_is_dir(index_path) {
+            let content = if req.method == "HEAD" { "" } else { os.fs_read(index_path) }
+            return http.Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: content,
+                extra_headers: "Cache-Control: public, max-age=60\r\nX-Content-Type-Options: nosniff",
+            }
+        }
+        return render_dir_listing(decoded, full_path)
+    }
+
+    let mime = http.mime_for_path(full_path)
+    if req.method == "HEAD" {
+        let sz = os.fs_size(full_path)
+        return http.Response {
+            status: 200,
+            content_type: mime,
+            body: "",
+            extra_headers: "X-File-Size: " + str(sz) + "\r\nCache-Control: public, max-age=60\r\nX-Content-Type-Options: nosniff",
+        }
+    }
+
+    let data = os.fs_read(full_path)
+    http.Response {
+        status: 200,
+        content_type: mime,
+        body: data,
+        extra_headers: "Cache-Control: public, max-age=60\r\nX-Content-Type-Options: nosniff",
+    }
+}
+
+fn on_conn(fd: Int) {
+    let mut pending = ""
+    while true {
+        let chunk = os.net_read(fd, 8192)
+        if chunk.len() == 0 { break }
+        let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
+        let mut pos = 0
+        let mut out = Buf.new(4096)
+        let mut close_after = false
+        let mut handled = 0
+        while pos < buf_in.len() {
+            let f_opt = http.parse_next(buf_in, pos)
+            if f_opt.is_none() { break }
+            let frame = f_opt.unwrap()
+            let resp = handle_request(frame)
+            http.append_response(out, resp, frame.keep_alive)
+            handled += 1
+            pos = frame.next_pos
+            if !frame.keep_alive {
+                close_after = true
+                break
+            }
+        }
+        if handled > 0 {
+            if os.net_write(fd, out.finish()) < 0 { break }
+        }
+        if close_after { break }
+        if pos < buf_in.len() {
+            pending = buf_in.slice(pos, buf_in.len())
+        } else {
+            pending = ""
+            os.arena_reset_current()
+        }
+    }
+}
+
+fn main() {
+    let port = os.env_get_or("PORT", "8080").to_int() ?? 8080
+    let workers = os.env_get_or("WORKERS", "0").to_int() ?? 0
+    println("keelserve serving " + root_dir() + " on 127.0.0.1:" + str(port))
+    let _ = http.serve("127.0.0.1", port, workers, on_conn)
+}

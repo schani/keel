@@ -1,5 +1,6 @@
 /build/
 /bootstrap/target/
+**/target/
 *.o
 *.a
 *.dSYM/

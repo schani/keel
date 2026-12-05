@@ -97,6 +97,13 @@ pub fn as_int(v: JsonVal) -> Option[Int] {
     }
 }
 
+pub fn as_arr(v: JsonVal) -> Option[List[JsonVal]] {
+    match v {
+        JsonVal.Arr(items) => Some(items)
+        _ => None
+    }
+}
+
 struct ParseState {
     src: String
     pos: Int

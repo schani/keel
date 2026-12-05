@@ -238,19 +238,141 @@ pub fn read_request(fd: Int) -> Option[Request] {
     }
 }
 
-pub fn write_response(fd: Int, resp: Response, keep_alive: Bool) -> Bool {
-    let mut b = Buf.new(256 + resp.body.len())
+pub struct ParsedFrame {
+    pub method: String
+    pub path: String
+    pub raw_query: String
+    pub raw_head: String
+    pub body: String
+    pub keep_alive: Bool
+    pub next_pos: Int
+}
+
+impl ParsedFrame {
+    pub fn header(self, name: String) -> String {
+        let target = name.to_lower()
+        let head = self.raw_head
+        let n = head.len()
+        let first_nl = head.index_of("\r\n", 0)
+        if first_nl < 0 { return "" }
+        let mut pos = first_nl + 2
+        while pos < n {
+            let mut nl = head.index_of("\r\n", pos)
+            if nl < 0 { nl = n }
+            let colon = head.index_of(":", pos)
+            if colon > pos && colon < nl {
+                let k = head.slice(pos, colon).trim().to_lower()
+                if k == target {
+                    return head.slice(colon + 1, nl).trim()
+                }
+            }
+            pos = nl + 2
+        }
+        ""
+    }
+
+    pub fn bearer_token(self) -> Option[String] {
+        let auth = self.header("authorization")
+        if auth.starts_with("Bearer ") {
+            return Some(auth.slice(7, auth.len()).trim())
+        }
+        None
+    }
+
+    pub fn query_param(self, key: String) -> Option[String] {
+        if self.raw_query.len() == 0 { return None }
+        let mut pos = 0
+        let n = self.raw_query.len()
+        while pos < n {
+            let mut amp = self.raw_query.index_of("&", pos)
+            if amp < 0 { amp = n }
+            let eq = self.raw_query.index_of("=", pos)
+            if eq > pos && eq < amp {
+                if self.raw_query.slice(pos, eq) == key {
+                    return Some(self.raw_query.slice(eq + 1, amp))
+                }
+            }
+            pos = amp + 1
+        }
+        None
+    }
+}
+
+// Zero-allocation HTTP/1.1 frame parser supporting full pipelining
+pub fn parse_next(raw: String, start: Int) -> Option[ParsedFrame] {
+    let header_end = raw.index_of("\r\n\r\n", start)
+    if header_end < 0 { return None }
+    let line0_end = raw.index_of("\r\n", start)
+    if line0_end <= start || line0_end > header_end { return None }
+    let sp1 = raw.index_of(" ", start)
+    if sp1 <= start || sp1 >= line0_end { return None }
+    let sp2 = raw.index_of(" ", sp1 + 1)
+    let target_end = if sp2 > sp1 && sp2 < line0_end { sp2 } else { line0_end }
+
+    let method = raw.slice(start, sp1)
+    let full_target = raw.slice(sp1 + 1, target_end)
+    let q_idx = full_target.index_of("?", 0)
+    let path = if q_idx >= 0 { full_target.slice(0, q_idx) } else { full_target }
+    let raw_query = if q_idx >= 0 { full_target.slice(q_idx + 1, full_target.len()) } else { "" }
+
+    let mut keep_alive = true
+    let mut content_len = 0
+    let mut pos = line0_end + 2
+    while pos < header_end {
+        let mut nl = raw.index_of("\r\n", pos)
+        if nl < 0 || nl > header_end { nl = header_end }
+        let colon = raw.index_of(":", pos)
+        if colon > pos && colon < nl {
+            let klen = colon - pos
+            if klen == 10 {
+                let k = raw.slice(pos, colon).to_lower()
+                if k == "connection" {
+                    let v = raw.slice(colon + 1, nl).trim().to_lower()
+                    if v == "close" { keep_alive = false }
+                }
+            } else if klen == 14 {
+                let k = raw.slice(pos, colon).to_lower()
+                if k == "content-length" {
+                    content_len = raw.slice(colon + 1, nl).trim().to_int() ?? 0
+                }
+            }
+        }
+        pos = nl + 2
+    }
+
+    let body_start = header_end + 4
+    let body_end = body_start + content_len
+    if body_end > raw.len() { return None }
+    let body = if content_len > 0 { raw.slice(body_start, body_end) } else { "" }
+    let raw_head = raw.slice(start, header_end)
+
+    Some(ParsedFrame {
+        method: method,
+        path: path,
+        raw_query: raw_query,
+        raw_head: raw_head,
+        body: body,
+        keep_alive: keep_alive,
+        next_pos: body_end,
+    })
+}
+
+pub fn html_resp(status: Int, body: String) -> Response {
+    Response { status: status, content_type: "text/html; charset=UTF-8", body: body, extra_headers: "" }
+}
+
+pub fn append_response(b: Buf, resp: Response, keep_alive: Bool) {
     b.push("HTTP/1.1 ")
     b.push_int(resp.status)
     b.push(" ")
     b.push(status_text(resp.status))
+    b.push("\r\nServer: Keel\r\nDate: ")
+    b.push(os.http_date())
     b.push("\r\nContent-Type: ")
     b.push(resp.content_type)
     b.push("\r\nContent-Length: ")
     b.push_int(resp.body.len())
-    if keep_alive {
-        b.push("\r\nConnection: keep-alive")
-    } else {
+    if !keep_alive {
         b.push("\r\nConnection: close")
     }
     if resp.extra_headers.len() > 0 {
@@ -259,8 +381,63 @@ pub fn write_response(fd: Int, resp: Response, keep_alive: Bool) -> Bool {
     }
     b.push("\r\n\r\n")
     b.push(resp.body)
-    let wire = b.finish()
-    os.net_write(fd, wire) >= 0
+}
+
+pub fn write_response(fd: Int, resp: Response, keep_alive: Bool) -> Bool {
+    let mut b = Buf.new(256 + resp.body.len())
+    append_response(b, resp, keep_alive)
+    os.net_write(fd, b.finish()) >= 0
+}
+
+// Fast XSS-safe HTML escaper (zero allocations when input contains no special bytes)
+pub fn escape_html(s: String) -> String {
+    let n = s.len()
+    let mut needs = false
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 38 || ch == 60 || ch == 62 || ch == 34 || ch == 39 {
+            needs = true
+            break
+        }
+    }
+    if !needs { return s }
+    let mut b = Buf.new(n + 32)
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 38 {
+            b.push("&amp;")
+        } else if ch == 60 {
+            b.push("&lt;")
+        } else if ch == 62 {
+            b.push("&gt;")
+        } else if ch == 34 {
+            b.push("&quot;")
+        } else if ch == 39 {
+            b.push("&#x27;")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+pub fn mime_for_path(path: String) -> String {
+    let lp = path.to_lower()
+    if lp.ends_with(".html") || lp.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lp.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lp.ends_with(".js") || lp.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lp.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lp.ends_with(".txt") || lp.ends_with(".md") || lp.ends_with(".log") { return "text/plain; charset=utf-8" }
+    if lp.ends_with(".svg") { return "image/svg+xml" }
+    if lp.ends_with(".png") { return "image/png" }
+    if lp.ends_with(".jpg") || lp.ends_with(".jpeg") { return "image/jpeg" }
+    if lp.ends_with(".gif") { return "image/gif" }
+    if lp.ends_with(".webp") { return "image/webp" }
+    if lp.ends_with(".ico") { return "image/x-icon" }
+    if lp.ends_with(".wasm") { return "application/wasm" }
+    if lp.ends_with(".pdf") { return "application/pdf" }
+    if lp.ends_with(".xml") { return "application/xml" }
+    "application/octet-stream"
 }
 
 pub fn serve(host: String, port: Int, workers: Int, conn_handler: fn(Int) -> Unit) -> Int {

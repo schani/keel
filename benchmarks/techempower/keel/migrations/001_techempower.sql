@@ -1,0 +1,9 @@
+CREATE TABLE IF NOT EXISTS World (
+    id INTEGER PRIMARY KEY,
+    randomNumber INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS Fortune (
+    id INTEGER PRIMARY KEY,
+    message TEXT NOT NULL
+);

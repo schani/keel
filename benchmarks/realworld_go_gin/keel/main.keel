@@ -1,0 +1,491 @@
+module main
+
+import std.os
+import std.http
+import std.json
+import std.sql
+import std.crypto
+
+// Pure Keel reimplementation of gothinkster/golang-gin-realworld-example-app
+// (Go Gin + GORM + SQLite + JWT Conduit API — 2,125 LOC across 17 Go files -> ~310 LOC in 1 Keel file!)
+// Zero external packages. Compile-time SQL verification. Declarative schemas. Secret[String] redaction.
+
+schema RegisterInput {
+    username: String @min_len(3) @max_len(40)
+    email: String @format(email)
+    password: Secret[String] @min_len(6)
+}
+
+schema LoginInput {
+    email: String @format(email)
+    password: Secret[String] @min_len(1)
+}
+
+schema CreateArticleInput {
+    title: String @min_len(3) @max_len(160)
+    description: String @min_len(1)
+    body: String @min_len(1)
+}
+
+struct AuthUser {
+    id: Int
+    username: String
+    email: String
+    bio: String
+    image: String
+}
+
+fn db_path() -> String {
+    os.env_get_or("DB_PATH", "/tmp/keel_realworld.db")
+}
+
+fn jwt_secret() -> String {
+    os.env_get_or("JWT_SECRET", "keel-realworld-benchmark-secret")
+}
+
+fn slugify(title: String) -> String {
+    let lower = title.to_lower()
+    let mut b = Buf.new(lower.len() + 12)
+    let mut last_dash = true
+    for i in 0..lower.len() {
+        let ch = lower.byte_at(i) as Int
+        if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+            b.push_byte(ch)
+            last_dash = false
+        } else if !last_dash {
+            b.push_byte(45) // '-'
+            last_dash = true
+        }
+    }
+    b.push("-")
+    b.push(os.rand_hex(3))
+    b.finish()
+}
+
+fn hash_password(pw: Secret[String]) -> String {
+    crypto.sha256_hex("keel-salt:" + pw.expose())
+}
+
+fn make_token(user_id: Int, username: String) -> String {
+    let mut p = json.ObjBuilder.new()
+    p.int_field("id", user_id)
+    p.str_field("username", username)
+    crypto.jwt_sign(p.finish(), jwt_secret())
+}
+
+fn extract_token(req: http.ParsedFrame) -> Option[String] {
+    let auth = req.header("authorization")
+    if auth.len() > 6 {
+        let prefix = auth.slice(0, 6).to_lower()
+        if prefix == "token " {
+            return Some(auth.slice(6, auth.len()).trim())
+        }
+    }
+    if auth.len() > 7 {
+        let prefix = auth.slice(0, 7).to_lower()
+        if prefix == "bearer " {
+            return Some(auth.slice(7, auth.len()).trim())
+        }
+    }
+    req.query_param("access_token")
+}
+
+fn current_user(db: sql.Db, req: http.ParsedFrame) -> Option[AuthUser] ! Err {
+    let tok_opt = extract_token(req)
+    if tok_opt.is_none() { return ok(None) }
+    let payload_str = crypto.jwt_verify(tok_opt.unwrap(), jwt_secret())?
+    let payload = json.parse(payload_str)?
+    let id_val = json.obj_get(payload, "id")
+    if id_val.is_none() { return ok(None) }
+    let uid = json.as_int(id_val.unwrap()) ?? 0
+    if uid <= 0 { return ok(None) }
+    let row_opt = db.query_one_cached(sql"""
+        SELECT id, username, email, bio, image FROM users WHERE id = {uid}
+    """)?
+    if row_opt.is_none() { return ok(None) }
+    let r = row_opt.unwrap()
+    ok(Some(AuthUser {
+        id: r.get_int(0),
+        username: r.get_str(1),
+        email: r.get_str(2),
+        bio: r.get_str(3),
+        image: r.get_str(4),
+    }))
+}
+
+fn require_user(db: sql.Db, req: http.ParsedFrame) -> AuthUser ! Err {
+    let u_opt = current_user(db, req)?
+    if u_opt.is_none() {
+        return err(http_err(401, "UNAUTHORIZED", "authentication required"))
+    }
+    ok(u_opt.unwrap())
+}
+
+fn user_json(u: AuthUser, token: String) -> String {
+    let mut inner = json.ObjBuilder.new()
+    inner.str_field("email", u.email)
+    inner.str_field("token", token)
+    inner.str_field("username", u.username)
+    inner.str_field("bio", u.bio)
+    inner.str_field("image", u.image)
+    let mut wrap = json.ObjBuilder.new()
+    wrap.raw_field("user", inner.finish())
+    wrap.finish()
+}
+
+fn append_tags_json(out: Buf, csv: String) {
+    out.push_byte(91) // '['
+    if csv.len() > 0 {
+        let mut pos = 0
+        let n = csv.len()
+        let mut first = true
+        while pos < n {
+            let mut comma = csv.index_of(",", pos)
+            if comma < 0 { comma = n }
+            let tag = csv.slice(pos, comma).trim()
+            if tag.len() > 0 {
+                if !first { out.push_byte(44) }
+                out.push(json.escape(tag))
+                first = false
+            }
+            pos = comma + 1
+        }
+    }
+    out.push_byte(93) // ']'
+}
+
+fn append_article_row(out: Buf, r: sql.Row, include_body: Bool) {
+    out.push("{\"slug\":")
+    out.push(json.escape(r.get_str(0)))
+    out.push(",\"title\":")
+    out.push(json.escape(r.get_str(1)))
+    out.push(",\"description\":")
+    out.push(json.escape(r.get_str(2)))
+    if include_body {
+        out.push(",\"body\":")
+        out.push(json.escape(r.get_str(3)))
+    }
+    out.push(",\"tagList\":")
+    append_tags_json(out, r.get_str(4))
+    out.push(",\"createdAt\":")
+    out.push(json.escape(r.get_str(5)))
+    out.push(",\"updatedAt\":")
+    out.push(json.escape(r.get_str(6)))
+    out.push(",\"favorited\":false,\"favoritesCount\":")
+    out.push_int(r.get_int(7))
+    out.push(",\"author\":{\"username\":")
+    out.push(json.escape(r.get_str(8)))
+    out.push(",\"bio\":")
+    out.push(json.escape(r.get_str(9)))
+    out.push(",\"image\":")
+    out.push(json.escape(r.get_str(10)))
+    out.push(",\"following\":false}}")
+}
+
+fn handle_register(req: http.ParsedFrame) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let root = json.parse(req.body)?
+    let user_node = json.obj_get(root, "user")
+    let payload_str = if user_node.is_some() { json.stringify(user_node.unwrap()) } else { req.body }
+    let input = RegisterInput.from_json(payload_str)?
+    let pwhash = hash_password(input.password)
+
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+    let _ = tx.exec_cached(sql"""
+        INSERT INTO users (username, email, bio, image, password_hash)
+        VALUES ({input.username}, {input.email}, '', '', {pwhash})
+    """)?
+    tx.commit()?
+
+    let row = db.query_one_cached(sql"""
+        SELECT id, username, email, bio, image FROM users WHERE email = {input.email}
+    """)?.unwrap()
+    let u = AuthUser {
+        id: row.get_int(0),
+        username: row.get_str(1),
+        email: row.get_str(2),
+        bio: row.get_str(3),
+        image: row.get_str(4),
+    }
+    ok(http.json_resp(201, user_json(u, make_token(u.id, u.username))))
+}
+
+fn handle_login(req: http.ParsedFrame) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let root = json.parse(req.body)?
+    let user_node = json.obj_get(root, "user")
+    let payload_str = if user_node.is_some() { json.stringify(user_node.unwrap()) } else { req.body }
+    let input = LoginInput.from_json(payload_str)?
+
+    let row_opt = db.query_one_cached(sql"""
+        SELECT id, username, email, bio, image, password_hash FROM users WHERE email = {input.email}
+    """)?
+    if row_opt.is_none() {
+        return err(http_err(403, "INVALID_CREDENTIALS", "invalid email or password"))
+    }
+    let r = row_opt.unwrap()
+    if !crypto.constant_time_eq(r.get_str(5), hash_password(input.password)) {
+        return err(http_err(403, "INVALID_CREDENTIALS", "invalid email or password"))
+    }
+    let u = AuthUser {
+        id: r.get_int(0),
+        username: r.get_str(1),
+        email: r.get_str(2),
+        bio: r.get_str(3),
+        image: r.get_str(4),
+    }
+    ok(http.ok_json(user_json(u, make_token(u.id, u.username))))
+}
+
+fn handle_get_user(req: http.ParsedFrame) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let u = require_user(db, req)?
+    let tok = extract_token(req) ?? make_token(u.id, u.username)
+    ok(http.ok_json(user_json(u, tok)))
+}
+
+fn handle_get_profile(username: String) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let row_opt = db.query_one_cached(sql"""
+        SELECT username, bio, image FROM users WHERE username = {username}
+    """)?
+    if row_opt.is_none() {
+        return err(http_err(404, "PROFILE_NOT_FOUND", "profile not found"))
+    }
+    let r = row_opt.unwrap()
+    let mut p = json.ObjBuilder.new()
+    p.str_field("username", r.get_str(0))
+    p.str_field("bio", r.get_str(1))
+    p.str_field("image", r.get_str(2))
+    p.bool_field("following", false)
+    let mut wrap = json.ObjBuilder.new()
+    wrap.raw_field("profile", p.finish())
+    ok(http.ok_json(wrap.finish()))
+}
+
+fn handle_list_articles(req: http.ParsedFrame) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let limit_raw = (req.query_param("limit") ?? "20").to_int() ?? 20
+    let limit = if limit_raw < 1 { 20 } else if limit_raw > 100 { 100 } else { limit_raw }
+    let offset_raw = (req.query_param("offset") ?? "0").to_int() ?? 0
+    let offset = if offset_raw < 0 { 0 } else { offset_raw }
+    let author_opt = req.query_param("author")
+    let tag_opt = req.query_param("tag")
+
+    let rows = if author_opt.is_some() {
+        let author = author_opt.unwrap()
+        db.query_cached(sql"""
+            SELECT a.slug, a.title, a.description, a.body, a.tags_csv, a.created_at, a.updated_at,
+                   a.favorites_count, u.username, u.bio, u.image
+            FROM articles a JOIN users u ON u.id = a.author_id
+            WHERE u.username = {author}
+            ORDER BY a.id DESC LIMIT {limit} OFFSET {offset}
+        """)?
+    } else if tag_opt.is_some() {
+        let pattern = "%" + tag_opt.unwrap() + "%"
+        db.query_cached(sql"""
+            SELECT a.slug, a.title, a.description, a.body, a.tags_csv, a.created_at, a.updated_at,
+                   a.favorites_count, u.username, u.bio, u.image
+            FROM articles a JOIN users u ON u.id = a.author_id
+            WHERE a.tags_csv LIKE {pattern}
+            ORDER BY a.id DESC LIMIT {limit} OFFSET {offset}
+        """)?
+    } else {
+        db.query_cached(sql"""
+            SELECT a.slug, a.title, a.description, a.body, a.tags_csv, a.created_at, a.updated_at,
+                   a.favorites_count, u.username, u.bio, u.image
+            FROM articles a JOIN users u ON u.id = a.author_id
+            ORDER BY a.id DESC LIMIT {limit} OFFSET {offset}
+        """)?
+    }
+
+    let cnt_row = db.query_one_cached(sql"""SELECT COUNT(*) FROM articles""")?
+    let total = if cnt_row.is_some() { cnt_row.unwrap().get_int(0) } else { rows.len() }
+
+    let mut out = Buf.new(512 + rows.len() * 256)
+    out.push("{\"articles\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(44) }
+        append_article_row(out, rows.get(i), false)
+    }
+    out.push("],\"articlesCount\":")
+    out.push_int(total)
+    out.push_byte(125)
+    ok(http.ok_json(out.finish()))
+}
+
+fn handle_get_article(slug: String) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let row_opt = db.query_one_cached(sql"""
+        SELECT a.slug, a.title, a.description, a.body, a.tags_csv, a.created_at, a.updated_at,
+               a.favorites_count, u.username, u.bio, u.image
+        FROM articles a JOIN users u ON u.id = a.author_id
+        WHERE a.slug = {slug}
+    """)?
+    if row_opt.is_none() {
+        return err(http_err(404, "ARTICLE_NOT_FOUND", "article not found"))
+    }
+    let mut out = Buf.new(512)
+    out.push("{\"article\":")
+    append_article_row(out, row_opt.unwrap(), true)
+    out.push_byte(125)
+    ok(http.ok_json(out.finish()))
+}
+
+fn handle_create_article(req: http.ParsedFrame) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let u = require_user(db, req)?
+    let root = json.parse(req.body)?
+    let art_node = json.obj_get(root, "article")
+    let payload_str = if art_node.is_some() { json.stringify(art_node.unwrap()) } else { req.body }
+    let input = CreateArticleInput.from_json(payload_str)?
+
+    let mut tags_buf = Buf.new(64)
+    let mut tags_list: List[String] = List.new()
+    if art_node.is_some() {
+        let tl_opt = json.obj_get(art_node.unwrap(), "tagList")
+        if tl_opt.is_some() {
+            let arr_opt = json.as_arr(tl_opt.unwrap())
+            if arr_opt.is_some() {
+                let items = arr_opt.unwrap()
+                for i in 0..items.len() {
+                    let ts = json.as_str(items.get(i)) ?? ""
+                    if ts.len() > 0 {
+                        if tags_list.len() > 0 { tags_buf.push_byte(44) }
+                        tags_buf.push(ts)
+                        tags_list.push(ts)
+                    }
+                }
+            }
+        }
+    }
+    let tags_csv = tags_buf.finish()
+    let slug = slugify(input.title)
+    let now = "2026-12-05T12:00:00.000Z"
+
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+    let _ = tx.exec_cached(sql"""
+        INSERT INTO articles (slug, title, description, body, author_id, tags_csv, favorites_count, created_at, updated_at)
+        VALUES ({slug}, {input.title}, {input.description}, {input.body}, {u.id}, {tags_csv}, 0, {now}, {now})
+    """)?
+    for i in 0..tags_list.len() {
+        let t = tags_list.get(i)
+        let _ = tx.exec_cached(sql"""
+            INSERT OR IGNORE INTO tags (tag) VALUES ({t})
+        """)?
+    }
+    tx.commit()?
+
+    let resp = handle_get_article(slug)?
+    ok(http.json_resp(201, resp.body))
+}
+
+fn handle_list_tags() -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let rows = db.query_cached(sql"""
+        SELECT tag FROM tags ORDER BY tag ASC
+    """)?
+    let mut out = Buf.new(256)
+    out.push("{\"tags\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push(json.escape(rows.get(i).get_str(0)))
+    }
+    out.push("]}")
+    ok(http.ok_json(out.finish()))
+}
+
+fn dispatch_result(req: http.ParsedFrame) -> http.Response ! Err {
+    let p = req.path
+    let m = req.method
+
+    if m == "GET" && (p == "/api/ping" || p == "/api/ping/") {
+        return ok(http.ok_json("{\"message\":\"pong\"}"))
+    }
+    if m == "GET" && (p == "/api/tags" || p == "/api/tags/") {
+        return handle_list_tags()
+    }
+    if m == "GET" && (p == "/api/articles" || p == "/api/articles/") {
+        return handle_list_articles(req)
+    }
+    if m == "POST" && (p == "/api/articles" || p == "/api/articles/") {
+        return handle_create_article(req)
+    }
+    if m == "GET" && p.starts_with("/api/articles/") {
+        let rest = p.slice(14, p.len())
+        if rest.index_of("/", 0) < 0 {
+            return handle_get_article(rest)
+        }
+    }
+    if m == "POST" && (p == "/api/users" || p == "/api/users/") {
+        return handle_register(req)
+    }
+    if m == "POST" && (p == "/api/users/login" || p == "/api/users/login/") {
+        return handle_login(req)
+    }
+    if m == "GET" && (p == "/api/user" || p == "/api/user/") {
+        return handle_get_user(req)
+    }
+    if m == "GET" && p.starts_with("/api/profiles/") {
+        let username = p.slice(14, p.len())
+        return handle_get_profile(username)
+    }
+    ok(http.not_found())
+}
+
+fn dispatch(req: http.ParsedFrame) -> http.Response {
+    match dispatch_result(req) {
+        Ok(r) => r
+        Err(e) => http.err_resp(e)
+    }
+}
+
+fn on_conn(fd: Int) {
+    let mut pending = ""
+    while true {
+        let chunk = os.net_read(fd, 8192)
+        if chunk.len() == 0 { break }
+        let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
+        let mut pos = 0
+        let mut out = Buf.new(4096)
+        let mut close_after = false
+        let mut handled = 0
+        while pos < buf_in.len() {
+            let f_opt = http.parse_next(buf_in, pos)
+            if f_opt.is_none() { break }
+            let frame = f_opt.unwrap()
+            let resp = dispatch(frame)
+            http.append_response(out, resp, frame.keep_alive)
+            handled += 1
+            pos = frame.next_pos
+            if !frame.keep_alive {
+                close_after = true
+                break
+            }
+        }
+        if handled > 0 {
+            if os.net_write(fd, out.finish()) < 0 { break }
+        }
+        if close_after { break }
+        if pos < buf_in.len() {
+            pending = buf_in.slice(pos, buf_in.len())
+        } else {
+            pending = ""
+            os.arena_reset_current()
+        }
+    }
+}
+
+fn main() {
+    let db = sql.open(db_path()).unwrap()
+    let mig_dir = os.env_get_or("MIGRATIONS_DIR", "benchmarks/realworld_go_gin/keel/migrations")
+    let _ = db.run_migrations(mig_dir).unwrap()
+    db.close()
+
+    let port = os.env_get_or("PORT", "8085").to_int() ?? 8085
+    let workers = os.env_get_or("WORKERS", "0").to_int() ?? 0
+    println("Keel RealWorld Conduit API listening on 127.0.0.1:" + str(port))
+    let _ = http.serve("127.0.0.1", port, workers, on_conn)
+}

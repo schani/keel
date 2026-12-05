@@ -41,6 +41,22 @@ pub fn open(path: String) -> Db ! Err {
     ok(Db { handle: h })
 }
 
+pub fn open_worker(path: String) -> Db ! Err {
+    let h = os.sql_open_worker(path)
+    if h == 0 {
+        return err(http_err(500, "DB_OPEN_FAILED", "database unavailable", "failed to open worker sqlite db: " + path))
+    }
+    ok(Db { handle: h })
+}
+
+pub fn thread_db(path: String) -> Db ! Err {
+    let h = os.sql_thread_db(path)
+    if h == 0 {
+        return err(http_err(500, "DB_OPEN_FAILED", "database unavailable", "failed to open thread sqlite db: " + path))
+    }
+    ok(Db { handle: h })
+}
+
 impl Db {
     pub fn close(self) {
         os.sql_close(self.handle)
@@ -85,6 +101,21 @@ impl Db {
         ok(os.sql_changes(self.handle))
     }
 
+    pub fn exec_cached(self, q: SqlQuery) -> Int ! Err {
+        let stmt = os.sql_prepare_query_cached(self.handle, q)
+        if stmt == 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
+        }
+        let step = os.sql_step(stmt)
+        os.sql_reset(stmt)
+        if step < 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_EXEC_ERROR", "database execution error", msg))
+        }
+        ok(os.sql_changes(self.handle))
+    }
+
     pub fn query(self, q: SqlQuery) -> List[Row] ! Err {
         let stmt = os.sql_prepare_query(self.handle, q)
         if stmt == 0 {
@@ -116,6 +147,37 @@ impl Db {
         ok(rows)
     }
 
+    pub fn query_cached(self, q: SqlQuery) -> List[Row] ! Err {
+        let stmt = os.sql_prepare_query_cached(self.handle, q)
+        if stmt == 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
+        }
+        let mut rows: List[Row] = List.new()
+        let ncols = os.sql_col_count(stmt)
+        while true {
+            let step = os.sql_step(stmt)
+            if step == 1 {
+                let cols: List[String] = List.new()
+                let mut ivals: List[Int] = List.new()
+                let mut svals: List[String] = List.new()
+                for c in 0..ncols {
+                    ivals.push(os.sql_col_int(stmt, c))
+                    svals.push(os.sql_col_text_fast(stmt, c))
+                }
+                rows.push(Row { cols: cols, int_vals: ivals, str_vals: svals })
+            } else if step == 0 {
+                break
+            } else {
+                os.sql_reset(stmt)
+                let msg = os.sql_last_error(self.handle)
+                return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
+            }
+        }
+        os.sql_reset(stmt)
+        ok(rows)
+    }
+
     pub fn query_one(self, q: SqlQuery) -> Option[Row] ! Err {
         let rows = self.query(q)?
         if rows.len() == 0 {
@@ -124,8 +186,38 @@ impl Db {
         ok(Some(rows.get(0)))
     }
 
+    pub fn query_one_cached(self, q: SqlQuery) -> Option[Row] ! Err {
+        let stmt = os.sql_prepare_query_cached(self.handle, q)
+        if stmt == 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
+        }
+        let step = os.sql_step(stmt)
+        if step == 1 {
+            let ncols = os.sql_col_count(stmt)
+            let cols: List[String] = List.new()
+            let mut ivals: List[Int] = List.new()
+            let mut svals: List[String] = List.new()
+            for c in 0..ncols {
+                ivals.push(os.sql_col_int(stmt, c))
+                svals.push(os.sql_col_text_fast(stmt, c))
+            }
+            os.sql_reset(stmt)
+            return ok(Some(Row { cols: cols, int_vals: ivals, str_vals: svals }))
+        }
+        os.sql_reset(stmt)
+        if step < 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
+        }
+        ok(None)
+    }
+
     pub fn begin(self) -> Tx ! Err {
-        self.exec_raw("BEGIN IMMEDIATE")?
+        let rc = os.sql_tx_begin(self.handle)
+        if rc != 0 {
+            return err(http_err(500, "DB_BEGIN_ERROR", "database transaction error", os.sql_last_error(self.handle)))
+        }
         ok(Tx { db: self.handle, open: true })
     }
 }
@@ -136,14 +228,24 @@ impl Tx {
         d.exec(q)
     }
 
+    pub fn exec_cached(self, q: SqlQuery) -> Int ! Err {
+        let d = Db { handle: self.db }
+        d.exec_cached(q)
+    }
+
     pub fn query(self, q: SqlQuery) -> List[Row] ! Err {
         let d = Db { handle: self.db }
         d.query(q)
     }
 
+    pub fn query_cached(self, q: SqlQuery) -> List[Row] ! Err {
+        let d = Db { handle: self.db }
+        d.query_cached(q)
+    }
+
     pub fn commit(mut self) -> Unit ! Err {
         if self.open {
-            let rc = os.sql_exec(self.db, "COMMIT")
+            let rc = os.sql_tx_commit(self.db)
             self.open = false
             if rc != 0 {
                 return err(http_err(500, "DB_COMMIT_ERROR", "transaction commit failed", os.sql_last_error(self.db)))
@@ -154,7 +256,7 @@ impl Tx {
 
     pub fn rollback_if_open(mut self) {
         if self.open {
-            let _ = os.sql_exec(self.db, "ROLLBACK")
+            os.sql_tx_rollback(self.db)
             self.open = false
         }
     }

@@ -1,0 +1,228 @@
+module main
+
+import std.os
+import std.http
+import std.json
+import std.sql
+
+// Official TechEmpower Round 23 Benchmark Suite in pure Keel
+// Endpoints: /plaintext, /json, /db, /queries, /fortunes, /updates
+// Zero external dependencies. Compile-time SQL checking. Per-request arena memory.
+
+struct Fortune {
+    id: Int
+    message: String
+}
+
+fn db_path() -> String {
+    os.env_get_or("TE_DB", "/tmp/techempower.db")
+}
+
+fn parse_queries_count(req: http.ParsedFrame) -> Int {
+    let raw = req.query_param("queries") ?? "1"
+    let n = raw.to_int() ?? 1
+    if n < 1 { return 1 }
+    if n > 500 { return 500 }
+    n
+}
+
+fn handle_plaintext() -> http.Response {
+    http.text_resp(200, "Hello, World!")
+}
+
+fn handle_json() -> http.Response {
+    let mut b = json.ObjBuilder.new()
+    b.str_field("message", "Hello, World!")
+    http.ok_json(b.finish())
+}
+
+fn handle_db() -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let id = os.fast_rand_range(1, 10000)
+    let row = db.query_one_cached(sql"""
+        SELECT id, randomNumber FROM World WHERE id = {id}
+    """)?
+    if row.is_none() {
+        return ok(http.not_found())
+    }
+    let r = row.unwrap()
+    let mut b = json.ObjBuilder.new()
+    b.int_field("id", r.get_int(0))
+    b.int_field("randomNumber", r.get_int(1))
+    ok(http.ok_json(b.finish()))
+}
+
+fn handle_queries(count: Int) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let mut out = Buf.new(count * 36 + 4)
+    out.push_byte(91) // '['
+    for i in 0..count {
+        if i > 0 { out.push_byte(44) }
+        let id = os.fast_rand_range(1, 10000)
+        let row = db.query_one_cached(sql"""
+            SELECT id, randomNumber FROM World WHERE id = {id}
+        """)?
+        if row.is_some() {
+            let r = row.unwrap()
+            out.push("{\"id\":")
+            out.push_int(r.get_int(0))
+            out.push(",\"randomNumber\":")
+            out.push_int(r.get_int(1))
+            out.push_byte(125)
+        }
+    }
+    out.push_byte(93) // ']'
+    ok(http.ok_json(out.finish()))
+}
+
+fn sort_fortunes(items: List[Fortune]) {
+    let n = items.len()
+    for i in 1..n {
+        let key = items.get(i)
+        let mut j = i - 1
+        while j >= 0 && items.get(j).message > key.message {
+            items.set(j + 1, items.get(j))
+            j -= 1
+        }
+        items.set(j + 1, key)
+    }
+}
+
+fn handle_fortunes() -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let rows = db.query_cached(sql"""
+        SELECT id, message FROM Fortune
+    """)?
+    let mut fortunes: List[Fortune] = List.new()
+    for i in 0..rows.len() {
+        let r = rows.get(i)
+        fortunes.push(Fortune { id: r.get_int(0), message: r.get_str(1) })
+    }
+    fortunes.push(Fortune { id: 0, message: "Additional fortune added at request time." })
+    sort_fortunes(fortunes)
+
+    let mut html = Buf.new(2048)
+    html.push("<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")
+    for i in 0..fortunes.len() {
+        let f = fortunes.get(i)
+        html.push("<tr><td>")
+        html.push_int(f.id)
+        html.push("</td><td>")
+        html.push(http.escape_html(f.message))
+        html.push("</td></tr>")
+    }
+    html.push("</table></body></html>")
+    ok(http.html_resp(200, html.finish()))
+}
+
+fn handle_updates(count: Int) -> http.Response ! Err {
+    let db = sql.thread_db(db_path())?
+    let mut ids: List[Int] = List.new()
+    let mut nums: List[Int] = List.new()
+    for i in 0..count {
+        let id = os.fast_rand_range(1, 10000)
+        let row = db.query_one_cached(sql"""
+            SELECT id, randomNumber FROM World WHERE id = {id}
+        """)?
+        if row.is_some() {
+            let r = row.unwrap()
+            ids.push(r.get_int(0))
+            nums.push(os.fast_rand_range(1, 10000))
+        }
+    }
+
+    // Batch updates in a single WAL transaction to prevent lock contention
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+    let mut out = Buf.new(ids.len() * 36 + 4)
+    out.push_byte(91)
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(44) }
+        let wid = ids.get(i)
+        let rnum = nums.get(i)
+        tx.exec_cached(sql"""
+            UPDATE World SET randomNumber = {rnum} WHERE id = {wid}
+        """)?
+        out.push("{\"id\":")
+        out.push_int(wid)
+        out.push(",\"randomNumber\":")
+        out.push_int(rnum)
+        out.push_byte(125)
+    }
+    tx.commit()?
+    out.push_byte(93)
+    ok(http.ok_json(out.finish()))
+}
+
+fn dispatch(req: http.ParsedFrame) -> http.Response {
+    if req.path == "/plaintext" { return handle_plaintext() }
+    if req.path == "/json" { return handle_json() }
+    if req.path == "/db" {
+        return match handle_db() {
+            Ok(r) => r
+            Err(e) => http.err_resp(e)
+        }
+    }
+    if req.path == "/queries" {
+        return match handle_queries(parse_queries_count(req)) {
+            Ok(r) => r
+            Err(e) => http.err_resp(e)
+        }
+    }
+    if req.path == "/fortunes" {
+        return match handle_fortunes() {
+            Ok(r) => r
+            Err(e) => http.err_resp(e)
+        }
+    }
+    if req.path == "/updates" {
+        return match handle_updates(parse_queries_count(req)) {
+            Ok(r) => r
+            Err(e) => http.err_resp(e)
+        }
+    }
+    http.not_found()
+}
+
+fn on_conn(fd: Int) {
+    let mut pending = ""
+    while true {
+        let chunk = os.net_read(fd, 8192)
+        if chunk.len() == 0 { break }
+        let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
+        let mut pos = 0
+        let mut out = Buf.new(4096)
+        let mut close_after = false
+        let mut handled = 0
+        while pos < buf_in.len() {
+            let f_opt = http.parse_next(buf_in, pos)
+            if f_opt.is_none() { break }
+            let frame = f_opt.unwrap()
+            let resp = dispatch(frame)
+            http.append_response(out, resp, frame.keep_alive)
+            handled += 1
+            pos = frame.next_pos
+            if !frame.keep_alive {
+                close_after = true
+                break
+            }
+        }
+        if handled > 0 {
+            if os.net_write(fd, out.finish()) < 0 { break }
+        }
+        if close_after { break }
+        if pos < buf_in.len() {
+            pending = buf_in.slice(pos, buf_in.len())
+        } else {
+            pending = ""
+            os.arena_reset_current()
+        }
+    }
+}
+
+fn main() {
+    let port = os.env_get_or("PORT", "8080").to_int() ?? 8080
+    let workers = os.env_get_or("WORKERS", "0").to_int() ?? 0
+    println("Keel TechEmpower R23 server listening on 127.0.0.1:" + str(port))
+    let _ = http.serve("127.0.0.1", port, workers, on_conn)
+}
