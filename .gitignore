@@ -1,0 +1,9 @@
+/build/
+/bootstrap/target/
+*.o
+*.a
+*.dSYM/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm

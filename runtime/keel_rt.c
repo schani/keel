@@ -1,0 +1,1843 @@
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+#include "keel_rt.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sqlite3.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * Internal Constants & Thread-Local State
+ * ========================================================================= */
+
+#define KEEL_INITIAL_SLAB_SIZE (16 * 1024)
+#define KEEL_MAX_SLAB_SIZE     (256 * 1024)
+#define KEEL_FIBER_STACK_SIZE  (128 * 1024)
+#define KEEL_PAGE_SIZE         16384 /* Apple Silicon 16KB pages */
+#define KEEL_MAX_POOLED_SLABS  64
+#define KEEL_MAX_POOLED_FIBERS 256
+
+struct KeelSlab {
+    struct KeelSlab *next;
+    size_t cap;
+    size_t used;
+    uint8_t data[];
+};
+
+struct KeelTask {
+    KeelArena arena;
+    sigjmp_buf trap_jmp;
+    bool has_trap_handler;
+    const char *trap_msg;
+    KeelDeferNode *defers;
+    int64_t deadline_ns;
+    _Atomic bool cancelled;
+    bool in_defer_shield;
+    KeelCapSlot caps[KEEL_MAX_CAPS];
+    int32_t cap_count;
+};
+
+static _Thread_local KeelTask *tls_task = NULL;
+static _Thread_local KeelTask  tls_root_task;
+static _Thread_local bool      tls_root_inited = false;
+static _Thread_local KeelSlab *tls_slab_pool = NULL;
+static _Thread_local int       tls_slab_pool_count = 0;
+
+static int    g_argc = 0;
+static char **g_argv = NULL;
+static _Atomic bool g_server_stop = false;
+
+static KeelTask *cur_task(void) {
+    if (!tls_task) {
+        if (!tls_root_inited) {
+            memset(&tls_root_task, 0, sizeof(tls_root_task));
+            keel_arena_init(&tls_root_task.arena, 0);
+            tls_root_inited = true;
+        }
+        tls_task = &tls_root_task;
+    }
+    return tls_task;
+}
+
+/* =========================================================================
+ * Per-Task Bump-Pointer Arena Allocator
+ * ========================================================================= */
+
+static KeelSlab *slab_acquire(size_t min_cap) {
+    if (min_cap <= KEEL_INITIAL_SLAB_SIZE && tls_slab_pool) {
+        KeelSlab *s = tls_slab_pool;
+        tls_slab_pool = s->next;
+        tls_slab_pool_count--;
+        s->next = NULL;
+        s->used = 0;
+        return s;
+    }
+    size_t cap = min_cap < KEEL_INITIAL_SLAB_SIZE ? KEEL_INITIAL_SLAB_SIZE : min_cap;
+    KeelSlab *s = (KeelSlab *)malloc(sizeof(KeelSlab) + cap);
+    if (!s) {
+        fprintf(stderr, "keel fatal: host out of memory\n");
+        abort();
+    }
+    s->next = NULL;
+    s->cap = cap;
+    s->used = 0;
+    return s;
+}
+
+static void slab_release(KeelSlab *s) {
+    if (s->cap == KEEL_INITIAL_SLAB_SIZE && tls_slab_pool_count < KEEL_MAX_POOLED_SLABS) {
+        s->next = tls_slab_pool;
+        tls_slab_pool = s;
+        tls_slab_pool_count++;
+    } else {
+        free(s);
+    }
+}
+
+void keel_arena_init(KeelArena *a, size_t max_bytes) {
+    a->head = NULL;
+    a->cur = NULL;
+    a->total_allocated = 0;
+    a->max_bytes = max_bytes;
+}
+
+void keel_arena_reset(KeelArena *a) {
+    if (!a->head) {
+        a->total_allocated = 0;
+        return;
+    }
+    KeelSlab *s = a->head->next;
+    while (s) {
+        KeelSlab *next = s->next;
+        slab_release(s);
+        s = next;
+    }
+    a->head->next = NULL;
+    a->head->used = 0;
+    a->cur = a->head;
+    a->total_allocated = 0;
+}
+
+void keel_arena_destroy(KeelArena *a) {
+    KeelSlab *s = a->head;
+    while (s) {
+        KeelSlab *next = s->next;
+        slab_release(s);
+        s = next;
+    }
+    a->head = NULL;
+    a->cur = NULL;
+    a->total_allocated = 0;
+}
+
+static void *arena_alloc(KeelArena *a, size_t size) {
+    size_t aligned = (size + 7u) & ~7u;
+    if (aligned == 0) aligned = 8;
+
+    if (a->max_bytes > 0 && a->total_allocated + aligned > a->max_bytes) {
+        keel_trap("task memory budget exceeded");
+    }
+
+    if (!a->cur || a->cur->used + aligned > a->cur->cap) {
+        size_t next_cap = a->cur ? a->cur->cap * 2 : KEEL_INITIAL_SLAB_SIZE;
+        if (next_cap > KEEL_MAX_SLAB_SIZE) next_cap = KEEL_MAX_SLAB_SIZE;
+        if (next_cap < aligned) next_cap = aligned;
+        KeelSlab *s = slab_acquire(next_cap);
+        if (!a->head) {
+            a->head = s;
+            a->cur = s;
+        } else {
+            a->cur->next = s;
+            a->cur = s;
+        }
+    }
+
+    void *ptr = a->cur->data + a->cur->used;
+    a->cur->used += aligned;
+    a->total_allocated += aligned;
+    return ptr;
+}
+
+void *keel_alloc(size_t size) {
+    return arena_alloc(&cur_task()->arena, size);
+}
+
+void *keel_alloc_zero(size_t size) {
+    void *p = keel_alloc(size);
+    memset(p, 0, size);
+    return p;
+}
+
+void *keel_alloc_global(size_t size) {
+    void *p = calloc(1, size ? size : 1);
+    if (!p) {
+        fprintf(stderr, "keel fatal: global out of memory\n");
+        abort();
+    }
+    return p;
+}
+
+size_t keel_task_heap_used(void) {
+    return cur_task()->arena.total_allocated;
+}
+
+/* =========================================================================
+ * Defers, Traps & Per-Task Fault Isolation
+ * ========================================================================= */
+
+void keel_defer_push(KeelDeferNode *node, KeelDeferFn fn, void *ctx) {
+    KeelTask *t = cur_task();
+    node->fn = fn;
+    node->ctx = ctx;
+    node->next = t->defers;
+    t->defers = node;
+}
+
+KeelDeferNode *keel_defer_mark(void) {
+    return cur_task()->defers;
+}
+
+void keel_defer_run_until(KeelDeferNode *mark) {
+    KeelTask *t = cur_task();
+    bool prev_shield = t->in_defer_shield;
+    t->in_defer_shield = true;
+    while (t->defers != mark && t->defers != NULL) {
+        KeelDeferNode *n = t->defers;
+        t->defers = n->next;
+        if (n->fn) n->fn(n->ctx);
+    }
+    t->in_defer_shield = prev_shield;
+}
+
+_Noreturn void keel_trap(const char *msg) {
+    KeelTask *t = cur_task();
+    if (t->has_trap_handler) {
+        t->trap_msg = msg ? msg : "runtime trap";
+        siglongjmp(t->trap_jmp, 1);
+    }
+    fprintf(stderr, "keel unhandled panic: %s\n", msg ? msg : "runtime trap");
+    exit(1);
+}
+
+_Noreturn void keel_trap_str(KeelStr msg) {
+    KeelTask *t = cur_task();
+    if (t->has_trap_handler) {
+        /* Copy message to a static/heap buffer outside the faulting arena */
+        char *copy = (char *)malloc((size_t)msg.len + 1);
+        if (copy) {
+            if (msg.len > 0) memcpy(copy, msg.ptr, (size_t)msg.len);
+            copy[msg.len] = '\0';
+            t->trap_msg = copy;
+        } else {
+            t->trap_msg = "panic";
+        }
+        siglongjmp(t->trap_jmp, 2);
+    }
+    fprintf(stderr, "keel unhandled panic: %.*s\n", (int)msg.len, msg.ptr ? msg.ptr : "");
+    exit(1);
+}
+
+void keel_bounds_check(int64_t idx, int64_t len) {
+    if (idx < 0 || idx >= len) {
+        keel_trap("index out of bounds");
+    }
+}
+
+int64_t keel_div_i64(int64_t a, int64_t b) {
+    if (b == 0) keel_trap("division by zero");
+    if (a == INT64_MIN && b == -1) keel_trap("integer overflow");
+    return a / b;
+}
+
+int64_t keel_mod_i64(int64_t a, int64_t b) {
+    if (b == 0) keel_trap("modulo by zero");
+    if (a == INT64_MIN && b == -1) return 0;
+    return a % b;
+}
+
+KeelTaskOutcome keel_task_protect(KeelTaskFn fn, void *arg, size_t max_heap_bytes) {
+    KeelTask *parent = cur_task();
+    KeelTask child;
+    memset(&child, 0, sizeof(child));
+    keel_arena_init(&child.arena, max_heap_bytes);
+    child.deadline_ns = parent->deadline_ns;
+    child.cap_count = parent->cap_count;
+    memcpy(child.caps, parent->caps, sizeof(child.caps));
+    child.has_trap_handler = true;
+
+    tls_task = &child;
+    KeelTaskOutcome out;
+    memset(&out, 0, sizeof(out));
+
+    int jmp_val = sigsetjmp(child.trap_jmp, 0);
+    if (jmp_val == 0) {
+        int64_t val = fn(arg);
+        keel_defer_run_until(NULL);
+        out.ok = true;
+        out.value = val;
+    } else {
+        /* Shielded cleanup: increase arena budget briefly if needed for defer I/O */
+        child.arena.max_bytes = 0;
+        child.has_trap_handler = false;
+        keel_defer_run_until(NULL);
+        const char *msg = child.trap_msg ? child.trap_msg : "runtime trap";
+        tls_task = parent;
+        out.ok = false;
+        out.error = keel_str_from_cstr(msg);
+        if (jmp_val == 2 && child.trap_msg) {
+            free((void *)child.trap_msg);
+        }
+        keel_arena_destroy(&child.arena);
+        return out;
+    }
+
+    tls_task = parent;
+    keel_arena_destroy(&child.arena);
+    return out;
+}
+
+/* =========================================================================
+ * Lexical Capabilities & Deadlines
+ * ========================================================================= */
+
+int64_t keel_cap_get(int32_t cap_id) {
+    KeelTask *t = cur_task();
+    for (int32_t i = 0; i < t->cap_count; i++) {
+        if (t->caps[i].id == cap_id) return t->caps[i].value;
+    }
+    return 0;
+}
+
+bool keel_cap_has(int32_t cap_id) {
+    KeelTask *t = cur_task();
+    for (int32_t i = 0; i < t->cap_count; i++) {
+        if (t->caps[i].id == cap_id) return true;
+    }
+    return false;
+}
+
+int64_t keel_cap_swap(int32_t cap_id, int64_t new_val) {
+    KeelTask *t = cur_task();
+    for (int32_t i = 0; i < t->cap_count; i++) {
+        if (t->caps[i].id == cap_id) {
+            int64_t old = t->caps[i].value;
+            t->caps[i].value = new_val;
+            return old;
+        }
+    }
+    if (t->cap_count >= KEEL_MAX_CAPS) {
+        keel_trap("maximum active capabilities exceeded");
+    }
+    t->caps[t->cap_count].id = cap_id;
+    t->caps[t->cap_count].value = new_val;
+    t->cap_count++;
+    return 0;
+}
+
+int64_t keel_deadline_get(void) {
+    return cur_task()->deadline_ns;
+}
+
+int64_t keel_deadline_swap(int64_t new_deadline_ns) {
+    KeelTask *t = cur_task();
+    int64_t old = t->deadline_ns;
+    t->deadline_ns = new_deadline_ns;
+    return old;
+}
+
+bool keel_is_cancelled(void) {
+    KeelTask *t = cur_task();
+    if (t->in_defer_shield) return false;
+    if (atomic_load_explicit(&t->cancelled, memory_order_relaxed)) return true;
+    if (t->deadline_ns > 0 && keel_clock_mono_ns() >= t->deadline_ns) return true;
+    return false;
+}
+
+void keel_check_cancelled(void) {
+    if (keel_is_cancelled()) {
+        keel_trap("task cancelled or deadline exceeded");
+    }
+}
+
+/* =========================================================================
+ * ARM64 Fiber Context Switch + Per-Worker kqueue Scheduler
+ * ========================================================================= */
+
+typedef struct __attribute__((aligned(16))) {
+    uint64_t regs[22];
+} KeelCtx;
+
+extern void keel_ctx_switch(KeelCtx *from, KeelCtx *to);
+extern void keel_fiber_trampoline(void);
+
+typedef enum {
+    FIBER_READY = 0,
+    FIBER_RUNNING,
+    FIBER_WAITING_IO,
+    FIBER_WAITING_TIMER,
+    FIBER_WAITING_JOIN,
+    FIBER_DONE
+} FiberState;
+
+typedef struct KeelFiber KeelFiber;
+typedef struct KeelSched KeelSched;
+
+struct KeelFiber {
+    KeelCtx ctx;
+    void *stack_mmap;
+    size_t stack_mmap_len;
+    KeelTask task;
+    FiberState state;
+    void (*entry)(void *);
+    void *arg;
+    int64_t result;
+    bool has_trap;
+    const char *trap_msg;
+    int64_t wake_ns;
+    int wait_fd;
+    KeelFiber *joiner;
+    KeelFiber *next_ready;
+    KeelFiber *next_timer;
+    KeelFiber *next_free;
+    bool reusable;
+};
+
+struct KeelSched {
+    int kq;
+    KeelCtx sched_ctx;
+    KeelFiber *current;
+    KeelFiber *ready_head;
+    KeelFiber *ready_tail;
+    KeelFiber *timers_head;
+    KeelFiber *free_fibers;
+    int free_fiber_count;
+    int active_fibers;
+    bool running;
+};
+
+static _Thread_local KeelSched *tls_sched = NULL;
+
+static void sched_push_ready(KeelSched *s, KeelFiber *f) {
+    f->state = FIBER_READY;
+    f->next_ready = NULL;
+    if (!s->ready_tail) {
+        s->ready_head = s->ready_tail = f;
+    } else {
+        s->ready_tail->next_ready = f;
+        s->ready_tail = f;
+    }
+}
+
+static KeelFiber *sched_pop_ready(KeelSched *s) {
+    KeelFiber *f = s->ready_head;
+    if (!f) return NULL;
+    s->ready_head = f->next_ready;
+    if (!s->ready_head) s->ready_tail = NULL;
+    f->next_ready = NULL;
+    return f;
+}
+
+static void sched_add_timer(KeelSched *s, KeelFiber *f, int64_t wake_ns) {
+    f->state = FIBER_WAITING_TIMER;
+    f->wake_ns = wake_ns;
+    f->next_timer = NULL;
+    if (!s->timers_head || wake_ns < s->timers_head->wake_ns) {
+        f->next_timer = s->timers_head;
+        s->timers_head = f;
+        return;
+    }
+    KeelFiber *cur = s->timers_head;
+    while (cur->next_timer && cur->next_timer->wake_ns <= wake_ns) {
+        cur = cur->next_timer;
+    }
+    f->next_timer = cur->next_timer;
+    cur->next_timer = f;
+}
+
+static KeelFiber *fiber_acquire(KeelSched *s) {
+    KeelFiber *f;
+    if (s->free_fibers) {
+        f = s->free_fibers;
+        s->free_fibers = f->next_free;
+        s->free_fiber_count--;
+        f->next_free = NULL;
+        keel_arena_reset(&f->task.arena);
+    } else {
+        f = (KeelFiber *)calloc(1, sizeof(KeelFiber));
+        size_t total = KEEL_PAGE_SIZE + KEEL_FIBER_STACK_SIZE;
+        void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mem == MAP_FAILED) {
+            fprintf(stderr, "keel fatal: mmap fiber stack failed\n");
+            abort();
+        }
+        /* Guard page at stack bottom to catch stack overflow deterministically */
+        mprotect(mem, KEEL_PAGE_SIZE, PROT_NONE);
+        f->stack_mmap = mem;
+        f->stack_mmap_len = total;
+        keel_arena_init(&f->task.arena, 32 * 1024 * 1024); /* 32MB default task cap */
+    }
+    f->task.defers = NULL;
+    f->task.has_trap_handler = false;
+    f->task.trap_msg = NULL;
+    f->task.deadline_ns = 0;
+    atomic_store_explicit(&f->task.cancelled, false, memory_order_relaxed);
+    f->task.in_defer_shield = false;
+    f->task.cap_count = 0;
+    f->has_trap = false;
+    f->trap_msg = NULL;
+    f->result = 0;
+    f->joiner = NULL;
+    f->next_ready = NULL;
+    f->next_timer = NULL;
+    f->reusable = true;
+    return f;
+}
+
+static void fiber_release(KeelSched *s, KeelFiber *f) {
+    if (f->reusable && s->free_fiber_count < KEEL_MAX_POOLED_FIBERS) {
+        keel_arena_reset(&f->task.arena);
+        f->next_free = s->free_fibers;
+        s->free_fibers = f;
+        s->free_fiber_count++;
+    } else {
+        keel_arena_destroy(&f->task.arena);
+        if (f->stack_mmap) munmap(f->stack_mmap, f->stack_mmap_len);
+        free(f);
+    }
+}
+
+static void fiber_init_ctx(KeelFiber *f, void (*entry)(void *), void *arg) {
+    f->entry = entry;
+    f->arg = arg;
+    memset(&f->ctx, 0, sizeof(f->ctx));
+    uintptr_t top = ((uintptr_t)f->stack_mmap + f->stack_mmap_len) & ~(uintptr_t)15;
+    f->ctx.regs[0] = (uint64_t)(uintptr_t)entry;               /* x19 */
+    f->ctx.regs[1] = (uint64_t)(uintptr_t)arg;                 /* x20 */
+    f->ctx.regs[10] = 0;                                       /* x29 (fp) */
+    f->ctx.regs[11] = (uint64_t)(uintptr_t)keel_fiber_trampoline; /* x30 (lr) */
+    f->ctx.regs[12] = (uint64_t)top;                           /* sp */
+}
+
+void keel_fiber_finish(void) {
+    KeelSched *s = tls_sched;
+    KeelFiber *f = s->current;
+    keel_defer_run_until(NULL);
+    f->state = FIBER_DONE;
+    s->active_fibers--;
+    if (f->joiner) {
+        KeelFiber *j = f->joiner;
+        f->joiner = NULL;
+        sched_push_ready(s, j);
+    }
+    keel_ctx_switch(&f->ctx, &s->sched_ctx);
+    abort();
+}
+
+static void sched_yield_current(void) {
+    KeelSched *s = tls_sched;
+    KeelFiber *f = s->current;
+    keel_ctx_switch(&f->ctx, &s->sched_ctx);
+}
+
+static bool sched_wait_fd(int fd, int16_t filter) {
+    KeelSched *s = tls_sched;
+    KeelFiber *f = s->current;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, filter, EV_ADD | EV_ONESHOT, 0, 0, f);
+    if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
+        return false;
+    }
+    f->state = FIBER_WAITING_IO;
+    f->wait_fd = fd;
+    sched_yield_current();
+    return true;
+}
+
+static void sched_run(KeelSched *s) {
+    struct kevent events[128];
+    s->running = true;
+    while (s->running && s->active_fibers > 0 && !atomic_load(&g_server_stop)) {
+        /* 1. Wake expired timers */
+        int64_t now = keel_clock_mono_ns();
+        while (s->timers_head && s->timers_head->wake_ns <= now) {
+            KeelFiber *tf = s->timers_head;
+            s->timers_head = tf->next_timer;
+            tf->next_timer = NULL;
+            sched_push_ready(s, tf);
+        }
+
+        /* 2. Run all ready fibers */
+        KeelFiber *f;
+        while ((f = sched_pop_ready(s)) != NULL) {
+            s->current = f;
+            tls_task = &f->task;
+            f->state = FIBER_RUNNING;
+            keel_ctx_switch(&s->sched_ctx, &f->ctx);
+            s->current = NULL;
+            tls_task = NULL;
+            if (f->state == FIBER_DONE && f->reusable) {
+                fiber_release(s, f);
+            }
+        }
+
+        if (s->active_fibers <= 0 || atomic_load(&g_server_stop)) break;
+
+        /* 3. Poll kqueue until next IO event or timer */
+        struct timespec ts;
+        struct timespec *ts_ptr = NULL;
+        int64_t timeout_ns = 100 * 1000000LL; /* 100ms heartbeat for clean shutdown */
+        if (s->timers_head) {
+            int64_t diff = s->timers_head->wake_ns - keel_clock_mono_ns();
+            if (diff < 0) diff = 0;
+            if (diff < timeout_ns) timeout_ns = diff;
+        }
+        ts.tv_sec = timeout_ns / 1000000000LL;
+        ts.tv_nsec = timeout_ns % 1000000000LL;
+        ts_ptr = &ts;
+
+        int n = kevent(s->kq, NULL, 0, events, 128, ts_ptr);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                KeelFiber *wf = (KeelFiber *)events[i].udata;
+                if (wf && wf->state == FIBER_WAITING_IO) {
+                    sched_push_ready(s, wf);
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * Structured Concurrency (KeelScope) — Works in Fibers AND Main Thread
+ * ========================================================================= */
+
+struct KeelJoinHandle {
+    bool is_fiber;
+    KeelFiber *fiber;
+    pthread_t thread;
+    KeelTaskFn fn;
+    void *arg;
+    KeelTaskOutcome outcome;
+    bool joined;
+    KeelCapSlot caps[KEEL_MAX_CAPS];
+    int32_t cap_count;
+    int64_t deadline_ns;
+    KeelJoinHandle *next;
+};
+
+struct KeelScope {
+    KeelJoinHandle *head;
+};
+
+static void scope_fiber_entry(void *arg) {
+    KeelJoinHandle *h = (KeelJoinHandle *)arg;
+    KeelTask *t = cur_task();
+    t->cap_count = h->cap_count;
+    memcpy(t->caps, h->caps, sizeof(t->caps));
+    t->deadline_ns = h->deadline_ns;
+    t->has_trap_handler = true;
+    int jv = sigsetjmp(t->trap_jmp, 0);
+    if (jv == 0) {
+        h->outcome.value = h->fn(h->arg);
+        h->outcome.ok = true;
+    } else {
+        t->has_trap_handler = false;
+        h->outcome.ok = false;
+        const char *m = t->trap_msg ? t->trap_msg : "task trapped";
+        char *dup = strdup(m);
+        h->outcome.error = (KeelStr){ .ptr = dup, .len = (int64_t)strlen(dup) };
+        if (jv == 2 && t->trap_msg) free((void *)t->trap_msg);
+    }
+}
+
+static void *scope_thread_entry(void *arg) {
+    KeelJoinHandle *h = (KeelJoinHandle *)arg;
+    KeelTask t;
+    memset(&t, 0, sizeof(t));
+    keel_arena_init(&t.arena, 32 * 1024 * 1024);
+    t.cap_count = h->cap_count;
+    memcpy(t.caps, h->caps, sizeof(t.caps));
+    t.deadline_ns = h->deadline_ns;
+    t.has_trap_handler = true;
+    tls_task = &t;
+
+    int jv = sigsetjmp(t.trap_jmp, 0);
+    if (jv == 0) {
+        h->outcome.value = h->fn(h->arg);
+        keel_defer_run_until(NULL);
+        h->outcome.ok = true;
+    } else {
+        t.has_trap_handler = false;
+        t.arena.max_bytes = 0;
+        keel_defer_run_until(NULL);
+        h->outcome.ok = false;
+        const char *m = t.trap_msg ? t.trap_msg : "task trapped";
+        char *dup = strdup(m);
+        h->outcome.error = (KeelStr){ .ptr = dup, .len = (int64_t)strlen(dup) };
+        if (jv == 2 && t.trap_msg) free((void *)t.trap_msg);
+    }
+    keel_arena_destroy(&t.arena);
+    tls_task = NULL;
+    return NULL;
+}
+
+KeelScope *keel_scope_begin(void) {
+    KeelScope *sc = (KeelScope *)keel_alloc_zero(sizeof(KeelScope));
+    return sc;
+}
+
+KeelJoinHandle *keel_scope_spawn(KeelScope *scope, KeelTaskFn fn, void *arg) {
+    KeelTask *parent = cur_task();
+    KeelJoinHandle *h = (KeelJoinHandle *)calloc(1, sizeof(KeelJoinHandle));
+    h->fn = fn;
+    h->arg = arg;
+    h->cap_count = parent->cap_count;
+    memcpy(h->caps, parent->caps, sizeof(h->caps));
+    h->deadline_ns = parent->deadline_ns;
+    h->next = scope->head;
+    scope->head = h;
+
+    if (tls_sched) {
+        h->is_fiber = true;
+        KeelFiber *f = fiber_acquire(tls_sched);
+        f->reusable = false; /* released on join */
+        fiber_init_ctx(f, scope_fiber_entry, h);
+        h->fiber = f;
+        tls_sched->active_fibers++;
+        sched_push_ready(tls_sched, f);
+    } else {
+        h->is_fiber = false;
+        pthread_create(&h->thread, NULL, scope_thread_entry, h);
+    }
+    return h;
+}
+
+KeelTaskOutcome keel_scope_await(KeelJoinHandle *h) {
+    if (!h->joined) {
+        if (h->is_fiber) {
+            KeelFiber *f = h->fiber;
+            while (f->state != FIBER_DONE) {
+                f->joiner = tls_sched->current;
+                tls_sched->current->state = FIBER_WAITING_JOIN;
+                sched_yield_current();
+            }
+            fiber_release(tls_sched, f);
+            h->fiber = NULL;
+        } else {
+            pthread_join(h->thread, NULL);
+        }
+        h->joined = true;
+    }
+    KeelTaskOutcome res = h->outcome;
+    if (!res.ok && res.error.ptr) {
+        res.error = keel_str_copy(res.error);
+    }
+    return res;
+}
+
+void keel_scope_end(KeelScope *scope) {
+    KeelJoinHandle *h = scope->head;
+    /* Signal cancellation to any still-running children */
+    while (h) {
+        if (!h->joined && h->is_fiber && h->fiber) {
+            atomic_store_explicit(&h->fiber->task.cancelled, true, memory_order_relaxed);
+        }
+        h = h->next;
+    }
+    /* Await all children so none can leak past the scope */
+    h = scope->head;
+    while (h) {
+        KeelJoinHandle *next = h->next;
+        if (!h->joined) {
+            keel_scope_await(h);
+        }
+        if (!h->outcome.ok && h->outcome.error.ptr) {
+            free((void *)h->outcome.error.ptr);
+        }
+        free(h);
+        h = next;
+    }
+    scope->head = NULL;
+}
+
+/* =========================================================================
+ * Multi-Core SO_REUSEPORT Fiber Server & Non-Blocking Networking
+ * ========================================================================= */
+
+typedef struct {
+    KeelStr host;
+    int port;
+    KeelConnHandler handler;
+    void *user_ctx;
+    int worker_id;
+} WorkerArgs;
+
+typedef struct {
+    int fd;
+    KeelConnHandler handler;
+    void *user_ctx;
+} ConnFiberArg;
+
+static void set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void conn_fiber_entry(void *arg) {
+    ConnFiberArg *ca = (ConnFiberArg *)arg;
+    int fd = ca->fd;
+    KeelConnHandler handler = ca->handler;
+    void *user_ctx = ca->user_ctx;
+    /* Isolated trap handler per connection/request */
+    KeelTask *t = cur_task();
+    t->has_trap_handler = true;
+    int jv = sigsetjmp(t->trap_jmp, 0);
+    if (jv == 0) {
+        handler(fd, user_ctx);
+    } else {
+        t->has_trap_handler = false;
+        t->arena.max_bytes = 0;
+        keel_defer_run_until(NULL);
+        if (jv == 2 && t->trap_msg) free((void *)t->trap_msg);
+    }
+    close(fd);
+}
+
+typedef struct {
+    int listen_fd;
+    KeelConnHandler handler;
+    void *user_ctx;
+} AcceptFiberArg;
+
+static void accept_fiber_entry(void *arg) {
+    AcceptFiberArg *aa = (AcceptFiberArg *)arg;
+    KeelSched *s = tls_sched;
+    while (!atomic_load(&g_server_stop)) {
+        struct sockaddr_storage addr;
+        socklen_t alen = sizeof(addr);
+        int cfd = accept(aa->listen_fd, (struct sockaddr *)&addr, &alen);
+        if (cfd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!sched_wait_fd(aa->listen_fd, EVFILT_READ)) break;
+                continue;
+            }
+            if (errno == EINTR) continue;
+            break;
+        }
+        set_nonblocking(cfd);
+        int one = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        KeelFiber *cf = fiber_acquire(s);
+        ConnFiberArg *ca = (ConnFiberArg *)arena_alloc(&cf->task.arena, sizeof(ConnFiberArg));
+        ca->fd = cfd;
+        ca->handler = aa->handler;
+        ca->user_ctx = aa->user_ctx;
+        fiber_init_ctx(cf, conn_fiber_entry, ca);
+        s->active_fibers++;
+        sched_push_ready(s, cf);
+    }
+    close(aa->listen_fd);
+}
+
+static int make_listen_socket(const char *host, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    set_nonblocking(fd);
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)port);
+    if (!host || strcmp(host, "0.0.0.0") == 0 || host[0] == '\0') {
+        sin.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 4096) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *worker_thread_main(void *arg) {
+    WorkerArgs *wa = (WorkerArgs *)arg;
+    char host_buf[128];
+    size_t hlen = (size_t)wa->host.len < sizeof(host_buf) - 1 ? (size_t)wa->host.len : sizeof(host_buf) - 1;
+    memcpy(host_buf, wa->host.ptr, hlen);
+    host_buf[hlen] = '\0';
+
+    int lfd = make_listen_socket(host_buf, wa->port);
+    if (lfd < 0) {
+        fprintf(stderr, "keel net: worker %d failed to bind %s:%d: %s\n",
+                wa->worker_id, host_buf, wa->port, strerror(errno));
+        return NULL;
+    }
+
+    KeelSched sched;
+    memset(&sched, 0, sizeof(sched));
+    sched.kq = kqueue();
+    tls_sched = &sched;
+
+    KeelFiber *af = fiber_acquire(&sched);
+    AcceptFiberArg *aa = (AcceptFiberArg *)arena_alloc(&af->task.arena, sizeof(AcceptFiberArg));
+    aa->listen_fd = lfd;
+    aa->handler = wa->handler;
+    aa->user_ctx = wa->user_ctx;
+    fiber_init_ctx(af, accept_fiber_entry, aa);
+    sched.active_fibers = 1;
+    sched_push_ready(&sched, af);
+
+    sched_run(&sched);
+
+    /* Cleanup pooled fibers */
+    KeelFiber *ff = sched.free_fibers;
+    while (ff) {
+        KeelFiber *next = ff->next_free;
+        keel_arena_destroy(&ff->task.arena);
+        if (ff->stack_mmap) munmap(ff->stack_mmap, ff->stack_mmap_len);
+        free(ff);
+        ff = next;
+    }
+    close(sched.kq);
+    tls_sched = NULL;
+    return NULL;
+}
+
+int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
+                       KeelConnHandler handler, void *user_ctx) {
+    signal(SIGPIPE, SIG_IGN);
+    atomic_store(&g_server_stop, false);
+
+    if (workers <= 0) workers = keel_cpu_count();
+    if (workers < 1) workers = 1;
+    if (workers > 64) workers = 64;
+
+    pthread_t *threads = (pthread_t *)calloc((size_t)workers, sizeof(pthread_t));
+    WorkerArgs *args = (WorkerArgs *)calloc((size_t)workers, sizeof(WorkerArgs));
+
+    for (int64_t i = 0; i < workers; i++) {
+        args[i].host = host;
+        args[i].port = (int)port;
+        args[i].handler = handler;
+        args[i].user_ctx = user_ctx;
+        args[i].worker_id = (int)i;
+        pthread_create(&threads[i], NULL, worker_thread_main, &args[i]);
+    }
+
+    for (int64_t i = 0; i < workers; i++) {
+        pthread_join(threads[i], NULL);
+    }
+
+    free(threads);
+    free(args);
+    return 0;
+}
+
+void keel_net_stop_all(void) {
+    atomic_store(&g_server_stop, true);
+}
+
+int64_t keel_net_connect(KeelStr host, int64_t port) {
+    const char *h = keel_str_to_cstr(host);
+    char port_str[32];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(h, port_str, &hints, &res) != 0 || !res) return -1;
+
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    if (tls_sched) {
+        set_nonblocking(fd);
+        int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS) {
+            sched_wait_fd(fd, EVFILT_WRITE);
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+            if (so_err != 0) {
+                close(fd);
+                freeaddrinfo(res);
+                return -1;
+            }
+        } else if (rc < 0) {
+            close(fd);
+            freeaddrinfo(res);
+            return -1;
+        }
+    } else {
+        if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+            close(fd);
+            freeaddrinfo(res);
+            return -1;
+        }
+    }
+    freeaddrinfo(res);
+    return (int64_t)fd;
+}
+
+KeelStr keel_net_read(int64_t fd, int64_t max_bytes) {
+    if (max_bytes <= 0) return (KeelStr){ .ptr = "", .len = 0 };
+    char *buf = (char *)keel_alloc((size_t)max_bytes + 1);
+    for (;;) {
+        ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
+        if (n >= 0) {
+            buf[n] = '\0';
+            return (KeelStr){ .ptr = buf, .len = (int64_t)n };
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (tls_sched) {
+                if (!sched_wait_fd((int)fd, EVFILT_READ)) {
+                    return (KeelStr){ .ptr = "", .len = 0 };
+                }
+                continue;
+            }
+        }
+        if (errno == EINTR) continue;
+        return (KeelStr){ .ptr = "", .len = 0 };
+    }
+}
+
+int64_t keel_net_write(int64_t fd, KeelStr data) {
+    int64_t sent = 0;
+    while (sent < data.len) {
+        ssize_t n = send((int)fd, data.ptr + sent, (size_t)(data.len - sent), 0);
+        if (n > 0) {
+            sent += n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (tls_sched) {
+                if (!sched_wait_fd((int)fd, EVFILT_WRITE)) return -1;
+                continue;
+            }
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return sent;
+}
+
+void keel_net_close(int64_t fd) {
+    if (fd >= 0) close((int)fd);
+}
+
+/* =========================================================================
+ * Strings & StringBuilder
+ * ========================================================================= */
+
+KeelStr keel_str_from_cstr(const char *s) {
+    if (!s) return (KeelStr){ .ptr = "", .len = 0 };
+    size_t n = strlen(s);
+    char *buf = (char *)keel_alloc(n + 1);
+    memcpy(buf, s, n + 1);
+    return (KeelStr){ .ptr = buf, .len = (int64_t)n };
+}
+
+KeelStr keel_str_copy(KeelStr s) {
+    char *buf = (char *)keel_alloc((size_t)s.len + 1);
+    if (s.len > 0) memcpy(buf, s.ptr, (size_t)s.len);
+    buf[s.len] = '\0';
+    return (KeelStr){ .ptr = buf, .len = s.len };
+}
+
+KeelStr keel_str_concat(KeelStr a, KeelStr b) {
+    if (a.len == 0) return b;
+    if (b.len == 0) return a;
+    int64_t n = a.len + b.len;
+    char *buf = (char *)keel_alloc((size_t)n + 1);
+    memcpy(buf, a.ptr, (size_t)a.len);
+    memcpy(buf + a.len, b.ptr, (size_t)b.len);
+    buf[n] = '\0';
+    return (KeelStr){ .ptr = buf, .len = n };
+}
+
+KeelStr keel_str_slice(KeelStr s, int64_t start, int64_t end) {
+    if (start < 0) start = 0;
+    if (end > s.len) end = s.len;
+    if (start >= end) return (KeelStr){ .ptr = "", .len = 0 };
+    return (KeelStr){ .ptr = s.ptr + start, .len = end - start };
+}
+
+bool keel_str_eq(KeelStr a, KeelStr b) {
+    if (a.len != b.len) return false;
+    if (a.len == 0) return true;
+    return memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
+}
+
+int64_t keel_str_cmp(KeelStr a, KeelStr b) {
+    int64_t m = a.len < b.len ? a.len : b.len;
+    int r = m > 0 ? memcmp(a.ptr, b.ptr, (size_t)m) : 0;
+    if (r != 0) return r < 0 ? -1 : 1;
+    if (a.len < b.len) return -1;
+    if (a.len > b.len) return 1;
+    return 0;
+}
+
+int64_t keel_str_index_of(KeelStr haystack, KeelStr needle, int64_t from) {
+    if (from < 0) from = 0;
+    if (needle.len == 0) return from <= haystack.len ? from : -1;
+    if (needle.len > haystack.len - from) return -1;
+    int64_t limit = haystack.len - needle.len;
+    for (int64_t i = from; i <= limit; i++) {
+        if (haystack.ptr[i] == needle.ptr[0] &&
+            memcmp(haystack.ptr + i, needle.ptr, (size_t)needle.len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool keel_str_starts_with(KeelStr s, KeelStr prefix) {
+    if (prefix.len > s.len) return false;
+    return prefix.len == 0 || memcmp(s.ptr, prefix.ptr, (size_t)prefix.len) == 0;
+}
+
+bool keel_str_ends_with(KeelStr s, KeelStr suffix) {
+    if (suffix.len > s.len) return false;
+    return suffix.len == 0 ||
+           memcmp(s.ptr + (s.len - suffix.len), suffix.ptr, (size_t)suffix.len) == 0;
+}
+
+KeelStr keel_str_trim(KeelStr s) {
+    int64_t start = 0;
+    int64_t end = s.len;
+    while (start < end && isspace((unsigned char)s.ptr[start])) start++;
+    while (end > start && isspace((unsigned char)s.ptr[end - 1])) end--;
+    return keel_str_slice(s, start, end);
+}
+
+KeelStr keel_str_to_lower(KeelStr s) {
+    char *buf = (char *)keel_alloc((size_t)s.len + 1);
+    for (int64_t i = 0; i < s.len; i++) buf[i] = (char)tolower((unsigned char)s.ptr[i]);
+    buf[s.len] = '\0';
+    return (KeelStr){ .ptr = buf, .len = s.len };
+}
+
+KeelStr keel_str_to_upper(KeelStr s) {
+    char *buf = (char *)keel_alloc((size_t)s.len + 1);
+    for (int64_t i = 0; i < s.len; i++) buf[i] = (char)toupper((unsigned char)s.ptr[i]);
+    buf[s.len] = '\0';
+    return (KeelStr){ .ptr = buf, .len = s.len };
+}
+
+KeelStr keel_str_replace(KeelStr s, KeelStr old_s, KeelStr new_s) {
+    if (old_s.len == 0) return s;
+    KeelBuf *b = keel_buf_new(s.len + 16);
+    int64_t pos = 0;
+    while (pos <= s.len) {
+        int64_t idx = keel_str_index_of(s, old_s, pos);
+        if (idx < 0) {
+            keel_buf_push_str(b, keel_str_slice(s, pos, s.len));
+            break;
+        }
+        keel_buf_push_str(b, keel_str_slice(s, pos, idx));
+        keel_buf_push_str(b, new_s);
+        pos = idx + old_s.len;
+    }
+    return keel_buf_finish(b);
+}
+
+KeelStr keel_str_from_int(int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    char *buf = (char *)keel_alloc((size_t)n + 1);
+    memcpy(buf, tmp, (size_t)n + 1);
+    return (KeelStr){ .ptr = buf, .len = n };
+}
+
+KeelStr keel_str_from_float(double v) {
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.15g", v);
+    char *buf = (char *)keel_alloc((size_t)n + 1);
+    memcpy(buf, tmp, (size_t)n + 1);
+    return (KeelStr){ .ptr = buf, .len = n };
+}
+
+KeelStr keel_str_from_bool(bool v) {
+    return v ? KEEL_STR("true") : KEEL_STR("false");
+}
+
+KeelStr keel_str_from_byte(uint8_t b) {
+    char *buf = (char *)keel_alloc(2);
+    buf[0] = (char)b;
+    buf[1] = '\0';
+    return (KeelStr){ .ptr = buf, .len = 1 };
+}
+
+int64_t keel_str_to_int(KeelStr s, bool *ok) {
+    KeelStr t = keel_str_trim(s);
+    if (t.len == 0) { if (ok) *ok = false; return 0; }
+    const char *c = keel_str_to_cstr(t);
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(c, &end, 10);
+    if (errno != 0 || end == c || *end != '\0') {
+        if (ok) *ok = false;
+        return 0;
+    }
+    if (ok) *ok = true;
+    return (int64_t)v;
+}
+
+double keel_str_to_float(KeelStr s, bool *ok) {
+    KeelStr t = keel_str_trim(s);
+    if (t.len == 0) { if (ok) *ok = false; return 0.0; }
+    const char *c = keel_str_to_cstr(t);
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(c, &end);
+    if (errno != 0 || end == c || *end != '\0') {
+        if (ok) *ok = false;
+        return 0.0;
+    }
+    if (ok) *ok = true;
+    return v;
+}
+
+uint8_t keel_str_byte_at(KeelStr s, int64_t idx) {
+    keel_bounds_check(idx, s.len);
+    return (uint8_t)s.ptr[idx];
+}
+
+const char *keel_str_to_cstr(KeelStr s) {
+    char *buf = (char *)keel_alloc((size_t)s.len + 1);
+    if (s.len > 0) memcpy(buf, s.ptr, (size_t)s.len);
+    buf[s.len] = '\0';
+    return buf;
+}
+
+/* StringBuilder */
+KeelBuf *keel_buf_new(int64_t initial_cap) {
+    if (initial_cap < 32) initial_cap = 32;
+    KeelBuf *b = (KeelBuf *)keel_alloc(sizeof(KeelBuf));
+    b->buf = (char *)keel_alloc((size_t)initial_cap);
+    b->len = 0;
+    b->cap = initial_cap;
+    return b;
+}
+
+static void buf_grow(KeelBuf *b, int64_t need) {
+    if (b->len + need + 1 <= b->cap) return;
+    int64_t ncap = b->cap * 2;
+    while (ncap < b->len + need + 1) ncap *= 2;
+    char *nb = (char *)keel_alloc((size_t)ncap);
+    if (b->len > 0) memcpy(nb, b->buf, (size_t)b->len);
+    b->buf = nb;
+    b->cap = ncap;
+}
+
+void keel_buf_push_str(KeelBuf *b, KeelStr s) {
+    if (s.len <= 0) return;
+    buf_grow(b, s.len);
+    memcpy(b->buf + b->len, s.ptr, (size_t)s.len);
+    b->len += s.len;
+}
+
+void keel_buf_push_byte(KeelBuf *b, uint8_t c) {
+    buf_grow(b, 1);
+    b->buf[b->len++] = (char)c;
+}
+
+void keel_buf_push_int(KeelBuf *b, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    buf_grow(b, n);
+    memcpy(b->buf + b->len, tmp, (size_t)n);
+    b->len += n;
+}
+
+KeelStr keel_buf_finish(KeelBuf *b) {
+    buf_grow(b, 1);
+    b->buf[b->len] = '\0';
+    return (KeelStr){ .ptr = b->buf, .len = b->len };
+}
+
+/* =========================================================================
+ * CoW Lists & Maps
+ * ========================================================================= */
+
+KeelList keel_list_new(int32_t elem_size, int64_t initial_cap) {
+    if (initial_cap < 4) initial_cap = 4;
+    if (elem_size < 1) elem_size = 8;
+    KeelListHdr *h = (KeelListHdr *)keel_alloc(sizeof(KeelListHdr));
+    h->data = (uint8_t *)keel_alloc((size_t)elem_size * (size_t)initial_cap);
+    h->len = 0;
+    h->cap = initial_cap;
+    h->rc = 1;
+    h->elem_size = elem_size;
+    return (KeelList){ .hdr = h };
+}
+
+KeelList keel_list_clone_shallow(KeelList l) {
+    if (l.hdr) l.hdr->rc++;
+    return l;
+}
+
+static void list_ensure_unique(KeelList *l, int64_t min_cap) {
+    if (!l->hdr) {
+        *l = keel_list_new(8, min_cap > 4 ? min_cap : 4);
+        return;
+    }
+    KeelListHdr *h = l->hdr;
+    if (h->rc > 1) {
+        int64_t ncap = h->cap > min_cap ? h->cap : min_cap;
+        KeelListHdr *nh = (KeelListHdr *)keel_alloc(sizeof(KeelListHdr));
+        nh->data = (uint8_t *)keel_alloc((size_t)h->elem_size * (size_t)ncap);
+        if (h->len > 0) memcpy(nh->data, h->data, (size_t)h->elem_size * (size_t)h->len);
+        nh->len = h->len;
+        nh->cap = ncap;
+        nh->rc = 1;
+        nh->elem_size = h->elem_size;
+        h->rc--;
+        l->hdr = nh;
+        return;
+    }
+    if (h->cap < min_cap) {
+        int64_t ncap = h->cap * 2;
+        if (ncap < min_cap) ncap = min_cap;
+        uint8_t *nd = (uint8_t *)keel_alloc((size_t)h->elem_size * (size_t)ncap);
+        if (h->len > 0) memcpy(nd, h->data, (size_t)h->elem_size * (size_t)h->len);
+        h->data = nd;
+        h->cap = ncap;
+    }
+}
+
+int64_t keel_list_len(KeelList l) {
+    return l.hdr ? l.hdr->len : 0;
+}
+
+void keel_list_push(KeelList *l, const void *elem) {
+    int64_t cur_len = l->hdr ? l->hdr->len : 0;
+    list_ensure_unique(l, cur_len + 1);
+    KeelListHdr *h = l->hdr;
+    memcpy(h->data + (size_t)h->len * (size_t)h->elem_size, elem, (size_t)h->elem_size);
+    h->len++;
+}
+
+void *keel_list_get_ptr(KeelList l, int64_t idx) {
+    int64_t len = l.hdr ? l.hdr->len : 0;
+    keel_bounds_check(idx, len);
+    return l.hdr->data + (size_t)idx * (size_t)l.hdr->elem_size;
+}
+
+void keel_list_set(KeelList *l, int64_t idx, const void *elem) {
+    int64_t len = l->hdr ? l->hdr->len : 0;
+    keel_bounds_check(idx, len);
+    list_ensure_unique(l, len);
+    KeelListHdr *h = l->hdr;
+    memcpy(h->data + (size_t)idx * (size_t)h->elem_size, elem, (size_t)h->elem_size);
+}
+
+void keel_list_pop(KeelList *l, void *out_elem) {
+    int64_t len = l->hdr ? l->hdr->len : 0;
+    if (len <= 0) keel_trap("pop on empty list");
+    list_ensure_unique(l, len);
+    KeelListHdr *h = l->hdr;
+    h->len--;
+    if (out_elem) {
+        memcpy(out_elem, h->data + (size_t)h->len * (size_t)h->elem_size, (size_t)h->elem_size);
+    }
+}
+
+/* Open-addressing FNV-1a HashMap */
+static uint64_t fnv1a(KeelStr s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int64_t i = 0; i < s.len; i++) {
+        h ^= (uint8_t)s.ptr[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+KeelMap keel_map_new(int64_t initial_cap) {
+    int64_t cap = 16;
+    while (cap < initial_cap * 2) cap *= 2;
+    KeelMapHdr *h = (KeelMapHdr *)keel_alloc(sizeof(KeelMapHdr));
+    h->entries = (KeelMapEntry *)keel_alloc_zero((size_t)cap * sizeof(KeelMapEntry));
+    h->len = 0;
+    h->cap = cap;
+    h->rc = 1;
+    return (KeelMap){ .hdr = h };
+}
+
+static void map_rehash(KeelMapHdr *h, int64_t ncap) {
+    KeelMapEntry *ne = (KeelMapEntry *)keel_alloc_zero((size_t)ncap * sizeof(KeelMapEntry));
+    uint64_t mask = (uint64_t)(ncap - 1);
+    for (int64_t i = 0; i < h->cap; i++) {
+        if (h->entries[i].state == 1) {
+            uint64_t slot = h->entries[i].hash & mask;
+            while (ne[slot].state == 1) slot = (slot + 1) & mask;
+            ne[slot] = h->entries[i];
+        }
+    }
+    h->entries = ne;
+    h->cap = ncap;
+}
+
+int64_t keel_map_len(KeelMap m) {
+    return m.hdr ? m.hdr->len : 0;
+}
+
+void keel_map_set(KeelMap *m, KeelStr key, int64_t val) {
+    if (!m->hdr) *m = keel_map_new(8);
+    KeelMapHdr *h = m->hdr;
+    if ((h->len + 1) * 10 >= h->cap * 7) {
+        map_rehash(h, h->cap * 2);
+    }
+    uint64_t hash = fnv1a(key);
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = hash & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        KeelMapEntry *e = &h->entries[slot];
+        if (e->state == 0) {
+            uint64_t dst = first_tomb >= 0 ? (uint64_t)first_tomb : slot;
+            h->entries[dst].key = key;
+            h->entries[dst].val = val;
+            h->entries[dst].hash = hash;
+            h->entries[dst].state = 1;
+            h->len++;
+            return;
+        }
+        if (e->state == 1 && e->hash == hash && keel_str_eq(e->key, key)) {
+            e->val = val;
+            return;
+        }
+        if (e->state == 2 && first_tomb < 0) first_tomb = (int64_t)slot;
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_map_get(KeelMap m, KeelStr key, int64_t *out_val) {
+    if (!m.hdr || m.hdr->len == 0) return false;
+    KeelMapHdr *h = m.hdr;
+    uint64_t hash = fnv1a(key);
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = hash & mask;
+    for (;;) {
+        KeelMapEntry *e = &h->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->hash == hash && keel_str_eq(e->key, key)) {
+            if (out_val) *out_val = e->val;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_map_has(KeelMap m, KeelStr key) {
+    return keel_map_get(m, key, NULL);
+}
+
+bool keel_map_remove(KeelMap *m, KeelStr key) {
+    if (!m->hdr || m->hdr->len == 0) return false;
+    KeelMapHdr *h = m->hdr;
+    uint64_t hash = fnv1a(key);
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = hash & mask;
+    for (;;) {
+        KeelMapEntry *e = &h->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->hash == hash && keel_str_eq(e->key, key)) {
+            e->state = 2;
+            h->len--;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+KeelList keel_map_keys(KeelMap m) {
+    KeelList out = keel_list_new((int32_t)sizeof(KeelStr), m.hdr ? m.hdr->len + 1 : 4);
+    if (!m.hdr) return out;
+    for (int64_t i = 0; i < m.hdr->cap; i++) {
+        if (m.hdr->entries[i].state == 1) {
+            keel_list_push(&out, &m.hdr->entries[i].key);
+        }
+    }
+    return out;
+}
+
+/* =========================================================================
+ * SQLite3 Native Substrate
+ * ========================================================================= */
+
+int64_t keel_sql_open(KeelStr path) {
+    sqlite3 *db = NULL;
+    const char *p = keel_str_to_cstr(path);
+    int rc = sqlite3_open_v2(p, &db,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
+    if (rc != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return 0;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    return (int64_t)(uintptr_t)db;
+}
+
+void keel_sql_close(int64_t db) {
+    if (db) sqlite3_close((sqlite3 *)(uintptr_t)db);
+}
+
+KeelStr keel_sql_last_error(int64_t db) {
+    if (!db) return KEEL_STR("database not open");
+    const char *e = sqlite3_errmsg((sqlite3 *)(uintptr_t)db);
+    return keel_str_from_cstr(e ? e : "unknown sql error");
+}
+
+int64_t keel_sql_exec(int64_t db, KeelStr sql) {
+    if (!db) return -1;
+    const char *s = keel_str_to_cstr(sql);
+    int rc = sqlite3_exec((sqlite3 *)(uintptr_t)db, s, NULL, NULL, NULL);
+    return rc == SQLITE_OK ? 0 : -1;
+}
+
+int64_t keel_sql_prepare(int64_t db, KeelStr sql) {
+    if (!db) return 0;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2((sqlite3 *)(uintptr_t)db, sql.ptr, (int)sql.len, &stmt, NULL);
+    if (rc != SQLITE_OK) return 0;
+    return (int64_t)(uintptr_t)stmt;
+}
+
+void keel_sql_bind_int(int64_t stmt, int64_t idx, int64_t val) {
+    if (stmt) sqlite3_bind_int64((sqlite3_stmt *)(uintptr_t)stmt, (int)idx, (sqlite3_int64)val);
+}
+
+void keel_sql_bind_float(int64_t stmt, int64_t idx, double val) {
+    if (stmt) sqlite3_bind_double((sqlite3_stmt *)(uintptr_t)stmt, (int)idx, val);
+}
+
+void keel_sql_bind_text(int64_t stmt, int64_t idx, KeelStr val) {
+    if (stmt) sqlite3_bind_text((sqlite3_stmt *)(uintptr_t)stmt, (int)idx, val.ptr, (int)val.len, SQLITE_TRANSIENT);
+}
+
+void keel_sql_bind_null(int64_t stmt, int64_t idx) {
+    if (stmt) sqlite3_bind_null((sqlite3_stmt *)(uintptr_t)stmt, (int)idx);
+}
+
+int64_t keel_sql_step(int64_t stmt) {
+    if (!stmt) return -1;
+    int rc = sqlite3_step((sqlite3_stmt *)(uintptr_t)stmt);
+    if (rc == SQLITE_ROW) return 1;
+    if (rc == SQLITE_DONE) return 0;
+    return -1;
+}
+
+int64_t keel_sql_col_count(int64_t stmt) {
+    return stmt ? sqlite3_column_count((sqlite3_stmt *)(uintptr_t)stmt) : 0;
+}
+
+KeelStr keel_sql_col_name(int64_t stmt, int64_t idx) {
+    if (!stmt) return KEEL_STR("");
+    const char *n = sqlite3_column_name((sqlite3_stmt *)(uintptr_t)stmt, (int)idx);
+    return keel_str_from_cstr(n ? n : "");
+}
+
+int64_t keel_sql_col_int(int64_t stmt, int64_t idx) {
+    return stmt ? (int64_t)sqlite3_column_int64((sqlite3_stmt *)(uintptr_t)stmt, (int)idx) : 0;
+}
+
+double keel_sql_col_float(int64_t stmt, int64_t idx) {
+    return stmt ? sqlite3_column_double((sqlite3_stmt *)(uintptr_t)stmt, (int)idx) : 0.0;
+}
+
+KeelStr keel_sql_col_text(int64_t stmt, int64_t idx) {
+    if (!stmt) return KEEL_STR("");
+    const unsigned char *t = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)stmt, (int)idx);
+    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)stmt, (int)idx);
+    if (!t || n <= 0) return KEEL_STR("");
+    char *buf = (char *)keel_alloc((size_t)n + 1);
+    memcpy(buf, t, (size_t)n);
+    buf[n] = '\0';
+    return (KeelStr){ .ptr = buf, .len = n };
+}
+
+bool keel_sql_col_is_null(int64_t stmt, int64_t idx) {
+    return !stmt || sqlite3_column_type((sqlite3_stmt *)(uintptr_t)stmt, (int)idx) == SQLITE_NULL;
+}
+
+void keel_sql_finalize(int64_t stmt) {
+    if (stmt) sqlite3_finalize((sqlite3_stmt *)(uintptr_t)stmt);
+}
+
+int64_t keel_sql_changes(int64_t db) {
+    return db ? sqlite3_changes((sqlite3 *)(uintptr_t)db) : 0;
+}
+
+/* =========================================================================
+ * OS, Filesystem, Process, Clock, Random & IO
+ * ========================================================================= */
+
+void keel_rt_init(int argc, char **argv) {
+    g_argc = argc;
+    g_argv = argv;
+    signal(SIGPIPE, SIG_IGN);
+    cur_task();
+}
+
+int64_t keel_argc(void) { return (int64_t)g_argc; }
+
+KeelStr keel_argv(int64_t idx) {
+    if (idx < 0 || idx >= g_argc) return KEEL_STR("");
+    return keel_str_from_cstr(g_argv[idx]);
+}
+
+KeelStr keel_env_get(KeelStr name, bool *found) {
+    const char *v = getenv(keel_str_to_cstr(name));
+    if (!v) {
+        if (found) *found = false;
+        return KEEL_STR("");
+    }
+    if (found) *found = true;
+    return keel_str_from_cstr(v);
+}
+
+void keel_print(KeelStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+
+void keel_println(KeelStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+void keel_eprintln(KeelStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+KeelStr keel_fs_read(KeelStr path, bool *ok) {
+    const char *p = keel_str_to_cstr(path);
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        if (ok) *ok = false;
+        return KEEL_STR("");
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) {
+        fclose(f);
+        if (ok) *ok = false;
+        return KEEL_STR("");
+    }
+    char *buf = (char *)keel_alloc((size_t)sz + 1);
+    size_t n = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    buf[n] = '\0';
+    if (ok) *ok = true;
+    return (KeelStr){ .ptr = buf, .len = (int64_t)n };
+}
+
+bool keel_fs_write(KeelStr path, KeelStr content) {
+    const char *p = keel_str_to_cstr(path);
+    FILE *f = fopen(p, "wb");
+    if (!f) return false;
+    if (content.len > 0) {
+        size_t w = fwrite(content.ptr, 1, (size_t)content.len, f);
+        if ((int64_t)w != content.len) {
+            fclose(f);
+            return false;
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+bool keel_fs_exists(KeelStr path) {
+    struct stat st;
+    return stat(keel_str_to_cstr(path), &st) == 0;
+}
+
+bool keel_fs_mkdir_all(KeelStr path) {
+    char *p = (char *)keel_str_to_cstr(path);
+    size_t n = strlen(p);
+    for (size_t i = 1; i <= n; i++) {
+        if (p[i] == '/' || p[i] == '\0') {
+            char saved = p[i];
+            p[i] = '\0';
+            if (p[0] != '\0') mkdir(p, 0755);
+            p[i] = saved;
+        }
+    }
+    return keel_fs_exists(path);
+}
+
+KeelList keel_fs_list_dir(KeelStr path, bool *ok) {
+    KeelList out = keel_list_new((int32_t)sizeof(KeelStr), 16);
+    DIR *d = opendir(keel_str_to_cstr(path));
+    if (!d) {
+        if (ok) *ok = false;
+        return out;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        KeelStr name = keel_str_from_cstr(ent->d_name);
+        keel_list_push(&out, &name);
+    }
+    closedir(d);
+    if (ok) *ok = true;
+    return out;
+}
+
+bool keel_fs_remove(KeelStr path) {
+    return remove(keel_str_to_cstr(path)) == 0;
+}
+
+static KeelStr read_all_fd(int fd) {
+    KeelBuf *b = keel_buf_new(256);
+    char tmp[4096];
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            keel_buf_push_str(b, (KeelStr){ .ptr = tmp, .len = n });
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    return keel_buf_finish(b);
+}
+
+KeelProcResult keel_proc_run(KeelStr cmd) {
+    KeelProcResult res = { .exit_code = -1, .stdout_str = KEEL_STR(""), .stderr_str = KEEL_STR("") };
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) < 0) return res;
+    if (pipe(err_pipe) < 0) { close(out_pipe[0]); close(out_pipe[1]); return res; }
+
+    const char *cstr = keel_str_to_cstr(cmd);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return res;
+    }
+    if (pid == 0) {
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        execl("/bin/sh", "sh", "-c", cstr, (char *)NULL);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    res.stdout_str = read_all_fd(out_pipe[0]);
+    res.stderr_str = read_all_fd(err_pipe[0]);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) res.exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) res.exit_code = 128 + WTERMSIG(status);
+    return res;
+}
+
+int64_t keel_clock_wall_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+}
+
+int64_t keel_clock_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+void keel_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    if (tls_sched) {
+        sched_add_timer(tls_sched, tls_sched->current, keel_clock_mono_ns() + ms * 1000000LL);
+        sched_yield_current();
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000LL;
+    nanosleep(&ts, NULL);
+}
+
+KeelStr keel_rand_hex(int64_t num_bytes) {
+    if (num_bytes <= 0) return KEEL_STR("");
+    static const char hex[] = "0123456789abcdef";
+    uint8_t *raw = (uint8_t *)keel_alloc((size_t)num_bytes);
+    arc4random_buf(raw, (size_t)num_bytes);
+    char *out = (char *)keel_alloc((size_t)num_bytes * 2 + 1);
+    for (int64_t i = 0; i < num_bytes; i++) {
+        out[i * 2] = hex[(raw[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hex[raw[i] & 0xF];
+    }
+    out[num_bytes * 2] = '\0';
+    return (KeelStr){ .ptr = out, .len = num_bytes * 2 };
+}
+
+uint64_t keel_rand_u64(void) {
+    uint64_t v = 0;
+    arc4random_buf(&v, sizeof(v));
+    return v;
+}
+
+int64_t keel_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 1;
+}
+
+int64_t keel_rss_bytes(void) {
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (int64_t)info.resident_size;
+    }
+    return 0;
+}
