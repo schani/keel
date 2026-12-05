@@ -2,288 +2,288 @@
   "go_nats_server": {
     "name": "Go nats-server v2.15.3",
     "binary_bytes": 16538306,
-    "peak_rss_mb": 126.59375,
+    "peak_rss_mb": 129.875,
     "cli": {
-      "rtt_median_us": 82.0,
+      "rtt_median_us": 195.0,
       "scenarios": {
         "cli_1p_1s": {
           "pubs": 1,
           "subs": 1,
           "msgs": 1000000,
           "deliveries": 1000000,
-          "cli_pub_msgs_sec": 2160251.0,
-          "cli_sub_agg_msgs_sec": 2160791.0,
-          "wall_sec": 0.4929942910093814,
-          "user_ns_per_del": 493.565,
-          "sys_ns_per_del": 402.9669999999999,
-          "total_ns_per_del": 896.675
+          "cli_pub_msgs_sec": 2296647.0,
+          "cli_sub_agg_msgs_sec": 2303879.0,
+          "wall_sec": 0.46437654201872647,
+          "user_ns_per_del": 486.39699999999993,
+          "sys_ns_per_del": 373.824,
+          "total_ns_per_del": 868.452
         },
         "cli_1p_4s": {
           "pubs": 1,
           "subs": 4,
           "msgs": 500000,
           "deliveries": 2000000,
-          "cli_pub_msgs_sec": 664510.0,
-          "cli_sub_agg_msgs_sec": 2658902.0,
-          "wall_sec": 0.775601833825931,
-          "user_ns_per_del": 564.2505,
-          "sys_ns_per_del": 739.776,
-          "total_ns_per_del": 1304.5394999999999
+          "cli_pub_msgs_sec": 678254.0,
+          "cli_sub_agg_msgs_sec": 2714292.0,
+          "wall_sec": 0.7621413341257721,
+          "user_ns_per_del": 552.923,
+          "sys_ns_per_del": 734.053,
+          "total_ns_per_del": 1295.2335
         },
         "cli_1p_8s": {
           "pubs": 1,
           "subs": 8,
           "msgs": 500000,
           "deliveries": 4000000,
-          "cli_pub_msgs_sec": 293768.0,
-          "cli_sub_agg_msgs_sec": 2350694.0,
-          "wall_sec": 1.723911166191101,
-          "user_ns_per_del": 714.389,
-          "sys_ns_per_del": 810.9445,
-          "total_ns_per_del": 1523.43725
+          "cli_pub_msgs_sec": 302374.0,
+          "cli_sub_agg_msgs_sec": 2419802.0,
+          "wall_sec": 1.6755456670653075,
+          "user_ns_per_del": 741.6834999999999,
+          "sys_ns_per_del": 928.72025,
+          "total_ns_per_del": 1680.53975
         },
         "cli_1p_16s": {
           "pubs": 1,
           "subs": 16,
           "msgs": 250000,
           "deliveries": 4000000,
-          "cli_pub_msgs_sec": 129707.0,
-          "cli_sub_agg_msgs_sec": 2075919.0,
-          "wall_sec": 1.9507311249617487,
-          "user_ns_per_del": 994.676,
-          "sys_ns_per_del": 1435.10825,
-          "total_ns_per_del": 2429.78425
+          "cli_pub_msgs_sec": 131771.0,
+          "cli_sub_agg_msgs_sec": 2108636.0,
+          "wall_sec": 1.918123665964231,
+          "user_ns_per_del": 901.43575,
+          "sys_ns_per_del": 1232.6555,
+          "total_ns_per_del": 2134.09125
         },
         "cli_4p_4s": {
           "pubs": 4,
           "subs": 4,
           "msgs": 500000,
           "deliveries": 2000000,
-          "cli_pub_msgs_sec": 658892.0,
-          "cli_sub_agg_msgs_sec": 2638463.0,
-          "wall_sec": 0.7954457500018179,
-          "user_ns_per_del": 825.242,
-          "sys_ns_per_del": 833.819,
-          "total_ns_per_del": 1659.061
+          "cli_pub_msgs_sec": 665444.0,
+          "cli_sub_agg_msgs_sec": 2664245.0,
+          "wall_sec": 0.7847644588910043,
+          "user_ns_per_del": 843.921,
+          "sys_ns_per_del": 887.9684999999998,
+          "total_ns_per_del": 1731.8894999999998
         }
       }
     },
     "scenarios": {
       "pubsub_1p_1s_128b": {
-        "pub_msg_sec": 2313023.3782083923,
-        "del_msg_sec": 2313023.3782083923,
-        "total_msg_sec": 4626046.756416785,
-        "mb_sec": 282.35148659770414,
+        "pub_msg_sec": 1786258.3991611532,
+        "del_msg_sec": 1786258.3991611532,
+        "total_msg_sec": 3572516.7983223065,
+        "mb_sec": 218.0491209913517,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "pubsub_1p_1s_1kb": {
-        "pub_msg_sec": 1616345.7816203705,
-        "del_msg_sec": 1616345.7816203705,
-        "total_msg_sec": 3232691.563240741,
-        "mb_sec": 1578.462677363643,
+        "pub_msg_sec": 1197997.9058996604,
+        "del_msg_sec": 1197997.9058996604,
+        "total_msg_sec": 2395995.811799321,
+        "mb_sec": 1169.9198299801371,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "pubsub_1p_1s_4kb": {
-        "pub_msg_sec": 493631.02687016816,
-        "del_msg_sec": 493631.02687016816,
-        "total_msg_sec": 987262.0537403363,
-        "mb_sec": 1928.2461987115944,
+        "pub_msg_sec": 545941.6743212239,
+        "del_msg_sec": 545941.6743212239,
+        "total_msg_sec": 1091883.3486424477,
+        "mb_sec": 2132.5846653172807,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_4s_128b": {
-        "pub_msg_sec": 862174.5075690299,
-        "del_msg_sec": 3448698.0302761197,
-        "total_msg_sec": 4310872.53784515,
-        "mb_sec": 420.9836462739404,
+        "pub_msg_sec": 623737.3217592635,
+        "del_msg_sec": 2494949.287037054,
+        "total_msg_sec": 3118686.6087963176,
+        "mb_sec": 304.5592391402654,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_8s_128b": {
-        "pub_msg_sec": 407441.4428774339,
-        "del_msg_sec": 3259531.543019471,
-        "total_msg_sec": 3666972.9858969054,
-        "mb_sec": 397.89203405999405,
+        "pub_msg_sec": 281478.99829460884,
+        "del_msg_sec": 2251831.9863568707,
+        "total_msg_sec": 2533310.9846514794,
+        "mb_sec": 274.88183427207895,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_16s_128b": {
-        "pub_msg_sec": 177327.27444812105,
-        "del_msg_sec": 2837236.391169937,
-        "total_msg_sec": 3014563.6656180583,
-        "mb_sec": 346.34233290648643,
+        "pub_msg_sec": 124800.79967160716,
+        "del_msg_sec": 1996812.7947457146,
+        "total_msg_sec": 2121613.5944173215,
+        "mb_sec": 243.75156185860774,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "queue_2p_4s_128b": {
-        "pub_msg_sec": 1820613.4377648125,
-        "del_msg_sec": 1820613.4377648125,
-        "total_msg_sec": 3641226.875529625,
-        "mb_sec": 222.24285128964996,
+        "pub_msg_sec": 1435635.7408523588,
+        "del_msg_sec": 1435635.7408523588,
+        "total_msg_sec": 2871271.4817047175,
+        "mb_sec": 175.24850352201645,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "multi_4p_4s_128b": {
-        "pub_msg_sec": 854210.2703044756,
-        "del_msg_sec": 3416841.0812179022,
-        "total_msg_sec": 4271051.351522378,
-        "mb_sec": 417.0948585471072,
+        "pub_msg_sec": 668578.429542698,
+        "del_msg_sec": 2674313.718170792,
+        "total_msg_sec": 3342892.1477134894,
+        "mb_sec": 326.4543113001455,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "reqreply_8w_128b": {
-        "pub_msg_sec": 31350.669104868815,
-        "del_msg_sec": 31350.669104868815,
-        "total_msg_sec": 62701.33820973763,
-        "mb_sec": 7.653971949430863,
-        "p50_us": 223.583,
-        "p99_us": 621.791
+        "pub_msg_sec": 31184.838694831426,
+        "del_msg_sec": 31184.838694831426,
+        "total_msg_sec": 62369.67738966285,
+        "mb_sec": 7.6134860094803285,
+        "p50_us": 245.75,
+        "p99_us": 597.834
       }
     }
   },
   "keel_nats": {
     "name": "Keel keel-nats",
     "binary_bytes": 151864,
-    "peak_rss_mb": 48.828125,
+    "peak_rss_mb": 48.453125,
     "cli": {
-      "rtt_median_us": 63.0,
+      "rtt_median_us": 56.0,
       "scenarios": {
         "cli_1p_1s": {
           "pubs": 1,
           "subs": 1,
           "msgs": 1000000,
           "deliveries": 1000000,
-          "cli_pub_msgs_sec": 3713899.0,
-          "cli_sub_agg_msgs_sec": 3676209.0,
-          "wall_sec": 0.29800545889884233,
-          "user_ns_per_del": 77.888,
-          "sys_ns_per_del": 45.898,
-          "total_ns_per_del": 123.786
+          "cli_pub_msgs_sec": 3667424.0,
+          "cli_sub_agg_msgs_sec": 3628440.0,
+          "wall_sec": 0.31445216690190136,
+          "user_ns_per_del": 76.18799999999999,
+          "sys_ns_per_del": 38.287,
+          "total_ns_per_del": 114.475
         },
         "cli_1p_4s": {
           "pubs": 1,
           "subs": 4,
           "msgs": 500000,
           "deliveries": 2000000,
-          "cli_pub_msgs_sec": 1970142.0,
-          "cli_sub_agg_msgs_sec": 7780062.0,
-          "wall_sec": 0.27968991710804403,
-          "user_ns_per_del": 46.159,
-          "sys_ns_per_del": 30.462,
-          "total_ns_per_del": 76.3265
+          "cli_pub_msgs_sec": 1938163.0,
+          "cli_sub_agg_msgs_sec": 7624657.0,
+          "wall_sec": 0.2894398330245167,
+          "user_ns_per_del": 45.527,
+          "sys_ns_per_del": 29.8795,
+          "total_ns_per_del": 74.82300000000001
         },
         "cli_1p_8s": {
           "pubs": 1,
           "subs": 8,
           "msgs": 500000,
           "deliveries": 4000000,
-          "cli_pub_msgs_sec": 1273003.0,
-          "cli_sub_agg_msgs_sec": 10105423.0,
-          "wall_sec": 0.41835250006988645,
-          "user_ns_per_del": 41.354749999999996,
-          "sys_ns_per_del": 25.73225,
-          "total_ns_per_del": 67.24324999999999
+          "cli_pub_msgs_sec": 1214171.0,
+          "cli_sub_agg_msgs_sec": 9656242.0,
+          "wall_sec": 0.43562920787371695,
+          "user_ns_per_del": 41.0685,
+          "sys_ns_per_del": 26.713499999999996,
+          "total_ns_per_del": 67.57225
         },
         "cli_1p_16s": {
           "pubs": 1,
           "subs": 16,
           "msgs": 250000,
           "deliveries": 4000000,
-          "cli_pub_msgs_sec": 886676.0,
-          "cli_sub_agg_msgs_sec": 14037219.0,
-          "wall_sec": 0.3091356251388788,
-          "user_ns_per_del": 42.88875,
-          "sys_ns_per_del": 23.76975,
-          "total_ns_per_del": 66.51275
+          "cli_pub_msgs_sec": 803011.0,
+          "cli_sub_agg_msgs_sec": 12739206.0,
+          "wall_sec": 0.33580749994143844,
+          "user_ns_per_del": 43.534,
+          "sys_ns_per_del": 23.79125,
+          "total_ns_per_del": 67.32525
         },
         "cli_4p_4s": {
           "pubs": 4,
           "subs": 4,
           "msgs": 500000,
           "deliveries": 2000000,
-          "cli_pub_msgs_sec": 1869137.0,
-          "cli_sub_agg_msgs_sec": 7310395.0,
-          "wall_sec": 0.3048850828781724,
-          "user_ns_per_del": 176.915,
-          "sys_ns_per_del": 50.52749999999999,
-          "total_ns_per_del": 226.034
+          "cli_pub_msgs_sec": 1614853.0,
+          "cli_sub_agg_msgs_sec": 6389089.0,
+          "wall_sec": 0.3405249170027673,
+          "user_ns_per_del": 130.702,
+          "sys_ns_per_del": 47.4615,
+          "total_ns_per_del": 181.7505
         }
       }
     },
     "scenarios": {
       "pubsub_1p_1s_128b": {
-        "pub_msg_sec": 3936966.551366827,
-        "del_msg_sec": 3936966.551366827,
-        "total_msg_sec": 7873933.102733654,
-        "mb_sec": 480.5867372273959,
+        "pub_msg_sec": 3913127.260016866,
+        "del_msg_sec": 3913127.260016866,
+        "total_msg_sec": 7826254.520033732,
+        "mb_sec": 477.6766674825276,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "pubsub_1p_1s_1kb": {
-        "pub_msg_sec": 1555120.4674070077,
-        "del_msg_sec": 1555120.4674070077,
-        "total_msg_sec": 3110240.9348140154,
-        "mb_sec": 1518.672331452156,
+        "pub_msg_sec": 1919652.9267508434,
+        "del_msg_sec": 1919652.9267508434,
+        "total_msg_sec": 3839305.853501687,
+        "mb_sec": 1874.6610612801205,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "pubsub_1p_1s_4kb": {
-        "pub_msg_sec": 642298.0581826724,
-        "del_msg_sec": 642298.0581826724,
-        "total_msg_sec": 1284596.1163653447,
-        "mb_sec": 2508.976789776064,
+        "pub_msg_sec": 686493.1612409394,
+        "del_msg_sec": 686493.1612409394,
+        "total_msg_sec": 1372986.3224818788,
+        "mb_sec": 2681.6139110974195,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_4s_128b": {
-        "pub_msg_sec": 1649872.7984369607,
-        "del_msg_sec": 6599491.193747843,
-        "total_msg_sec": 8249363.992184803,
-        "mb_sec": 805.6019523617972,
+        "pub_msg_sec": 1568529.4468001178,
+        "del_msg_sec": 6274117.787200471,
+        "total_msg_sec": 7842647.234000589,
+        "mb_sec": 765.88351894537,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_8s_128b": {
-        "pub_msg_sec": 980153.5231125861,
-        "del_msg_sec": 7841228.184900689,
-        "total_msg_sec": 8821381.708013276,
-        "mb_sec": 957.1811749146349,
+        "pub_msg_sec": 1011975.6797147167,
+        "del_msg_sec": 8095805.437717734,
+        "total_msg_sec": 9107781.11743245,
+        "mb_sec": 988.2574997214031,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "fanout_1p_16s_128b": {
-        "pub_msg_sec": 659486.3246508595,
-        "del_msg_sec": 10551781.194413751,
-        "total_msg_sec": 11211267.51906461,
-        "mb_sec": 1288.0592278337099,
+        "pub_msg_sec": 654947.8292464818,
+        "del_msg_sec": 10479165.267943708,
+        "total_msg_sec": 11134113.09719019,
+        "mb_sec": 1279.1949789970347,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "queue_2p_4s_128b": {
-        "pub_msg_sec": 5849481.8638642775,
-        "del_msg_sec": 5849481.8638642775,
-        "total_msg_sec": 11698963.727728555,
-        "mb_sec": 714.0480790849948,
+        "pub_msg_sec": 5736336.519657937,
+        "del_msg_sec": 5736336.519657937,
+        "total_msg_sec": 11472673.039315874,
+        "mb_sec": 700.2363915598067,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "multi_4p_4s_128b": {
-        "pub_msg_sec": 1545562.5343771747,
-        "del_msg_sec": 6182250.137508699,
-        "total_msg_sec": 7727812.671885873,
-        "mb_sec": 754.6692062388548,
+        "pub_msg_sec": 1400434.0934895817,
+        "del_msg_sec": 5601736.373958327,
+        "total_msg_sec": 7002170.467447909,
+        "mb_sec": 683.8057097117098,
         "p50_us": 0.0,
         "p99_us": 0.0
       },
       "reqreply_8w_128b": {
-        "pub_msg_sec": 49097.28504288034,
-        "del_msg_sec": 49097.28504288034,
-        "total_msg_sec": 98194.57008576069,
-        "mb_sec": 11.986641856171959,
-        "p50_us": 156.75,
-        "p99_us": 284.125
+        "pub_msg_sec": 48421.201485997764,
+        "del_msg_sec": 48421.201485997764,
+        "total_msg_sec": 96842.40297199553,
+        "mb_sec": 11.821582394042423,
+        "p50_us": 159.208,
+        "p99_us": 282.75
       }
     }
   }

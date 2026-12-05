@@ -136,7 +136,7 @@ fn stage_append2(mut st: PubStage, ob: net.OutBuf, a: String, b: String,
     }
 
     let mut sb = st.bufs.get(idx)
-    if b.len() >= 1024 {
+    if b.len() >= STAGE_FLUSH_BYTES {
         if sb.len() > 0 {
             let _ = ob.append(sb.finish())
             sb.clear()

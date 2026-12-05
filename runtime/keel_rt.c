@@ -170,6 +170,11 @@ static void *arena_alloc(KeelArena *a, size_t size) {
         if (!a->head) {
             a->head = s;
             a->cur = s;
+        } else if (a->head == a->cur && a->head->used == 0 && aligned <= 512 * 1024) {
+            /* Promote working slab to head so arena_reset reuses it with zero malloc/page-fault churn */
+            slab_release(a->head);
+            a->head = s;
+            a->cur = s;
         } else {
             a->cur->next = s;
             a->cur = s;
@@ -541,7 +546,11 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
 
 static void fiber_release(KeelSched *s, KeelFiber *f) {
     if (f->reusable && s->free_fiber_count < KEEL_MAX_POOLED_FIBERS) {
-        keel_arena_reset(&f->task.arena);
+        if (f->task.arena.head && f->task.arena.head->cap > KEEL_INITIAL_SLAB_SIZE) {
+            keel_arena_destroy(&f->task.arena);
+        } else {
+            keel_arena_reset(&f->task.arena);
+        }
         f->next_free = s->free_fibers;
         s->free_fibers = f;
         s->free_fiber_count++;
@@ -2652,12 +2661,12 @@ static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
             ob->len -= (size_t)n;
             if (ob->len == 0) {
                 ob->head = 0;
-                if (ob->cap > 65536) {
-                    char *shrunk = (char *)malloc(65536);
+                if (ob->cap > 1024 * 1024) {
+                    char *shrunk = (char *)malloc(262144);
                     if (shrunk) {
                         free(ob->buf);
                         ob->buf = shrunk;
-                        ob->cap = 65536;
+                        ob->cap = 262144;
                     }
                 }
             }
@@ -2866,7 +2875,7 @@ bool keel_net_outbuf_flush(int64_t h) {
     if (!ob) return false;
     if (!ob->closed && ob->len > 0) {
         outbuf_drain_locked(ob, h);
-        /* Bounded backpressure for live consumers: keep ring <= ~512KB without stalling on dead peers */
+        /* Bounded backpressure for live consumers: keep ring L2-hot (~256KB) without stalling on dead peers */
         for (int tries = 0; tries < 32 && !ob->closed && ob->len > 256 * 1024; tries++) {
             int fd = ob->fd;
             uint64_t sent_before = ob->total_sent;
