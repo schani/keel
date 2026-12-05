@@ -319,17 +319,50 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // Pass 1b: Bring explicitly imported symbols into module scope
+        // Pass 1b: Bring explicitly imported or pub symbols from imported modules into module scope
         for (i, m) in self.prog.modules.iter().enumerate() {
             for imp in &m.file.imports {
                 let logical = imp.path.join(".");
                 if let Some(&target_idx) = mod_by_logical.get(&logical) {
-                    for sym in &imp.symbols {
-                        if let Some(t) = self.type_lookup.get(&(target_idx, sym.clone())).cloned() {
-                            self.type_lookup.insert((i, sym.clone()), t);
+                    if !imp.symbols.is_empty() {
+                        for sym in &imp.symbols {
+                            if let Some(t) = self.type_lookup.get(&(target_idx, sym.clone())).cloned() {
+                                self.type_lookup.insert((i, sym.clone()), t);
+                            }
+                            if let Some(f) = self.fn_lookup.get(&(target_idx, sym.clone())).cloned() {
+                                self.fn_lookup.insert((i, sym.clone()), f);
+                            }
                         }
-                        if let Some(f) = self.fn_lookup.get(&(target_idx, sym.clone())).cloned() {
-                            self.fn_lookup.insert((i, sym.clone()), f);
+                    } else {
+                        for item in &self.prog.modules[target_idx].file.items {
+                            match item {
+                                Item::Struct(s) if s.is_pub => {
+                                    if let Some(t) = self.type_lookup.get(&(target_idx, s.name.clone())).cloned() {
+                                        self.type_lookup.entry((i, s.name.clone())).or_insert(t);
+                                    }
+                                }
+                                Item::Schema(s) if s.is_pub => {
+                                    if let Some(t) = self.type_lookup.get(&(target_idx, s.name.clone())).cloned() {
+                                        self.type_lookup.entry((i, s.name.clone())).or_insert(t);
+                                    }
+                                }
+                                Item::Enum(e) if e.is_pub => {
+                                    if let Some(t) = self.type_lookup.get(&(target_idx, e.name.clone())).cloned() {
+                                        self.type_lookup.entry((i, e.name.clone())).or_insert(t);
+                                    }
+                                }
+                                Item::Fn(f) if f.is_pub => {
+                                    if let Some(fv) = self.fn_lookup.get(&(target_idx, f.name.clone())).cloned() {
+                                        self.fn_lookup.entry((i, f.name.clone())).or_insert(fv);
+                                    }
+                                }
+                                Item::ExternFn(ef) if ef.is_pub => {
+                                    if let Some(fv) = self.fn_lookup.get(&(target_idx, ef.name.clone())).cloned() {
+                                        self.fn_lookup.entry((i, ef.name.clone())).or_insert(fv);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -530,6 +563,23 @@ impl<'a> Codegen<'a> {
                         self.const_lookup.insert((i, c.name.clone()), (cn, ty));
                     }
                     _ => {}
+                }
+            }
+        }
+        // Pass 2b: Propagate pub constants from imported modules
+        for (i, m) in self.prog.modules.iter().enumerate() {
+            for imp in &m.file.imports {
+                let logical = imp.path.join(".");
+                if let Some(&target_idx) = mod_by_logical.get(&logical) {
+                    for item in &self.prog.modules[target_idx].file.items {
+                        if let Item::Const(c) = item {
+                            if c.is_pub {
+                                if let Some(cv) = self.const_lookup.get(&(target_idx, c.name.clone())).cloned() {
+                                    self.const_lookup.entry((i, c.name.clone())).or_insert(cv);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1392,6 +1442,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         "{}{} {} = {};\nkeel_defer_run_until({});\nreturn {};\n",
                         pre, rc, rv, final_v, dm, rv
                     ))
+                } else if self.cur_fn_fallible && matches!(&fn_ret, Ty::Result(inner) if **inner == Ty::Unit) {
+                    Ok(format!(
+                        "keel_defer_run_until({});\nreturn ({}){{ .is_ok = true, .ok = 0 }};\n",
+                        dm, rc
+                    ))
                 } else {
                     Ok(format!("keel_defer_run_until({});\nreturn 0;\n", dm))
                 }
@@ -1400,7 +1455,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             Stmt::Continue(_) => Ok("continue;\n".to_string()),
             Stmt::While { cond, body, .. } => {
                 let (pc, cc, _) = self.emit_expr(cond, Some(&Ty::Bool))?;
-                let (bc, _, _) = self.emit_block(body, None)?;
+                let (mut bc, btail, _) = self.emit_block(body, None)?;
+                if let Some(t) = btail {
+                    if !t.is_empty() && t != "0" { bc.push_str(&format!("(void)({});\n", t)); }
+                }
                 if pc.is_empty() {
                     Ok(format!("while ({}) {{\n{}}}\n", cc, bc))
                 } else {
@@ -1429,7 +1487,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         is_ptr: false,
                     },
                 );
-                let (bc, _, _) = self.emit_block(body, None)?;
+                let (mut bc, btail, _) = self.emit_block(body, None)?;
+                if let Some(t) = btail {
+                    if !t.is_empty() && t != "0" { bc.push_str(&format!("(void)({});\n", t)); }
+                }
                 self.scopes.pop();
                 let cmp = if *inclusive { "<=" } else { "<" };
                 Ok(format!(
@@ -1460,7 +1521,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         is_ptr: false,
                     },
                 );
-                let (bc, _, _) = self.emit_block(body, None)?;
+                let (mut bc, btail, _) = self.emit_block(body, None)?;
+                if let Some(t) = btail {
+                    if !t.is_empty() && t != "0" { bc.push_str(&format!("(void)({});\n", t)); }
+                }
                 self.scopes.pop();
                 if matches!(it, Ty::Str) {
                     Ok(format!(
@@ -1662,9 +1726,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
             Expr::Ident(name, _) => {
                 if name == "None" {
-                    let opt_ty = expected
-                        .cloned()
-                        .unwrap_or_else(|| Ty::Option(Box::new(Ty::Int)));
+                    let opt_ty = match expected {
+                        Some(Ty::Option(inner)) => Ty::Option(inner.clone()),
+                        Some(Ty::Result(inner)) => match inner.as_ref() {
+                            Ty::Option(oi) => Ty::Option(oi.clone()),
+                            _ => Ty::Option(Box::new(Ty::Int)),
+                        },
+                        _ => Ty::Option(Box::new(Ty::Int)),
+                    };
                     let oc = self.c_type(&opt_ty);
                     return Ok((String::new(), format!("(({}){{ .is_some = false }})", oc), opt_ty));
                 }
@@ -1968,34 +2037,49 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 if let Some(eb) = else_blk {
                     let exp_else = expected.or(if ttail.is_some() { Some(&tty) } else { None });
                     let (ec, etail, ety) = self.emit_block(eb, exp_else)?;
-                    if let (Some(tt), Some(et)) = (ttail, etail) {
-                        let res_ty = if tty != Ty::Unknown && tty != Ty::Unit {
-                            tty.clone()
-                        } else {
-                            ety.clone()
-                        };
-                        let ct = self.c_type(&res_ty);
-                        let iv = format!("__if_{}", self.next_tmp());
-                        let tt_c = self.coerce_ret(tt, &tty, &res_ty);
-                        let et_c = self.coerce_ret(et, &ety, &res_ty);
-                        return Ok((
-                            format!(
-                                "{}{} {};\nif ({}) {{\n{}{} = {};\n}} else {{\n{}{} = {};\n}}\n",
-                                pc, ct, iv, cc, tc, iv, tt_c, ec, iv, et_c
-                            ),
-                            iv,
-                            res_ty,
-                        ));
-                    } else {
-                        return Ok((
-                            format!("{}if ({}) {{\n{}}} else {{\n{}}}\n", pc, cc, tc, ec),
-                            "0".to_string(),
-                            Ty::Unit,
-                        ));
+                    match (ttail, etail) {
+                        (Some(tt), Some(et)) => {
+                            let res_ty = if tty != Ty::Unknown && tty != Ty::Unit {
+                                tty.clone()
+                            } else {
+                                ety.clone()
+                            };
+                            let ct = self.c_type(&res_ty);
+                            let iv = format!("__if_{}", self.next_tmp());
+                            let tt_c = self.coerce_ret(tt, &tty, &res_ty);
+                            let et_c = self.coerce_ret(et, &ety, &res_ty);
+                            return Ok((
+                                format!(
+                                    "{}{} {};\nif ({}) {{\n{}{} = {};\n}} else {{\n{}{} = {};\n}}\n",
+                                    pc, ct, iv, cc, tc, iv, tt_c, ec, iv, et_c
+                                ),
+                                iv,
+                                res_ty,
+                            ));
+                        }
+                        (tt_opt, et_opt) => {
+                            let mut tc2 = tc;
+                            if let Some(t) = tt_opt {
+                                if !t.is_empty() && t != "0" { tc2.push_str(&format!("(void)({});\n", t)); }
+                            }
+                            let mut ec2 = ec;
+                            if let Some(t) = et_opt {
+                                if !t.is_empty() && t != "0" { ec2.push_str(&format!("(void)({});\n", t)); }
+                            }
+                            return Ok((
+                                format!("{}if ({}) {{\n{}}} else {{\n{}}}\n", pc, cc, tc2, ec2),
+                                "0".to_string(),
+                                Ty::Unit,
+                            ));
+                        }
                     }
                 } else {
+                    let mut tc2 = tc;
+                    if let Some(t) = ttail {
+                        if !t.is_empty() && t != "0" { tc2.push_str(&format!("(void)({});\n", t)); }
+                    }
                     Ok((
-                        format!("{}if ({}) {{\n{}}}\n", pc, cc, tc),
+                        format!("{}if ({}) {{\n{}}}\n", pc, cc, tc2),
                         "0".to_string(),
                         Ty::Unit,
                     ))
@@ -2270,7 +2354,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         // 1. Built-in free functions: ok, err, Some, panic, assert, assert_eq, print, println, eprintln
         if let Expr::Ident(name, _) = callee {
             match name.as_str() {
-                "ok" => {
+                "ok" | "Ok" => {
                     let inner_hint = match expected {
                         Some(Ty::Result(i)) => Some((**i).clone()),
                         _ => match &self.cur_fn_ret {
@@ -2293,7 +2377,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         res_ty,
                     ));
                 }
-                "err" => {
+                "err" | "Err" => {
                     let res_ty = expected
                         .filter(|t| matches!(t, Ty::Result(_)))
                         .cloned()
@@ -2315,6 +2399,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 "Some" => {
                     let inner_hint = match expected {
                         Some(Ty::Option(i)) => Some((**i).clone()),
+                        Some(Ty::Result(r)) => match r.as_ref() {
+                            Ty::Option(i) => Some((**i).clone()),
+                            _ => None,
+                        },
                         _ => None,
                     };
                     let (pa, ac, at) = self.emit_expr(&args[0].value, inner_hint.as_ref())?;

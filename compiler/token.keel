@@ -1,0 +1,562 @@
+module compiler.token
+
+// Token kind constants (flat integer tags for fast dispatch)
+pub const TK_EOF: Int = 0
+pub const TK_IDENT: Int = 1
+pub const TK_INT: Int = 2
+pub const TK_FLOAT: Int = 3
+pub const TK_DEC: Int = 4
+pub const TK_STR: Int = 5
+pub const TK_INTERP_STR: Int = 6
+pub const TK_SQL: Int = 7
+
+// Keywords
+pub const TK_MODULE: Int = 10
+pub const TK_IMPORT: Int = 11
+pub const TK_AS: Int = 12
+pub const TK_PUB: Int = 13
+pub const TK_FN: Int = 14
+pub const TK_EXTERN: Int = 15
+pub const TK_STRUCT: Int = 16
+pub const TK_SCHEMA: Int = 17
+pub const TK_ENUM: Int = 18
+pub const TK_IMPL: Int = 19
+pub const TK_CAPABILITY: Int = 20
+pub const TK_USES: Int = 21
+pub const TK_WITH: Int = 22
+pub const TK_LET: Int = 23
+pub const TK_MUT: Int = 24
+pub const TK_CONST: Int = 25
+pub const TK_IF: Int = 26
+pub const TK_ELSE: Int = 27
+pub const TK_MATCH: Int = 28
+pub const TK_WHILE: Int = 29
+pub const TK_FOR: Int = 30
+pub const TK_IN: Int = 31
+pub const TK_RETURN: Int = 32
+pub const TK_BREAK: Int = 33
+pub const TK_CONTINUE: Int = 34
+pub const TK_DEFER: Int = 35
+pub const TK_SCOPE: Int = 36
+pub const TK_TRY_TASK: Int = 37
+pub const TK_CATCH: Int = 38
+pub const TK_TEST: Int = 39
+pub const TK_TRUE: Int = 40
+pub const TK_FALSE: Int = 41
+pub const TK_AND: Int = 42
+pub const TK_OR: Int = 43
+pub const TK_NOT: Int = 44
+
+// Punctuation & operators
+pub const TK_LPAREN: Int = 50
+pub const TK_RPAREN: Int = 51
+pub const TK_LBRACE: Int = 52
+pub const TK_RBRACE: Int = 53
+pub const TK_LBRACKET: Int = 54
+pub const TK_RBRACKET: Int = 55
+pub const TK_COMMA: Int = 56
+pub const TK_COLON: Int = 57
+pub const TK_SEMI: Int = 58
+pub const TK_DOT: Int = 59
+pub const TK_DOTDOT: Int = 60
+pub const TK_DOTDOTEQ: Int = 61
+pub const TK_ARROW: Int = 62
+pub const TK_FATARROW: Int = 63
+pub const TK_AT: Int = 64
+pub const TK_QUESTION: Int = 65
+pub const TK_QQ: Int = 66
+pub const TK_BANG: Int = 67
+pub const TK_PIPE: Int = 68
+pub const TK_AMP: Int = 69
+pub const TK_CARET: Int = 70
+pub const TK_TILDE: Int = 71
+pub const TK_SHL: Int = 72
+pub const TK_SHR: Int = 73
+pub const TK_PLUS: Int = 74
+pub const TK_MINUS: Int = 75
+pub const TK_STAR: Int = 76
+pub const TK_SLASH: Int = 77
+pub const TK_PERCENT: Int = 78
+pub const TK_EQ: Int = 79
+pub const TK_EQEQ: Int = 80
+pub const TK_NEQ: Int = 81
+pub const TK_LT: Int = 82
+pub const TK_LTE: Int = 83
+pub const TK_GT: Int = 84
+pub const TK_GTE: Int = 85
+pub const TK_PLUSEQ: Int = 86
+pub const TK_MINUSEQ: Int = 87
+pub const TK_STAREQ: Int = 88
+pub const TK_SLASHEQ: Int = 89
+
+pub struct Token {
+    pub kind: Int,
+    pub text: String,
+    pub int_val: Int,
+    pub float_val: Float,
+    pub line: Int,
+    pub col: Int,
+}
+
+fn is_alpha(b: Int) -> Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_digit(b: Int) -> Bool {
+    b >= 48 && b <= 57
+}
+
+fn is_hex(b: Int) -> Bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn hex_val(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 65 + 10 }
+    if b >= 97 && b <= 102 { return b - 97 + 10 }
+    0
+}
+
+fn keyword_kind(w: String) -> Int {
+    if w == "module" { return TK_MODULE }
+    if w == "import" { return TK_IMPORT }
+    if w == "as" { return TK_AS }
+    if w == "pub" { return TK_PUB }
+    if w == "fn" { return TK_FN }
+    if w == "extern" { return TK_EXTERN }
+    if w == "struct" { return TK_STRUCT }
+    if w == "schema" { return TK_SCHEMA }
+    if w == "enum" { return TK_ENUM }
+    if w == "impl" { return TK_IMPL }
+    if w == "capability" { return TK_CAPABILITY }
+    if w == "uses" { return TK_USES }
+    if w == "with" { return TK_WITH }
+    if w == "let" { return TK_LET }
+    if w == "mut" { return TK_MUT }
+    if w == "const" { return TK_CONST }
+    if w == "if" { return TK_IF }
+    if w == "else" { return TK_ELSE }
+    if w == "match" { return TK_MATCH }
+    if w == "while" { return TK_WHILE }
+    if w == "for" { return TK_FOR }
+    if w == "in" { return TK_IN }
+    if w == "return" { return TK_RETURN }
+    if w == "break" { return TK_BREAK }
+    if w == "continue" { return TK_CONTINUE }
+    if w == "defer" { return TK_DEFER }
+    if w == "scope" { return TK_SCOPE }
+    if w == "try_task" { return TK_TRY_TASK }
+    if w == "catch" { return TK_CATCH }
+    if w == "test" { return TK_TEST }
+    if w == "true" { return TK_TRUE }
+    if w == "false" { return TK_FALSE }
+    if w == "and" { return TK_AND }
+    if w == "or" { return TK_OR }
+    if w == "not" { return TK_NOT }
+    TK_IDENT
+}
+
+pub fn token_name(k: Int) -> String {
+    if k == TK_EOF { return "EOF" }
+    if k == TK_IDENT { return "IDENT" }
+    if k == TK_INT { return "INT" }
+    if k == TK_FLOAT { return "FLOAT" }
+    if k == TK_DEC { return "DECIMAL" }
+    if k == TK_STR { return "STRING" }
+    if k == TK_INTERP_STR { return "INTERP_STR" }
+    if k == TK_SQL { return "SQL" }
+    if k == TK_LPAREN { return "(" }
+    if k == TK_RPAREN { return ")" }
+    if k == TK_LBRACE { return "{" }
+    if k == TK_RBRACE { return "}" }
+    if k == TK_LBRACKET { return "[" }
+    if k == TK_RBRACKET { return "]" }
+    if k == TK_COMMA { return "," }
+    if k == TK_COLON { return ":" }
+    if k == TK_SEMI { return ";" }
+    if k == TK_DOT { return "." }
+    if k == TK_ARROW { return "->" }
+    if k == TK_FATARROW { return "=>" }
+    if k == TK_EQ { return "=" }
+    "TOK(" + k.to_string() + ")"
+}
+
+fn parse_decimal_scaled(s: String) -> Int {
+    let dot = s.index_of(".", 0)
+    if dot < 0 {
+        let w = s.to_int() ?? 0
+        return w * 1000000
+    }
+    let whole_s = s.slice(0, dot)
+    let frac_s = s.slice(dot + 1, s.len())
+    let whole = whole_s.to_int() ?? 0
+    let mut frac = 0
+    let mut mul = 100000
+    let mut i = 0
+    while i < frac_s.len() && mul >= 1 {
+        let ch = frac_s.byte_at(i) as Int
+        if ch >= 48 && ch <= 57 {
+            frac = frac + (ch - 48) * mul
+            mul = mul / 10
+        }
+        i += 1
+    }
+    whole * 1000000 + frac
+}
+
+pub fn lex(src: String) -> List[Token] ! String {
+    let n = src.len()
+    let mut out: List[Token] = List.new()
+    let mut i = 0
+    let mut line = 1
+    let mut col = 1
+
+    while i < n {
+        let b = src.byte_at(i) as Int
+        // Whitespace
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == 10 {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Line comment //
+        if b == 47 && i + 1 < n && (src.byte_at(i + 1) as Int) == 47 {
+            i += 2
+            col += 2
+            while i < n && (src.byte_at(i) as Int) != 10 {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47 && i + 1 < n && (src.byte_at(i + 1) as Int) == 42 {
+            i += 2
+            col += 2
+            while i + 1 < n && !((src.byte_at(i) as Int) == 42 && (src.byte_at(i + 1) as Int) == 47) {
+                if (src.byte_at(i) as Int) == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+                col += 2
+            }
+            continue
+        }
+
+        let start_line = line
+        let start_col = col
+
+        // sql"""..."""
+        if b == 115 && i + 5 < n && src.slice(i, i + 6) == "sql\"\"\"" {
+            i += 6
+            col += 6
+            let mut sb = Buf.new(64)
+            let mut closed = false
+            while i + 2 < n {
+                if (src.byte_at(i) as Int) == 34 && (src.byte_at(i + 1) as Int) == 34 && (src.byte_at(i + 2) as Int) == 34 {
+                    i += 3
+                    col += 3
+                    closed = true
+                    break
+                }
+                let ch = src.byte_at(i) as Int
+                if ch == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                sb.push_byte(ch)
+                i += 1
+            }
+            if !closed {
+                return Err("line " + start_line.to_string() + ": unterminated sql\"\"\" literal")
+            }
+            out.push(Token { kind: TK_SQL, text: sb.finish(), int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            continue
+        }
+
+        // String literal (with {expr} interpolation detection)
+        if b == 34 {
+            i += 1
+            col += 1
+            let mut sb = Buf.new(64)
+            let mut has_interp = false
+            let mut closed = false
+            while i < n {
+                let ch = src.byte_at(i) as Int
+                if ch == 34 {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if ch == 92 && i + 1 < n {
+                    let esc = src.byte_at(i + 1) as Int
+                    if esc == 110 { sb.push_byte(10) }
+                    else if esc == 114 { sb.push_byte(13) }
+                    else if esc == 116 { sb.push_byte(9) }
+                    else if esc == 34 { sb.push_byte(34) }
+                    else if esc == 92 { sb.push_byte(92) }
+                    else if esc == 48 { sb.push_byte(0) }
+                    else if esc == 123 { sb.push_byte(123) }
+                    else if esc == 125 { sb.push_byte(125) }
+                    else { sb.push_byte(esc) }
+                    i += 2
+                    col += 2
+                    continue
+                }
+                // Detect interpolation: { followed by identifier start and matching }
+                if ch == 123 {
+                    let nxt = if i + 1 < n { src.byte_at(i + 1) as Int } else { 0 }
+                    if is_alpha(nxt) {
+                        let mut k = i + 1
+                        let mut found_close = false
+                        while k < n {
+                            let kc = src.byte_at(k) as Int
+                            if kc == 125 { found_close = true; break }
+                            if kc == 34 || kc == 10 || kc == 92 { break }
+                            k += 1
+                        }
+                        if found_close {
+                            has_interp = true
+                        }
+                    }
+                }
+                if ch == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                sb.push_byte(ch)
+                i += 1
+            }
+            if !closed {
+                return Err("line " + start_line.to_string() + ": unterminated string literal")
+            }
+            let kind = if has_interp { TK_INTERP_STR } else { TK_STR }
+            out.push(Token { kind: kind, text: sb.finish(), int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            continue
+        }
+
+        // Char literal 'a' -> Int
+        if b == 39 {
+            i += 1
+            col += 1
+            let mut val = 0
+            if i < n && (src.byte_at(i) as Int) == 92 && i + 1 < n {
+                let esc = src.byte_at(i + 1) as Int
+                if esc == 110 { val = 10 }
+                else if esc == 114 { val = 13 }
+                else if esc == 116 { val = 9 }
+                else if esc == 48 { val = 0 }
+                else { val = esc }
+                i += 2
+                col += 2
+            } else if i < n {
+                val = src.byte_at(i) as Int
+                i += 1
+                col += 1
+            }
+            if i < n && (src.byte_at(i) as Int) == 39 {
+                i += 1
+                col += 1
+            }
+            out.push(Token { kind: TK_INT, text: val.to_string(), int_val: val, float_val: 0.0, line: start_line, col: start_col })
+            continue
+        }
+
+        // Numbers: hex 0x..., int, float, decimal (12.34d)
+        if is_digit(b) {
+            if b == 48 && i + 1 < n && ((src.byte_at(i + 1) as Int) == 120 || (src.byte_at(i + 1) as Int) == 88) {
+                i += 2
+                col += 2
+                let mut v = 0
+                let hs = i
+                while i < n {
+                    let hc = src.byte_at(i) as Int
+                    if hc == 95 { i += 1; col += 1; continue }
+                    if !is_hex(hc) { break }
+                    v = (v << 4) | hex_val(hc)
+                    i += 1
+                    col += 1
+                }
+                out.push(Token { kind: TK_INT, text: "0x" + src.slice(hs, i), int_val: v, float_val: 0.0, line: start_line, col: start_col })
+                continue
+            }
+            let mut nb = Buf.new(24)
+            let mut is_float = false
+            while i < n {
+                let nc = src.byte_at(i) as Int
+                if nc == 95 { i += 1; col += 1; continue }
+                if is_digit(nc) {
+                    nb.push_byte(nc)
+                    i += 1
+                    col += 1
+                } else if nc == 46 && !is_float && i + 1 < n && is_digit(src.byte_at(i + 1) as Int) {
+                    is_float = true
+                    nb.push_byte(46)
+                    i += 1
+                    col += 1
+                } else {
+                    break
+                }
+            }
+            let num_s = nb.finish()
+            if i < n && ((src.byte_at(i) as Int) == 100 || (src.byte_at(i) as Int) == 68) {
+                i += 1
+                col += 1
+                let scaled = parse_decimal_scaled(num_s)
+                out.push(Token { kind: TK_DEC, text: num_s + "d", int_val: scaled, float_val: 0.0, line: start_line, col: start_col })
+            } else if is_float {
+                let fv = num_s.to_float() ?? 0.0
+                out.push(Token { kind: TK_FLOAT, text: num_s, int_val: 0, float_val: fv, line: start_line, col: start_col })
+            } else {
+                let iv = num_s.to_int() ?? 0
+                out.push(Token { kind: TK_INT, text: num_s, int_val: iv, float_val: 0.0, line: start_line, col: start_col })
+            }
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_alpha(b) {
+            let start = i
+            while i < n {
+                let c = src.byte_at(i) as Int
+                if is_alpha(c) || is_digit(c) {
+                    i += 1
+                    col += 1
+                } else {
+                    break
+                }
+            }
+            let word = src.slice(start, i)
+            let kk = keyword_kind(word)
+            out.push(Token { kind: kk, text: word, int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            continue
+        }
+
+        // Multi-char operators
+        let b2 = if i + 1 < n { src.byte_at(i + 1) as Int } else { 0 }
+        let b3 = if i + 2 < n { src.byte_at(i + 2) as Int } else { 0 }
+
+        if b == 46 && b2 == 46 && b3 == 61 {
+            out.push(Token { kind: TK_DOTDOTEQ, text: "..=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 3; col += 3; continue
+        }
+        if b == 46 && b2 == 46 {
+            out.push(Token { kind: TK_DOTDOT, text: "..", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 45 && b2 == 62 {
+            out.push(Token { kind: TK_ARROW, text: "->", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 61 && b2 == 62 {
+            out.push(Token { kind: TK_FATARROW, text: "=>", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 63 && b2 == 63 {
+            out.push(Token { kind: TK_QQ, text: "??", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 61 && b2 == 61 {
+            out.push(Token { kind: TK_EQEQ, text: "==", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 33 && b2 == 61 {
+            out.push(Token { kind: TK_NEQ, text: "!=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 60 && b2 == 61 {
+            out.push(Token { kind: TK_LTE, text: "<=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 62 && b2 == 61 {
+            out.push(Token { kind: TK_GTE, text: ">=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 60 && b2 == 60 {
+            out.push(Token { kind: TK_SHL, text: "<<", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 62 && b2 == 62 {
+            out.push(Token { kind: TK_SHR, text: ">>", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 38 && b2 == 38 {
+            out.push(Token { kind: TK_AND, text: "&&", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 124 && b2 == 124 {
+            out.push(Token { kind: TK_OR, text: "||", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 43 && b2 == 61 {
+            out.push(Token { kind: TK_PLUSEQ, text: "+=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 45 && b2 == 61 {
+            out.push(Token { kind: TK_MINUSEQ, text: "-=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 42 && b2 == 61 {
+            out.push(Token { kind: TK_STAREQ, text: "*=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 47 && b2 == 61 {
+            out.push(Token { kind: TK_SLASHEQ, text: "/=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+
+        // Single-char tokens
+        let mut sk = 0
+        if b == 40 { sk = TK_LPAREN }
+        else if b == 41 { sk = TK_RPAREN }
+        else if b == 123 { sk = TK_LBRACE }
+        else if b == 125 { sk = TK_RBRACE }
+        else if b == 91 { sk = TK_LBRACKET }
+        else if b == 93 { sk = TK_RBRACKET }
+        else if b == 44 { sk = TK_COMMA }
+        else if b == 58 { sk = TK_COLON }
+        else if b == 59 { sk = TK_SEMI }
+        else if b == 46 { sk = TK_DOT }
+        else if b == 64 { sk = TK_AT }
+        else if b == 63 { sk = TK_QUESTION }
+        else if b == 33 { sk = TK_BANG }
+        else if b == 124 { sk = TK_PIPE }
+        else if b == 38 { sk = TK_AMP }
+        else if b == 94 { sk = TK_CARET }
+        else if b == 126 { sk = TK_TILDE }
+        else if b == 43 { sk = TK_PLUS }
+        else if b == 45 { sk = TK_MINUS }
+        else if b == 42 { sk = TK_STAR }
+        else if b == 47 { sk = TK_SLASH }
+        else if b == 37 { sk = TK_PERCENT }
+        else if b == 61 { sk = TK_EQ }
+        else if b == 60 { sk = TK_LT }
+        else if b == 62 { sk = TK_GT }
+        else {
+            return Err("line " + start_line.to_string() + ": unexpected byte " + b.to_string())
+        }
+        out.push(Token { kind: sk, text: src.slice(i, i + 1), int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+        i += 1
+        col += 1
+    }
+
+    out.push(Token { kind: TK_EOF, text: "", int_val: 0, float_val: 0.0, line: line, col: col })
+    out
+}

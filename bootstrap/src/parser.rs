@@ -349,6 +349,7 @@ impl Parser {
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let mut attrs = self.parse_attrs()?;
+            let _ = self.eat(&TokenKind::Pub);
             let name = self.expect_ident()?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.parse_type()?;

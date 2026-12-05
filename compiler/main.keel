@@ -1,0 +1,269 @@
+module compiler.main
+
+import std.os
+import checker
+import codegen
+import fmt
+import tsgen
+
+const KEEL_VERSION: String = "0.1.0 (self-hosted)"
+
+fn find_keel_home() -> String {
+    let env_h = os.env_get_or("KEEL_HOME", "")
+    if env_h.len() > 0 && os.fs_exists(checker.join_path(env_h, "runtime/keel_rt.h")) {
+        return env_h
+    }
+    if os.fs_exists("runtime/keel_rt.h") {
+        return "."
+    }
+    let exe = os.argv(0)
+    let dir1 = checker.dirname(exe)
+    if os.fs_exists(checker.join_path(dir1, "runtime/keel_rt.h")) { return dir1 }
+    let dir2 = checker.dirname(dir1)
+    if os.fs_exists(checker.join_path(dir2, "runtime/keel_rt.h")) { return dir2 }
+    "."
+}
+
+fn ensure_runtime_lib(keel_home: String) -> String ! String {
+    let build_dir = checker.join_path(keel_home, "build")
+    let lib_path = checker.join_path(build_dir, "libkeel_rt.a")
+    if os.fs_exists(lib_path) { return lib_path }
+    let _ = os.fs_mkdir_all(build_dir)
+    let rt_dir = checker.join_path(keel_home, "runtime")
+    let cmd = "clang -O2 -I" + rt_dir + " -c " + rt_dir + "/keel_rt.c -o " + build_dir + "/keel_rt.o && clang -c " + rt_dir + "/keel_ctx_arm64.S -o " + build_dir + "/keel_ctx_arm64.o && ar rcs " + lib_path + " " + build_dir + "/keel_rt.o " + build_dir + "/keel_ctx_arm64.o"
+    let rc = os.proc_exec(cmd)
+    if rc != 0 {
+        return Err("failed to build libkeel_rt.a: " + os.proc_last_stderr())
+    }
+    lib_path
+}
+
+fn compile_binary(input_path: String, out_path: String, release: Bool, test_mode: Bool, keel_home: String) -> Unit ! String {
+    let prog = checker.load_and_check(input_path, keel_home)?
+    let c_src = codegen.generate_c(prog, test_mode)?
+    let lib_path = ensure_runtime_lib(keel_home)?
+
+    let tmp_dir = checker.join_path(keel_home, "build/tmp")
+    let _ = os.fs_mkdir_all(tmp_dir)
+    let c_file = out_path + ".keel.c"
+    if !os.fs_write(c_file, c_src) {
+        return Err("failed to write generated C file: " + c_file)
+    }
+
+    let rt_dir = checker.join_path(keel_home, "runtime")
+    let opt_flag = if release { "-O3" } else { "-O0" }
+    let cmd = "clang " + opt_flag + " -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-value -Wno-parentheses-equality -I" + rt_dir + " " + c_file + " " + lib_path + " -lsqlite3 -lm -lpthread -o " + out_path
+    let rc = os.proc_exec(cmd)
+    if rc != 0 {
+        return Err("C backend compilation failed (exit " + rc.to_string() + ", saved " + c_file + "):\n" + os.proc_last_stderr())
+    }
+    let _ = os.fs_remove(c_file)
+}
+
+fn strip_ext(p: String) -> String {
+    if p.ends_with(".keel") {
+        return p.slice(0, p.len() - 5)
+    }
+    p
+}
+
+fn usage() {
+    println("Keel compiler " + KEEL_VERSION)
+    println("Usage:")
+    println("  keel build [--release] <file.keel> [-o <out>]")
+    println("  keel run [--release] <file.keel> [-- args...]")
+    println("  keel test <file.keel>")
+    println("  keel emit-c <file.keel> [-o <out.c>]")
+    println("  keel fmt <file.keel>")
+    println("  keel codegen --ts <file.keel> [-o <out.ts>]")
+    println("  keel version")
+}
+
+fn main() {
+    let n = os.argc()
+    if n < 2 {
+        usage()
+        os.exit_code(1)
+        return
+    }
+    let cmd = os.argv(1)
+    let keel_home = find_keel_home()
+
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println("keel " + KEEL_VERSION)
+        return
+    }
+
+    if cmd == "build" {
+        let mut release = false
+        let mut input = ""
+        let mut out_path = ""
+        let mut i = 2
+        while i < n {
+            let a = os.argv(i)
+            if a == "--release" { release = true }
+            else if a == "-o" && i + 1 < n { i += 1; out_path = os.argv(i) }
+            else { input = a }
+            i += 1
+        }
+        if input == "" {
+            eprintln("error: missing input .keel file")
+            os.exit_code(1)
+            return
+        }
+        if out_path == "" { out_path = strip_ext(input) }
+        let t0 = os.clock_mono_ns()
+        let res = compile_binary(input, out_path, release, false, keel_home)
+        if res.is_err() {
+            eprintln("keel build error: " + res.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let elapsed_ms = (os.clock_mono_ns() - t0) / 1000000
+        let mode_s = if release { "release" } else { "dev" }
+        println("Compiled " + input + " -> " + out_path + " (" + mode_s + ", " + elapsed_ms.to_string() + "ms)")
+        return
+    }
+
+    if cmd == "run" {
+        let mut release = false
+        let mut input = ""
+        let mut extra_args: List[String] = List.new()
+        let mut after_sep = false
+        let mut i = 2
+        while i < n {
+            let a = os.argv(i)
+            if after_sep { extra_args.push(a) }
+            else if a == "--" { after_sep = true }
+            else if a == "--release" { release = true }
+            else if input == "" { input = a }
+            else { extra_args.push(a) }
+            i += 1
+        }
+        if input == "" {
+            eprintln("error: missing input .keel file")
+            os.exit_code(1)
+            return
+        }
+        let tmp_bin = checker.join_path(keel_home, "build/keel_run_tmp")
+        let res = compile_binary(input, tmp_bin, release, false, keel_home)
+        if res.is_err() {
+            eprintln("keel run error: " + res.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let mut run_cmd = tmp_bin
+        if extra_args.len() > 0 {
+            run_cmd = run_cmd + " " + extra_args.join(" ")
+        }
+        let rc = os.proc_passthrough(run_cmd)
+        let _ = os.fs_remove(tmp_bin)
+        os.exit_code(rc)
+        return
+    }
+
+    if cmd == "test" {
+        if n < 3 {
+            eprintln("error: missing test .keel file")
+            os.exit_code(1)
+            return
+        }
+        let input = os.argv(2)
+        let tmp_bin = checker.join_path(keel_home, "build/keel_test_tmp")
+        let res = compile_binary(input, tmp_bin, false, true, keel_home)
+        if res.is_err() {
+            eprintln("keel test compile error: " + res.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let rc = os.proc_passthrough(tmp_bin)
+        let _ = os.fs_remove(tmp_bin)
+        os.exit_code(rc)
+        return
+    }
+
+    if cmd == "emit-c" {
+        let mut input = ""
+        let mut out_path = ""
+        let mut i = 2
+        while i < n {
+            let a = os.argv(i)
+            if a == "-o" && i + 1 < n { i += 1; out_path = os.argv(i) }
+            else { input = a }
+            i += 1
+        }
+        if input == "" {
+            eprintln("error: missing input .keel file")
+            os.exit_code(1)
+            return
+        }
+        let prog_r = checker.load_and_check(input, keel_home)
+        if prog_r.is_err() {
+            eprintln("keel emit-c error: " + prog_r.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let c_r = codegen.generate_c(prog_r.unwrap(), false)
+        if c_r.is_err() {
+            eprintln("keel emit-c error: " + c_r.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let c_src = c_r.unwrap()
+        if out_path.len() > 0 {
+            let _ = os.fs_write(out_path, c_src)
+        } else {
+            print(c_src)
+        }
+        return
+    }
+
+    if cmd == "fmt" {
+        if n < 3 {
+            eprintln("error: missing file to format")
+            os.exit_code(1)
+            return
+        }
+        let path = os.argv(2)
+        let src = os.fs_read(path)
+        let formatted = fmt.format_source(src)
+        let _ = os.fs_write(path, formatted)
+        println("Formatted " + path)
+        return
+    }
+
+    if cmd == "codegen" {
+        let mut input = ""
+        let mut out_path = ""
+        let mut i = 2
+        while i < n {
+            let a = os.argv(i)
+            if a == "--ts" { }
+            else if a == "-o" && i + 1 < n { i += 1; out_path = os.argv(i) }
+            else { input = a }
+            i += 1
+        }
+        if input == "" {
+            eprintln("error: missing input .keel file")
+            os.exit_code(1)
+            return
+        }
+        let prog_r = checker.load_and_check(input, keel_home)
+        if prog_r.is_err() {
+            eprintln("keel codegen error: " + prog_r.error().internal_msg)
+            os.exit_code(1)
+            return
+        }
+        let ts = tsgen.generate_ts(prog_r.unwrap())
+        if out_path.len() > 0 {
+            let _ = os.fs_write(out_path, ts)
+            println("Generated TypeScript SDK -> " + out_path)
+        } else {
+            print(ts)
+        }
+        return
+    }
+
+    usage()
+    os.exit_code(1)
+}

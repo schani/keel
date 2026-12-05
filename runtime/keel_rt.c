@@ -1894,6 +1894,20 @@ int64_t keel_proc_exec(KeelStr cmd) {
     return r.exit_code;
 }
 
+int64_t keel_proc_passthrough(KeelStr cmd) {
+    char *c_cmd = (char *)malloc((size_t)cmd.len + 1);
+    if (!c_cmd) return 1;
+    if (cmd.len > 0) memcpy(c_cmd, cmd.ptr, (size_t)cmd.len);
+    c_cmd[cmd.len] = '\0';
+    fflush(stdout);
+    fflush(stderr);
+    int st = system(c_cmd);
+    free(c_cmd);
+    if (st == -1) return 1;
+    if (WIFEXITED(st)) return (int64_t)WEXITSTATUS(st);
+    return 1;
+}
+
 KeelStr keel_proc_capture(KeelStr cmd) {
     KeelProcResult r = keel_proc_run(cmd);
     tls_last_proc_stderr = r.stderr_str;

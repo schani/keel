@@ -15,6 +15,7 @@ pub extern "C" fn fs_list_dir(path: String) -> List[String] = "keel_fs_list_dir_
 pub extern "C" fn fs_remove(path: String) -> Bool = "keel_fs_remove"
 
 pub extern "C" fn proc_exec(cmd: String) -> Int = "keel_proc_exec"
+pub extern "C" fn proc_passthrough(cmd: String) -> Int = "keel_proc_passthrough"
 pub extern "C" fn proc_capture(cmd: String) -> String = "keel_proc_capture"
 pub extern "C" fn proc_last_stderr() -> String = "keel_proc_last_stderr"
 

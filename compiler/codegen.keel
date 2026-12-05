@@ -1,0 +1,2499 @@
+module compiler.codegen
+
+import ast
+import checker
+import c_runtime_emit
+
+struct FieldInfo {
+    name: String,
+    ty: String,
+    field_id: Int,
+}
+
+struct StructInfo {
+    c_name: String,
+    keel_name: String,
+    is_schema: Bool,
+    fields: List[FieldInfo],
+}
+
+struct VariantInfo {
+    name: String,
+    tag: Int,
+    http_status: Int,
+    is_internal: Bool,
+    fields: List[FieldInfo],
+}
+
+struct EnumInfo {
+    c_name: String,
+    keel_name: String,
+    variants: List[VariantInfo],
+}
+
+struct ParamInfo {
+    name: String,
+    ty: String,
+    is_mut: Bool,
+}
+
+struct FnSig {
+    c_name: String,
+    params: List[ParamInfo],
+    ret: String,
+    is_fallible: Bool,
+    is_extern: Bool,
+}
+
+struct LocalVar {
+    name: String,
+    c_name: String,
+    ty: String,
+    is_ptr: Bool,
+}
+
+struct ScopeFrame {
+    order: List[String],
+    vars: Map[String, LocalVar],
+}
+
+struct ExprRes {
+    pre: String,
+    code: String,
+    ty: String,
+}
+
+struct BlockRes {
+    code: String,
+    has_tail: Bool,
+    tail_code: String,
+    tail_ty: String,
+}
+
+struct Codegen {
+    prog: LoadedProgram,
+    test_mode: Bool,
+
+    structs: Map[String, StructInfo],
+    struct_order: List[String],
+    enums: Map[String, EnumInfo],
+    enum_order: List[String],
+    fns: Map[String, FnSig],
+    methods: Map[String, FnSig], // key: "<type_c_name>::<method>"
+
+    // Per-module name resolution
+    // key: "<mod_idx>:<name>"
+    type_lookup: Map[String, String],     // -> "S:<c_name>" or "E:<c_name>"
+    fn_lookup: Map[String, String],       // -> c_name
+    mod_alias_lookup: Map[String, Int],   // -> target mod_idx
+    const_c_lookup: Map[String, String],  // -> c_name
+    const_ty_lookup: Map[String, String], // -> ty
+
+    // Deterministic generic wrapper typedefs
+    opt_order: List[String],
+    opt_inner: Map[String, String],
+    res_order: List[String],
+    res_inner: Map[String, String],
+    sec_order: List[String],
+    sec_inner: Map[String, String],
+
+    // Lifted top-level C defs (defers, scopes, try_tasks)
+    lifted_decls: Buf,
+    lifted_defs: Buf,
+
+    // Current function state
+    cur_mod: Int,
+    cur_fn_ret: String,
+    cur_fn_fallible: Bool,
+    cur_defer_mark: String,
+    scopes: List[ScopeFrame],
+    tmp_counter: Int,
+}
+
+pub fn generate_c(prog: LoadedProgram, test_mode: Bool) -> String ! String {
+    let mut cg = Codegen {
+        prog: prog,
+        test_mode: test_mode,
+        structs: Map.new(),
+        struct_order: List.new(),
+        enums: Map.new(),
+        enum_order: List.new(),
+        fns: Map.new(),
+        methods: Map.new(),
+        type_lookup: Map.new(),
+        fn_lookup: Map.new(),
+        mod_alias_lookup: Map.new(),
+        const_c_lookup: Map.new(),
+        const_ty_lookup: Map.new(),
+        opt_order: List.new(),
+        opt_inner: Map.new(),
+        res_order: List.new(),
+        res_inner: Map.new(),
+        sec_order: List.new(),
+        sec_inner: Map.new(),
+        lifted_decls: Buf.new(2048),
+        lifted_defs: Buf.new(4096),
+        cur_mod: 0,
+        cur_fn_ret: "Unit",
+        cur_fn_fallible: false,
+        cur_defer_mark: "",
+        scopes: List.new(),
+        tmp_counter: 0,
+    }
+    cg.run()
+}
+
+fn empty_fn_sig() -> FnSig {
+    FnSig { c_name: "", params: List.new(), ret: "Unit", is_fallible: false, is_extern: false }
+}
+
+impl Codegen {
+    fn next_tmp(mut self) -> Int {
+        self.tmp_counter += 1
+        self.tmp_counter
+    }
+
+    fn mk_key(self, mod_idx: Int, name: String) -> String {
+        mod_idx.to_string() + ":" + name
+    }
+
+    fn resolve_type(self, mod_idx: Int, ty_id: Int) -> String {
+        if ty_id < 0 { return "Unit" }
+        let tn = self.prog.pool.types.get(ty_id)
+        if tn.kind == TY_UNIT { return "Unit" }
+        if tn.kind == TY_FN { return "FnPtr" }
+        let nm = tn.name
+        if nm == "Int" || nm == "Int64" || nm == "Int32" { return "Int" }
+        if nm == "Float" || nm == "Float64" { return "Float" }
+        if nm == "Decimal" { return "Decimal" }
+        if nm == "Bool" { return "Bool" }
+        if nm == "Byte" || nm == "UInt8" { return "Byte" }
+        if nm == "String" { return "String" }
+        if nm == "Unit" { return "Unit" }
+        if nm == "Buf" { return "Buf" }
+        if nm == "Error" || nm == "Err" { return "Err" }
+        if nm == "SqlQuery" { return "SqlQuery" }
+        if nm == "Scope" { return "Scope" }
+        if nm == "List" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
+            return "List:" + inner
+        }
+        if nm == "Map" {
+            let val_t = if tn.args.len() > 1 { self.resolve_type(mod_idx, tn.args.get(1)) } else if tn.args.len() == 1 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
+            return "Map:" + val_t
+        }
+        if nm == "Option" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
+            return "Option:" + inner
+        }
+        if nm == "Result" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Unit" }
+            return "Result:" + inner
+        }
+        if nm == "Secret" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "String" }
+            return "Secret:" + inner
+        }
+        if nm == "Box" {
+            let inner = if tn.args.len() > 0 { self.resolve_type(mod_idx, tn.args.get(0)) } else { "Int" }
+            return "Box:" + inner
+        }
+        // Qualified module.Type
+        let dot = nm.index_of(".", 0)
+        if dot > 0 {
+            let mname = nm.slice(0, dot)
+            let tname = nm.slice(dot + 1, nm.len())
+            let mkey = self.mk_key(mod_idx, mname)
+            if self.mod_alias_lookup.has(mkey) {
+                let target_m = self.mod_alias_lookup.get(mkey).unwrap()
+                let tkey = self.mk_key(target_m, tname)
+                if self.type_lookup.has(tkey) {
+                    let v = self.type_lookup.get(tkey).unwrap()
+                    if v.starts_with("E:") { return "Enum:" + v.slice(2, v.len()) }
+                    return "Struct:" + v.slice(2, v.len())
+                }
+            }
+        }
+        let k = self.mk_key(mod_idx, nm)
+        if self.type_lookup.has(k) {
+            let v = self.type_lookup.get(k).unwrap()
+            if v.starts_with("E:") { return "Enum:" + v.slice(2, v.len()) }
+            return "Struct:" + v.slice(2, v.len())
+        }
+        "Int"
+    }
+
+    fn c_type(mut self, ty: String) -> String {
+        if ty == "Int" || ty == "Decimal" || ty == "Unit" { return "int64_t" }
+        if ty == "Float" { return "double" }
+        if ty == "Bool" { return "bool" }
+        if ty == "Byte" { return "uint8_t" }
+        if ty == "String" { return "KeelStr" }
+        if ty == "Buf" { return "KeelBuf *" }
+        if ty == "Err" { return "KeelErr" }
+        if ty == "SqlQuery" { return "KeelSqlQuery" }
+        if ty == "Scope" { return "KeelScope *" }
+        if ty == "FnPtr" { return "void *" }
+        if ty_is_list(ty) { return "KeelList" }
+        if ty_is_map(ty) { return "KeelMap" }
+        if ty_is_struct(ty) { return ty.slice(7, ty.len()) }
+        if ty_is_enum(ty) { return ty.slice(5, ty.len()) }
+        if ty_is_box(ty) {
+            let ict = self.c_type(ty_inner(ty))
+            return ict + " *"
+        }
+        if ty_is_opt(ty) {
+            let inner = ty_inner(ty)
+            let ict = self.c_type(inner)
+            let wname = "KeelOpt_" + mangle_c(ict)
+            if !self.opt_inner.has(wname) {
+                self.opt_inner.set(wname, inner)
+                self.opt_order.push(wname)
+            }
+            return wname
+        }
+        if ty_is_res(ty) {
+            let inner = ty_inner(ty)
+            let ict = self.c_type(inner)
+            let wname = "KeelRes_" + mangle_c(ict)
+            if !self.res_inner.has(wname) {
+                self.res_inner.set(wname, inner)
+                self.res_order.push(wname)
+            }
+            return wname
+        }
+        if ty_is_sec(ty) {
+            let inner = ty_inner(ty)
+            let ict = self.c_type(inner)
+            let wname = "KeelSec_" + mangle_c(ict)
+            if !self.sec_inner.has(wname) {
+                self.sec_inner.set(wname, inner)
+                self.sec_order.push(wname)
+            }
+            return wname
+        }
+        "int64_t"
+    }
+
+    fn val_to_str(self, expr_c: String, ty: String) -> String {
+        if ty == "String" { return expr_c }
+        if ty == "Int" { return "keel_str_from_int(" + expr_c + ")" }
+        if ty == "Byte" { return "keel_str_from_int((int64_t)(" + expr_c + "))" }
+        if ty == "Float" { return "keel_str_from_float(" + expr_c + ")" }
+        if ty == "Decimal" { return "keel_decimal_to_str(" + expr_c + ")" }
+        if ty == "Bool" { return "keel_str_from_bool(" + expr_c + ")" }
+        if ty == "Err" { return "(" + expr_c + ").public_msg" }
+        if ty_is_sec(ty) { return "KEEL_STR(\"[REDACTED]\")" }
+        if ty_is_struct(ty) {
+            let cn = ty.slice(7, ty.len())
+            if self.structs.has(cn) {
+                let si = self.structs.get(cn).unwrap()
+                if si.is_schema { return cn + "__to_json(" + expr_c + ")" }
+            }
+        }
+        "KEEL_STR(\"<value>\")"
+    }
+
+    fn coerce(mut self, expr_c: String, from: String, to: String) -> String {
+        if from == to { return expr_c }
+        if ty_is_res(to) && !ty_is_res(from) {
+            let rc = self.c_type(to)
+            let inner = ty_inner(to)
+            if inner == "Unit" && from == "Unit" {
+                return "((" + rc + "){ .is_ok = true, .ok = 0 })"
+            }
+            return "((" + rc + "){ .is_ok = true, .ok = (" + expr_c + ") })"
+        }
+        if ty_is_opt(to) && !ty_is_opt(from) {
+            let oc = self.c_type(to)
+            return "((" + oc + "){ .is_some = true, .val = (" + expr_c + ") })"
+        }
+        expr_c
+    }
+
+    fn push_scope(mut self) {
+        self.scopes.push(ScopeFrame { order: List.new(), vars: Map.new() })
+    }
+
+    fn pop_scope(mut self) {
+        let _ = self.scopes.pop()
+    }
+
+    fn define_var(mut self, lv: LocalVar) {
+        let idx = self.scopes.len() - 1
+        let mut fr = self.scopes.get(idx)
+        if !fr.vars.has(lv.name) {
+            fr.order.push(lv.name)
+        }
+        fr.vars.set(lv.name, lv)
+        self.scopes.set(idx, fr)
+    }
+
+    fn lookup_var(self, name: String) -> Option[LocalVar] {
+        let mut i = self.scopes.len() - 1
+        while i >= 0 {
+            let fr = self.scopes.get(i)
+            if fr.vars.has(name) {
+                return fr.vars.get(name)
+            }
+            i -= 1
+        }
+        None
+    }
+
+    fn collect_visible_vars(self) -> List[LocalVar] {
+        let mut out: List[LocalVar] = List.new()
+        let mut seen: Map[String, Bool] = Map.new()
+        let mut i = 0
+        while i < self.scopes.len() {
+            let fr = self.scopes.get(i)
+            for vname in fr.order {
+                if !seen.has(vname) {
+                    seen.set(vname, true)
+                    let lv = self.lookup_var(vname).unwrap()
+                    out.push(lv)
+                }
+            }
+            i += 1
+        }
+        out
+    }
+
+    fn run(mut self) -> String ! String {
+        let nmods = self.prog.mods.len()
+
+        // Pass 1: register module aliases, type names, function names, constants
+        let mut mi = 0
+        while mi < nmods {
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+
+            // Imports -> alias lookup + bring pub symbols into scope
+            for imp_id in mn.imports {
+                let imp = self.prog.pool.imports.get(imp_id)
+                let target_logical = imp.path.join(".")
+                let alias = if imp.alias.len() > 0 { imp.alias } else { imp.path.get(imp.path.len() - 1) }
+                let mut ti = 0
+                while ti < nmods {
+                    if self.prog.mods.get(ti).logical_name == target_logical {
+                        self.mod_alias_lookup.set(self.mk_key(mi, alias), ti)
+                        break
+                    }
+                    ti += 1
+                }
+            }
+
+            // Own types, functions, constants
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                if it.kind == ITEM_STRUCT || it.kind == ITEM_SCHEMA {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    self.type_lookup.set(self.mk_key(mi, it.name), "S:" + cn)
+                } else if it.kind == ITEM_ENUM {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    self.type_lookup.set(self.mk_key(mi, it.name), "E:" + cn)
+                } else if it.kind == ITEM_FN {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    self.fn_lookup.set(self.mk_key(mi, it.name), cn)
+                } else if it.kind == ITEM_EXTERN_FN {
+                    self.fn_lookup.set(self.mk_key(mi, it.name), it.c_symbol)
+                } else if it.kind == ITEM_CONST {
+                    let cn = lm.c_prefix + "CONST_" + sanitize_ident(it.name)
+                    self.const_c_lookup.set(self.mk_key(mi, it.name), cn)
+                }
+            }
+            mi += 1
+        }
+
+        // Pass 1b: import pub types/fns/consts from imported modules into importing module's unqualified namespace
+        mi = 0
+        while mi < nmods {
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for imp_id in mn.imports {
+                let imp = self.prog.pool.imports.get(imp_id)
+                let target_logical = imp.path.join(".")
+                let mut ti = 0
+                while ti < nmods {
+                    let tm = self.prog.mods.get(ti)
+                    if tm.logical_name == target_logical {
+                        let tmn = self.prog.pool.modules.get(tm.mod_id)
+                        for iid in tmn.items {
+                            let it = self.prog.pool.items.get(iid)
+                            if !it.is_pub { continue }
+                            let lk = self.mk_key(mi, it.name)
+                            if (it.kind == ITEM_STRUCT || it.kind == ITEM_SCHEMA) && !self.type_lookup.has(lk) {
+                                self.type_lookup.set(lk, "S:" + tm.c_prefix + sanitize_ident(it.name))
+                            } else if it.kind == ITEM_ENUM && !self.type_lookup.has(lk) {
+                                self.type_lookup.set(lk, "E:" + tm.c_prefix + sanitize_ident(it.name))
+                            } else if it.kind == ITEM_FN && !self.fn_lookup.has(lk) {
+                                self.fn_lookup.set(lk, tm.c_prefix + sanitize_ident(it.name))
+                            } else if it.kind == ITEM_EXTERN_FN && !self.fn_lookup.has(lk) {
+                                self.fn_lookup.set(lk, it.c_symbol)
+                            } else if it.kind == ITEM_CONST && !self.const_c_lookup.has(lk) {
+                                self.const_c_lookup.set(lk, tm.c_prefix + "CONST_" + sanitize_ident(it.name))
+                            }
+                        }
+                        break
+                    }
+                    ti += 1
+                }
+            }
+            mi += 1
+        }
+
+        // Pass 2: resolve struct fields, enum variants, function & impl method signatures, const types
+        mi = 0
+        while mi < nmods {
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                if it.kind == ITEM_STRUCT || it.kind == ITEM_SCHEMA {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    let mut flist: List[FieldInfo] = List.new()
+                    for fid in it.fields {
+                        let fn_node = self.prog.pool.fields.get(fid)
+                        let fty = self.resolve_type(mi, fn_node.ty_id)
+                        let _ = self.c_type(fty) // pre-register wrapper types
+                        flist.push(FieldInfo { name: fn_node.name, ty: fty, field_id: fid })
+                    }
+                    let is_sc = it.kind == ITEM_SCHEMA
+                    self.structs.set(cn, StructInfo { c_name: cn, keel_name: it.name, is_schema: is_sc, fields: flist })
+                    self.struct_order.push(cn)
+                    if is_sc {
+                        let mut v_params: List[ParamInfo] = List.new()
+                        v_params.push(ParamInfo { name: "self", ty: "Struct:" + cn, is_mut: false })
+                        self.methods.set(cn + "::validate", FnSig { c_name: cn + "__validate", params: v_params, ret: "Result:Unit", is_fallible: true, is_extern: false })
+                        self.methods.set(cn + "::to_json", FnSig { c_name: cn + "__to_json", params: v_params, ret: "String", is_fallible: false, is_extern: false })
+                        let mut f_params: List[ParamInfo] = List.new()
+                        f_params.push(ParamInfo { name: "raw", ty: "String", is_mut: false })
+                        self.methods.set(cn + "::from_json", FnSig { c_name: cn + "__from_json", params: f_params, ret: "Result:Struct:" + cn, is_fallible: true, is_extern: false })
+                    }
+                } else if it.kind == ITEM_ENUM {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    let mut vlist: List[VariantInfo] = List.new()
+                    let mut tag = 0
+                    for vid in it.variants {
+                        let vn = self.prog.pool.variants.get(vid)
+                        let mut status = 500
+                        let mut is_int = false
+                        for aid in vn.attrs {
+                            let an = self.prog.pool.attrs.get(aid)
+                            if an.name == "http" && an.args.len() > 0 {
+                                let ae = self.prog.pool.exprs.get(an.args.get(0))
+                                if ae.kind == EXPR_INT { status = ae.i1 }
+                            } else if an.name == "internal" {
+                                is_int = true
+                            }
+                        }
+                        let mut vfl: List[FieldInfo] = List.new()
+                        for fid in vn.fields {
+                            let fn_node = self.prog.pool.fields.get(fid)
+                            for faid in fn_node.attrs {
+                                if self.prog.pool.attrs.get(faid).name == "internal" { is_int = true }
+                            }
+                            let fty = self.resolve_type(mi, fn_node.ty_id)
+                            let _ = self.c_type(fty)
+                            vfl.push(FieldInfo { name: fn_node.name, ty: fty, field_id: fid })
+                        }
+                        vlist.push(VariantInfo { name: vn.name, tag: tag, http_status: status, is_internal: is_int, fields: vfl })
+                        tag += 1
+                    }
+                    self.enums.set(cn, EnumInfo { c_name: cn, keel_name: it.name, variants: vlist })
+                    self.enum_order.push(cn)
+                } else if it.kind == ITEM_FN || it.kind == ITEM_EXTERN_FN {
+                    let cn = if it.kind == ITEM_EXTERN_FN { it.c_symbol } else { lm.c_prefix + sanitize_ident(it.name) }
+                    let mut plist: List[ParamInfo] = List.new()
+                    for pid in it.params {
+                        let pn = self.prog.pool.params.get(pid)
+                        let pty = self.resolve_type(mi, pn.ty_id)
+                        let _ = self.c_type(pty)
+                        plist.push(ParamInfo { name: pn.name, ty: pty, is_mut: pn.is_mut })
+                    }
+                    let base_ret = self.resolve_type(mi, it.ret_ty)
+                    let ret = if it.is_fallible { "Result:" + base_ret } else { base_ret }
+                    let _ = self.c_type(ret)
+                    self.fns.set(cn, FnSig { c_name: cn, params: plist, ret: ret, is_fallible: it.is_fallible, is_extern: it.kind == ITEM_EXTERN_FN })
+                } else if it.kind == ITEM_IMPL {
+                    let tk = self.mk_key(mi, it.name)
+                    if self.type_lookup.has(tk) {
+                        let tv = self.type_lookup.get(tk).unwrap()
+                        let is_enum = tv.starts_with("E:")
+                        let target_cn = tv.slice(2, tv.len())
+                        let self_ty = if is_enum { "Enum:" + target_cn } else { "Struct:" + target_cn }
+                        for mid_id in it.methods {
+                            let mit = self.prog.pool.items.get(mid_id)
+                            let m_cn = target_cn + "__" + sanitize_ident(mit.name)
+                            let mut plist: List[ParamInfo] = List.new()
+                            for pid in mit.params {
+                                let pn = self.prog.pool.params.get(pid)
+                                let pty = if pn.name == "self" && pn.ty_id < 0 { self_ty } else { self.resolve_type(mi, pn.ty_id) }
+                                let _ = self.c_type(pty)
+                                plist.push(ParamInfo { name: pn.name, ty: pty, is_mut: pn.is_mut })
+                            }
+                            let base_ret = self.resolve_type(mi, mit.ret_ty)
+                            let ret = if mit.is_fallible { "Result:" + base_ret } else { base_ret }
+                            let _ = self.c_type(ret)
+                            let sig = FnSig { c_name: m_cn, params: plist, ret: ret, is_fallible: mit.is_fallible, is_extern: false }
+                            self.methods.set(target_cn + "::" + mit.name, sig)
+                        }
+                    }
+                } else if it.kind == ITEM_CONST {
+                    let cty = if it.ret_ty >= 0 { self.resolve_type(mi, it.ret_ty) } else { "Int" }
+                    self.const_ty_lookup.set(self.mk_key(mi, it.name), cty)
+                }
+            }
+            mi += 1
+        }
+
+        // Propagate imported const types
+        mi = 0
+        while mi < nmods {
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for imp_id in mn.imports {
+                let imp = self.prog.pool.imports.get(imp_id)
+                let target_logical = imp.path.join(".")
+                let mut ti = 0
+                while ti < nmods {
+                    if self.prog.mods.get(ti).logical_name == target_logical {
+                        let tmn = self.prog.pool.modules.get(self.prog.mods.get(ti).mod_id)
+                        for iid in tmn.items {
+                            let it = self.prog.pool.items.get(iid)
+                            if it.kind == ITEM_CONST && it.is_pub {
+                                let tk = self.mk_key(ti, it.name)
+                                let lk = self.mk_key(mi, it.name)
+                                if self.const_ty_lookup.has(tk) && !self.const_ty_lookup.has(lk) {
+                                    self.const_ty_lookup.set(lk, self.const_ty_lookup.get(tk).unwrap())
+                                }
+                            }
+                        }
+                        break
+                    }
+                    ti += 1
+                }
+            }
+            mi += 1
+        }
+
+        // Pass 3: emit function bodies, schema helpers, tests, and constants
+        let mut const_defs = Buf.new(1024)
+        let mut fn_protos = Buf.new(4096)
+        let mut fn_defs = Buf.new(16384)
+        let mut test_names: List[String] = List.new()
+        let mut test_fns: List[String] = List.new()
+
+        for cn in self.struct_order {
+            let si = self.structs.get(cn).unwrap()
+            if si.is_schema {
+                let p_and_b = self.emit_schema_helpers(si)
+                fn_protos.push(p_and_b.pre)
+                fn_defs.push(p_and_b.code)
+            }
+        }
+
+        mi = 0
+        while mi < nmods {
+            self.cur_mod = mi
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                if it.kind == ITEM_CONST {
+                    let cn = self.const_c_lookup.get(self.mk_key(mi, it.name)).unwrap()
+                    let cty = self.const_ty_lookup.get(self.mk_key(mi, it.name)).unwrap()
+                    let er = self.emit_expr(it.expr_id, cty)?
+                    let ct = self.c_type(cty)
+                    const_defs.push("static const " + ct + " " + cn + " = " + er.code + ";\n")
+                } else if it.kind == ITEM_FN {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    let sig = self.fns.get(cn).unwrap()
+                    let fb = self.emit_fn(sig, it.block_id)?
+                    fn_protos.push(fb.pre)
+                    fn_defs.push(fb.code)
+                } else if it.kind == ITEM_IMPL {
+                    let tk = self.mk_key(mi, it.name)
+                    if self.type_lookup.has(tk) {
+                        let tv = self.type_lookup.get(tk).unwrap()
+                        let target_cn = tv.slice(2, tv.len())
+                        for mid_id in it.methods {
+                            let mit = self.prog.pool.items.get(mid_id)
+                            let sig = self.methods.get(target_cn + "::" + mit.name).unwrap()
+                            let fb = self.emit_fn(sig, mit.block_id)?
+                            fn_protos.push(fb.pre)
+                            fn_defs.push(fb.code)
+                        }
+                    }
+                } else if it.kind == ITEM_TEST && self.test_mode && mi == self.prog.entry_idx {
+                    let tid = test_fns.len()
+                    let tfn = "keel_test_fn_" + tid.to_string()
+                    let sig = FnSig { c_name: tfn, params: List.new(), ret: "Unit", is_fallible: false, is_extern: false }
+                    let fb = self.emit_fn(sig, it.block_id)?
+                    fn_protos.push(fb.pre)
+                    fn_defs.push(fb.code)
+                    test_names.push(it.name)
+                    test_fns.push(tfn)
+                }
+            }
+            mi += 1
+        }
+
+        // Assemble final C11 translation unit in strict topological order
+        let mut c = Buf.new(32768)
+        c.push(emit_c_prelude())
+
+        // 1. Secret wrappers (always wrap primitives/strings)
+        for wn in self.sec_order {
+            let ict = self.c_type(self.sec_inner.get(wn).unwrap())
+            c.push("typedef struct { " + ict + " _val; } " + wn + ";\n")
+        }
+        c.push("\n")
+
+        // 2. Primitive Option/Result wrappers (so structs can reference them if needed)
+        for wn in self.opt_order {
+            let inner = self.opt_inner.get(wn).unwrap()
+            if !inner.contains("Struct:") && !inner.contains("Enum:") {
+                let ict = self.c_type(inner)
+                c.push("typedef struct { bool is_some; " + ict + " val; } " + wn + ";\n")
+            }
+        }
+        for wn in self.res_order {
+            let inner = self.res_inner.get(wn).unwrap()
+            if !inner.contains("Struct:") && !inner.contains("Enum:") {
+                let ict = self.c_type(inner)
+                c.push("typedef struct { bool is_ok; " + ict + " ok; KeelErr err; } " + wn + ";\n")
+            }
+        }
+        c.push("\n")
+
+        // 3. Forward typedefs for all structs, schemas, and enums (enables recursive Box[T] pointers)
+        for cn in self.struct_order {
+            c.push("typedef struct " + cn + " " + cn + ";\n")
+        }
+        for cn in self.enum_order {
+            c.push("typedef struct " + cn + " " + cn + ";\n")
+        }
+        c.push("\n")
+
+        // 4. Struct, Schema, and Enum definitions in topological module + declaration order
+        mi = 0
+        while mi < nmods {
+            let lm = self.prog.mods.get(mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                if it.kind == ITEM_STRUCT || it.kind == ITEM_SCHEMA {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    let si = self.structs.get(cn).unwrap()
+                    c.push("struct " + cn + " {\n")
+                    if si.fields.len() == 0 {
+                        c.push("    uint8_t _empty;\n")
+                    } else {
+                        for fi in si.fields {
+                            let fct = self.c_type(fi.ty)
+                            c.push("    " + fct + " " + sanitize_ident(fi.name) + ";\n")
+                        }
+                    }
+                    c.push("};\n\n")
+                } else if it.kind == ITEM_ENUM {
+                    let cn = lm.c_prefix + sanitize_ident(it.name)
+                    let ei = self.enums.get(cn).unwrap()
+                    c.push("struct " + cn + " {\n    int32_t tag;\n    union {\n")
+                    let mut has_payload = false
+                    for vi in ei.variants {
+                        if vi.fields.len() > 0 {
+                            has_payload = true
+                            c.push("        struct {\n")
+                            for fi in vi.fields {
+                                let fct = self.c_type(fi.ty)
+                                c.push("            " + fct + " " + sanitize_ident(fi.name) + ";\n")
+                            }
+                            c.push("        } v_" + sanitize_ident(vi.name) + ";\n")
+                        }
+                    }
+                    if !has_payload {
+                        c.push("        int64_t _dummy;\n")
+                    }
+                    c.push("    } data;\n};\n\n")
+                }
+            }
+            mi += 1
+        }
+
+        // 5. Struct/Enum Option & Result wrappers
+        for wn in self.opt_order {
+            let inner = self.opt_inner.get(wn).unwrap()
+            if inner.contains("Struct:") || inner.contains("Enum:") {
+                let ict = self.c_type(inner)
+                c.push("typedef struct { bool is_some; " + ict + " val; } " + wn + ";\n")
+            }
+        }
+        for wn in self.res_order {
+            let inner = self.res_inner.get(wn).unwrap()
+            if inner.contains("Struct:") || inner.contains("Enum:") {
+                let ict = self.c_type(inner)
+                c.push("typedef struct { bool is_ok; " + ict + " ok; KeelErr err; } " + wn + ";\n")
+            }
+        }
+        c.push("\n")
+
+        // 6. Constants, prototypes, lifted defs, function bodies
+        c.push(const_defs.finish())
+        c.push("\n")
+        c.push(fn_protos.finish())
+        c.push("\n")
+        c.push(self.lifted_decls.finish())
+        c.push("\n")
+        c.push(self.lifted_defs.finish())
+        c.push("\n")
+        c.push(fn_defs.finish())
+
+        // 7. Entry point: test runner or main
+        if self.test_mode {
+            c.push("static int64_t __keel_run_test_cb(void *arg) {\n")
+            c.push("    int64_t (*fn)(void) = (int64_t (*)(void))arg;\n")
+            c.push("    return fn();\n")
+            c.push("}\n\n")
+            c.push("int main(int argc, char **argv) {\n")
+            c.push("    keel_rt_init(argc, argv);\n")
+            c.push("    int passed = 0, failed = 0;\n")
+            let mut ti = 0
+            while ti < test_fns.len() {
+                let tname = escape_c_str(test_names.get(ti))
+                let tfn = test_fns.get(ti)
+                c.push("    {\n")
+                c.push("        KeelTaskOutcome r = keel_task_protect(__keel_run_test_cb, (void *)" + tfn + ", 64ULL * 1024ULL * 1024ULL);\n")
+                c.push("        if (r.ok) { printf(\"  [PASS] " + tname + "\\n\"); passed++; }\n")
+                c.push("        else { printf(\"  [FAIL] " + tname + ": %.*s\\n\", (int)r.error.len, r.error.ptr ? r.error.ptr : \"\"); failed++; }\n")
+                c.push("    }\n")
+                ti += 1
+            }
+            c.push("    printf(\"\\nKeel test summary: %d passed, %d failed\\n\", passed, failed);\n")
+            c.push("    return failed == 0 ? 0 : 1;\n")
+            c.push("}\n")
+        } else {
+            let entry_m = self.prog.mods.get(self.prog.entry_idx)
+            let main_cn = entry_m.c_prefix + "k_main"
+            c.push("int main(int argc, char **argv) {\n")
+            c.push("    keel_rt_init(argc, argv);\n")
+            if self.fns.has(main_cn) {
+                let msig = self.fns.get(main_cn).unwrap()
+                if msig.is_fallible {
+                    let rct = self.c_type(msig.ret)
+                    c.push("    " + rct + " r = " + main_cn + "();\n")
+                    c.push("    if (!r.is_ok) {\n")
+                    c.push("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.internal_msg.len, r.err.internal_msg.ptr ? r.err.internal_msg.ptr : \"\");\n")
+                    c.push("        return 1;\n")
+                    c.push("    }\n")
+                } else {
+                    c.push("    (void)" + main_cn + "();\n")
+                }
+            }
+            c.push("    return 0;\n")
+            c.push("}\n")
+        }
+
+        c.finish()
+    }
+
+    fn emit_schema_helpers(mut self, si: StructInfo) -> ExprRes {
+        let scn = si.c_name
+        let res_unit = self.c_type("Result:Unit")
+        let res_self = self.c_type("Result:Struct:" + scn)
+        let mut proto = Buf.new(256)
+        let mut body = Buf.new(2048)
+
+        // 1. validate
+        let vsig = "static " + res_unit + " " + scn + "__validate(" + scn + " self)"
+        proto.push(vsig + ";\n")
+        body.push(vsig + " {\n")
+        for fi in si.fields {
+            let fn_node = self.prog.pool.fields.get(fi.field_id)
+            let sf = sanitize_ident(fi.name)
+            let val_expr = if ty_is_sec(fi.ty) { "self." + sf + "._val" } else { "self." + sf }
+            let inner_ty = if ty_is_sec(fi.ty) { ty_inner(fi.ty) } else { fi.ty }
+            for aid in fn_node.attrs {
+                let an = self.prog.pool.attrs.get(aid)
+                if (an.name == "min" || an.name == "min_len") && an.args.len() > 0 {
+                    let ae = self.prog.pool.exprs.get(an.args.get(0))
+                    if ae.kind == EXPR_INT {
+                        let v = ae.i1.to_string()
+                        if inner_ty == "String" {
+                            body.push("    if (" + val_expr + ".len < " + v + ") return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' too short\"), KEEL_STR(\"min length failed\")) };\n")
+                        } else if inner_ty == "Int" {
+                            body.push("    if (" + val_expr + " < " + v + ") return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' below minimum\"), KEEL_STR(\"min failed\")) };\n")
+                        }
+                    } else if ae.kind == EXPR_DEC && inner_ty == "Decimal" {
+                        body.push("    if (" + val_expr + " < " + ae.i1.to_string() + "LL) return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' below minimum\"), KEEL_STR(\"min decimal failed\")) };\n")
+                    }
+                } else if (an.name == "max" || an.name == "max_len") && an.args.len() > 0 {
+                    let ae = self.prog.pool.exprs.get(an.args.get(0))
+                    if ae.kind == EXPR_INT {
+                        let v = ae.i1.to_string()
+                        if inner_ty == "String" {
+                            body.push("    if (" + val_expr + ".len > " + v + ") return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' too long\"), KEEL_STR(\"max length failed\")) };\n")
+                        } else if inner_ty == "Int" {
+                            body.push("    if (" + val_expr + " > " + v + ") return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' above maximum\"), KEEL_STR(\"max failed\")) };\n")
+                        }
+                    } else if ae.kind == EXPR_DEC && inner_ty == "Decimal" {
+                        body.push("    if (" + val_expr + " > " + ae.i1.to_string() + "LL) return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' above maximum\"), KEEL_STR(\"max decimal failed\")) };\n")
+                    }
+                } else if an.name == "range" && an.args.len() >= 2 {
+                    let alo = self.prog.pool.exprs.get(an.args.get(0))
+                    let ahi = self.prog.pool.exprs.get(an.args.get(1))
+                    if alo.kind == EXPR_INT && ahi.kind == EXPR_INT {
+                        body.push("    if (" + val_expr + " < " + alo.i1.to_string() + "LL || " + val_expr + " > " + ahi.i1.to_string() + "LL) return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' out of range\"), KEEL_STR(\"range failed\")) };\n")
+                    }
+                } else if an.name == "format" && an.args.len() > 0 {
+                    let ae = self.prog.pool.exprs.get(an.args.get(0))
+                    if ae.kind == EXPR_IDENT && ae.s1 == "email" {
+                        body.push("    if (keel_str_index_of(" + val_expr + ", KEEL_STR(\"@\"), 1) < 0 || keel_str_index_of(" + val_expr + ", KEEL_STR(\".\"), 3) < 0) return (" + res_unit + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a valid email\"), KEEL_STR(\"email format failed\")) };\n")
+                    }
+                }
+            }
+        }
+        body.push("    return (" + res_unit + "){ .is_ok = true, .ok = 0 };\n}\n\n")
+
+        // 2. to_json
+        let jsig = "static KeelStr " + scn + "__to_json(" + scn + " self)"
+        proto.push(jsig + ";\n")
+        body.push(jsig + " {\n    KeelBuf *b = keel_buf_new(128);\n    keel_buf_push_byte(b, '{');\n")
+        let mut idx = 0
+        while idx < si.fields.len() {
+            let fi = si.fields.get(idx)
+            let sf = sanitize_ident(fi.name)
+            if idx > 0 { body.push("    keel_buf_push_byte(b, ',');\n") }
+            body.push("    keel_buf_push_str(b, KEEL_STR(\"\\\"" + fi.name + "\\\":\"));\n")
+            if ty_is_sec(fi.ty) {
+                body.push("    keel_buf_push_str(b, KEEL_STR(\"\\\"[REDACTED]\\\"\"));\n")
+            } else if fi.ty == "String" {
+                body.push("    keel_buf_push_str(b, keel_json_escape(self." + sf + "));\n")
+            } else if fi.ty == "Int" {
+                body.push("    keel_buf_push_int(b, self." + sf + ");\n")
+            } else if fi.ty == "Float" {
+                body.push("    keel_buf_push_str(b, keel_str_from_float(self." + sf + "));\n")
+            } else if fi.ty == "Decimal" {
+                body.push("    keel_buf_push_str(b, keel_json_escape(keel_decimal_to_str(self." + sf + ")));\n")
+            } else if fi.ty == "Bool" {
+                body.push("    keel_buf_push_str(b, keel_str_from_bool(self." + sf + "));\n")
+            } else if ty_is_struct(fi.ty) {
+                let icn = fi.ty.slice(7, fi.ty.len())
+                if self.structs.has(icn) && self.structs.get(icn).unwrap().is_schema {
+                    body.push("    keel_buf_push_str(b, " + icn + "__to_json(self." + sf + "));\n")
+                } else {
+                    body.push("    keel_buf_push_str(b, KEEL_STR(\"null\"));\n")
+                }
+            } else {
+                body.push("    keel_buf_push_str(b, KEEL_STR(\"null\"));\n")
+            }
+            idx += 1
+        }
+        body.push("    keel_buf_push_byte(b, '}');\n    return keel_buf_finish(b);\n}\n\n")
+
+        // 3. from_json
+        let fsig = "static " + res_self + " " + scn + "__from_json(KeelStr raw)"
+        proto.push(fsig + ";\n")
+        body.push(fsig + " {\n    " + scn + " obj;\n    memset(&obj, 0, sizeof(obj));\n    KeelStr fv;\n    bool ok;\n")
+        for fi in si.fields {
+            let fn_node = self.prog.pool.fields.get(fi.field_id)
+            let sf = sanitize_ident(fi.name)
+            body.push("    if (keel_json_find_field(raw, KEEL_STR(\"" + fi.name + "\"), &fv)) {\n")
+            if fi.ty == "String" {
+                body.push("        obj." + sf + " = keel_json_unquote(fv, &ok);\n")
+                body.push("        if (!ok) return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a string\"), KEEL_STR(\"bad string\")) };\n")
+            } else if fi.ty == "Secret:String" {
+                body.push("        obj." + sf + "._val = keel_json_unquote(fv, &ok);\n")
+                body.push("        if (!ok) return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a string\"), KEEL_STR(\"bad secret\")) };\n")
+            } else if fi.ty == "Int" {
+                body.push("        obj." + sf + " = keel_str_to_int(fv, &ok);\n")
+                body.push("        if (!ok) return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be an integer\"), KEEL_STR(\"bad int\")) };\n")
+            } else if fi.ty == "Float" {
+                body.push("        obj." + sf + " = keel_str_to_float(fv, &ok);\n")
+                body.push("        if (!ok) return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a number\"), KEEL_STR(\"bad float\")) };\n")
+            } else if fi.ty == "Decimal" {
+                body.push("        KeelStr ds = (fv.len >= 2 && fv.ptr[0] == '\"') ? keel_json_unquote(fv, &ok) : fv;\n")
+                body.push("        double dv = keel_str_to_float(ds, &ok);\n")
+                body.push("        if (!ok) return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a decimal\"), KEEL_STR(\"bad dec\")) };\n")
+                body.push("        obj." + sf + " = (int64_t)llround(dv * 1000000.0);\n")
+            } else if fi.ty == "Bool" {
+                body.push("        if (keel_str_eq(fv, KEEL_STR(\"true\"))) obj." + sf + " = true;\n")
+                body.push("        else if (keel_str_eq(fv, KEEL_STR(\"false\"))) obj." + sf + " = false;\n")
+                body.push("        else return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"field '" + fi.name + "' must be a bool\"), KEEL_STR(\"bad bool\")) };\n")
+            }
+            body.push("    } else {\n")
+            if fn_node.default_expr >= 0 {
+                let de = self.prog.pool.exprs.get(fn_node.default_expr)
+                if de.kind == EXPR_INT { body.push("        obj." + sf + " = " + de.i1.to_string() + "LL;\n") }
+                else if de.kind == EXPR_BOOL { body.push("        obj." + sf + " = " + (if de.b1 { "true" } else { "false" }) + ";\n") }
+                else if de.kind == EXPR_STR { body.push("        obj." + sf + " = KEEL_STR(\"" + escape_c_str(de.s1) + "\");\n") }
+                else if de.kind == EXPR_DEC { body.push("        obj." + sf + " = " + de.i1.to_string() + "LL;\n") }
+            } else {
+                body.push("        return (" + res_self + "){ .is_ok = false, .err = keel_err_http(422, KEEL_STR(\"VALIDATION_ERROR\"), KEEL_STR(\"missing required field '" + fi.name + "'\"), KEEL_STR(\"missing field\")) };\n")
+            }
+            body.push("    }\n")
+        }
+        body.push("    " + res_unit + " vr = " + scn + "__validate(obj);\n")
+        body.push("    if (!vr.is_ok) return (" + res_self + "){ .is_ok = false, .err = vr.err };\n")
+        body.push("    return (" + res_self + "){ .is_ok = true, .ok = obj };\n}\n\n")
+
+        ExprRes { pre: proto.finish(), code: body.finish(), ty: "Unit" }
+    }
+
+    fn emit_fn(mut self, sig: FnSig, block_id: Int) -> ExprRes ! String {
+        let ret_c = self.c_type(sig.ret)
+        let mut pstrs: List[String] = List.new()
+        self.scopes = List.new()
+        self.push_scope()
+
+        for p in sig.params {
+            let pct = self.c_type(p.ty)
+            let cp = sanitize_ident(p.name)
+            if p.is_mut && p.name == "self" {
+                pstrs.push(pct + " *" + cp)
+                self.define_var(LocalVar { name: p.name, c_name: cp, ty: p.ty, is_ptr: true })
+            } else {
+                pstrs.push(pct + " " + cp)
+                self.define_var(LocalVar { name: p.name, c_name: cp, ty: p.ty, is_ptr: false })
+            }
+        }
+        let params_c = if pstrs.len() == 0 { "void" } else { pstrs.join(", ") }
+        let header = "static " + ret_c + " " + sig.c_name + "(" + params_c + ")"
+        let proto = header + ";\n"
+
+        self.cur_fn_ret = sig.ret
+        self.cur_fn_fallible = sig.is_fallible
+        let mark_var = "__dm_" + self.next_tmp().to_string()
+        self.cur_defer_mark = mark_var
+
+        let br = self.emit_block(block_id, sig.ret)?
+        let mut fn_b = Buf.new(512)
+        fn_b.push(header + " {\n    KeelDeferNode *" + mark_var + " = keel_defer_mark();\n")
+        fn_b.push(br.code)
+        if br.has_tail {
+            if sig.ret == "Unit" {
+                fn_b.push("    (void)(" + br.tail_code + ");\n    keel_defer_run_until(" + mark_var + ");\n    return 0;\n")
+            } else {
+                let fv = self.coerce(br.tail_code, br.tail_ty, sig.ret)
+                fn_b.push("    " + ret_c + " __ret_val = " + fv + ";\n    keel_defer_run_until(" + mark_var + ");\n    return __ret_val;\n")
+            }
+        } else {
+            fn_b.push("    keel_defer_run_until(" + mark_var + ");\n")
+            if sig.ret == "Unit" {
+                fn_b.push("    return 0;\n")
+            } else if sig.is_fallible && sig.ret == "Result:Unit" {
+                fn_b.push("    return (" + ret_c + "){ .is_ok = true, .ok = 0 };\n")
+            }
+        }
+        fn_b.push("}\n\n")
+        ExprRes { pre: proto, code: fn_b.finish(), ty: "Unit" }
+    }
+
+    fn emit_block(mut self, block_id: Int, expected: String) -> BlockRes ! String {
+        let bn = self.prog.pool.blocks.get(block_id)
+        self.push_scope()
+        let mut out = Buf.new(256)
+        for sid in bn.stmts {
+            out.push(self.emit_stmt(sid)?)
+        }
+        let mut has_tail = false
+        let mut tail_code = ""
+        let mut tail_ty = "Unit"
+        if bn.tail >= 0 {
+            let er = self.emit_expr(bn.tail, expected)?
+            out.push(er.pre)
+            has_tail = true
+            tail_code = er.code
+            tail_ty = er.ty
+        }
+        self.pop_scope()
+        BlockRes { code: out.finish(), has_tail: has_tail, tail_code: tail_code, tail_ty: tail_ty }
+    }
+
+    fn emit_stmt(mut self, sid: Int) -> String ! String {
+        let st = self.prog.pool.stmts.get(sid)
+        if st.kind == STMT_LET {
+            let hint = if st.ty_id >= 0 { self.resolve_type(self.cur_mod, st.ty_id) } else { "" }
+            let er = self.emit_expr(st.expr_id, hint)?
+            let final_ty = if hint.len() > 0 { hint } else { er.ty }
+            let fv = self.coerce(er.code, er.ty, final_ty)
+            let ct = self.c_type(final_ty)
+            let cname = "v_" + sanitize_ident(st.name) + "_" + self.next_tmp().to_string()
+            self.define_var(LocalVar { name: st.name, c_name: cname, ty: final_ty, is_ptr: false })
+            return er.pre + ct + " " + cname + " = " + fv + ";\n"
+        }
+        if st.kind == STMT_ASSIGN {
+            let tgt_node = self.prog.pool.exprs.get(st.target_id)
+            if tgt_node.kind == EXPR_INDEX {
+                let eo = self.emit_expr(tgt_node.a, "")?
+                let ei = self.emit_expr(tgt_node.b, "Int")?
+                if ty_is_list(eo.ty) {
+                    let elem_ty = ty_inner(eo.ty)
+                    let ev = self.emit_expr(st.expr_id, elem_ty)?
+                    let vc = self.coerce(ev.code, ev.ty, elem_ty)
+                    let ect = self.c_type(elem_ty)
+                    let tmp = "__lv_" + self.next_tmp().to_string()
+                    return eo.pre + ei.pre + ev.pre + ect + " " + tmp + " = " + vc + "; keel_list_set(&" + eo.code + ", " + ei.code + ", &" + tmp + ");\n"
+                }
+            }
+            let et = self.emit_expr(st.target_id, "")?
+            let ev = self.emit_expr(st.expr_id, et.ty)?
+            let vc = self.coerce(ev.code, ev.ty, et.ty)
+            if et.ty == "String" && st.op == 2 {
+                return et.pre + ev.pre + et.code + " = keel_str_concat(" + et.code + ", " + vc + ");\n"
+            }
+            let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
+            return et.pre + ev.pre + et.code + " " + ops + " " + vc + ";\n"
+        }
+        if st.kind == STMT_EXPR {
+            let er = self.emit_expr(st.expr_id, "")?
+            if er.code == "" || er.code == "0" { return er.pre }
+            return er.pre + "(void)(" + er.code + ");\n"
+        }
+        if st.kind == STMT_RETURN {
+            let dm = self.cur_defer_mark
+            let fn_ret = self.cur_fn_ret
+            let rc = self.c_type(fn_ret)
+            if st.expr_id >= 0 {
+                let er = self.emit_expr(st.expr_id, fn_ret)?
+                let fv = self.coerce(er.code, er.ty, fn_ret)
+                let rv = "__rv_" + self.next_tmp().to_string()
+                return er.pre + rc + " " + rv + " = " + fv + ";\nkeel_defer_run_until(" + dm + ");\nreturn " + rv + ";\n"
+            }
+            if self.cur_fn_fallible && fn_ret == "Result:Unit" {
+                return "keel_defer_run_until(" + dm + ");\nreturn (" + rc + "){ .is_ok = true, .ok = 0 };\n"
+            }
+            return "keel_defer_run_until(" + dm + ");\nreturn 0;\n"
+        }
+        if st.kind == STMT_BREAK { return "break;\n" }
+        if st.kind == STMT_CONTINUE { return "continue;\n" }
+        if st.kind == STMT_WHILE {
+            let ec = self.emit_expr(st.expr_id, "Bool")?
+            let br = self.emit_block(st.block_id, "")?
+            let mut body_c = br.code
+            if br.has_tail && br.tail_code.len() > 0 && br.tail_code != "0" {
+                body_c = body_c + "(void)(" + br.tail_code + ");\n"
+            }
+            if ec.pre.len() == 0 {
+                return "while (" + ec.code + ") {\n" + body_c + "}\n"
+            }
+            return "for (;;) {\n" + ec.pre + "if (!(" + ec.code + ")) break;\n" + body_c + "}\n"
+        }
+        if st.kind == STMT_FOR_RANGE {
+            let es = self.emit_expr(st.expr_id, "Int")?
+            let ee = self.emit_expr(st.expr2_id, "Int")?
+            let end_v = "__end_" + self.next_tmp().to_string()
+            let iv = "v_" + sanitize_ident(st.name) + "_" + self.next_tmp().to_string()
+            self.push_scope()
+            self.define_var(LocalVar { name: st.name, c_name: iv, ty: "Int", is_ptr: false })
+            let br = self.emit_block(st.block_id, "")?
+            self.pop_scope()
+            let mut body_c = br.code
+            if br.has_tail && br.tail_code.len() > 0 && br.tail_code != "0" {
+                body_c = body_c + "(void)(" + br.tail_code + ");\n"
+            }
+            let cmp = if st.is_mut { "<=" } else { "<" }
+            return es.pre + ee.pre + "int64_t " + end_v + " = " + ee.code + ";\nfor (int64_t " + iv + " = " + es.code + "; " + iv + " " + cmp + " " + end_v + "; " + iv + "++) {\n" + body_c + "}\n"
+        }
+        if st.kind == STMT_FOR_IN {
+            let ei = self.emit_expr(st.expr_id, "")?
+            let elem_ty = if ty_is_list(ei.ty) { ty_inner(ei.ty) } else if ei.ty == "String" { "Byte" } else { "Int" }
+            let ect = self.c_type(elem_ty)
+            let lv = "__lst_" + self.next_tmp().to_string()
+            let idxv = "__idx_" + self.next_tmp().to_string()
+            let iv = "v_" + sanitize_ident(st.name) + "_" + self.next_tmp().to_string()
+            self.push_scope()
+            self.define_var(LocalVar { name: st.name, c_name: iv, ty: elem_ty, is_ptr: false })
+            let br = self.emit_block(st.block_id, "")?
+            self.pop_scope()
+            let mut body_c = br.code
+            if br.has_tail && br.tail_code.len() > 0 && br.tail_code != "0" {
+                body_c = body_c + "(void)(" + br.tail_code + ");\n"
+            }
+            if ei.ty == "String" {
+                return ei.pre + "KeelStr " + lv + " = " + ei.code + ";\nfor (int64_t " + idxv + " = 0; " + idxv + " < " + lv + ".len; " + idxv + "++) {\nuint8_t " + iv + " = (uint8_t)" + lv + ".ptr[" + idxv + "];\n" + body_c + "}\n"
+            }
+            return ei.pre + "KeelList " + lv + " = " + ei.code + ";\nfor (int64_t " + idxv + " = 0; " + idxv + " < keel_list_len(" + lv + "); " + idxv + "++) {\n" + ect + " " + iv + " = *(" + ect + " *)keel_list_get_ptr(" + lv + ", " + idxv + ");\n" + body_c + "}\n"
+        }
+        if st.kind == STMT_DEFER {
+            let id = self.next_tmp().to_string()
+            let env_ty = "__KeelDeferEnv_" + id
+            let fn_name = "__keel_defer_fn_" + id
+            let vars = self.collect_visible_vars()
+
+            self.lifted_decls.push("typedef struct {\n")
+            if vars.len() == 0 {
+                self.lifted_decls.push("    uint8_t _empty;\n")
+            } else {
+                for lv in vars {
+                    let ct = self.c_type(lv.ty)
+                    if lv.is_ptr { self.lifted_decls.push("    " + ct + " *" + lv.c_name + ";\n") }
+                    else { self.lifted_decls.push("    " + ct + " " + lv.c_name + ";\n") }
+                }
+            }
+            self.lifted_decls.push("} " + env_ty + ";\nstatic void " + fn_name + "(void *__raw_env);\n")
+
+            let saved_scopes = self.scopes
+            let saved_ret = self.cur_fn_ret
+            let saved_fall = self.cur_fn_fallible
+            self.scopes = List.new()
+            self.push_scope()
+            let mut unpack = Buf.new(256)
+            for lv in vars {
+                let ct = self.c_type(lv.ty)
+                if lv.is_ptr { unpack.push("    " + ct + " *" + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+                else { unpack.push("    " + ct + " " + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+                self.define_var(lv)
+            }
+            self.cur_fn_ret = "Unit"
+            self.cur_fn_fallible = false
+            let eb = self.emit_expr(st.expr_id, "")?
+            self.scopes = saved_scopes
+            self.cur_fn_ret = saved_ret
+            self.cur_fn_fallible = saved_fall
+
+            self.lifted_defs.push("static void " + fn_name + "(void *__raw_env) {\n    " + env_ty + " *__env = (" + env_ty + " *)__raw_env;\n    (void)__env;\n")
+            self.lifted_defs.push(unpack.finish())
+            self.lifted_defs.push(eb.pre)
+            if eb.code.len() > 0 && eb.code != "0" {
+                self.lifted_defs.push("    (void)(" + eb.code + ");\n")
+            }
+            self.lifted_defs.push("}\n\n")
+
+            let ev = "__denv_" + id
+            let mut init = Buf.new(256)
+            init.push(env_ty + " *" + ev + " = (" + env_ty + " *)keel_alloc(sizeof(" + env_ty + "));\n")
+            for lv in vars {
+                init.push(ev + "->" + lv.c_name + " = " + lv.c_name + ";\n")
+            }
+            init.push("KeelDeferNode *__dnode_" + id + " = (KeelDeferNode *)keel_alloc(sizeof(KeelDeferNode));\n")
+            init.push("keel_defer_push(__dnode_" + id + ", " + fn_name + ", " + ev + ");\n")
+            return init.finish()
+        }
+        ""
+    }
+
+    fn pack_map_val(mut self, vc: String, vt: String) -> ExprRes {
+        if vt == "Int" || vt == "Decimal" || vt == "Bool" || vt == "Byte" || vt == "Unit" {
+            return ExprRes { pre: "", code: "(int64_t)(" + vc + ")", ty: "Int" }
+        }
+        let ct = self.c_type(vt)
+        let bv = "__mb_" + self.next_tmp().to_string()
+        let pre = ct + " *" + bv + " = (" + ct + " *)keel_alloc(sizeof(" + ct + "));\n*" + bv + " = " + vc + ";\n"
+        ExprRes { pre: pre, code: "(int64_t)(intptr_t)" + bv, ty: "Int" }
+    }
+
+    fn unpack_map_val(mut self, raw_var: String, vt: String) -> String {
+        if vt == "Int" || vt == "Decimal" || vt == "Unit" { return raw_var }
+        if vt == "Bool" { return "(" + raw_var + " != 0)" }
+        if vt == "Byte" { return "((uint8_t)" + raw_var + ")" }
+        let ct = self.c_type(vt)
+        "(*(" + ct + " *)(intptr_t)" + raw_var + ")"
+    }
+
+    fn emit_expr(mut self, eid: Int, expected: String) -> ExprRes ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_INT {
+            return ExprRes { pre: "", code: e.i1.to_string() + "LL", ty: "Int" }
+        }
+        if e.kind == EXPR_FLOAT {
+            return ExprRes { pre: "", code: e.s1, ty: "Float" }
+        }
+        if e.kind == EXPR_DEC {
+            return ExprRes { pre: "", code: e.i1.to_string() + "LL", ty: "Decimal" }
+        }
+        if e.kind == EXPR_BOOL {
+            return ExprRes { pre: "", code: if e.b1 { "true" } else { "false" }, ty: "Bool" }
+        }
+        if e.kind == EXPR_STR {
+            return ExprRes { pre: "", code: "KEEL_STR(\"" + escape_c_str(e.s1) + "\")", ty: "String" }
+        }
+        if e.kind == EXPR_UNIT {
+            return ExprRes { pre: "", code: "0", ty: "Unit" }
+        }
+        if e.kind == EXPR_INTERP {
+            let bv = "__sb_" + self.next_tmp().to_string()
+            let mut pre = Buf.new(256)
+            pre.push("KeelBuf *" + bv + " = keel_buf_new(64);\n")
+            let mut i = 0
+            while i < e.strs.len() {
+                let lit = e.strs.get(i)
+                if lit.len() > 0 {
+                    pre.push("keel_buf_push_str(" + bv + ", KEEL_STR(\"" + escape_c_str(lit) + "\"));\n")
+                }
+                if i < e.kids.len() {
+                    let er = self.emit_expr(e.kids.get(i), "")?
+                    pre.push(er.pre)
+                    pre.push("keel_buf_push_str(" + bv + ", " + self.val_to_str(er.code, er.ty) + ");\n")
+                }
+                i += 1
+            }
+            return ExprRes { pre: pre.finish(), code: "keel_buf_finish(" + bv + ")", ty: "String" }
+        }
+        if e.kind == EXPR_SQL {
+            let mut sql_buf = Buf.new(128)
+            let mut pre = Buf.new(256)
+            let pcount = e.kids.len()
+            let pv = "__sqlp_" + self.next_tmp().to_string()
+            pre.push("KeelList " + pv + " = keel_list_new(sizeof(KeelSqlParam), " + pcount.to_string() + ");\n")
+            let mut i = 0
+            while i < e.strs.len() {
+                sql_buf.push(e.strs.get(i))
+                if i < e.kids.len() {
+                    sql_buf.push("?")
+                    let er = self.emit_expr(e.kids.get(i), "")?
+                    pre.push(er.pre)
+                    let spv = "__sp_" + self.next_tmp().to_string()
+                    if er.ty == "Int" || er.ty == "Bool" || er.ty == "Decimal" {
+                        pre.push("KeelSqlParam " + spv + " = { .tag = 0, .i_val = (int64_t)(" + er.code + ") };\n")
+                    } else if er.ty == "Float" {
+                        pre.push("KeelSqlParam " + spv + " = { .tag = 1, .f_val = (" + er.code + ") };\n")
+                    } else {
+                        pre.push("KeelSqlParam " + spv + " = { .tag = 2, .s_val = " + self.val_to_str(er.code, er.ty) + " };\n")
+                    }
+                    pre.push("keel_list_push(&" + pv + ", &" + spv + ");\n")
+                }
+                i += 1
+            }
+            let qv = "__sqlq_" + self.next_tmp().to_string()
+            pre.push("KeelSqlQuery " + qv + " = { .sql = KEEL_STR(\"" + escape_c_str(sql_buf.finish()) + "\"), .params = " + pv + " };\n")
+            return ExprRes { pre: pre.finish(), code: qv, ty: "SqlQuery" }
+        }
+        if e.kind == EXPR_IDENT {
+            let name = e.s1
+            if name == "None" {
+                let mut oty = "Option:Int"
+                if ty_is_opt(expected) { oty = expected }
+                else if ty_is_res(expected) && ty_is_opt(ty_inner(expected)) { oty = ty_inner(expected) }
+                let oc = self.c_type(oty)
+                return ExprRes { pre: "", code: "((" + oc + "){ .is_some = false })", ty: oty }
+            }
+            let lv_opt = self.lookup_var(name)
+            if lv_opt.is_some() {
+                let lv = lv_opt.unwrap()
+                let code = if lv.is_ptr { "(*" + lv.c_name + ")" } else { lv.c_name }
+                return ExprRes { pre: "", code: code, ty: lv.ty }
+            }
+            let ck = self.mk_key(self.cur_mod, name)
+            if self.const_c_lookup.has(ck) {
+                let cn = self.const_c_lookup.get(ck).unwrap()
+                let cty = self.const_ty_lookup.get(ck).unwrap()
+                return ExprRes { pre: "", code: cn, ty: cty }
+            }
+            // Bare enum variant matching expected enum
+            if ty_is_enum(expected) {
+                let ecn = expected.slice(5, expected.len())
+                if self.enums.has(ecn) {
+                    let ei = self.enums.get(ecn).unwrap()
+                    for vi in ei.variants {
+                        if vi.name == name {
+                            return ExprRes { pre: "", code: "((" + ecn + "){ .tag = " + vi.tag.to_string() + " })", ty: expected }
+                        }
+                    }
+                }
+            }
+            // Function pointer reference
+            if self.fn_lookup.has(ck) {
+                let fcn = self.fn_lookup.get(ck).unwrap()
+                return ExprRes { pre: "", code: "(void *)" + fcn, ty: "FnPtr" }
+            }
+            return Err("line " + e.line.to_string() + ": unknown identifier '" + name + "'")
+        }
+        if e.kind == EXPR_UNARY {
+            let er = self.emit_expr(e.a, expected)?
+            if e.i1 == 1 { return ExprRes { pre: er.pre, code: "(-(" + er.code + "))", ty: er.ty } }
+            if e.i1 == 2 { return ExprRes { pre: er.pre, code: "(!(" + er.code + "))", ty: "Bool" } }
+            return ExprRes { pre: er.pre, code: "(~(" + er.code + "))", ty: er.ty }
+        }
+        if e.kind == EXPR_BINARY {
+            let op = e.i1
+            let el = self.emit_expr(e.a, "")?
+            let er = self.emit_expr(e.b, el.ty)?
+            let pre = el.pre + er.pre
+            if el.ty == "String" {
+                if op == BOP_ADD {
+                    return ExprRes { pre: pre, code: "keel_str_concat(" + el.code + ", " + self.val_to_str(er.code, er.ty) + ")", ty: "String" }
+                }
+                if op == BOP_EQ { return ExprRes { pre: pre, code: "keel_str_eq(" + el.code + ", " + er.code + ")", ty: "Bool" } }
+                if op == BOP_NEQ { return ExprRes { pre: pre, code: "(!keel_str_eq(" + el.code + ", " + er.code + "))", ty: "Bool" } }
+                if op == BOP_LT { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") < 0)", ty: "Bool" } }
+                if op == BOP_LTE { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") <= 0)", ty: "Bool" } }
+                if op == BOP_GT { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") > 0)", ty: "Bool" } }
+                if op == BOP_GTE { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") >= 0)", ty: "Bool" } }
+            }
+            if el.ty == "Decimal" {
+                if op == BOP_MUL { return ExprRes { pre: pre, code: "keel_decimal_mul(" + el.code + ", " + er.code + ")", ty: "Decimal" } }
+                if op == BOP_DIV { return ExprRes { pre: pre, code: "keel_decimal_div(" + el.code + ", " + er.code + ")", ty: "Decimal" } }
+            }
+            let mut ops = "+"
+            let mut rty = el.ty
+            if op == BOP_ADD { ops = "+" }
+            else if op == BOP_SUB { ops = "-" }
+            else if op == BOP_MUL { ops = "*" }
+            else if op == BOP_DIV { ops = "/" }
+            else if op == BOP_MOD { ops = "%" }
+            else if op == BOP_EQ { ops = "=="; rty = "Bool" }
+            else if op == BOP_NEQ { ops = "!="; rty = "Bool" }
+            else if op == BOP_LT { ops = "<"; rty = "Bool" }
+            else if op == BOP_LTE { ops = "<="; rty = "Bool" }
+            else if op == BOP_GT { ops = ">"; rty = "Bool" }
+            else if op == BOP_GTE { ops = ">="; rty = "Bool" }
+            else if op == BOP_AND { ops = "&&"; rty = "Bool" }
+            else if op == BOP_OR { ops = "||"; rty = "Bool" }
+            else if op == BOP_BITAND { ops = "&" }
+            else if op == BOP_BITOR { ops = "|" }
+            else if op == BOP_BITXOR { ops = "^" }
+            else if op == BOP_SHL { ops = "<<" }
+            else if op == BOP_SHR { ops = ">>" }
+            return ExprRes { pre: pre, code: "((" + el.code + ") " + ops + " (" + er.code + "))", ty: rty }
+        }
+        if e.kind == EXPR_CAST {
+            let er = self.emit_expr(e.a, "")?
+            let dst_ty = self.resolve_type(self.cur_mod, e.b)
+            let dct = self.c_type(dst_ty)
+            if dst_ty == "Decimal" && er.ty == "Int" {
+                return ExprRes { pre: er.pre, code: "((" + er.code + ") * 1000000LL)", ty: "Decimal" }
+            }
+            return ExprRes { pre: er.pre, code: "((" + dct + ")(" + er.code + "))", ty: dst_ty }
+        }
+        if e.kind == EXPR_STRUCT_LIT {
+            let cn = self.resolve_struct_name(e.s1)
+            if cn == "" { return Err("line " + e.line.to_string() + ": unknown struct '" + e.s1 + "'") }
+            let si = self.structs.get(cn).unwrap()
+            let mut pre = Buf.new(128)
+            let mut inits: List[String] = List.new()
+            let mut fi = 0
+            while fi < e.strs.len() {
+                let fname = e.strs.get(fi)
+                let mut fty = ""
+                for sfi in si.fields {
+                    if sfi.name == fname { fty = sfi.ty; break }
+                }
+                let fv = self.emit_expr(e.kids.get(fi), fty)?
+                pre.push(fv.pre)
+                let cv = if fty.len() > 0 { self.coerce(fv.code, fv.ty, fty) } else { fv.code }
+                inits.push("." + sanitize_ident(fname) + " = " + cv)
+                fi += 1
+            }
+            let init_s = if inits.len() == 0 { "0" } else { inits.join(", ") }
+            return ExprRes { pre: pre.finish(), code: "((" + cn + "){ " + init_s + " })", ty: "Struct:" + cn }
+        }
+        if e.kind == EXPR_LIST_LIT {
+            let elem_ty = if ty_is_list(expected) { ty_inner(expected) } else if e.kids.len() > 0 {
+                let first = self.emit_expr(e.kids.get(0), "")?
+                first.ty
+            } else { "Int" }
+            let ect = self.c_type(elem_ty)
+            let lv = "__lit_" + self.next_tmp().to_string()
+            let cap = if e.kids.len() < 4 { 4 } else { e.kids.len() }
+            let mut pre = Buf.new(128)
+            pre.push("KeelList " + lv + " = keel_list_new((int32_t)sizeof(" + ect + "), " + cap.to_string() + ");\n")
+            for kid in e.kids {
+                let er = self.emit_expr(kid, elem_ty)?
+                pre.push(er.pre)
+                let ev = "__le_" + self.next_tmp().to_string()
+                pre.push(ect + " " + ev + " = " + self.coerce(er.code, er.ty, elem_ty) + ";\nkeel_list_push(&" + lv + ", &" + ev + ");\n")
+            }
+            return ExprRes { pre: pre.finish(), code: lv, ty: "List:" + elem_ty }
+        }
+        if e.kind == EXPR_FIELD {
+            let obj_node = self.prog.pool.exprs.get(e.a)
+            if obj_node.kind == EXPR_IDENT {
+                let base_name = obj_node.s1
+                // Module-qualified constant or function pointer
+                let mk = self.mk_key(self.cur_mod, base_name)
+                if self.mod_alias_lookup.has(mk) {
+                    let tm = self.mod_alias_lookup.get(mk).unwrap()
+                    let ck = self.mk_key(tm, e.s1)
+                    if self.const_c_lookup.has(ck) {
+                        return ExprRes { pre: "", code: self.const_c_lookup.get(ck).unwrap(), ty: self.const_ty_lookup.get(ck).unwrap() }
+                    }
+                    if self.fn_lookup.has(ck) {
+                        return ExprRes { pre: "", code: "(void *)" + self.fn_lookup.get(ck).unwrap(), ty: "FnPtr" }
+                    }
+                }
+                // Enum unit variant: Enum.Variant
+                let tk = self.mk_key(self.cur_mod, base_name)
+                if self.type_lookup.has(tk) {
+                    let tv = self.type_lookup.get(tk).unwrap()
+                    if tv.starts_with("E:") {
+                        let ecn = tv.slice(2, tv.len())
+                        let ei = self.enums.get(ecn).unwrap()
+                        for vi in ei.variants {
+                            if vi.name == e.s1 {
+                                return ExprRes { pre: "", code: "((" + ecn + "){ .tag = " + vi.tag.to_string() + " })", ty: "Enum:" + ecn }
+                            }
+                        }
+                    }
+                }
+            }
+            let eo = self.emit_expr(e.a, "")?
+            if eo.ty == "Err" {
+                if e.s1 == "http_status" { return ExprRes { pre: eo.pre, code: "((int64_t)(" + eo.code + ").http_status)", ty: "Int" } }
+                if e.s1 == "code" { return ExprRes { pre: eo.pre, code: "(" + eo.code + ").code", ty: "String" } }
+                if e.s1 == "public_msg" || e.s1 == "message" { return ExprRes { pre: eo.pre, code: "(" + eo.code + ").public_msg", ty: "String" } }
+                if e.s1 == "internal_msg" { return ExprRes { pre: eo.pre, code: "(" + eo.code + ").internal_msg", ty: "String" } }
+            }
+            if ty_is_struct(eo.ty) {
+                let cn = eo.ty.slice(7, eo.ty.len())
+                if self.structs.has(cn) {
+                    let si = self.structs.get(cn).unwrap()
+                    for fi in si.fields {
+                        if fi.name == e.s1 {
+                            return ExprRes { pre: eo.pre, code: "(" + eo.code + ")." + sanitize_ident(e.s1), ty: fi.ty }
+                        }
+                    }
+                }
+            }
+            return Err("line " + e.line.to_string() + ": unknown field '" + e.s1 + "' on type " + eo.ty)
+        }
+        if e.kind == EXPR_INDEX {
+            let eo = self.emit_expr(e.a, "")?
+            if ty_is_list(eo.ty) {
+                let ei = self.emit_expr(e.b, "Int")?
+                let elem_ty = ty_inner(eo.ty)
+                let ect = self.c_type(elem_ty)
+                return ExprRes { pre: eo.pre + ei.pre, code: "(*(" + ect + " *)keel_list_get_ptr(" + eo.code + ", " + ei.code + "))", ty: elem_ty }
+            }
+            if eo.ty == "String" {
+                let ei = self.emit_expr(e.b, "Int")?
+                return ExprRes { pre: eo.pre + ei.pre, code: "keel_str_byte_at(" + eo.code + ", " + ei.code + ")", ty: "Byte" }
+            }
+            return Err("line " + e.line.to_string() + ": cannot index type " + eo.ty)
+        }
+        if e.kind == EXPR_BLOCK {
+            let br = self.emit_block(e.a, expected)?
+            if br.has_tail {
+                return ExprRes { pre: br.code, code: br.tail_code, ty: br.tail_ty }
+            }
+            return ExprRes { pre: br.code, code: "0", ty: "Unit" }
+        }
+        if e.kind == EXPR_IF {
+            return self.emit_if(e, expected)
+        }
+        if e.kind == EXPR_MATCH {
+            return self.emit_match(e, expected)
+        }
+        if e.kind == EXPR_TRY {
+            let er = self.emit_expr(e.a, "")?
+            let rct = self.c_type(er.ty)
+            let rv = "__try_" + self.next_tmp().to_string()
+            let fn_ret_c = self.c_type(self.cur_fn_ret)
+            let dm = self.cur_defer_mark
+            let inner_ty = if ty_is_res(er.ty) { ty_inner(er.ty) } else { er.ty }
+            let mut pre = er.pre
+            pre = pre + rct + " " + rv + " = " + er.code + ";\n"
+            pre = pre + "if (!" + rv + ".is_ok) { keel_defer_run_until(" + dm + "); return (" + fn_ret_c + "){ .is_ok = false, .err = " + rv + ".err }; }\n"
+            return ExprRes { pre: pre, code: rv + ".ok", ty: inner_ty }
+        }
+        if e.kind == EXPR_COALESCE {
+            let el = self.emit_expr(e.a, "")?
+            let inner_ty = if ty_is_opt(el.ty) { ty_inner(el.ty) } else { el.ty }
+            let oct = self.c_type(el.ty)
+            let ov = "__opt_" + self.next_tmp().to_string()
+            let resv = "__coal_" + self.next_tmp().to_string()
+            let ict = self.c_type(inner_ty)
+            let er = self.emit_expr(e.b, inner_ty)?
+            let mut pre = el.pre
+            pre = pre + oct + " " + ov + " = " + el.code + ";\n"
+            pre = pre + ict + " " + resv + ";\n"
+            pre = pre + "if (" + ov + ".is_some) { " + resv + " = " + ov + ".val; } else {\n" + er.pre + resv + " = " + self.coerce(er.code, er.ty, inner_ty) + ";\n}\n"
+            return ExprRes { pre: pre, code: resv, ty: inner_ty }
+        }
+        if e.kind == EXPR_CATCH {
+            let el = self.emit_expr(e.a, "")?
+            let ok_ty = if ty_is_res(el.ty) { ty_inner(el.ty) } else { el.ty }
+            let rct = self.c_type(el.ty)
+            let rv = "__cr_" + self.next_tmp().to_string()
+            let outv = "__co_" + self.next_tmp().to_string()
+            let ok_ct = self.c_type(ok_ty)
+            let ev = "v_" + sanitize_ident(e.s1) + "_" + self.next_tmp().to_string()
+            self.push_scope()
+            self.define_var(LocalVar { name: e.s1, c_name: ev, ty: "Err", is_ptr: false })
+            let br = self.emit_block(e.b, ok_ty)?
+            self.pop_scope()
+            let mut pre = el.pre
+            pre = pre + rct + " " + rv + " = " + el.code + ";\n"
+            pre = pre + ok_ct + " " + outv + ";\n"
+            pre = pre + "if (" + rv + ".is_ok) { " + outv + " = " + rv + ".ok; } else {\nKeelErr " + ev + " = " + rv + ".err;\n" + br.code
+            if br.has_tail {
+                pre = pre + outv + " = " + self.coerce(br.tail_code, br.tail_ty, ok_ty) + ";\n"
+            }
+            pre = pre + "}\n"
+            return ExprRes { pre: pre, code: outv, ty: ok_ty }
+        }
+        if e.kind == EXPR_WITH {
+            let mut pre = Buf.new(256)
+            let mut cap_id_list: List[Int] = List.new()
+            let mut prev_vars: List[String] = List.new()
+            let mut i = 0
+            while i < e.strs.len() {
+                let cname = e.strs.get(i)
+                let cid = if self.prog.cap_ids.has(cname) { self.prog.cap_ids.get(cname).unwrap() } else { 1 }
+                let ev = self.emit_expr(e.kids.get(i), "")?
+                pre.push(ev.pre)
+                let pv = "__cap_prev_" + self.next_tmp().to_string()
+                let boxed = self.pack_map_val(ev.code, ev.ty)
+                pre.push(boxed.pre)
+                pre.push("int64_t " + pv + " = keel_cap_swap(" + cid.to_string() + ", " + boxed.code + ");\n")
+                cap_id_list.push(cid)
+                prev_vars.push(pv)
+                i += 1
+            }
+            let br = self.emit_block(e.a, expected)?
+            pre.push(br.code)
+            let mut out_code = "0"
+            let mut out_ty = "Unit"
+            if br.has_tail {
+                let rv = "__with_" + self.next_tmp().to_string()
+                let ct = self.c_type(br.tail_ty)
+                pre.push(ct + " " + rv + " = " + br.tail_code + ";\n")
+                out_code = rv
+                out_ty = br.tail_ty
+            }
+            // Restore previous capabilities in reverse
+            let mut ri = cap_id_list.len() - 1
+            while ri >= 0 {
+                pre.push("(void)keel_cap_swap(" + cap_id_list.get(ri).to_string() + ", " + prev_vars.get(ri) + ");\n")
+                ri -= 1
+            }
+            return ExprRes { pre: pre.finish(), code: out_code, ty: out_ty }
+        }
+        if e.kind == EXPR_SCOPE {
+            let sv = "v_" + sanitize_ident(e.s1) + "_" + self.next_tmp().to_string()
+            self.push_scope()
+            self.define_var(LocalVar { name: e.s1, c_name: sv, ty: "Scope", is_ptr: false })
+            let br = self.emit_block(e.a, expected)?
+            self.pop_scope()
+            let mut pre = "KeelScope *" + sv + " = keel_scope_begin();\n" + br.code
+            if br.has_tail {
+                let rv = "__sc_" + self.next_tmp().to_string()
+                let ct = self.c_type(br.tail_ty)
+                pre = pre + ct + " " + rv + " = " + br.tail_code + ";\nkeel_scope_end(" + sv + ");\n"
+                return ExprRes { pre: pre, code: rv, ty: br.tail_ty }
+            }
+            pre = pre + "keel_scope_end(" + sv + ");\n"
+            return ExprRes { pre: pre, code: "0", ty: "Unit" }
+        }
+        if e.kind == EXPR_TRY_TASK {
+            return self.emit_try_task(e, expected)
+        }
+        if e.kind == EXPR_CALL {
+            return self.emit_call(e, expected)
+        }
+        Err("line " + e.line.to_string() + ": unsupported expr kind " + e.kind.to_string())
+    }
+
+    fn resolve_struct_name(self, raw: String) -> String {
+        let dot = raw.index_of(".", 0)
+        if dot > 0 {
+            let m = raw.slice(0, dot)
+            let s = raw.slice(dot + 1, raw.len())
+            let mk = self.mk_key(self.cur_mod, m)
+            if self.mod_alias_lookup.has(mk) {
+                let tm = self.mod_alias_lookup.get(mk).unwrap()
+                let tk = self.mk_key(tm, s)
+                if self.type_lookup.has(tk) {
+                    let tv = self.type_lookup.get(tk).unwrap()
+                    if tv.starts_with("S:") { return tv.slice(2, tv.len()) }
+                }
+            }
+        }
+        let tk = self.mk_key(self.cur_mod, raw)
+        if self.type_lookup.has(tk) {
+            let tv = self.type_lookup.get(tk).unwrap()
+            if tv.starts_with("S:") { return tv.slice(2, tv.len()) }
+        }
+        ""
+    }
+
+    fn emit_if(mut self, e: ExprNode, expected: String) -> ExprRes ! String {
+        let ec = self.emit_expr(e.a, "Bool")?
+        let bt = self.emit_block(e.b, expected)?
+        if e.c >= 0 {
+            let be = self.emit_block(e.c, expected)?
+            if bt.has_tail && be.has_tail && bt.tail_ty != "Unit" {
+                let rty = if expected.len() > 0 && expected != "Unit" { expected } else { bt.tail_ty }
+                let rct = self.c_type(rty)
+                let rv = "__if_" + self.next_tmp().to_string()
+                let tval = self.coerce(bt.tail_code, bt.tail_ty, rty)
+                let eval = self.coerce(be.tail_code, be.tail_ty, rty)
+                let mut pre = ec.pre + rct + " " + rv + ";\n"
+                pre = pre + "if (" + ec.code + ") {\n" + bt.code + rv + " = " + tval + ";\n} else {\n" + be.code + rv + " = " + eval + ";\n}\n"
+                return ExprRes { pre: pre, code: rv, ty: rty }
+            }
+            let mut pre = ec.pre + "if (" + ec.code + ") {\n" + bt.code
+            if bt.has_tail { pre = pre + "(void)(" + bt.tail_code + ");\n" }
+            pre = pre + "} else {\n" + be.code
+            if be.has_tail { pre = pre + "(void)(" + be.tail_code + ");\n" }
+            pre = pre + "}\n"
+            return ExprRes { pre: pre, code: "0", ty: "Unit" }
+        }
+        let mut pre = ec.pre + "if (" + ec.code + ") {\n" + bt.code
+        if bt.has_tail { pre = pre + "(void)(" + bt.tail_code + ");\n" }
+        pre = pre + "}\n"
+        ExprRes { pre: pre, code: "0", ty: "Unit" }
+    }
+
+    fn emit_match(mut self, e: ExprNode, expected: String) -> ExprRes ! String {
+        let es = self.emit_expr(e.a, "")?
+        let sct = self.c_type(es.ty)
+        let sv = "__ms_" + self.next_tmp().to_string()
+        let mut res_ty = if expected.len() > 0 { expected } else { "" }
+
+        let mut arm_conds: List[String] = List.new()
+        let mut arm_binds: List[String] = List.new()
+        let mut arm_pres: List[String] = List.new()
+        let mut arm_codes: List[String] = List.new()
+        let mut arm_tys: List[String] = List.new()
+
+        for aid in e.kids {
+            let arm = self.prog.pool.arms.get(aid)
+            self.push_scope()
+            let mut cond = "true"
+            let mut bind = Buf.new(64)
+
+            if arm.pat_kind == PAT_WILD {
+                cond = "true"
+            } else if arm.pat_kind == PAT_IDENT {
+                cond = "true"
+                let cv = "v_" + sanitize_ident(arm.s_val) + "_" + self.next_tmp().to_string()
+                bind.push(sct + " " + cv + " = " + sv + ";\n")
+                self.define_var(LocalVar { name: arm.s_val, c_name: cv, ty: es.ty, is_ptr: false })
+            } else if arm.pat_kind == PAT_INT {
+                cond = "(" + sv + " == " + arm.i_val.to_string() + "LL)"
+            } else if arm.pat_kind == PAT_BOOL {
+                cond = "(" + sv + " == " + (if arm.b_val { "true" } else { "false" }) + ")"
+            } else if arm.pat_kind == PAT_STR {
+                cond = "keel_str_eq(" + sv + ", KEEL_STR(\"" + escape_c_str(arm.s_val) + "\"))"
+            } else if arm.pat_kind == PAT_NONE {
+                cond = "(!" + sv + ".is_some)"
+            } else if arm.pat_kind == PAT_SOME {
+                cond = "(" + sv + ".is_some)"
+                let it = if ty_is_opt(es.ty) { ty_inner(es.ty) } else { "Int" }
+                let ict = self.c_type(it)
+                let cv = "v_" + sanitize_ident(arm.s_val) + "_" + self.next_tmp().to_string()
+                bind.push(ict + " " + cv + " = " + sv + ".val;\n")
+                self.define_var(LocalVar { name: arm.s_val, c_name: cv, ty: it, is_ptr: false })
+            } else if arm.pat_kind == PAT_OK {
+                cond = "(" + sv + ".is_ok)"
+                let it = if ty_is_res(es.ty) { ty_inner(es.ty) } else { "Int" }
+                let ict = self.c_type(it)
+                let cv = "v_" + sanitize_ident(arm.s_val) + "_" + self.next_tmp().to_string()
+                bind.push(ict + " " + cv + " = " + sv + ".ok;\n")
+                self.define_var(LocalVar { name: arm.s_val, c_name: cv, ty: it, is_ptr: false })
+            } else if arm.pat_kind == PAT_ERR {
+                cond = "(!" + sv + ".is_ok)"
+                let cv = "v_" + sanitize_ident(arm.s_val) + "_" + self.next_tmp().to_string()
+                bind.push("KeelErr " + cv + " = " + sv + ".err;\n")
+                self.define_var(LocalVar { name: arm.s_val, c_name: cv, ty: "Err", is_ptr: false })
+            } else if arm.pat_kind == PAT_ENUM {
+                if ty_is_enum(es.ty) {
+                    let ecn = es.ty.slice(5, es.ty.len())
+                    let ei = self.enums.get(ecn).unwrap()
+                    for vi in ei.variants {
+                        if vi.name == arm.variant {
+                            cond = "(" + sv + ".tag == " + vi.tag.to_string() + ")"
+                            let mut bi = 0
+                            while bi < arm.bindings.len() && bi < vi.fields.len() {
+                                let bname = arm.bindings.get(bi)
+                                let fi = vi.fields.get(bi)
+                                if bname != "_" {
+                                    let fct = self.c_type(fi.ty)
+                                    let cv = "v_" + sanitize_ident(bname) + "_" + self.next_tmp().to_string()
+                                    bind.push(fct + " " + cv + " = " + sv + ".data.v_" + sanitize_ident(vi.name) + "." + sanitize_ident(fi.name) + ";\n")
+                                    self.define_var(LocalVar { name: bname, c_name: cv, ty: fi.ty, is_ptr: false })
+                                }
+                                bi += 1
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            let eb = self.emit_expr(arm.body_expr, res_ty)?
+            self.pop_scope()
+            if res_ty == "" && eb.ty != "Unit" { res_ty = eb.ty }
+            arm_conds.push(cond)
+            arm_binds.push(bind.finish())
+            arm_pres.push(eb.pre)
+            arm_codes.push(eb.code)
+            arm_tys.push(eb.ty)
+        }
+
+        if res_ty == "" { res_ty = "Unit" }
+        let rct = self.c_type(res_ty)
+        let outv = "__mr_" + self.next_tmp().to_string()
+        let mut pre = Buf.new(256)
+        pre.push(es.pre)
+        pre.push(sct + " " + sv + " = " + es.code + ";\n")
+        if res_ty != "Unit" {
+            pre.push(rct + " " + outv + ";\nmemset(&" + outv + ", 0, sizeof(" + outv + "));\n")
+        }
+        let mut i = 0
+        while i < arm_conds.len() {
+            if i == 0 { pre.push("if (" + arm_conds.get(i) + ") {\n") }
+            else { pre.push("else if (" + arm_conds.get(i) + ") {\n") }
+            pre.push(arm_binds.get(i))
+            pre.push(arm_pres.get(i))
+            if res_ty != "Unit" {
+                let cv = self.coerce(arm_codes.get(i), arm_tys.get(i), res_ty)
+                pre.push(outv + " = " + cv + ";\n")
+            } else if arm_codes.get(i).len() > 0 && arm_codes.get(i) != "0" {
+                pre.push("(void)(" + arm_codes.get(i) + ");\n")
+            }
+            pre.push("}\n")
+            i += 1
+        }
+        ExprRes { pre: pre.finish(), code: if res_ty != "Unit" { outv } else { "0" }, ty: res_ty }
+    }
+
+    fn emit_try_task(mut self, e: ExprNode, expected: String) -> ExprRes ! String {
+        let id = self.next_tmp().to_string()
+        let env_ty = "__KeelTaskEnv_" + id
+        let fn_name = "__keel_task_fn_" + id
+        let vars = self.collect_visible_vars()
+
+        let mut pre = Buf.new(256)
+        let mut max_bytes_c = "32ULL * 1024ULL * 1024ULL"
+        if e.a >= 0 {
+            let em = self.emit_expr(e.a, "Int")?
+            pre.push(em.pre)
+            max_bytes_c = "((size_t)(" + em.code + ") * 1024ULL * 1024ULL)"
+        }
+
+        // First emit body into lifted context to determine return type
+        let saved_scopes = self.scopes
+        let saved_ret = self.cur_fn_ret
+        let saved_fall = self.cur_fn_fallible
+        let saved_dm = self.cur_defer_mark
+        self.scopes = List.new()
+        self.push_scope()
+        let mut unpack = Buf.new(256)
+        for lv in vars {
+            let ct = self.c_type(lv.ty)
+            if lv.is_ptr { unpack.push("    " + ct + " *" + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+            else { unpack.push("    " + ct + " " + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+            self.define_var(lv)
+        }
+        let inner_exp = if ty_is_res(expected) { ty_inner(expected) } else { "" }
+        self.cur_fn_ret = if inner_exp.len() > 0 { inner_exp } else { "Unit" }
+        self.cur_fn_fallible = false
+        let dm = "__tdm_" + id
+        self.cur_defer_mark = dm
+        let br = self.emit_block(e.b, inner_exp)?
+        self.scopes = saved_scopes
+        self.cur_fn_ret = saved_ret
+        self.cur_fn_fallible = saved_fall
+        self.cur_defer_mark = saved_dm
+
+        let ok_ty = if br.has_tail { br.tail_ty } else { "Unit" }
+        let ok_ct = self.c_type(ok_ty)
+        let res_ty = "Result:" + ok_ty
+        let res_ct = self.c_type(res_ty)
+
+        self.lifted_decls.push("typedef struct {\n")
+        for lv in vars {
+            let ct = self.c_type(lv.ty)
+            if lv.is_ptr { self.lifted_decls.push("    " + ct + " *" + lv.c_name + ";\n") }
+            else { self.lifted_decls.push("    " + ct + " " + lv.c_name + ";\n") }
+        }
+        self.lifted_decls.push("    " + ok_ct + " __out;\n")
+        self.lifted_decls.push("} " + env_ty + ";\nstatic int64_t " + fn_name + "(void *__raw_env);\n")
+
+        self.lifted_defs.push("static int64_t " + fn_name + "(void *__raw_env) {\n    " + env_ty + " *__env = (" + env_ty + " *)__raw_env;\n    KeelDeferNode *" + dm + " = keel_defer_mark();\n")
+        self.lifted_defs.push(unpack.finish())
+        self.lifted_defs.push(br.code)
+        if br.has_tail {
+            self.lifted_defs.push("    __env->__out = " + br.tail_code + ";\n")
+        } else {
+            self.lifted_defs.push("    __env->__out = 0;\n")
+        }
+        self.lifted_defs.push("    keel_defer_run_until(" + dm + ");\n    return 0;\n}\n\n")
+
+        let ev = "__tenv_" + id
+        let tr = "__tr_" + id
+        let outv = "__tout_" + id
+        pre.push(env_ty + " " + ev + ";\nmemset(&" + ev + ", 0, sizeof(" + ev + "));\n")
+        for lv in vars {
+            pre.push(ev + "." + lv.c_name + " = " + lv.c_name + ";\n")
+        }
+        pre.push("KeelTaskOutcome " + tr + " = keel_task_protect(" + fn_name + ", &" + ev + ", " + max_bytes_c + ");\n")
+        pre.push(res_ct + " " + outv + ";\n")
+        pre.push("if (" + tr + ".ok) { " + outv + ".is_ok = true; " + outv + ".ok = " + ev + ".__out; } else { " + outv + ".is_ok = false; " + outv + ".err = keel_err_http(500, KEEL_STR(\"TASK_TRAP\"), KEEL_STR(\"internal task error\"), " + tr + ".error); }\n")
+        ExprRes { pre: pre.finish(), code: outv, ty: res_ty }
+    }
+
+    fn emit_call(mut self, e: ExprNode, expected: String) -> ExprRes ! String {
+        let callee = self.prog.pool.exprs.get(e.a)
+
+        // 1. Direct Ident calls (built-ins, constructors, user fns)
+        if callee.kind == EXPR_IDENT {
+            let name = callee.s1
+            if name == "print" || name == "println" || name == "eprintln" {
+                let mut pre = Buf.new(128)
+                if e.kids.len() > 0 {
+                    let er = self.emit_expr(e.kids.get(0), "")?
+                    pre.push(er.pre)
+                    let s = self.val_to_str(er.code, er.ty)
+                    if name == "print" { pre.push("keel_print(" + s + ");\n") }
+                    else if name == "println" { pre.push("keel_println(" + s + ");\n") }
+                    else { pre.push("keel_eprintln(" + s + ");\n") }
+                } else if name == "println" {
+                    pre.push("keel_println(KEEL_STR(\"\"));\n")
+                }
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if name == "assert" {
+                let ec = self.emit_expr(e.kids.get(0), "Bool")?
+                let mut msg = "KEEL_STR(\"assertion failed\")"
+                let mut pre = ec.pre
+                if e.kids.len() > 1 {
+                    let em = self.emit_expr(e.kids.get(1), "String")?
+                    pre = pre + em.pre
+                    msg = self.val_to_str(em.code, em.ty)
+                }
+                pre = pre + "if (!(" + ec.code + ")) keel_trap_str(" + msg + ");\n"
+                return ExprRes { pre: pre, code: "0", ty: "Unit" }
+            }
+            if name == "assert_eq" {
+                let ea = self.emit_expr(e.kids.get(0), "")?
+                let eb = self.emit_expr(e.kids.get(1), ea.ty)?
+                let mut pre = ea.pre + eb.pre
+                let eq_c = if ea.ty == "String" { "keel_str_eq(" + ea.code + ", " + eb.code + ")" } else { "((" + ea.code + ") == (" + eb.code + "))" }
+                pre = pre + "if (!" + eq_c + ") keel_trap(\"assert_eq failed\");\n"
+                return ExprRes { pre: pre, code: "0", ty: "Unit" }
+            }
+            if name == "panic" {
+                let em = self.emit_expr(e.kids.get(0), "String")?
+                let pre = em.pre + "keel_trap_str(" + self.val_to_str(em.code, em.ty) + ");\n"
+                return ExprRes { pre: pre, code: "0", ty: if expected.len() > 0 { expected } else { "Unit" } }
+            }
+            if name == "Ok" || name == "ok" {
+                let rty = if ty_is_res(expected) { expected } else { self.cur_fn_ret }
+                let inner_exp = if ty_is_res(rty) { ty_inner(rty) } else { "" }
+                let ev = if e.kids.len() > 0 { self.emit_expr(e.kids.get(0), inner_exp)? } else { ExprRes { pre: "", code: "0", ty: "Unit" } }
+                let final_rty = if ty_is_res(rty) { rty } else { "Result:" + ev.ty }
+                let rct = self.c_type(final_rty)
+                let okv = self.coerce(ev.code, ev.ty, ty_inner(final_rty))
+                return ExprRes { pre: ev.pre, code: "((" + rct + "){ .is_ok = true, .ok = " + okv + " })", ty: final_rty }
+            }
+            if name == "Err" || name == "err" {
+                let rty = if ty_is_res(expected) { expected } else if ty_is_res(self.cur_fn_ret) { self.cur_fn_ret } else { "Result:Unit" }
+                let rct = self.c_type(rty)
+                let ev = self.emit_expr(e.kids.get(0), "")?
+                let err_c = if ev.ty == "Err" {
+                    ev.code
+                } else if ty_is_enum(ev.ty) {
+                    self.enum_to_keel_err(ev.code, ev.ty)
+                } else {
+                    "keel_err_simple(" + self.val_to_str(ev.code, ev.ty) + ")"
+                }
+                return ExprRes { pre: ev.pre, code: "((" + rct + "){ .is_ok = false, .err = " + err_c + " })", ty: rty }
+            }
+            if name == "Some" {
+                let mut opt_exp = ""
+                if ty_is_opt(expected) { opt_exp = expected }
+                else if ty_is_res(expected) && ty_is_opt(ty_inner(expected)) { opt_exp = ty_inner(expected) }
+                let inner_exp = if ty_is_opt(opt_exp) { ty_inner(opt_exp) } else { "" }
+                let ev = self.emit_expr(e.kids.get(0), inner_exp)?
+                let oty = if ty_is_opt(opt_exp) { opt_exp } else { "Option:" + ev.ty }
+                let oct = self.c_type(oty)
+                return ExprRes { pre: ev.pre, code: "((" + oct + "){ .is_some = true, .val = " + ev.code + " })", ty: oty }
+            }
+            if name == "str" {
+                let er = self.emit_expr(e.kids.get(0), "")?
+                return ExprRes { pre: er.pre, code: self.val_to_str(er.code, er.ty), ty: "String" }
+            }
+            if name == "http_error" || name == "http_err" {
+                let e1 = self.emit_expr(e.kids.get(0), "Int")?
+                let e2 = self.emit_expr(e.kids.get(1), "String")?
+                let e3 = self.emit_expr(e.kids.get(2), "String")?
+                let mut pre4 = ""
+                let mut c4 = e3.code
+                if e.kids.len() > 3 {
+                    let e4 = self.emit_expr(e.kids.get(3), "String")?
+                    pre4 = e4.pre
+                    c4 = e4.code
+                }
+                return ExprRes {
+                    pre: e1.pre + e2.pre + e3.pre + pre4,
+                    code: "keel_err_http((int32_t)(" + e1.code + "), " + e2.code + ", " + e3.code + ", " + c4 + ")",
+                    ty: "Err",
+                }
+            }
+            if name == "internal_error" {
+                let e1 = self.emit_expr(e.kids.get(0), "String")?
+                return ExprRes {
+                    pre: e1.pre,
+                    code: "keel_err_http(500, KEEL_STR(\"INTERNAL_ERROR\"), KEEL_STR(\"internal server error\"), " + e1.code + ")",
+                    ty: "Err",
+                }
+            }
+            if name == "cap_get" {
+                let cname = self.prog.pool.exprs.get(e.kids.get(0)).s1
+                let cid = if self.prog.cap_ids.has(cname) { self.prog.cap_ids.get(cname).unwrap() } else { 1 }
+                return ExprRes { pre: "", code: "keel_cap_get(" + cid.to_string() + ")", ty: "Int" }
+            }
+            if name == "cap_is_set" {
+                let cname = self.prog.pool.exprs.get(e.kids.get(0)).s1
+                let cid = if self.prog.cap_ids.has(cname) { self.prog.cap_ids.get(cname).unwrap() } else { 1 }
+                return ExprRes { pre: "", code: "keel_cap_has(" + cid.to_string() + ")", ty: "Bool" }
+            }
+            // User function in current or imported module
+            let fk = self.mk_key(self.cur_mod, name)
+            if self.fn_lookup.has(fk) {
+                let cn = self.fn_lookup.get(fk).unwrap()
+                if self.fns.has(cn) {
+                    return self.emit_direct_call(self.fns.get(cn).unwrap(), e.kids)
+                }
+            }
+            // Bare enum variant constructor
+            if ty_is_enum(expected) {
+                let ecn = expected.slice(5, expected.len())
+                let er_opt = self.try_emit_enum_ctor(ecn, name, e.kids)?
+                if er_opt.is_some() { return er_opt.unwrap() }
+            }
+            // Search any enum in current module with matching variant name
+            for ecn in self.enum_order {
+                let ei = self.enums.get(ecn).unwrap()
+                for vi in ei.variants {
+                    if vi.name == name {
+                        let er_opt = self.try_emit_enum_ctor(ecn, name, e.kids)?
+                        if er_opt.is_some() { return er_opt.unwrap() }
+                    }
+                }
+            }
+            return Err("line " + e.line.to_string() + ": unknown function '" + name + "'")
+        }
+
+        // 2. Field calls: Static Type.method / Module.fn / Enum.Variant(...) / Receiver.method(...)
+        if callee.kind == EXPR_FIELD {
+            let field = callee.s1
+            let obj_node = self.prog.pool.exprs.get(callee.a)
+
+            if obj_node.kind == EXPR_IDENT {
+                let base = obj_node.s1
+                // Built-in static constructors
+                if base == "List" && field == "new" {
+                    let elem_ty = if ty_is_list(expected) { ty_inner(expected) } else { "Int" }
+                    let ect = self.c_type(elem_ty)
+                    return ExprRes { pre: "", code: "keel_list_new((int32_t)sizeof(" + ect + "), 8)", ty: "List:" + elem_ty }
+                }
+                if base == "Map" && field == "new" {
+                    let val_ty = if ty_is_map(expected) { ty_inner(expected) } else { "Int" }
+                    return ExprRes { pre: "", code: "keel_map_new(16)", ty: "Map:" + val_ty }
+                }
+                if base == "Buf" && field == "new" {
+                    let mut pre = ""
+                    let mut cap_c = "64"
+                    if e.kids.len() > 0 {
+                        let ec = self.emit_expr(e.kids.get(0), "Int")?
+                        pre = ec.pre; cap_c = ec.code
+                    }
+                    return ExprRes { pre: pre, code: "keel_buf_new(" + cap_c + ")", ty: "Buf" }
+                }
+                if base == "Secret" && field == "new" {
+                    let ev = self.emit_expr(e.kids.get(0), "")?
+                    let sty = "Secret:" + ev.ty
+                    let sct = self.c_type(sty)
+                    return ExprRes { pre: ev.pre, code: "((" + sct + "){ ._val = " + ev.code + " })", ty: sty }
+                }
+                if base == "Box" && field == "new" {
+                    let ev = self.emit_expr(e.kids.get(0), "")?
+                    let bty = "Box:" + ev.ty
+                    let ict = self.c_type(ev.ty)
+                    let bv = "__bx_" + self.next_tmp().to_string()
+                    let pre = ev.pre + ict + " *" + bv + " = (" + ict + " *)keel_alloc(sizeof(" + ict + "));\n*" + bv + " = " + ev.code + ";\n"
+                    return ExprRes { pre: pre, code: bv, ty: bty }
+                }
+                if base == "Decimal" && field == "from_int" {
+                    let ev = self.emit_expr(e.kids.get(0), "Int")?
+                    return ExprRes { pre: ev.pre, code: "((" + ev.code + ") * 1000000LL)", ty: "Decimal" }
+                }
+                if base == "Decimal" && field == "from_str" {
+                    let ev = self.emit_expr(e.kids.get(0), "String")?
+                    let okv = "__dok_" + self.next_tmp().to_string()
+                    let pre = ev.pre + "bool " + okv + " = false;\n"
+                    return ExprRes { pre: pre, code: "((int64_t)llround(keel_str_to_float(" + ev.code + ", &" + okv + ") * 1000000.0))", ty: "Decimal" }
+                }
+                if base == "Cap" && (field == "has" || field == "get_int" || field == "get_str") {
+                    let cname = self.prog.pool.exprs.get(e.kids.get(0)).s1
+                    let cid = if self.prog.cap_ids.has(cname) { self.prog.cap_ids.get(cname).unwrap() } else { 1 }
+                    if field == "has" {
+                        return ExprRes { pre: "", code: "keel_cap_has(" + cid.to_string() + ")", ty: "Bool" }
+                    }
+                    if field == "get_int" {
+                        return ExprRes { pre: "", code: "keel_cap_get(" + cid.to_string() + ")", ty: "Int" }
+                    }
+                    return ExprRes { pre: "", code: "(*(KeelStr *)(intptr_t)keel_cap_get(" + cid.to_string() + "))", ty: "String" }
+                }
+
+                // Module-qualified function call: mod.fn(...)
+                let mk = self.mk_key(self.cur_mod, base)
+                if self.mod_alias_lookup.has(mk) {
+                    let tm = self.mod_alias_lookup.get(mk).unwrap()
+                    let fk = self.mk_key(tm, field)
+                    if self.fn_lookup.has(fk) {
+                        let cn = self.fn_lookup.get(fk).unwrap()
+                        if self.fns.has(cn) {
+                            return self.emit_direct_call(self.fns.get(cn).unwrap(), e.kids)
+                        }
+                    }
+                }
+
+                // Static type method (e.g. Schema.from_json, Type.new) or Enum.Variant(...)
+                let tk = self.mk_key(self.cur_mod, base)
+                if self.type_lookup.has(tk) {
+                    let tv = self.type_lookup.get(tk).unwrap()
+                    let tcn = tv.slice(2, tv.len())
+                    if tv.starts_with("E:") {
+                        let er_opt = self.try_emit_enum_ctor(tcn, field, e.kids)?
+                        if er_opt.is_some() { return er_opt.unwrap() }
+                    }
+                    let mkey = tcn + "::" + field
+                    if self.methods.has(mkey) {
+                        return self.emit_direct_call(self.methods.get(mkey).unwrap(), e.kids)
+                    }
+                }
+            }
+
+            // Qualified module.Type.method(...) (e.g. json.ObjBuilder.new())
+            if obj_node.kind == EXPR_FIELD {
+                let inner_base = self.prog.pool.exprs.get(obj_node.a)
+                if inner_base.kind == EXPR_IDENT {
+                    let mk = self.mk_key(self.cur_mod, inner_base.s1)
+                    if self.mod_alias_lookup.has(mk) {
+                        let tm = self.mod_alias_lookup.get(mk).unwrap()
+                        let tk = self.mk_key(tm, obj_node.s1)
+                        if self.type_lookup.has(tk) {
+                            let tv = self.type_lookup.get(tk).unwrap()
+                            let tcn = tv.slice(2, tv.len())
+                            if tv.starts_with("E:") {
+                                let er_opt = self.try_emit_enum_ctor(tcn, field, e.kids)?
+                                if er_opt.is_some() { return er_opt.unwrap() }
+                            }
+                            let mkey = tcn + "::" + field
+                            if self.methods.has(mkey) {
+                                return self.emit_direct_call(self.methods.get(mkey).unwrap(), e.kids)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Receiver method call: obj.method(args...)
+            let eo = self.emit_expr(callee.a, "")?
+            return self.emit_method_call(eo.pre, eo.code, eo.ty, field, e.kids, expected)
+        }
+
+        Err("line " + e.line.to_string() + ": unsupported call target")
+    }
+
+    fn enum_to_keel_err(self, ev_c: String, enum_ty: String) -> String {
+        let ecn = enum_ty.slice(5, enum_ty.len())
+        if !self.enums.has(ecn) {
+            return "keel_err_simple(KEEL_STR(\"error\"))"
+        }
+        let ei = self.enums.get(ecn).unwrap()
+        // Build nested ternary selecting http_status, code, public_msg, internal_msg by tag
+        let mut expr = "keel_err_simple(KEEL_STR(\"error\"))"
+        let mut i = ei.variants.len() - 1
+        while i >= 0 {
+            let vi = ei.variants.get(i)
+            let code_s = "KEEL_STR(\"" + vi.name + "\")"
+            let pub_s = if vi.is_internal {
+                "KEEL_STR(\"internal server error\")"
+            } else if vi.fields.len() > 0 && vi.fields.get(0).ty == "String" {
+                "(" + ev_c + ").data.v_" + sanitize_ident(vi.name) + "." + sanitize_ident(vi.fields.get(0).name)
+            } else {
+                "KEEL_STR(\"" + vi.name + "\")"
+            }
+            let int_s = if vi.fields.len() > 0 && vi.fields.get(0).ty == "String" {
+                "(" + ev_c + ").data.v_" + sanitize_ident(vi.name) + "." + sanitize_ident(vi.fields.get(0).name)
+            } else {
+                "KEEL_STR(\"" + vi.name + "\")"
+            }
+            let arm = "keel_err_http(" + vi.http_status.to_string() + ", " + code_s + ", " + pub_s + ", " + int_s + ")"
+            expr = "((" + ev_c + ").tag == " + vi.tag.to_string() + " ? " + arm + " : " + expr + ")"
+            i -= 1
+        }
+        expr
+    }
+
+    fn try_emit_enum_ctor(mut self, ecn: String, vname: String, arg_ids: List[Int]) -> Option[ExprRes] ! String {
+        if !self.enums.has(ecn) { return None }
+        let ei = self.enums.get(ecn).unwrap()
+        for vi in ei.variants {
+            if vi.name == vname {
+                let mut pre = Buf.new(128)
+                if vi.fields.len() == 0 {
+                    return Some(ExprRes { pre: "", code: "((" + ecn + "){ .tag = " + vi.tag.to_string() + " })", ty: "Enum:" + ecn })
+                }
+                let mut inits: List[String] = List.new()
+                let mut i = 0
+                while i < vi.fields.len() && i < arg_ids.len() {
+                    let fi = vi.fields.get(i)
+                    let ev = self.emit_expr(arg_ids.get(i), fi.ty)?
+                    pre.push(ev.pre)
+                    inits.push("." + sanitize_ident(fi.name) + " = " + self.coerce(ev.code, ev.ty, fi.ty))
+                    i += 1
+                }
+                let code = "((" + ecn + "){ .tag = " + vi.tag.to_string() + ", .data.v_" + sanitize_ident(vi.name) + " = { " + inits.join(", ") + " } })"
+                return Some(ExprRes { pre: pre.finish(), code: code, ty: "Enum:" + ecn })
+            }
+        }
+        None
+    }
+
+    fn emit_direct_call(mut self, sig: FnSig, arg_ids: List[Int]) -> ExprRes ! String {
+        let mut pre = Buf.new(128)
+        let mut cargs: List[String] = List.new()
+        let mut i = 0
+        while i < arg_ids.len() {
+            let exp = if i < sig.params.len() { sig.params.get(i).ty } else { "" }
+            let ea = self.emit_expr(arg_ids.get(i), exp)?
+            pre.push(ea.pre)
+            let cv = if exp.len() > 0 { self.coerce(ea.code, ea.ty, exp) } else { ea.code }
+            cargs.push(cv)
+            i += 1
+        }
+        let call_c = sig.c_name + "(" + cargs.join(", ") + ")"
+        if sig.is_extern && sig.ret == "Unit" {
+            pre.push(call_c + ";\n")
+            return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+        }
+        ExprRes { pre: pre.finish(), code: call_c, ty: sig.ret }
+    }
+
+    fn emit_method_call(mut self, pre_in: String, oc: String, ot: String, method: String, arg_ids: List[Int], expected: String) -> ExprRes ! String {
+        let mut pre = Buf.new(256)
+        pre.push(pre_in)
+
+        // User impl methods
+        if ty_is_struct(ot) || ty_is_enum(ot) {
+            let cn = if ty_is_struct(ot) { ot.slice(7, ot.len()) } else { ot.slice(5, ot.len()) }
+            let mkey = cn + "::" + method
+            if self.methods.has(mkey) {
+                let sig = self.methods.get(mkey).unwrap()
+                let mut cargs: List[String] = List.new()
+                let self_mut = sig.params.len() > 0 && sig.params.get(0).is_mut
+                if self_mut { cargs.push("&(" + oc + ")") }
+                else { cargs.push(oc) }
+                let mut i = 0
+                while i < arg_ids.len() {
+                    let exp = if i + 1 < sig.params.len() { sig.params.get(i + 1).ty } else { "" }
+                    let ea = self.emit_expr(arg_ids.get(i), exp)?
+                    pre.push(ea.pre)
+                    let cv = if exp.len() > 0 { self.coerce(ea.code, ea.ty, exp) } else { ea.code }
+                    cargs.push(cv)
+                    i += 1
+                }
+                return ExprRes { pre: pre.finish(), code: sig.c_name + "(" + cargs.join(", ") + ")", ty: sig.ret }
+            }
+        }
+
+        // String built-ins
+        if ot == "String" {
+            if method == "len" { return ExprRes { pre: pre.finish(), code: "(" + oc + ").len", ty: "Int" } }
+            if method == "is_empty" { return ExprRes { pre: pre.finish(), code: "((" + oc + ").len == 0)", ty: "Bool" } }
+            if method == "slice" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                let e2 = self.emit_expr(arg_ids.get(1), "Int")?
+                pre.push(e1.pre); pre.push(e2.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_slice(" + oc + ", " + e1.code + ", " + e2.code + ")", ty: "String" }
+            }
+            if method == "byte_at" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_byte_at(" + oc + ", " + e1.code + ")", ty: "Byte" }
+            }
+            if method == "contains" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "(keel_str_index_of(" + oc + ", " + e1.code + ", 0) >= 0)", ty: "Bool" }
+            }
+            if method == "index_of" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                let mut from_c = "0LL"
+                if arg_ids.len() > 1 {
+                    let e2 = self.emit_expr(arg_ids.get(1), "Int")?
+                    pre.push(e2.pre); from_c = e2.code
+                }
+                return ExprRes { pre: pre.finish(), code: "keel_str_index_of(" + oc + ", " + e1.code + ", " + from_c + ")", ty: "Int" }
+            }
+            if method == "starts_with" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_starts_with(" + oc + ", " + e1.code + ")", ty: "Bool" }
+            }
+            if method == "ends_with" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_ends_with(" + oc + ", " + e1.code + ")", ty: "Bool" }
+            }
+            if method == "trim" { return ExprRes { pre: pre.finish(), code: "keel_str_trim(" + oc + ")", ty: "String" } }
+            if method == "to_lower" { return ExprRes { pre: pre.finish(), code: "keel_str_to_lower(" + oc + ")", ty: "String" } }
+            if method == "to_upper" { return ExprRes { pre: pre.finish(), code: "keel_str_to_upper(" + oc + ")", ty: "String" } }
+            if method == "replace" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                let e2 = self.emit_expr(arg_ids.get(1), "String")?
+                pre.push(e1.pre); pre.push(e2.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_replace(" + oc + ", " + e1.code + ", " + e2.code + ")", ty: "String" }
+            }
+            if method == "split" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_str_split(" + oc + ", " + e1.code + ")", ty: "List:String" }
+            }
+            if method == "to_int" {
+                let okv = "__iok_" + self.next_tmp().to_string()
+                let iv = "__iv_" + self.next_tmp().to_string()
+                let oct = self.c_type("Option:Int")
+                pre.push("bool " + okv + " = false;\nint64_t " + iv + " = keel_str_to_int(" + oc + ", &" + okv + ");\n")
+                return ExprRes { pre: pre.finish(), code: "((" + oct + "){ .is_some = " + okv + ", .val = " + iv + " })", ty: "Option:Int" }
+            }
+            if method == "to_float" {
+                let okv = "__fok_" + self.next_tmp().to_string()
+                let fv = "__fv_" + self.next_tmp().to_string()
+                let oct = self.c_type("Option:Float")
+                pre.push("bool " + okv + " = false;\ndouble " + fv + " = keel_str_to_float(" + oc + ", &" + okv + ");\n")
+                return ExprRes { pre: pre.finish(), code: "((" + oct + "){ .is_some = " + okv + ", .val = " + fv + " })", ty: "Option:Float" }
+            }
+        }
+
+        // Buf built-ins
+        if ot == "Buf" {
+            if method == "push" || method == "push_str" {
+                let e1 = self.emit_expr(arg_ids.get(0), "")?
+                pre.push(e1.pre)
+                pre.push("keel_buf_push_str(" + oc + ", " + self.val_to_str(e1.code, e1.ty) + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "push_byte" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                pre.push(e1.pre)
+                pre.push("keel_buf_push_byte(" + oc + ", (uint8_t)(" + e1.code + "));\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "push_int" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                pre.push(e1.pre)
+                pre.push("keel_buf_push_int(" + oc + ", " + e1.code + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "finish" { return ExprRes { pre: pre.finish(), code: "keel_buf_finish(" + oc + ")", ty: "String" } }
+        }
+
+        // List built-ins
+        if ty_is_list(ot) {
+            let elem_ty = ty_inner(ot)
+            if method == "len" { return ExprRes { pre: pre.finish(), code: "keel_list_len(" + oc + ")", ty: "Int" } }
+            if method == "is_empty" { return ExprRes { pre: pre.finish(), code: "(keel_list_len(" + oc + ") == 0)", ty: "Bool" } }
+            if method == "push" {
+                let e1 = self.emit_expr(arg_ids.get(0), elem_ty)?
+                pre.push(e1.pre)
+                let ect = self.c_type(elem_ty)
+                let ev = "__pe_" + self.next_tmp().to_string()
+                pre.push(ect + " " + ev + " = " + self.coerce(e1.code, e1.ty, elem_ty) + ";\nkeel_list_push(&" + oc + ", &" + ev + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "get" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                pre.push(e1.pre)
+                let ect = self.c_type(elem_ty)
+                return ExprRes { pre: pre.finish(), code: "(*(" + ect + " *)keel_list_get_ptr(" + oc + ", " + e1.code + "))", ty: elem_ty }
+            }
+            if method == "set" {
+                let e1 = self.emit_expr(arg_ids.get(0), "Int")?
+                let e2 = self.emit_expr(arg_ids.get(1), elem_ty)?
+                pre.push(e1.pre); pre.push(e2.pre)
+                let ect = self.c_type(elem_ty)
+                let ev = "__se_" + self.next_tmp().to_string()
+                pre.push(ect + " " + ev + " = " + self.coerce(e2.code, e2.ty, elem_ty) + ";\nkeel_list_set(&" + oc + ", " + e1.code + ", &" + ev + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "pop" {
+                let ect = self.c_type(elem_ty)
+                let pv = "__pop_" + self.next_tmp().to_string()
+                pre.push(ect + " " + pv + ";\nkeel_list_pop(&" + oc + ", &" + pv + ");\n")
+                return ExprRes { pre: pre.finish(), code: pv, ty: elem_ty }
+            }
+            if method == "join" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_list_join(" + oc + ", " + e1.code + ")", ty: "String" }
+            }
+        }
+
+        // Map built-ins
+        if ty_is_map(ot) {
+            let val_ty = ty_inner(ot)
+            if method == "len" { return ExprRes { pre: pre.finish(), code: "keel_map_len(" + oc + ")", ty: "Int" } }
+            if method == "has" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_map_has(" + oc + ", " + e1.code + ")", ty: "Bool" }
+            }
+            if method == "set" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                let e2 = self.emit_expr(arg_ids.get(1), val_ty)?
+                pre.push(e1.pre); pre.push(e2.pre)
+                let vc = self.coerce(e2.code, e2.ty, val_ty)
+                let pk = self.pack_map_val(vc, val_ty)
+                pre.push(pk.pre)
+                pre.push("keel_map_set(&" + oc + ", " + e1.code + ", " + pk.code + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+            if method == "get" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                let opt_ty = "Option:" + val_ty
+                let oct = self.c_type(opt_ty)
+                let rawv = "__mr_" + self.next_tmp().to_string()
+                let fv = "__mf_" + self.next_tmp().to_string()
+                let outv = "__mo_" + self.next_tmp().to_string()
+                let unp = self.unpack_map_val(rawv, val_ty)
+                pre.push("int64_t " + rawv + " = 0;\nbool " + fv + " = keel_map_get(" + oc + ", " + e1.code + ", &" + rawv + ");\n" + oct + " " + outv + ";\nif (" + fv + ") { " + outv + ".is_some = true; " + outv + ".val = " + unp + "; } else { " + outv + ".is_some = false; }\n")
+                return ExprRes { pre: pre.finish(), code: outv, ty: opt_ty }
+            }
+            if method == "remove" {
+                let e1 = self.emit_expr(arg_ids.get(0), "String")?
+                pre.push(e1.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_map_remove(&" + oc + ", " + e1.code + ")", ty: "Bool" }
+            }
+            if method == "keys" { return ExprRes { pre: pre.finish(), code: "keel_map_keys(" + oc + ")", ty: "List:String" } }
+        }
+
+        // Option built-ins
+        if ty_is_opt(ot) {
+            let inner = ty_inner(ot)
+            if method == "is_some" { return ExprRes { pre: pre.finish(), code: "(" + oc + ").is_some", ty: "Bool" } }
+            if method == "is_none" { return ExprRes { pre: pre.finish(), code: "(!(" + oc + ").is_some)", ty: "Bool" } }
+            if method == "unwrap" {
+                let ov = "__ou_" + self.next_tmp().to_string()
+                let oct = self.c_type(ot)
+                pre.push(oct + " " + ov + " = " + oc + ";\nif (!" + ov + ".is_some) keel_trap(\"unwrap on None\");\n")
+                return ExprRes { pre: pre.finish(), code: ov + ".val", ty: inner }
+            }
+            if method == "unwrap_or" {
+                let e1 = self.emit_expr(arg_ids.get(0), inner)?
+                pre.push(e1.pre)
+                let ov = "__ouo_" + self.next_tmp().to_string()
+                let oct = self.c_type(ot)
+                pre.push(oct + " " + ov + " = " + oc + ";\n")
+                return ExprRes { pre: pre.finish(), code: "(" + ov + ".is_some ? " + ov + ".val : (" + e1.code + "))", ty: inner }
+            }
+        }
+
+        // Result built-ins
+        if ty_is_res(ot) {
+            let inner = ty_inner(ot)
+            if method == "is_ok" { return ExprRes { pre: pre.finish(), code: "(" + oc + ").is_ok", ty: "Bool" } }
+            if method == "is_err" { return ExprRes { pre: pre.finish(), code: "(!(" + oc + ").is_ok)", ty: "Bool" } }
+            if method == "unwrap" {
+                let rv = "__ru_" + self.next_tmp().to_string()
+                let rct = self.c_type(ot)
+                pre.push(rct + " " + rv + " = " + oc + ";\nif (!" + rv + ".is_ok) keel_trap_str(" + rv + ".err.internal_msg);\n")
+                return ExprRes { pre: pre.finish(), code: rv + ".ok", ty: inner }
+            }
+            if method == "error" { return ExprRes { pre: pre.finish(), code: "(" + oc + ").err", ty: "Err" } }
+        }
+
+        // Secret / Box / Decimal / primitives
+        if ty_is_sec(ot) {
+            let inner = ty_inner(ot)
+            if method == "expose" { return ExprRes { pre: pre.finish(), code: "(" + oc + ")._val", ty: inner } }
+            if method == "to_string" { return ExprRes { pre: pre.finish(), code: "KEEL_STR(\"[REDACTED]\")", ty: "String" } }
+        }
+        if ty_is_box(ot) && method == "unbox" {
+            return ExprRes { pre: pre.finish(), code: "(*(" + oc + "))", ty: ty_inner(ot) }
+        }
+        if ot == "Decimal" {
+            if method == "to_string" { return ExprRes { pre: pre.finish(), code: "keel_decimal_to_str(" + oc + ")", ty: "String" } }
+            if method == "raw" { return ExprRes { pre: pre.finish(), code: oc, ty: "Int" } }
+        }
+        if (ot == "Int" || ot == "Float" || ot == "Bool" || ot == "Byte") && method == "to_string" {
+            return ExprRes { pre: pre.finish(), code: self.val_to_str(oc, ot), ty: "String" }
+        }
+
+        // Scope.spawn(|| body)
+        if ot == "Scope" && method == "spawn" {
+            let arg_e = self.prog.pool.exprs.get(arg_ids.get(0))
+            let body_id = if arg_e.kind == EXPR_LAMBDA { arg_e.a } else { arg_ids.get(0) }
+            let id = self.next_tmp().to_string()
+            let env_ty = "__KeelSpawnEnv_" + id
+            let fn_name = "__keel_spawn_fn_" + id
+            let vars = self.collect_visible_vars()
+
+            self.lifted_decls.push("typedef struct {\n")
+            let mut has_v = false
+            for lv in vars {
+                if lv.ty != "Scope" {
+                    has_v = true
+                    let ct = self.c_type(lv.ty)
+                    if lv.is_ptr { self.lifted_decls.push("    " + ct + " *" + lv.c_name + ";\n") }
+                    else { self.lifted_decls.push("    " + ct + " " + lv.c_name + ";\n") }
+                }
+            }
+            if !has_v { self.lifted_decls.push("    uint8_t _empty;\n") }
+            self.lifted_decls.push("} " + env_ty + ";\nstatic int64_t " + fn_name + "(void *__raw_env);\n")
+
+            let saved_scopes = self.scopes
+            let saved_ret = self.cur_fn_ret
+            let saved_fall = self.cur_fn_fallible
+            let saved_dm = self.cur_defer_mark
+            self.scopes = List.new()
+            self.push_scope()
+            let mut unpack = Buf.new(256)
+            for lv in vars {
+                if lv.ty != "Scope" {
+                    let ct = self.c_type(lv.ty)
+                    if lv.is_ptr { unpack.push("    " + ct + " *" + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+                    else { unpack.push("    " + ct + " " + lv.c_name + " = __env->" + lv.c_name + ";\n") }
+                    self.define_var(lv)
+                }
+            }
+            let dm = "__sdm_" + id
+            self.cur_fn_ret = "Int"
+            self.cur_fn_fallible = false
+            self.cur_defer_mark = dm
+            let eb = self.emit_expr(body_id, "")?
+            self.scopes = saved_scopes
+            self.cur_fn_ret = saved_ret
+            self.cur_fn_fallible = saved_fall
+            self.cur_defer_mark = saved_dm
+
+            let ret_box = self.pack_map_val(eb.code, eb.ty)
+            self.lifted_defs.push("static int64_t " + fn_name + "(void *__raw_env) {\n    " + env_ty + " *__env = (" + env_ty + " *)__raw_env;\n    (void)__env;\n    KeelDeferNode *" + dm + " = keel_defer_mark();\n")
+            self.lifted_defs.push(unpack.finish())
+            self.lifted_defs.push(eb.pre)
+            self.lifted_defs.push(ret_box.pre)
+            self.lifted_defs.push("    int64_t __rv = " + ret_box.code + ";\n    keel_defer_run_until(" + dm + ");\n    return __rv;\n}\n\n")
+
+            let ev = "__senv_" + id
+            let hv = "__sh_" + id
+            pre.push(env_ty + " *" + ev + " = (" + env_ty + " *)keel_alloc(sizeof(" + env_ty + "));\n")
+            for lv in vars {
+                if lv.ty != "Scope" {
+                    pre.push(ev + "->" + lv.c_name + " = " + lv.c_name + ";\n")
+                }
+            }
+            pre.push("KeelJoinHandle *" + hv + " = keel_scope_spawn(" + oc + ", " + fn_name + ", " + ev + ");\n")
+            return ExprRes { pre: pre.finish(), code: "((int64_t)(intptr_t)" + hv + ")", ty: "Handle:" + eb.ty }
+        }
+
+        // TaskHandle.await()
+        if ot.starts_with("Handle:") && method == "await" {
+            let inner = ty_inner(ot)
+            let ov = "__awo_" + self.next_tmp().to_string()
+            let rv = "__aw_" + self.next_tmp().to_string()
+            pre.push("KeelTaskOutcome " + ov + " = keel_scope_await((KeelJoinHandle *)(intptr_t)(" + oc + "));\nif (!" + ov + ".ok) keel_trap_str(" + ov + ".error);\nint64_t " + rv + " = " + ov + ".value;\n")
+            return ExprRes { pre: pre.finish(), code: self.unpack_map_val(rv, inner), ty: inner }
+        }
+
+        Err("unknown method '" + method + "' on type " + ot)
+    }
+}

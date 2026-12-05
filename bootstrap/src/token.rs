@@ -300,7 +300,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     col += 2;
                     continue;
                 }
-                if ch == b'{' && i + 1 < n && bytes[i + 1] != b'}' && bytes[i + 1] != b'\\' && bytes[i + 1] != b'"' && bytes[i + 1] != b' ' {
+                if ch == b'{' && i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                    // Only interpolate if a closing '}' appears before '"' or newline
+                    let mut k = i + 1;
+                    let mut found_close = false;
+                    while k < n {
+                        let kc = bytes[k];
+                        if kc == b'}' { found_close = true; break; }
+                        if kc == b'"' || kc == b'\n' || kc == b'\\' { break; }
+                        k += 1;
+                    }
+                    if found_close {
                     has_interp = true;
                     if !cur.is_empty() {
                         chunks.push(InterpChunk::Lit(std::mem::take(&mut cur)));
@@ -335,6 +345,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     }
                     chunks.push(InterpChunk::Expr(expr_s));
                     continue;
+                    }
                 }
                 if ch == b'\n' {
                     line += 1;

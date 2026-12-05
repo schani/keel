@@ -1,0 +1,233 @@
+module compiler.c_runtime_emit
+
+// Canonical type helpers & C11 runtime prelude emitter
+
+pub fn is_c_reserved(s: String) -> Bool {
+    if s == "auto" || s == "break" || s == "case" || s == "char" || s == "const" || s == "continue" { return true }
+    if s == "default" || s == "do" || s == "double" || s == "else" || s == "enum" || s == "extern" { return true }
+    if s == "float" || s == "for" || s == "goto" || s == "if" || s == "inline" || s == "int" { return true }
+    if s == "long" || s == "register" || s == "restrict" || s == "return" || s == "short" || s == "signed" { return true }
+    if s == "sizeof" || s == "static" || s == "struct" || s == "switch" || s == "typedef" || s == "union" { return true }
+    if s == "unsigned" || s == "void" || s == "volatile" || s == "while" || s == "bool" || s == "true" || s == "false" { return true }
+    if s == "errno" || s == "stdin" || s == "stdout" || s == "stderr" || s == "main" { return true }
+    false
+}
+
+pub fn sanitize_ident(s: String) -> String {
+    if is_c_reserved(s) {
+        return "k_" + s
+    }
+    s
+}
+
+pub fn escape_c_str(s: String) -> String {
+    let mut b = Buf.new(s.len() + 16)
+    let mut i = 0
+    while i < s.len() {
+        let ch = s.byte_at(i) as Int
+        if ch == 92 { b.push("\\\\") }
+        else if ch == 34 { b.push("\\\"") }
+        else if ch == 10 { b.push("\\n") }
+        else if ch == 13 { b.push("\\r") }
+        else if ch == 9 { b.push("\\t") }
+        else if ch == 0 { b.push("\\0") }
+        else if ch < 32 || ch > 126 {
+            let hex = "0123456789abcdef"
+            b.push("\\x")
+            b.push_byte(hex.byte_at((ch >> 4) & 15) as Int)
+            b.push_byte(hex.byte_at(ch & 15) as Int)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    b.finish()
+}
+
+pub fn mangle_c(ct: String) -> String {
+    let mut b = Buf.new(ct.len() + 4)
+    let mut i = 0
+    while i < ct.len() {
+        let ch = ct.byte_at(i) as Int
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 {
+            b.push_byte(ch)
+        } else if ch == 42 {
+            b.push("_ptr")
+        } else {
+            b.push_byte(95)
+        }
+        i += 1
+    }
+    b.finish()
+}
+
+pub fn ty_is_struct(t: String) -> Bool { t.starts_with("Struct:") }
+pub fn ty_is_enum(t: String) -> Bool { t.starts_with("Enum:") }
+pub fn ty_is_list(t: String) -> Bool { t.starts_with("List:") }
+pub fn ty_is_map(t: String) -> Bool { t.starts_with("Map:") }
+pub fn ty_is_opt(t: String) -> Bool { t.starts_with("Option:") }
+pub fn ty_is_res(t: String) -> Bool { t.starts_with("Result:") }
+pub fn ty_is_sec(t: String) -> Bool { t.starts_with("Secret:") }
+pub fn ty_is_box(t: String) -> Bool { t.starts_with("Box:") }
+
+pub fn ty_inner(t: String) -> String {
+    let idx = t.index_of(":", 0)
+    if idx < 0 { return t }
+    t.slice(idx + 1, t.len())
+}
+
+pub fn emit_c_prelude() -> String {
+    let mut b = Buf.new(8192)
+    b.push("#include \"keel_rt.h\"\n")
+    b.push("#include <stdio.h>\n")
+    b.push("#include <stdlib.h>\n")
+    b.push("#include <string.h>\n")
+    b.push("#include <math.h>\n\n")
+
+    b.push("typedef struct {\n")
+    b.push("    int32_t kind;\n")
+    b.push("    int32_t http_status;\n")
+    b.push("    KeelStr code;\n")
+    b.push("    KeelStr public_msg;\n")
+    b.push("    KeelStr internal_msg;\n")
+    b.push("    int64_t payload;\n")
+    b.push("} KeelErr;\n\n")
+
+    b.push("typedef struct {\n")
+    b.push("    void *fn;\n")
+    b.push("    void *env;\n")
+    b.push("} KeelClosure;\n\n")
+
+    b.push("static inline KeelErr keel_err_simple(KeelStr msg) {\n")
+    b.push("    return (KeelErr){ .kind = 1, .http_status = 500, .code = KEEL_STR(\"ERR\"), .public_msg = msg, .internal_msg = msg, .payload = 0 };\n")
+    b.push("}\n\n")
+
+    b.push("static inline KeelErr keel_err_http(int32_t status, KeelStr code, KeelStr pub_msg, KeelStr int_msg) {\n")
+    b.push("    return (KeelErr){ .kind = 2, .http_status = status, .code = code, .public_msg = pub_msg, .internal_msg = int_msg, .payload = 0 };\n")
+    b.push("}\n\n")
+
+    b.push("static inline KeelStr keel_decimal_to_str(int64_t scaled) {\n")
+    b.push("    bool neg = scaled < 0;\n")
+    b.push("    int64_t v = neg ? -scaled : scaled;\n")
+    b.push("    int64_t whole = v / 1000000LL;\n")
+    b.push("    int64_t frac = v % 1000000LL;\n")
+    b.push("    char buf[64];\n")
+    b.push("    int n = snprintf(buf, sizeof(buf), \"%s%lld.%06lld\", neg ? \"-\" : \"\", (long long)whole, (long long)frac);\n")
+    b.push("    while (n > 1 && buf[n - 1] == '0' && buf[n - 2] != '.') n--;\n")
+    b.push("    buf[n] = '\\0';\n")
+    b.push("    return keel_str_from_cstr(buf);\n")
+    b.push("}\n\n")
+
+    b.push("static inline int64_t keel_decimal_mul(int64_t a, int64_t b) {\n")
+    b.push("    return (int64_t)(((__int128)a * (__int128)b) / 1000000LL);\n")
+    b.push("}\n\n")
+
+    b.push("static inline int64_t keel_decimal_div(int64_t a, int64_t b) {\n")
+    b.push("    if (b == 0) keel_trap(\"decimal division by zero\");\n")
+    b.push("    return (int64_t)(((__int128)a * 1000000LL) / (__int128)b);\n")
+    b.push("}\n\n")
+
+    b.push("static inline KeelStr keel_json_escape(KeelStr s) {\n")
+    b.push("    KeelBuf *b = keel_buf_new(s.len + 8);\n")
+    b.push("    keel_buf_push_byte(b, '\"');\n")
+    b.push("    for (int64_t i = 0; i < s.len; i++) {\n")
+    b.push("        uint8_t ch = (uint8_t)s.ptr[i];\n")
+    b.push("        if (ch == '\"') keel_buf_push_str(b, KEEL_STR(\"\\\\\\\"\"));\n")
+    b.push("        else if (ch == '\\\\') keel_buf_push_str(b, KEEL_STR(\"\\\\\\\\\"));\n")
+    b.push("        else if (ch == '\\n') keel_buf_push_str(b, KEEL_STR(\"\\\\n\"));\n")
+    b.push("        else if (ch == '\\r') keel_buf_push_str(b, KEEL_STR(\"\\\\r\"));\n")
+    b.push("        else if (ch == '\\t') keel_buf_push_str(b, KEEL_STR(\"\\\\t\"));\n")
+    b.push("        else keel_buf_push_byte(b, ch);\n")
+    b.push("    }\n")
+    b.push("    keel_buf_push_byte(b, '\"');\n")
+    b.push("    return keel_buf_finish(b);\n")
+    b.push("}\n\n")
+
+    b.push("static bool keel_json_find_field(KeelStr json, KeelStr key, KeelStr *out_val) {\n")
+    b.push("    int64_t i = 0;\n")
+    b.push("    while (i < json.len && (json.ptr[i] == ' ' || json.ptr[i] == '\\t' || json.ptr[i] == '\\n' || json.ptr[i] == '\\r')) i++;\n")
+    b.push("    if (i >= json.len || json.ptr[i] != '{') return false;\n")
+    b.push("    i++;\n")
+    b.push("    while (i < json.len) {\n")
+    b.push("        while (i < json.len && (json.ptr[i] == ' ' || json.ptr[i] == '\\t' || json.ptr[i] == '\\n' || json.ptr[i] == '\\r' || json.ptr[i] == ',')) i++;\n")
+    b.push("        if (i >= json.len || json.ptr[i] == '}') break;\n")
+    b.push("        if (json.ptr[i] != '\"') return false;\n")
+    b.push("        i++;\n")
+    b.push("        int64_t ks = i;\n")
+    b.push("        while (i < json.len && json.ptr[i] != '\"') { if (json.ptr[i] == '\\\\') i++; i++; }\n")
+    b.push("        KeelStr cur_key = keel_str_slice(json, ks, i);\n")
+    b.push("        if (i < json.len) i++;\n")
+    b.push("        while (i < json.len && (json.ptr[i] == ' ' || json.ptr[i] == '\\t' || json.ptr[i] == '\\n' || json.ptr[i] == '\\r')) i++;\n")
+    b.push("        if (i >= json.len || json.ptr[i] != ':') return false;\n")
+    b.push("        i++;\n")
+    b.push("        while (i < json.len && (json.ptr[i] == ' ' || json.ptr[i] == '\\t' || json.ptr[i] == '\\n' || json.ptr[i] == '\\r')) i++;\n")
+    b.push("        int64_t vs = i;\n")
+    b.push("        if (i < json.len && json.ptr[i] == '\"') {\n")
+    b.push("            i++;\n")
+    b.push("            while (i < json.len && json.ptr[i] != '\"') { if (json.ptr[i] == '\\\\') i++; i++; }\n")
+    b.push("            if (i < json.len) i++;\n")
+    b.push("        } else if (i < json.len && (json.ptr[i] == '{' || json.ptr[i] == '[')) {\n")
+    b.push("            int d = 1; i++; bool in_s = false;\n")
+    b.push("            while (i < json.len && d > 0) {\n")
+    b.push("                char ch = json.ptr[i];\n")
+    b.push("                if (ch == '\"' && (i == 0 || json.ptr[i - 1] != '\\\\')) in_s = !in_s;\n")
+    b.push("                else if (!in_s && (ch == '{' || ch == '[')) d++;\n")
+    b.push("                else if (!in_s && (ch == '}' || ch == ']')) d--;\n")
+    b.push("                i++;\n")
+    b.push("            }\n")
+    b.push("        } else {\n")
+    b.push("            while (i < json.len && json.ptr[i] != ',' && json.ptr[i] != '}' && json.ptr[i] != ' ' && json.ptr[i] != '\\n' && json.ptr[i] != '\\r' && json.ptr[i] != '\\t') i++;\n")
+    b.push("        }\n")
+    b.push("        int64_t ve = i;\n")
+    b.push("        if (keel_str_eq(cur_key, key)) { *out_val = keel_str_slice(json, vs, ve); return true; }\n")
+    b.push("    }\n")
+    b.push("    return false;\n")
+    b.push("}\n\n")
+
+    b.push("static KeelStr keel_json_unquote(KeelStr s, bool *ok) {\n")
+    b.push("    if (s.len < 2 || s.ptr[0] != '\"' || s.ptr[s.len - 1] != '\"') { if (ok) *ok = false; return KEEL_STR(\"\"); }\n")
+    b.push("    KeelBuf *b = keel_buf_new(s.len);\n")
+    b.push("    for (int64_t i = 1; i < s.len - 1; i++) {\n")
+    b.push("        if (s.ptr[i] == '\\\\' && i + 1 < s.len - 1) {\n")
+    b.push("            i++;\n")
+    b.push("            switch (s.ptr[i]) {\n")
+    b.push("                case 'n': keel_buf_push_byte(b, '\\n'); break;\n")
+    b.push("                case 'r': keel_buf_push_byte(b, '\\r'); break;\n")
+    b.push("                case 't': keel_buf_push_byte(b, '\\t'); break;\n")
+    b.push("                case '\"': keel_buf_push_byte(b, '\"'); break;\n")
+    b.push("                case '\\\\': keel_buf_push_byte(b, '\\\\'); break;\n")
+    b.push("                default: keel_buf_push_byte(b, (uint8_t)s.ptr[i]); break;\n")
+    b.push("            }\n")
+    b.push("        } else { keel_buf_push_byte(b, (uint8_t)s.ptr[i]); }\n")
+    b.push("    }\n")
+    b.push("    if (ok) *ok = true;\n")
+    b.push("    return keel_buf_finish(b);\n")
+    b.push("}\n\n")
+
+    b.push("static KeelList keel_str_split(KeelStr s, KeelStr sep) {\n")
+    b.push("    KeelList out = keel_list_new((int32_t)sizeof(KeelStr), 8);\n")
+    b.push("    if (sep.len == 0) { keel_list_push(&out, &s); return out; }\n")
+    b.push("    int64_t pos = 0;\n")
+    b.push("    while (pos <= s.len) {\n")
+    b.push("        int64_t idx = keel_str_index_of(s, sep, pos);\n")
+    b.push("        if (idx < 0) { KeelStr part = keel_str_slice(s, pos, s.len); keel_list_push(&out, &part); break; }\n")
+    b.push("        KeelStr part = keel_str_slice(s, pos, idx);\n")
+    b.push("        keel_list_push(&out, &part);\n")
+    b.push("        pos = idx + sep.len;\n")
+    b.push("    }\n")
+    b.push("    return out;\n")
+    b.push("}\n\n")
+
+    b.push("static KeelStr keel_list_join(KeelList lst, KeelStr sep) {\n")
+    b.push("    int64_t n = keel_list_len(lst);\n")
+    b.push("    KeelBuf *b = keel_buf_new(n * 16 + 16);\n")
+    b.push("    for (int64_t i = 0; i < n; i++) {\n")
+    b.push("        if (i > 0) keel_buf_push_str(b, sep);\n")
+    b.push("        KeelStr s = *(KeelStr *)keel_list_get_ptr(lst, i);\n")
+    b.push("        keel_buf_push_str(b, s);\n")
+    b.push("    }\n")
+    b.push("    return keel_buf_finish(b);\n")
+    b.push("}\n\n")
+
+    b.finish()
+}

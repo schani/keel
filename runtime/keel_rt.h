@@ -285,6 +285,7 @@ typedef struct {
 
 KeelProcResult keel_proc_run(KeelStr cmd);
 int64_t keel_proc_exec(KeelStr cmd);
+int64_t keel_proc_passthrough(KeelStr cmd);
 KeelStr keel_proc_capture(KeelStr cmd);
 KeelStr keel_proc_last_stderr(void);
 

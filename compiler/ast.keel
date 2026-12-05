@@ -1,0 +1,305 @@
+module compiler.ast
+
+// Flat arena-backed AST node pools (indexed by Int, -1 = none)
+
+// TypeNode kinds
+pub const TY_NAMED: Int = 1     // name, args (List[Int] of TypeNode ids)
+pub const TY_FN: Int = 2        // args = param TypeNode ids, ret = return TypeNode id
+pub const TY_UNIT: Int = 3
+
+// ItemNode kinds
+pub const ITEM_FN: Int = 1
+pub const ITEM_EXTERN_FN: Int = 2
+pub const ITEM_STRUCT: Int = 3
+pub const ITEM_SCHEMA: Int = 4
+pub const ITEM_ENUM: Int = 5
+pub const ITEM_IMPL: Int = 6
+pub const ITEM_CAP: Int = 7
+pub const ITEM_CONST: Int = 8
+pub const ITEM_TEST: Int = 9
+
+// StmtNode kinds
+pub const STMT_LET: Int = 1       // name, is_mut, ty_id, expr_id
+pub const STMT_ASSIGN: Int = 2    // op (1=set,2=add,3=sub,4=mul,5=div), target_id, expr_id
+pub const STMT_EXPR: Int = 3      // expr_id
+pub const STMT_RETURN: Int = 4    // expr_id (-1 if bare return)
+pub const STMT_BREAK: Int = 5
+pub const STMT_CONTINUE: Int = 6
+pub const STMT_WHILE: Int = 7     // expr_id (cond), block_id
+pub const STMT_FOR_RANGE: Int = 8 // name, expr_id (start), expr2_id (end), is_mut (inclusive), block_id
+pub const STMT_FOR_IN: Int = 9    // name, expr_id (iter), block_id
+pub const STMT_DEFER: Int = 10    // expr_id (body)
+
+// ExprNode kinds
+pub const EXPR_INT: Int = 1       // i1
+pub const EXPR_FLOAT: Int = 2     // f1, s1 (raw text)
+pub const EXPR_DEC: Int = 3       // i1 (scaled * 1e6)
+pub const EXPR_BOOL: Int = 4      // b1
+pub const EXPR_STR: Int = 5       // s1
+pub const EXPR_INTERP: Int = 6    // s1 (template with {expr})
+pub const EXPR_SQL: Int = 7       // s1 (raw sql), strs (param names)
+pub const EXPR_IDENT: Int = 8     // s1
+pub const EXPR_UNARY: Int = 9     // i1 (op: 1=neg,2=not,3=bitnot), a (expr)
+pub const EXPR_BINARY: Int = 10   // i1 (op), a (lhs), b (rhs)
+pub const EXPR_CALL: Int = 11     // a (callee), kids (arg expr ids), strs (arg names, "" if positional)
+pub const EXPR_FIELD: Int = 12    // a (obj), s1 (field)
+pub const EXPR_INDEX: Int = 13    // a (obj), b (idx)
+pub const EXPR_STRUCT_LIT: Int = 14 // s1 (type name), strs (field names), kids (field expr ids)
+pub const EXPR_LIST_LIT: Int = 15 // kids (elem expr ids)
+pub const EXPR_BLOCK: Int = 16    // a (block_id)
+pub const EXPR_IF: Int = 17       // a (cond expr), b (then block), c (else expr or -1)
+pub const EXPR_MATCH: Int = 18    // a (scrutinee expr), kids (ArmNode ids)
+pub const EXPR_TRY: Int = 19      // a (inner expr)
+pub const EXPR_CATCH: Int = 20    // a (inner expr), s1 (bind), b (handler expr)
+pub const EXPR_COALESCE: Int = 21 // a (lhs), b (rhs)
+pub const EXPR_WITH: Int = 22     // strs (cap names), kids (val expr ids), a (block_id)
+pub const EXPR_SCOPE: Int = 23    // s1 (handle var), a (block_id)
+pub const EXPR_TRY_TASK: Int = 24 // a (max_mem expr or -1), b (block_id)
+pub const EXPR_LAMBDA: Int = 25   // strs (param names), a (body expr)
+pub const EXPR_CAST: Int = 26     // a (expr), b (TypeNode id)
+pub const EXPR_UNIT: Int = 27     // ()
+
+// Binary op codes
+pub const BOP_ADD: Int = 1
+pub const BOP_SUB: Int = 2
+pub const BOP_MUL: Int = 3
+pub const BOP_DIV: Int = 4
+pub const BOP_MOD: Int = 5
+pub const BOP_EQ: Int = 6
+pub const BOP_NEQ: Int = 7
+pub const BOP_LT: Int = 8
+pub const BOP_LTE: Int = 9
+pub const BOP_GT: Int = 10
+pub const BOP_GTE: Int = 11
+pub const BOP_AND: Int = 12
+pub const BOP_OR: Int = 13
+pub const BOP_BITAND: Int = 14
+pub const BOP_BITOR: Int = 15
+pub const BOP_BITXOR: Int = 16
+pub const BOP_SHL: Int = 17
+pub const BOP_SHR: Int = 18
+
+// Pattern kinds in ArmNode
+pub const PAT_WILD: Int = 1
+pub const PAT_IDENT: Int = 2
+pub const PAT_INT: Int = 3
+pub const PAT_STR: Int = 4
+pub const PAT_BOOL: Int = 5
+pub const PAT_ENUM: Int = 6  // enum_name (opt), variant, bindings (strs)
+pub const PAT_SOME: Int = 7  // s_val = binding
+pub const PAT_NONE: Int = 8
+pub const PAT_OK: Int = 9    // s_val = binding
+pub const PAT_ERR: Int = 10  // s_val = binding
+
+pub struct TypeNode {
+    pub kind: Int,
+    pub name: String,
+    pub args: List[Int],
+    pub ret: Int,
+}
+
+pub struct AttrNode {
+    pub name: String,
+    pub args: List[Int], // ExprNode ids
+}
+
+pub struct ParamNode {
+    pub name: String,
+    pub is_mut: Bool,
+    pub ty_id: Int,
+}
+
+pub struct FieldNode {
+    pub name: String,
+    pub is_pub: Bool,
+    pub ty_id: Int,
+    pub attrs: List[Int], // AttrNode ids
+    pub default_expr: Int, // ExprNode id or -1
+}
+
+pub struct VariantNode {
+    pub name: String,
+    pub attrs: List[Int], // AttrNode ids
+    pub fields: List[Int], // FieldNode ids
+}
+
+pub struct BlockNode {
+    pub stmts: List[Int], // StmtNode ids
+    pub tail: Int,        // ExprNode id or -1
+}
+
+pub struct StmtNode {
+    pub kind: Int,
+    pub line: Int,
+    pub name: String,
+    pub is_mut: Bool,
+    pub op: Int,
+    pub ty_id: Int,
+    pub target_id: Int,
+    pub expr_id: Int,
+    pub expr2_id: Int,
+    pub block_id: Int,
+}
+
+pub struct ArmNode {
+    pub pat_kind: Int,
+    pub enum_name: String,
+    pub variant: String,
+    pub s_val: String,
+    pub i_val: Int,
+    pub b_val: Bool,
+    pub bindings: List[String],
+    pub body_expr: Int,
+}
+
+pub struct ExprNode {
+    pub kind: Int,
+    pub line: Int,
+    pub s1: String,
+    pub i1: Int,
+    pub b1: Bool,
+    pub f1: Float,
+    pub a: Int,
+    pub b: Int,
+    pub c: Int,
+    pub kids: List[Int],
+    pub strs: List[String],
+}
+
+pub struct ImportNode {
+    pub path: List[String],
+    pub alias: String,
+    pub line: Int,
+}
+
+pub struct ItemNode {
+    pub kind: Int,
+    pub line: Int,
+    pub name: String,
+    pub is_pub: Bool,
+    pub c_symbol: String,     // for extern fn
+    pub attrs: List[Int],     // AttrNode ids
+    pub params: List[Int],    // ParamNode ids (for fn)
+    pub ret_ty: Int,          // TypeNode id (-1 = Unit)
+    pub is_fallible: Bool,
+    pub err_types: List[Int], // TypeNode ids
+    pub uses_caps: List[String],
+    pub block_id: Int,        // BlockNode id (-1 if extern/struct/etc)
+    pub fields: List[Int],    // FieldNode ids (struct/schema)
+    pub variants: List[Int],  // VariantNode ids (enum)
+    pub methods: List[Int],   // ItemNode ids (impl)
+    pub expr_id: Int,         // ExprNode id (const)
+}
+
+pub struct ModuleNode {
+    pub name: String,
+    pub file_path: String,
+    pub imports: List[Int], // ImportNode ids
+    pub items: List[Int],   // ItemNode ids
+}
+
+pub struct AstPool {
+    pub types: List[TypeNode],
+    pub attrs: List[AttrNode],
+    pub params: List[ParamNode],
+    pub fields: List[FieldNode],
+    pub variants: List[VariantNode],
+    pub blocks: List[BlockNode],
+    pub stmts: List[StmtNode],
+    pub arms: List[ArmNode],
+    pub exprs: List[ExprNode],
+    pub imports: List[ImportNode],
+    pub items: List[ItemNode],
+    pub modules: List[ModuleNode],
+}
+
+pub fn new_pool() -> AstPool {
+    AstPool {
+        types: List.new(),
+        attrs: List.new(),
+        params: List.new(),
+        fields: List.new(),
+        variants: List.new(),
+        blocks: List.new(),
+        stmts: List.new(),
+        arms: List.new(),
+        exprs: List.new(),
+        imports: List.new(),
+        items: List.new(),
+        modules: List.new(),
+    }
+}
+
+impl AstPool {
+    pub fn add_type(mut self, n: TypeNode) -> Int {
+        let id = self.types.len()
+        self.types.push(n)
+        id
+    }
+
+    pub fn add_attr(mut self, n: AttrNode) -> Int {
+        let id = self.attrs.len()
+        self.attrs.push(n)
+        id
+    }
+
+    pub fn add_param(mut self, n: ParamNode) -> Int {
+        let id = self.params.len()
+        self.params.push(n)
+        id
+    }
+
+    pub fn add_field(mut self, n: FieldNode) -> Int {
+        let id = self.fields.len()
+        self.fields.push(n)
+        id
+    }
+
+    pub fn add_variant(mut self, n: VariantNode) -> Int {
+        let id = self.variants.len()
+        self.variants.push(n)
+        id
+    }
+
+    pub fn add_block(mut self, n: BlockNode) -> Int {
+        let id = self.blocks.len()
+        self.blocks.push(n)
+        id
+    }
+
+    pub fn add_stmt(mut self, n: StmtNode) -> Int {
+        let id = self.stmts.len()
+        self.stmts.push(n)
+        id
+    }
+
+    pub fn add_arm(mut self, n: ArmNode) -> Int {
+        let id = self.arms.len()
+        self.arms.push(n)
+        id
+    }
+
+    pub fn add_expr(mut self, n: ExprNode) -> Int {
+        let id = self.exprs.len()
+        self.exprs.push(n)
+        id
+    }
+
+    pub fn add_import(mut self, n: ImportNode) -> Int {
+        let id = self.imports.len()
+        self.imports.push(n)
+        id
+    }
+
+    pub fn add_item(mut self, n: ItemNode) -> Int {
+        let id = self.items.len()
+        self.items.push(n)
+        id
+    }
+
+    pub fn add_module(mut self, n: ModuleNode) -> Int {
+        let id = self.modules.len()
+        self.modules.push(n)
+        id
+    }
+}
