@@ -1,0 +1,244 @@
+module protocol
+
+import std.json
+
+// Pure Keel NATS 2.x wire protocol parser, validator, and frame formatters.
+
+pub const CRLF: String = "\r\n"
+pub const OK_LINE: String = "+OK\r\n"
+pub const PONG_LINE: String = "PONG\r\n"
+pub const PING_LINE: String = "PING\r\n"
+pub const NO_RESPONDERS_HDR: String = "NATS/1.0 503\r\n\r\n"
+
+// Client option bitflags
+pub const FLAG_ECHO: Int = 1
+pub const FLAG_HEADERS: Int = 2
+pub const FLAG_NO_RESPONDERS: Int = 4
+pub const FLAG_VERBOSE: Int = 8
+pub const FLAG_PEDANTIC: Int = 16
+pub const FLAG_AUTHED: Int = 32
+
+pub struct ConnectOpts {
+    verbose: Bool
+    pedantic: Bool
+    echo: Bool
+    headers: Bool
+    no_responders: Bool
+    auth_token: String
+    user: String
+    pass: String
+    name: String
+    lang: String
+    version: String
+}
+
+pub fn err_line(msg: String) -> String {
+    "-ERR '" + msg + "'\r\n"
+}
+
+pub fn info_line(server_id: String, server_name: String, host: String, port: Int,
+                 max_payload: Int, auth_required: Bool, client_id: Int) -> String {
+    let mut b = json.ObjBuilder.new()
+    b.str_field("server_id", server_id)
+    b.str_field("server_name", server_name)
+    b.str_field("version", "2.10.0-keel")
+    b.int_field("proto", 1)
+    b.str_field("host", host)
+    b.int_field("port", port)
+    b.bool_field("headers", true)
+    b.int_field("max_payload", max_payload)
+    b.int_field("client_id", client_id)
+    if auth_required {
+        b.bool_field("auth_required", true)
+    }
+    "INFO " + b.finish() + "\r\n"
+}
+
+pub fn msg_header(subject: String, sid: String, reply: String, payload_len: Int) -> String {
+    let mut b = Buf.new()
+    b.push("MSG ")
+    b.push(subject)
+    b.push_byte(32)
+    b.push(sid)
+    if reply.len() > 0 {
+        b.push_byte(32)
+        b.push(reply)
+    }
+    b.push_byte(32)
+    b.push_int(payload_len)
+    b.push("\r\n")
+    b.finish()
+}
+
+pub fn hmsg_header(subject: String, sid: String, reply: String, hdr_len: Int, total_len: Int) -> String {
+    let mut b = Buf.new()
+    b.push("HMSG ")
+    b.push(subject)
+    b.push_byte(32)
+    b.push(sid)
+    if reply.len() > 0 {
+        b.push_byte(32)
+        b.push(reply)
+    }
+    b.push_byte(32)
+    b.push_int(hdr_len)
+    b.push_byte(32)
+    b.push_int(total_len)
+    b.push("\r\n")
+    b.finish()
+}
+
+pub fn no_responders_frame(reply: String, sid: String) -> String {
+    let mut b = Buf.new()
+    b.push("HMSG ")
+    b.push(reply)
+    b.push_byte(32)
+    b.push(sid)
+    b.push(" 16 16\r\nNATS/1.0 503\r\n\r\n\r\n")
+    b.finish()
+}
+
+// Fast ASCII uppercase helper for case-insensitive command prefix matching
+pub fn upper_byte(b: Int) -> Int {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+pub fn is_space(b: Int) -> Bool {
+    b == 32 || b == 9
+}
+
+// Parse non-negative base-10 integer in s[start..end); returns -1 on invalid input
+pub fn parse_uint(s: String, start: Int, end: Int) -> Int {
+    if start >= end { return -1 }
+    let mut val = 0
+    let mut i = start
+    while i < end {
+        let ch = s.byte_at(i) as Int
+        if ch < 48 || ch > 57 { return -1 }
+        val = val * 10 + (ch - 48)
+        if val > 2147483647 { return -1 }
+        i += 1
+    }
+    val
+}
+
+pub fn skip_spaces(s: String, pos: Int, end: Int) -> Int {
+    let mut i = pos
+    while i < end && is_space(s.byte_at(i) as Int) {
+        i += 1
+    }
+    i
+}
+
+pub fn find_space(s: String, pos: Int, end: Int) -> Int {
+    let mut i = pos
+    while i < end && !is_space(s.byte_at(i) as Int) {
+        i += 1
+    }
+    i
+}
+
+// Match ASCII command word at s[start..word_end) case-insensitively against uppercase literal
+pub fn cmd_eq(s: String, start: Int, end: Int, upper_cmd: String) -> Bool {
+    let n = upper_cmd.len()
+    if end - start != n { return false }
+    for i in 0..n {
+        if upper_byte(s.byte_at(start + i) as Int) != (upper_cmd.byte_at(i) as Int) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_pub_subject(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let mut tok_len = 0
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 || ch == 42 || ch == 62 {
+            return false
+        }
+        if ch == 46 {
+            if tok_len == 0 { return false }
+            tok_len = 0
+        } else {
+            tok_len += 1
+        }
+    }
+    tok_len > 0
+}
+
+pub fn is_valid_sub_subject(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let mut tok_start = 0
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 {
+            return false
+        }
+        if ch == 46 {
+            let tlen = i - tok_start
+            if tlen == 0 { return false }
+            if tlen == 1 && (s.byte_at(tok_start) as Int) == 62 {
+                // '>' must be the final token
+                return false
+            }
+            if tlen > 1 {
+                for j in tok_start..i {
+                    let c2 = s.byte_at(j) as Int
+                    if c2 == 42 || c2 == 62 { return false }
+                }
+            }
+            tok_start = i + 1
+        }
+    }
+    let last_len = n - tok_start
+    if last_len == 0 { return false }
+    if last_len > 1 {
+        for j in tok_start..n {
+            let c2 = s.byte_at(j) as Int
+            if c2 == 42 || c2 == 62 { return false }
+        }
+    }
+    true
+}
+
+pub fn has_wildcard(s: String) -> Bool {
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch == 42 || ch == 62 { return true }
+    }
+    false
+}
+
+fn opt_bool(jv: json.JsonVal, key: String, fallback: Bool) -> Bool {
+    let v = json.obj_get(jv, key)
+    if v.is_none() { return fallback }
+    json.as_bool(v.unwrap()) ?? fallback
+}
+
+fn opt_str(jv: json.JsonVal, key: String) -> String {
+    let v = json.obj_get(jv, key)
+    if v.is_none() { return "" }
+    json.as_str(v.unwrap()) ?? ""
+}
+
+pub fn parse_connect(raw_json: String) -> ConnectOpts ! Err {
+    let jv = json.parse(raw_json)?
+    ok(ConnectOpts {
+        verbose: opt_bool(jv, "verbose", true),
+        pedantic: opt_bool(jv, "pedantic", false),
+        echo: opt_bool(jv, "echo", true),
+        headers: opt_bool(jv, "headers", false),
+        no_responders: opt_bool(jv, "no_responders", false),
+        auth_token: opt_str(jv, "auth_token"),
+        user: opt_str(jv, "user"),
+        pass: opt_str(jv, "pass"),
+        name: opt_str(jv, "name"),
+        lang: opt_str(jv, "lang"),
+        version: opt_str(jv, "version")
+    })
+}

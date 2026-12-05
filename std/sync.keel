@@ -1,0 +1,206 @@
+module std.sync
+
+import std.os
+
+// Thread-safe synchronization primitives and heap-owned persistent collections
+// for cross-fiber and cross-worker shared state in Keel backends.
+
+pub struct Mutex {
+    handle: Int
+}
+
+pub fn mutex() -> Mutex {
+    Mutex { handle: os.mutex_new() }
+}
+
+impl Mutex {
+    pub fn lock(self) {
+        os.mutex_lock(self.handle)
+    }
+
+    pub fn unlock(self) {
+        os.mutex_unlock(self.handle)
+    }
+}
+
+pub struct RwLock {
+    handle: Int
+}
+
+pub fn rwlock() -> RwLock {
+    RwLock { handle: os.rwlock_new() }
+}
+
+impl RwLock {
+    pub fn rlock(self) {
+        os.rwlock_rlock(self.handle)
+    }
+
+    pub fn runlock(self) {
+        os.rwlock_runlock(self.handle)
+    }
+
+    pub fn wlock(self) {
+        os.rwlock_wlock(self.handle)
+    }
+
+    pub fn wunlock(self) {
+        os.rwlock_wunlock(self.handle)
+    }
+}
+
+pub struct AtomicInt {
+    handle: Int
+}
+
+pub fn atomic_int(init: Int) -> AtomicInt {
+    AtomicInt { handle: os.atomic_new(init) }
+}
+
+impl AtomicInt {
+    pub fn load(self) -> Int {
+        os.atomic_load(self.handle)
+    }
+
+    pub fn load_relaxed(self) -> Int {
+        os.atomic_load_relaxed(self.handle)
+    }
+
+    pub fn store(self, val: Int) {
+        os.atomic_store(self.handle, val)
+    }
+
+    pub fn add(self, delta: Int) -> Int {
+        os.atomic_add(self.handle, delta)
+    }
+
+    pub fn add_relaxed(self, delta: Int) -> Int {
+        os.atomic_add_relaxed(self.handle, delta)
+    }
+}
+
+pub struct IntVec {
+    handle: Int
+}
+
+pub fn intvec() -> IntVec {
+    IntVec { handle: os.intvec_new() }
+}
+
+pub fn intvec_from_handle(h: Int) -> IntVec {
+    IntVec { handle: h }
+}
+
+impl IntVec {
+    pub fn push(self, val: Int) {
+        os.intvec_push(self.handle, val)
+    }
+
+    pub fn get(self, idx: Int) -> Int {
+        os.intvec_get(self.handle, idx)
+    }
+
+    pub fn set(self, idx: Int, val: Int) {
+        os.intvec_set(self.handle, idx, val)
+    }
+
+    pub fn len(self) -> Int {
+        os.intvec_len(self.handle)
+    }
+
+    pub fn remove_swap(self, idx: Int) {
+        os.intvec_remove_swap(self.handle, idx)
+    }
+
+    pub fn clear(self) {
+        os.intvec_clear(self.handle)
+    }
+
+    pub fn free(self) {
+        os.intvec_free(self.handle)
+    }
+}
+
+pub struct StrVec {
+    handle: Int
+}
+
+pub fn strvec() -> StrVec {
+    StrVec { handle: os.strvec_new() }
+}
+
+pub fn strvec_from_handle(h: Int) -> StrVec {
+    StrVec { handle: h }
+}
+
+impl StrVec {
+    pub fn push(self, val: String) {
+        os.strvec_push(self.handle, val)
+    }
+
+    pub fn get(self, idx: Int) -> String {
+        os.strvec_get(self.handle, idx)
+    }
+
+    pub fn set(self, idx: Int, val: String) {
+        os.strvec_set(self.handle, idx, val)
+    }
+
+    pub fn len(self) -> Int {
+        os.strvec_len(self.handle)
+    }
+
+    pub fn remove_swap(self, idx: Int) {
+        os.strvec_remove_swap(self.handle, idx)
+    }
+
+    pub fn free(self) {
+        os.strvec_free(self.handle)
+    }
+}
+
+pub struct StrMap {
+    handle: Int
+}
+
+pub fn strmap() -> StrMap {
+    StrMap { handle: os.strmap_new() }
+}
+
+pub fn strmap_from_handle(h: Int) -> StrMap {
+    StrMap { handle: h }
+}
+
+impl StrMap {
+    pub fn set(self, key: String, val: Int) {
+        os.strmap_set(self.handle, key, val)
+    }
+
+    pub fn get(self, key: String, fallback: Int) -> Int {
+        os.strmap_get(self.handle, key, fallback)
+    }
+
+    pub fn has(self, key: String) -> Bool {
+        os.strmap_has(self.handle, key)
+    }
+
+    pub fn del(self, key: String) -> Bool {
+        os.strmap_del(self.handle, key)
+    }
+
+    pub fn len(self) -> Int {
+        os.strmap_len(self.handle)
+    }
+
+    pub fn keys(self) -> List[String] {
+        os.strmap_keys(self.handle)
+    }
+
+    pub fn clear(self) {
+        os.strmap_clear(self.handle)
+    }
+
+    pub fn free(self) {
+        os.strmap_free(self.handle)
+    }
+}

@@ -1,0 +1,79 @@
+module std.net
+
+import std.os
+
+// High-performance non-blocking TCP networking and thread-safe coalescing OutBuf writer.
+
+pub struct OutBuf {
+    handle: Int
+}
+
+pub fn outbuf(fd: Int, max_pending: Int) -> OutBuf {
+    OutBuf { handle: os.net_outbuf_new(fd, max_pending) }
+}
+
+pub fn outbuf_from_handle(h: Int) -> OutBuf {
+    OutBuf { handle: h }
+}
+
+impl OutBuf {
+    pub fn append(self, data: String) -> Bool {
+        os.net_outbuf_append(self.handle, data)
+    }
+
+    pub fn append2(self, a: String, b: String) -> Bool {
+        os.net_outbuf_append2(self.handle, a, b)
+    }
+
+    pub fn append3(self, a: String, b: String, c: String) -> Bool {
+        os.net_outbuf_append3(self.handle, a, b, c)
+    }
+
+    pub fn flush(self) -> Bool {
+        os.net_outbuf_flush(self.handle)
+    }
+
+    pub fn pending(self) -> Int {
+        os.net_outbuf_pending(self.handle)
+    }
+
+    pub fn is_closed(self) -> Bool {
+        os.net_outbuf_is_closed(self.handle)
+    }
+
+    pub fn close(self) {
+        os.net_outbuf_close(self.handle)
+    }
+}
+
+pub fn serve(host: String, port: Int, workers: Int, handler: fn(Int) -> Unit) -> Int {
+    os.net_serve_fn(host, port, workers, handler)
+}
+
+pub fn stop_all() {
+    os.net_stop_all()
+}
+
+pub fn connect(host: String, port: Int) -> Int {
+    os.net_connect(host, port)
+}
+
+pub fn read(fd: Int, max_bytes: Int) -> String {
+    os.net_read(fd, max_bytes)
+}
+
+pub fn read_append(fd: Int, prefix: String, max_bytes: Int) -> String {
+    os.net_read_append(fd, prefix, max_bytes)
+}
+
+pub fn write(fd: Int, data: String) -> Int {
+    os.net_write(fd, data)
+}
+
+pub fn close(fd: Int) {
+    os.net_close(fd)
+}
+
+pub fn shutdown_read(fd: Int) {
+    os.net_shutdown_read(fd)
+}

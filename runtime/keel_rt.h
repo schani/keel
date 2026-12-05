@@ -311,6 +311,63 @@ int64_t keel_worker_id(void);
 int64_t keel_rss_bytes(void);
 void    keel_arena_reset_current(void);
 
+/* Thread-safe synchronization & persistent shared collections (std.sync) */
+int64_t keel_mutex_new(void);
+void    keel_mutex_lock(int64_t h);
+void    keel_mutex_unlock(int64_t h);
+
+int64_t keel_rwlock_new(void);
+void    keel_rwlock_rlock(int64_t h);
+void    keel_rwlock_runlock(int64_t h);
+void    keel_rwlock_wlock(int64_t h);
+void    keel_rwlock_wunlock(int64_t h);
+
+int64_t keel_atomic_new(int64_t init);
+int64_t keel_atomic_load(int64_t h);
+int64_t keel_atomic_load_relaxed(int64_t h);
+void    keel_atomic_store(int64_t h, int64_t val);
+int64_t keel_atomic_add(int64_t h, int64_t delta);
+int64_t keel_atomic_add_relaxed(int64_t h, int64_t delta);
+
+int64_t keel_intvec_new(void);
+void    keel_intvec_push(int64_t h, int64_t val);
+int64_t keel_intvec_get(int64_t h, int64_t idx);
+void    keel_intvec_set(int64_t h, int64_t idx, int64_t val);
+int64_t keel_intvec_len(int64_t h);
+void    keel_intvec_remove_swap(int64_t h, int64_t idx);
+void    keel_intvec_clear(int64_t h);
+void    keel_intvec_free(int64_t h);
+
+int64_t keel_strvec_new(void);
+void    keel_strvec_push(int64_t h, KeelStr val);
+KeelStr keel_strvec_get(int64_t h, int64_t idx);
+void    keel_strvec_set(int64_t h, int64_t idx, KeelStr val);
+int64_t keel_strvec_len(int64_t h);
+void    keel_strvec_remove_swap(int64_t h, int64_t idx);
+void    keel_strvec_free(int64_t h);
+
+int64_t keel_strmap_new(void);
+void    keel_strmap_set(int64_t h, KeelStr key, int64_t val);
+int64_t keel_strmap_get(int64_t h, KeelStr key, int64_t fallback);
+bool    keel_strmap_has(int64_t h, KeelStr key);
+bool    keel_strmap_del(int64_t h, KeelStr key);
+int64_t keel_strmap_len(int64_t h);
+KeelList keel_strmap_keys(int64_t h);
+void    keel_strmap_clear(int64_t h);
+void    keel_strmap_free(int64_t h);
+
+/* Thread-safe coalescing async-drain socket writer (std.net.OutBuf) */
+KeelStr keel_net_read_append(int64_t fd, KeelStr prefix, int64_t max_bytes);
+int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending);
+bool    keel_net_outbuf_append(int64_t h, KeelStr data);
+bool    keel_net_outbuf_append2(int64_t h, KeelStr a, KeelStr b);
+bool    keel_net_outbuf_append3(int64_t h, KeelStr a, KeelStr b, KeelStr c);
+bool    keel_net_outbuf_flush(int64_t h);
+int64_t keel_net_outbuf_pending(int64_t h);
+bool    keel_net_outbuf_is_closed(int64_t h);
+void    keel_net_outbuf_close(int64_t h);
+void    keel_net_shutdown_read(int64_t fd);
+
 #ifdef __cplusplus
 }
 #endif

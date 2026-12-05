@@ -1,0 +1,300 @@
+module sublist
+
+import std.sync
+import protocol
+
+// High-performance NATS subject routing table in pure Keel:
+// - O(1) hash map fast path for exact subjects with pre-indexed normal + queue buckets
+// - Heap-owned token trie for wildcard subscriptions ('*' single-token, '>' multi-token tail)
+
+pub struct Sublist {
+    exact_map: sync.StrMap      // exact subject -> bkt_id (>= 0)
+    bkt_normal: sync.IntVec     // bkt_id -> IntVec handle of non-queue sub_slots
+    bkt_qmap: sync.IntVec       // bkt_id -> StrMap handle (queue_name -> IntVec handle of sub_slots)
+    bkt_qvecs: sync.IntVec      // bkt_id -> IntVec handle of active queue group IntVec handles
+    free_bkts: sync.IntVec      // recycled bkt_ids
+    wild_count: sync.IntVec     // [0] = count of active wildcard subscriptions
+    node_children: sync.IntVec  // node_id -> StrMap handle (literal token -> child node_id), or 0
+    node_star: sync.IntVec      // node_id -> child node_id for '*', or -1
+    node_pwc_subs: sync.IntVec  // node_id -> IntVec handle of sub_slots ending with '>', or 0
+    node_subs: sync.IntVec      // node_id -> IntVec handle of sub_slots terminating here, or 0
+}
+
+pub fn new_sublist() -> Sublist {
+    let wild_count = sync.intvec()
+    wild_count.push(0)
+    let node_children = sync.intvec()
+    let node_star = sync.intvec()
+    let node_pwc_subs = sync.intvec()
+    let node_subs = sync.intvec()
+    // Root node = 0
+    node_children.push(0)
+    node_star.push(-1)
+    node_pwc_subs.push(0)
+    node_subs.push(0)
+    Sublist {
+        exact_map: sync.strmap(),
+        bkt_normal: sync.intvec(),
+        bkt_qmap: sync.intvec(),
+        bkt_qvecs: sync.intvec(),
+        free_bkts: sync.intvec(),
+        wild_count: wild_count,
+        node_children: node_children,
+        node_star: node_star,
+        node_pwc_subs: node_pwc_subs,
+        node_subs: node_subs
+    }
+}
+
+fn alloc_node(sl: Sublist) -> Int {
+    let id = sl.node_children.len()
+    sl.node_children.push(0)
+    sl.node_star.push(-1)
+    sl.node_pwc_subs.push(0)
+    sl.node_subs.push(0)
+    id
+}
+
+fn vec_remove_val(vec_h: Int, val: Int) -> Bool {
+    if vec_h == 0 { return false }
+    let v = sync.intvec_from_handle(vec_h)
+    let n = v.len()
+    for i in 0..n {
+        if v.get(i) == val {
+            v.remove_swap(i)
+            return true
+        }
+    }
+    false
+}
+
+impl Sublist {
+    pub fn has_wildcards(self) -> Bool {
+        self.wild_count.get(0) > 0
+    }
+
+    pub fn exact_bucket(self, subject: String) -> Int {
+        self.exact_map.get(subject, -1)
+    }
+
+    pub fn bucket_normal(self, bkt_id: Int) -> Int {
+        self.bkt_normal.get(bkt_id)
+    }
+
+    pub fn bucket_qvecs(self, bkt_id: Int) -> Int {
+        self.bkt_qvecs.get(bkt_id)
+    }
+
+    pub fn insert(self, subject: String, queue: String, sub_slot: Int) {
+        if !protocol.has_wildcard(subject) {
+            let mut bkt = self.exact_map.get(subject, -1)
+            if bkt < 0 {
+                let norm = sync.intvec()
+                let qmap = sync.strmap()
+                let qvecs = sync.intvec()
+                let flen = self.free_bkts.len()
+                if flen > 0 {
+                    bkt = self.free_bkts.get(flen - 1)
+                    self.free_bkts.remove_swap(flen - 1)
+                    self.bkt_normal.set(bkt, norm.handle)
+                    self.bkt_qmap.set(bkt, qmap.handle)
+                    self.bkt_qvecs.set(bkt, qvecs.handle)
+                } else {
+                    bkt = self.bkt_normal.len()
+                    self.bkt_normal.push(norm.handle)
+                    self.bkt_qmap.push(qmap.handle)
+                    self.bkt_qvecs.push(qvecs.handle)
+                }
+                self.exact_map.set(subject, bkt)
+            }
+            if queue.len() == 0 {
+                sync.intvec_from_handle(self.bkt_normal.get(bkt)).push(sub_slot)
+            } else {
+                let qm = sync.strmap_from_handle(self.bkt_qmap.get(bkt))
+                let mut qvh = qm.get(queue, 0)
+                if qvh == 0 {
+                    let nv = sync.intvec()
+                    qvh = nv.handle
+                    qm.set(queue, qvh)
+                    sync.intvec_from_handle(self.bkt_qvecs.get(bkt)).push(qvh)
+                }
+                sync.intvec_from_handle(qvh).push(sub_slot)
+            }
+            return
+        }
+
+        // Wildcard insert into token trie
+        let tokens = subject.split(".")
+        let n = tokens.len()
+        let mut node = 0
+        for i in 0..n {
+            let tok = tokens.get(i)
+            if tok == ">" {
+                let mut ph = self.node_pwc_subs.get(node)
+                if ph == 0 {
+                    let nv = sync.intvec()
+                    ph = nv.handle
+                    self.node_pwc_subs.set(node, ph)
+                }
+                sync.intvec_from_handle(ph).push(sub_slot)
+                self.wild_count.set(0, self.wild_count.get(0) + 1)
+                return
+            } else if tok == "*" {
+                let mut next = self.node_star.get(node)
+                if next < 0 {
+                    next = alloc_node(self)
+                    self.node_star.set(node, next)
+                }
+                node = next
+            } else {
+                let mut ch = self.node_children.get(node)
+                if ch == 0 {
+                    let nm = sync.strmap()
+                    ch = nm.handle
+                    self.node_children.set(node, ch)
+                }
+                let cm = sync.strmap_from_handle(ch)
+                let mut next = cm.get(tok, -1)
+                if next < 0 {
+                    next = alloc_node(self)
+                    cm.set(tok, next)
+                }
+                node = next
+            }
+        }
+        let mut sh = self.node_subs.get(node)
+        if sh == 0 {
+            let nv = sync.intvec()
+            sh = nv.handle
+            self.node_subs.set(node, sh)
+        }
+        sync.intvec_from_handle(sh).push(sub_slot)
+        self.wild_count.set(0, self.wild_count.get(0) + 1)
+    }
+
+    pub fn remove(self, subject: String, queue: String, sub_slot: Int) {
+        if !protocol.has_wildcard(subject) {
+            let bkt = self.exact_map.get(subject, -1)
+            if bkt < 0 { return }
+            let norm = sync.intvec_from_handle(self.bkt_normal.get(bkt))
+            let qm = sync.strmap_from_handle(self.bkt_qmap.get(bkt))
+            let qvecs = sync.intvec_from_handle(self.bkt_qvecs.get(bkt))
+            if queue.len() == 0 {
+                let _ = vec_remove_val(norm.handle, sub_slot)
+            } else {
+                let qvh = qm.get(queue, 0)
+                if qvh != 0 {
+                    let _ = vec_remove_val(qvh, sub_slot)
+                    let qv = sync.intvec_from_handle(qvh)
+                    if qv.len() == 0 {
+                        let _ = qm.del(queue)
+                        let _ = vec_remove_val(qvecs.handle, qvh)
+                        qv.free()
+                    }
+                }
+            }
+            if norm.len() == 0 && qvecs.len() == 0 {
+                let _ = self.exact_map.del(subject)
+                norm.free()
+                qm.free()
+                qvecs.free()
+                self.bkt_normal.set(bkt, 0)
+                self.bkt_qmap.set(bkt, 0)
+                self.bkt_qvecs.set(bkt, 0)
+                self.free_bkts.push(bkt)
+            }
+            return
+        }
+
+        let tokens = subject.split(".")
+        let n = tokens.len()
+        let mut node = 0
+        for i in 0..n {
+            let tok = tokens.get(i)
+            if tok == ">" {
+                let ph = self.node_pwc_subs.get(node)
+                if vec_remove_val(ph, sub_slot) {
+                    let cur = self.wild_count.get(0)
+                    if cur > 0 { self.wild_count.set(0, cur - 1) }
+                }
+                return
+            } else if tok == "*" {
+                let next = self.node_star.get(node)
+                if next < 0 { return }
+                node = next
+            } else {
+                let ch = self.node_children.get(node)
+                if ch == 0 { return }
+                let next = sync.strmap_from_handle(ch).get(tok, -1)
+                if next < 0 { return }
+                node = next
+            }
+        }
+        let sh = self.node_subs.get(node)
+        if vec_remove_val(sh, sub_slot) {
+            let cur = self.wild_count.get(0)
+            if cur > 0 { self.wild_count.set(0, cur - 1) }
+        }
+    }
+}
+
+fn match_trie_rec(sl: Sublist, node: Int, tokens: List[String], idx: Int, out: List[Int]) -> List[Int] {
+    let mut res = out
+    if idx >= tokens.len() {
+        let sh = sl.node_subs.get(node)
+        if sh != 0 {
+            let sv = sync.intvec_from_handle(sh)
+            let sn = sv.len()
+            for i in 0..sn {
+                res.push(sv.get(i))
+            }
+        }
+        return res
+    }
+    // Any '>' subscription at this node matches all remaining >= 1 tokens
+    let ph = sl.node_pwc_subs.get(node)
+    if ph != 0 {
+        let pv = sync.intvec_from_handle(ph)
+        let pn = pv.len()
+        for i in 0..pn {
+            res.push(pv.get(i))
+        }
+    }
+    let tok = tokens.get(idx)
+    let ch = sl.node_children.get(node)
+    if ch != 0 {
+        let next = sync.strmap_from_handle(ch).get(tok, -1)
+        if next >= 0 {
+            res = match_trie_rec(sl, next, tokens, idx + 1, res)
+        }
+    }
+    let star_next = sl.node_star.get(node)
+    if star_next >= 0 {
+        res = match_trie_rec(sl, star_next, tokens, idx + 1, res)
+    }
+    res
+}
+
+// Match both exact and wildcard subscriptions (called when wild_count > 0 or for reply lookup)
+pub fn match_all(sl: Sublist, subject: String) -> List[Int] {
+    let mut out: List[Int] = List.new()
+    let bkt = sl.exact_map.get(subject, -1)
+    if bkt >= 0 {
+        let norm = sync.intvec_from_handle(sl.bkt_normal.get(bkt))
+        for i in 0..norm.len() {
+            out.push(norm.get(i))
+        }
+        let qvecs = sync.intvec_from_handle(sl.bkt_qvecs.get(bkt))
+        for qi in 0..qvecs.len() {
+            let qv = sync.intvec_from_handle(qvecs.get(qi))
+            for j in 0..qv.len() {
+                out.push(qv.get(j))
+            }
+        }
+    }
+    if sl.wild_count.get(0) > 0 {
+        let tokens = subject.split(".")
+        out = match_trie_rec(sl, 0, tokens, 0, out)
+    }
+    out
+}
