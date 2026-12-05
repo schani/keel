@@ -30,7 +30,7 @@ fn ensure_runtime_lib(keel_home: String) -> String ! String {
     if os.fs_exists(lib_path) { return lib_path }
     let _ = os.fs_mkdir_all(build_dir)
     let rt_dir = checker.join_path(keel_home, "runtime")
-    let cmd = "clang -O2 -I" + rt_dir + " -c " + rt_dir + "/keel_rt.c -o " + build_dir + "/keel_rt.o && clang -c " + rt_dir + "/keel_ctx_arm64.S -o " + build_dir + "/keel_ctx_arm64.o && ar rcs " + lib_path + " " + build_dir + "/keel_rt.o " + build_dir + "/keel_ctx_arm64.o"
+    let cmd = "clang -O3 -I" + rt_dir + " -c " + rt_dir + "/keel_rt.c -o " + build_dir + "/keel_rt.o && clang -c " + rt_dir + "/keel_ctx_arm64.S -o " + build_dir + "/keel_ctx_arm64.o && ar rcs " + lib_path + " " + build_dir + "/keel_rt.o " + build_dir + "/keel_ctx_arm64.o"
     let rc = os.proc_exec(cmd)
     if rc != 0 {
         return Err("failed to build libkeel_rt.a: " + os.proc_last_stderr())

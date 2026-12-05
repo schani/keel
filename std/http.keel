@@ -137,40 +137,40 @@ pub fn extract_param(pattern: String, path: String, param_name: String) -> Optio
     None
 }
 
-// Parse a single HTTP/1.1 request from raw socket buffer
-pub fn parse_request(raw: String) -> Option[Request] {
-    let header_end = raw.index_of("\r\n\r\n", 0)
-    if header_end < 0 {
+// Parse a single HTTP/1.1 request from raw socket buffer (zero-copy slice scanner)
+pub fn parse_request_at(raw: String, header_end: Int) -> Option[Request] {
+    let line0_end = raw.index_of("\r\n", 0)
+    if line0_end <= 0 || line0_end > header_end {
         return None
     }
-    let head = raw.slice(0, header_end)
-    let body = raw.slice(header_end + 4, raw.len())
-    let lines = head.split("\r\n")
-    if lines.len() == 0 {
+    let sp1 = raw.index_of(" ", 0)
+    if sp1 <= 0 || sp1 >= line0_end {
         return None
     }
-    let req_line = lines.get(0)
-    let parts = req_line.split(" ")
-    if parts.len() < 2 {
-        return None
-    }
-    let method = parts.get(0)
-    let full_target = parts.get(1)
+    let sp2 = raw.index_of(" ", sp1 + 1)
+    let target_end = if sp2 > sp1 && sp2 < line0_end { sp2 } else { line0_end }
+
+    let method = raw.slice(0, sp1)
+    let full_target = raw.slice(sp1 + 1, target_end)
     let q_idx = full_target.index_of("?", 0)
     let path = if q_idx >= 0 { full_target.slice(0, q_idx) } else { full_target }
     let raw_query = if q_idx >= 0 { full_target.slice(q_idx + 1, full_target.len()) } else { "" }
 
     let mut headers: Map[String, String] = Map.new()
-    for i in 1..lines.len() {
-        let line = lines.get(i)
-        let colon = line.index_of(":", 0)
-        if colon > 0 {
-            let k = line.slice(0, colon).trim().to_lower()
-            let v = line.slice(colon + 1, line.len()).trim()
+    let mut pos = line0_end + 2
+    while pos < header_end {
+        let mut nl = raw.index_of("\r\n", pos)
+        if nl < 0 || nl > header_end { nl = header_end }
+        let colon = raw.index_of(":", pos)
+        if colon > pos && colon < nl {
+            let k = raw.slice(pos, colon).trim().to_lower()
+            let v = raw.slice(colon + 1, nl).trim()
             headers.set(k, v)
         }
+        pos = nl + 2
     }
 
+    let body = raw.slice(header_end + 4, raw.len())
     let conn_hdr = (headers.get("connection") ?? "").to_lower()
     let keep_alive = conn_hdr != "close"
     let params: Map[String, String] = Map.new()
@@ -186,20 +186,28 @@ pub fn parse_request(raw: String) -> Option[Request] {
     })
 }
 
+pub fn parse_request(raw: String) -> Option[Request] {
+    let header_end = raw.index_of("\r\n\r\n", 0)
+    if header_end < 0 {
+        return None
+    }
+    parse_request_at(raw, header_end)
+}
+
 pub fn read_request(fd: Int) -> Option[Request] {
-    let first = os.net_read(fd, 8192)
+    let first = os.net_read(fd, 4096)
     if first.len() == 0 {
         return None
     }
     let mut raw = first
-    // Ensure full header is received
-    while raw.index_of("\r\n\r\n", 0) < 0 {
-        let more = os.net_read(fd, 8192)
+    let mut header_end = raw.index_of("\r\n\r\n", 0)
+    while header_end < 0 {
+        let more = os.net_read(fd, 4096)
         if more.len() == 0 { return None }
         raw = raw + more
+        header_end = raw.index_of("\r\n\r\n", 0)
     }
-    let header_end = raw.index_of("\r\n\r\n", 0)
-    let req_opt = parse_request(raw)
+    let req_opt = parse_request_at(raw, header_end)
     match req_opt {
         None => None
         Some(req) => {
@@ -231,7 +239,7 @@ pub fn read_request(fd: Int) -> Option[Request] {
 }
 
 pub fn write_response(fd: Int, resp: Response, keep_alive: Bool) -> Bool {
-    let mut b = Buf.new()
+    let mut b = Buf.new(256 + resp.body.len())
     b.push("HTTP/1.1 ")
     b.push_int(resp.status)
     b.push(" ")

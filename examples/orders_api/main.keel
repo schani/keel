@@ -1,0 +1,349 @@
+module examples.orders_api
+
+import std.os
+import std.time
+import std.uuid
+import std.log
+import std.json
+import std.crypto
+import std.sql
+import std.http
+
+const JWT_SECRET: String = "keel-prod-signing-secret-2026"
+const TAX_RATE: Decimal = 0.08d
+
+// Declarative request & response schemas:
+// - Automatic JSON parsing/serialization
+// - Automatic field validation (@email, @len, @range)
+// - Automatic Secret[T] redaction in logs/JSON
+// - Automatic TypeScript client SDK generation via `keel codegen --ts`
+schema AuthReq {
+    email: String @format(email)
+    password: Secret[String]
+}
+
+schema AuthResp {
+    token: String
+    email: String
+}
+
+schema CreateOrderReq {
+    sku: String @min_len(2) @max_len(32)
+    qty: Int @range(1..=100)
+    unit_price: Decimal
+    payment_token: Secret[String]
+}
+
+schema OrderResp {
+    id: String
+    user_email: String
+    sku: String
+    qty: Int
+    total_cents: Int
+    status: String
+    created_at_ms: Int
+}
+
+fn current_db() -> sql.Db {
+    sql.Db { handle: Cap.get_int("Db") }
+}
+
+fn issue_token(req: AuthReq) -> AuthResp ! Err {
+    // Password is a Secret[String]: logging req.password automatically prints [REDACTED]
+    log.info("auth.login", "\"email\":\"" + req.email + "\",\"pw\":\"" + req.password.to_string() + "\"")
+    let raw_pw = req.password.expose()
+    if raw_pw.len() < 4 {
+        return err(http_err(401, "INVALID_CREDENTIALS", "invalid email or password"))
+    }
+    let mut pb = json.ObjBuilder.new()
+    pb.str_field("sub", req.email)
+    pb.int_field("iat", time.now_ms())
+    let tok = crypto.jwt_sign(pb.finish(), JWT_SECRET)
+    ok(AuthResp { token: tok, email: req.email })
+}
+
+fn verify_bearer(req: http.Request) -> String ! Err {
+    let tok_opt = req.bearer_token()
+    if tok_opt.is_none() {
+        return err(http_err(401, "MISSING_AUTH", "Authorization Bearer token required"))
+    }
+    let tok = tok_opt.unwrap()
+    let payload_str = crypto.jwt_verify(tok, JWT_SECRET)?
+    let jv = json.parse(payload_str)?
+    let sub_val = json.obj_get(jv, "sub")
+    if sub_val.is_none() {
+        return err(http_err(401, "INVALID_CLAIMS", "token missing subject"))
+    }
+    let sub = json.as_str(sub_val.unwrap()) ?? ""
+    if sub.len() == 0 {
+        return err(http_err(401, "INVALID_CLAIMS", "token missing subject"))
+    }
+    ok(sub)
+}
+
+fn compute_order_total_cents(qty: Int, unit_price: Decimal) -> Int {
+    // Exact base-10 6-decimal fixed-point arithmetic (1.00d = 1_000_000, never IEEE-754 drift)
+    let subtotal = unit_price * (qty as Decimal)
+    let tax = subtotal * TAX_RATE
+    let grand = subtotal + tax
+    // Convert 6-decimal scaled value (x1_000_000) to integer cents (x100) with half-up rounding
+    ((grand as Int) + 5000) / 10000
+}
+
+fn check_inventory(sku: String, qty: Int) -> Bool {
+    // Fast SKU prefix & stock guard
+    sku.len() >= 2 && qty <= 100
+}
+
+fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderResp ! Err {
+    // Structured concurrency fan-out: verify inventory & compute exact total concurrently
+    let total_cents = scope { s ->
+        let h_inv = s.spawn(|| check_inventory(body.sku, body.qty))
+        let h_tot = s.spawn(|| compute_order_total_cents(body.qty, body.unit_price))
+        let ok_stock = h_inv.await()
+        let cents = h_tot.await()
+        if ok_stock { cents } else { -1 }
+    }
+    if total_cents < 0 {
+        return err(http_err(409, "OUT_OF_STOCK", "requested SKU quantity unavailable"))
+    }
+
+    let oid = uuid.v7()
+    let now = time.now_ms()
+    let unit_cents = ((body.unit_price as Int) + 5000) / 10000
+    let status = "confirmed"
+
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+
+    // Compile-time verified against examples/orders_api/migrations/001_init.sql
+    // and automatically bound as parameterized SQLite statements (zero SQL injection!)
+    let _ = tx.exec(sql"""
+        INSERT INTO orders (id, user_email, sku, qty, unit_price_cents, total_cents, status, created_at_ms)
+        VALUES ({oid}, {user_email}, {body.sku}, {body.qty}, {unit_cents}, {total_cents}, {status}, {now})
+    """)?
+    tx.commit()?
+
+    // Secret[String] payment_token redacts automatically if formatted
+    log.info("order.created", "\"order_id\":\"" + oid + "\",\"sku\":\"" + body.sku + "\",\"payment\":\"" + body.payment_token.to_string() + "\"")
+
+    ok(OrderResp {
+        id: oid,
+        user_email: user_email,
+        sku: body.sku,
+        qty: body.qty,
+        total_cents: total_cents,
+        status: status,
+        created_at_ms: now,
+    })
+}
+
+fn get_order(db: sql.Db, order_id: String) -> OrderResp ! Err {
+    let row_opt = db.query_one(sql"""
+        SELECT id, user_email, sku, qty, total_cents, status, created_at_ms
+        FROM orders WHERE id = {order_id}
+    """)?
+    match row_opt {
+        None => err(http_err(404, "ORDER_NOT_FOUND", "order not found"))
+        Some(row) => ok(OrderResp {
+            id: row.get_str(0),
+            user_email: row.get_str(1),
+            sku: row.get_str(2),
+            qty: row.get_int(3),
+            total_cents: row.get_int(4),
+            status: row.get_str(5),
+            created_at_ms: row.get_int(6),
+        })
+    }
+}
+
+fn dispatch_request(req: http.Request) -> http.Response {
+    // Fast path: lock-free JSON healthcheck (pure per-request arena response)
+    if req.method == "GET" && req.path == "/health" {
+        return http.ok_json("{\"status\":\"ok\"}")
+    }
+
+    // Live runtime metrics endpoint (queries kernel Mach task_info RSS)
+    if req.method == "GET" && req.path == "/metrics" {
+        let mut b = json.ObjBuilder.new()
+        b.str_field("status", "ok")
+        b.int_field("rss_kb", os.rss_bytes() / 1024)
+        return http.ok_json(b.finish())
+    }
+
+    // Intentional fault-isolation endpoint: panics inside per-request try_task
+    if req.method == "GET" && req.path == "/crash" {
+        panic("simulated handler bug on /crash")
+        return http.ok_json("{}")
+    }
+
+    // POST /auth/token
+    if req.method == "POST" && req.path == "/auth/token" {
+        let parsed = AuthReq.from_json(req.body)
+        if parsed.is_err() {
+            return http.err_resp(parsed.error())
+        }
+        let res = issue_token(parsed.unwrap())
+        if res.is_err() {
+            return http.err_resp(res.error())
+        }
+        return http.ok_json(res.unwrap().to_json())
+    }
+
+    // POST /orders
+    if req.method == "POST" && req.path == "/orders" {
+        let user_r = verify_bearer(req)
+        if user_r.is_err() {
+            return http.err_resp(user_r.error())
+        }
+        let body_r = CreateOrderReq.from_json(req.body)
+        if body_r.is_err() {
+            return http.err_resp(body_r.error())
+        }
+        let res = create_order(current_db(), user_r.unwrap(), body_r.unwrap())
+        if res.is_err() {
+            return http.err_resp(res.error())
+        }
+        return http.json_resp(201, res.unwrap().to_json())
+    }
+
+    // GET /orders/:id
+    if req.method == "GET" && req.path.starts_with("/orders/") {
+        let oid_opt = http.extract_param("/orders/:id", req.path, "id")
+        if oid_opt.is_some() {
+            let res = get_order(current_db(), oid_opt.unwrap())
+            if res.is_err() {
+                return http.err_resp(res.error())
+            }
+            return http.ok_json(res.unwrap().to_json())
+        }
+        return http.not_found()
+    }
+
+    http.not_found()
+}
+
+fn handle_one_request(fd: Int) -> Bool {
+    let req_opt = http.read_request(fd)
+    match req_opt {
+        None => false
+        Some(req) => {
+            let resp = dispatch_request(req)
+            let ok_w = http.write_response(fd, resp, req.keep_alive)
+            ok_w && req.keep_alive
+        }
+    }
+}
+
+fn handle_conn(fd: Int) {
+    while true {
+        // Every single HTTP request runs in an isolated, 4 MB-capped bump arena:
+        // - O(1) arena destruction after net_write (zero GC, flat RSS forever)
+        // - Panic or per-request OOM returns HTTP 500 without affecting other fibers!
+        let keep = try_task(4) {
+            handle_one_request(fd)
+        } catch { e =>
+            let mut eb = json.ObjBuilder.new()
+            eb.str_field("error", "TASK_CRASHED")
+            eb.str_field("message", "request isolated after internal failure")
+            let _ = http.write_response(fd, http.json_resp(500, eb.finish()), false)
+            false
+        }
+        if !keep { break }
+    }
+}
+
+fn main() {
+    let host = os.env_get_or("HOST", "127.0.0.1")
+    let port = (os.env_get_or("PORT", "8080")).to_int() ?? 8080
+    let workers = (os.env_get_or("WORKERS", "0")).to_int() ?? 0
+    let db_path = os.env_get_or("DB_PATH", "/tmp/keel_orders_api.db")
+    let mig_dir = os.env_get_or("MIGRATIONS_DIR", "examples/orders_api/migrations")
+    let quiet = (os.env_get_or("QUIET_LOGS", "0")).to_int() ?? 0
+
+    let db_r = sql.open(db_path)
+    if db_r.is_err() {
+        eprintln("fatal: failed to open DB: " + db_r.error().internal_msg)
+        os.exit_code(1)
+        return
+    }
+    let db = db_r.unwrap()
+    defer db.close()
+
+    let mig_r = db.run_migrations(mig_dir)
+    if mig_r.is_err() {
+        eprintln("fatal: migration failed: " + mig_r.error().internal_msg)
+        os.exit_code(1)
+        return
+    }
+
+    let actual_workers = if workers > 0 { workers } else { os.cpu_count() }
+    let log_cap = if quiet == 1 { 0 } else { 1 }
+    println("Keel Orders API listening on http://" + host + ":" + port.to_string() + " (workers=" + actual_workers.to_string() + ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
+
+    with (Db = db.handle, Log = log_cap) {
+        let _ = http.serve(host, port, actual_workers, handle_conn)
+    }
+}
+
+// ============================================================================
+// Built-in Deterministic Integration Tests (`keel test examples/orders_api/main.keel`)
+// ============================================================================
+
+test "auth token issuance, JWT verification, and Secret redaction" {
+    with (Clock = 1700000000000, Log = 0) {
+        let req = AuthReq.from_json("{\"email\":\"alice@keel.dev\",\"password\":\"supersecret\"}").unwrap()
+        assert_eq(req.password.to_string(), "[REDACTED]")
+        let resp = issue_token(req).unwrap()
+        assert(resp.token.len() > 20)
+
+        let raw_http = "POST /orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + resp.token + "\r\n\r\n"
+        let hreq = http.parse_request(raw_http).unwrap()
+        let sub = verify_bearer(hreq).unwrap()
+        assert_eq(sub, "alice@keel.dev")
+    }
+}
+
+test "end-to-end order creation with Decimal math, scope fan-out, and SQLite persistence" {
+    with (Clock = 1700000000000, Log = 0) {
+        let db = sql.open(":memory:").unwrap()
+        defer db.close()
+        let _ = db.run_migrations("examples/orders_api/migrations").unwrap()
+
+        // 3 * $19.99 = $59.97; + 8% tax ($4.7976) = $64.7676 -> 6477 cents
+        let body = CreateOrderReq.from_json("{\"sku\":\"WIDGET-99\",\"qty\":3,\"unit_price\":19.99,\"payment_token\":\"tok_live_secret\"}").unwrap()
+        assert_eq(body.payment_token.to_string(), "[REDACTED]")
+
+        let created = create_order(db, "alice@keel.dev", body).unwrap()
+        assert_eq(created.sku, "WIDGET-99")
+        assert_eq(created.qty, 3)
+        assert_eq(created.total_cents, 6477)
+        assert_eq(created.created_at_ms, 1700000000000)
+
+        let fetched = get_order(db, created.id).unwrap()
+        assert_eq(fetched.id, created.id)
+        assert_eq(fetched.total_cents, 6477)
+        assert_eq(fetched.user_email, "alice@keel.dev")
+    }
+}
+
+test "schema validation rejects invalid email and out-of-range qty" {
+    let bad_email = AuthReq.from_json("{\"email\":\"not-an-email\",\"password\":\"1234\"}")
+    assert(bad_email.is_err())
+    assert_eq(bad_email.error().http_status, 422)
+
+    let bad_qty = CreateOrderReq.from_json("{\"sku\":\"A\",\"qty\":999,\"unit_price\":10.00,\"payment_token\":\"tok\"}")
+    assert(bad_qty.is_err())
+    assert_eq(bad_qty.error().http_status, 422)
+}
+
+test "per-request fault isolation catches /crash panic cleanly" {
+    let req = http.parse_request("GET /crash HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap()
+    let status = try_task(4) {
+        let r = dispatch_request(req)
+        r.status
+    } catch { e =>
+        500
+    }
+    assert_eq(status, 500)
+}

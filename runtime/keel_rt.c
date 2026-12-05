@@ -409,6 +409,7 @@ struct KeelFiber {
     void *stack_mmap;
     size_t stack_mmap_len;
     KeelTask task;
+    KeelTask *active_task;
     FiberState state;
     void (*entry)(void *);
     void *arg;
@@ -506,6 +507,7 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
     atomic_store_explicit(&f->task.cancelled, false, memory_order_relaxed);
     f->task.in_defer_shield = false;
     f->task.cap_count = 0;
+    f->active_task = &f->task;
     f->has_trap = false;
     f->trap_msg = NULL;
     f->result = 0;
@@ -593,9 +595,10 @@ static void sched_run(KeelSched *s) {
         KeelFiber *f;
         while ((f = sched_pop_ready(s)) != NULL) {
             s->current = f;
-            tls_task = &f->task;
+            tls_task = f->active_task ? f->active_task : &f->task;
             f->state = FIBER_RUNNING;
             keel_ctx_switch(&s->sched_ctx, &f->ctx);
+            f->active_task = tls_task;
             s->current = NULL;
             tls_task = NULL;
             if (f->state == FIBER_DONE && f->reusable) {
@@ -788,11 +791,13 @@ void keel_scope_end(KeelScope *scope) {
  * ========================================================================= */
 
 typedef struct {
-    KeelStr host;
-    int port;
+    int notify_r;
+    int notify_w;
     KeelConnHandler handler;
     void *user_ctx;
     int worker_id;
+    KeelCapSlot caps[KEEL_MAX_CAPS];
+    int32_t cap_count;
 } WorkerArgs;
 
 typedef struct {
@@ -827,40 +832,46 @@ static void conn_fiber_entry(void *arg) {
 }
 
 typedef struct {
-    int listen_fd;
+    int notify_r;
     KeelConnHandler handler;
     void *user_ctx;
-} AcceptFiberArg;
+    KeelCapSlot caps[KEEL_MAX_CAPS];
+    int32_t cap_count;
+} DispatchFiberArg;
 
-static void accept_fiber_entry(void *arg) {
-    AcceptFiberArg *aa = (AcceptFiberArg *)arg;
+static void dispatch_fiber_entry(void *arg) {
+    DispatchFiberArg *da = (DispatchFiberArg *)arg;
     KeelSched *s = tls_sched;
+    int fds[64];
     while (!atomic_load(&g_server_stop)) {
-        struct sockaddr_storage addr;
-        socklen_t alen = sizeof(addr);
-        int cfd = accept(aa->listen_fd, (struct sockaddr *)&addr, &alen);
-        if (cfd < 0) {
+        ssize_t n = read(da->notify_r, fds, sizeof(fds));
+        if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (!sched_wait_fd(aa->listen_fd, EVFILT_READ)) break;
+                if (!sched_wait_fd(da->notify_r, EVFILT_READ)) break;
                 continue;
             }
             if (errno == EINTR) continue;
             break;
         }
-        set_nonblocking(cfd);
-        int one = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-        KeelFiber *cf = fiber_acquire(s);
-        ConnFiberArg *ca = (ConnFiberArg *)arena_alloc(&cf->task.arena, sizeof(ConnFiberArg));
-        ca->fd = cfd;
-        ca->handler = aa->handler;
-        ca->user_ctx = aa->user_ctx;
-        fiber_init_ctx(cf, conn_fiber_entry, ca);
-        s->active_fibers++;
-        sched_push_ready(s, cf);
+        if (n == 0) break; /* Server shutting down */
+        int count = (int)(n / (ssize_t)sizeof(int));
+        for (int i = 0; i < count; i++) {
+            int cfd = fds[i];
+            KeelFiber *cf = fiber_acquire(s);
+            cf->task.cap_count = da->cap_count;
+            if (da->cap_count > 0) {
+                memcpy(cf->task.caps, da->caps, sizeof(cf->task.caps));
+            }
+            ConnFiberArg *ca = (ConnFiberArg *)arena_alloc(&cf->task.arena, sizeof(ConnFiberArg));
+            ca->fd = cfd;
+            ca->handler = da->handler;
+            ca->user_ctx = da->user_ctx;
+            fiber_init_ctx(cf, conn_fiber_entry, ca);
+            s->active_fibers++;
+            sched_push_ready(s, cf);
+        }
     }
-    close(aa->listen_fd);
+    close(da->notify_r);
 }
 
 static int make_listen_socket(const char *host, int port) {
@@ -894,31 +905,27 @@ static int make_listen_socket(const char *host, int port) {
 
 static void *worker_thread_main(void *arg) {
     WorkerArgs *wa = (WorkerArgs *)arg;
-    char host_buf[128];
-    size_t hlen = (size_t)wa->host.len < sizeof(host_buf) - 1 ? (size_t)wa->host.len : sizeof(host_buf) - 1;
-    memcpy(host_buf, wa->host.ptr, hlen);
-    host_buf[hlen] = '\0';
-
-    int lfd = make_listen_socket(host_buf, wa->port);
-    if (lfd < 0) {
-        fprintf(stderr, "keel net: worker %d failed to bind %s:%d: %s\n",
-                wa->worker_id, host_buf, wa->port, strerror(errno));
-        return NULL;
-    }
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
 
     KeelSched sched;
     memset(&sched, 0, sizeof(sched));
     sched.kq = kqueue();
     tls_sched = &sched;
 
-    KeelFiber *af = fiber_acquire(&sched);
-    AcceptFiberArg *aa = (AcceptFiberArg *)arena_alloc(&af->task.arena, sizeof(AcceptFiberArg));
-    aa->listen_fd = lfd;
-    aa->handler = wa->handler;
-    aa->user_ctx = wa->user_ctx;
-    fiber_init_ctx(af, accept_fiber_entry, aa);
+    KeelFiber *df = fiber_acquire(&sched);
+    DispatchFiberArg *da = (DispatchFiberArg *)arena_alloc(&df->task.arena, sizeof(DispatchFiberArg));
+    da->notify_r = wa->notify_r;
+    da->handler = wa->handler;
+    da->user_ctx = wa->user_ctx;
+    da->cap_count = wa->cap_count;
+    if (wa->cap_count > 0) {
+        memcpy(da->caps, wa->caps, sizeof(da->caps));
+    }
+    fiber_init_ctx(df, dispatch_fiber_entry, da);
     sched.active_fibers = 1;
-    sched_push_ready(&sched, af);
+    sched_push_ready(&sched, df);
 
     sched_run(&sched);
 
@@ -945,18 +952,79 @@ int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
     if (workers < 1) workers = 1;
     if (workers > 64) workers = 64;
 
+    char host_buf[128];
+    size_t hlen = (size_t)host.len < sizeof(host_buf) - 1 ? (size_t)host.len : sizeof(host_buf) - 1;
+    if (hlen > 0) memcpy(host_buf, host.ptr, hlen);
+    host_buf[hlen] = '\0';
+
+    int lfd = make_listen_socket(host_buf, (int)port);
+    if (lfd < 0) {
+        fprintf(stderr, "keel net: failed to bind %s:%lld: %s\n",
+                host_buf, (long long)port, strerror(errno));
+        return -1;
+    }
+
+    KeelTask *parent = cur_task();
     pthread_t *threads = (pthread_t *)calloc((size_t)workers, sizeof(pthread_t));
     WorkerArgs *args = (WorkerArgs *)calloc((size_t)workers, sizeof(WorkerArgs));
 
     for (int64_t i = 0; i < workers; i++) {
-        args[i].host = host;
-        args[i].port = (int)port;
+        int pfd[2];
+        if (pipe(pfd) != 0) {
+            close(lfd);
+            free(threads);
+            free(args);
+            return -1;
+        }
+        set_nonblocking(pfd[0]);
+        args[i].notify_r = pfd[0];
+        args[i].notify_w = pfd[1];
         args[i].handler = handler;
         args[i].user_ctx = user_ctx;
         args[i].worker_id = (int)i;
+        args[i].cap_count = parent->cap_count;
+        if (parent->cap_count > 0) {
+            memcpy(args[i].caps, parent->caps, sizeof(args[i].caps));
+        }
         pthread_create(&threads[i], NULL, worker_thread_main, &args[i]);
     }
 
+    /* Main thread: lock-free round-robin kqueue acceptor */
+    int akq = kqueue();
+    struct kevent aev;
+    EV_SET(&aev, (uintptr_t)lfd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    kevent(akq, &aev, 1, NULL, 0, NULL);
+    struct kevent out_ev;
+    struct timespec ats = { .tv_sec = 0, .tv_nsec = 100 * 1000000LL };
+    uint64_t rr = 0;
+
+    while (!atomic_load(&g_server_stop)) {
+        int nev = kevent(akq, NULL, 0, &out_ev, 1, &ats);
+        if (nev <= 0) continue;
+        for (;;) {
+            struct sockaddr_storage addr;
+            socklen_t alen = sizeof(addr);
+            int cfd = accept(lfd, (struct sockaddr *)&addr, &alen);
+            if (cfd < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                break;
+            }
+            set_nonblocking(cfd);
+            int one = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            int target = (int)(rr++ % (uint64_t)workers);
+            if (write(args[target].notify_w, &cfd, sizeof(int)) != (ssize_t)sizeof(int)) {
+                close(cfd);
+            }
+        }
+    }
+
+    close(akq);
+    close(lfd);
+    for (int64_t i = 0; i < workers; i++) {
+        close(args[i].notify_w);
+    }
     for (int64_t i = 0; i < workers; i++) {
         pthread_join(threads[i], NULL);
     }
