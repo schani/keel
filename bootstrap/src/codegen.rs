@@ -23,6 +23,8 @@ pub enum Ty {
     Secret(Box<Ty>),
     Boxed(Box<Ty>),
     Shared(Box<Ty>),
+    SharedVec(Box<Ty>),
+    SharedMap(Box<Ty>),
     Struct(String), // C name (e.g. m_main__Order or Order)
     Enum(String),
     Fn(Vec<Ty>, Box<Ty>),
@@ -55,7 +57,7 @@ struct EnumVariantInfo {
 #[derive(Debug, Clone)]
 struct FnSig {
     c_name: String,
-    params: Vec<(String, Ty, bool)>,
+    params: Vec<(String, Ty, bool, bool)>,
     ret: Ty,
     is_fallible: bool,
     is_extern: bool,
@@ -175,6 +177,7 @@ impl<'a> Codegen<'a> {
             }
             Ty::Boxed(inner) => format!("{}*", self.c_type(inner)),
             Ty::Shared(inner) => format!("{}*", self.c_type(inner)),
+            Ty::SharedVec(_) | Ty::SharedMap(_) => "int64_t".to_string(),
             Ty::Struct(c) | Ty::Enum(c) => c.clone(),
             Ty::Fn(_, _) => "KeelNetConnFn".to_string(),
             Ty::Unknown => "int64_t".to_string(),
@@ -202,9 +205,89 @@ impl<'a> Codegen<'a> {
             Ty::Secret(inner) => format!("Sec_{}", self.mangle_ty(inner)),
             Ty::Boxed(inner) => format!("Box_{}", self.mangle_ty(inner)),
             Ty::Shared(inner) => format!("Shared_{}", self.mangle_ty(inner)),
+            Ty::SharedVec(inner) => format!("SharedVec_{}", self.mangle_ty(inner)),
+            Ty::SharedMap(inner) => format!("SharedMap_{}", self.mangle_ty(inner)),
             Ty::Struct(c) | Ty::Enum(c) => c.clone(),
             Ty::Fn(_, _) => "Closure".to_string(),
             Ty::Unknown => "Any".to_string(),
+        }
+    }
+
+    fn single_int_field(&self, scn: &str) -> Option<String> {
+        let si = self.structs.get(scn)?;
+        if si.fields.len() == 1 && si.fields[0].1 == Ty::Int {
+            Some(si.fields[0].0.clone())
+        } else {
+            None
+        }
+    }
+
+    fn pack_shared_i64(&self, expr_c: &str, ty: &Ty) -> String {
+        match ty {
+            Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) => expr_c.to_string(),
+            Ty::Bool | Ty::Byte => format!("((int64_t)({}))", expr_c),
+            Ty::Shared(_) | Ty::Boxed(_) => format!("((int64_t)(intptr_t)({}))", expr_c),
+            Ty::Struct(scn) => {
+                if let Some(fname) = self.single_int_field(scn) {
+                    format!("({}).{}", expr_c, sanitize_c_ident(&fname))
+                } else {
+                    format!("((int64_t)({}))", expr_c)
+                }
+            }
+            _ => format!("((int64_t)({}))", expr_c),
+        }
+    }
+
+    fn unpack_shared_i64(&mut self, expr_c: &str, ty: &Ty) -> String {
+        match ty {
+            Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) => expr_c.to_string(),
+            Ty::Bool => format!("(({}) != 0)", expr_c),
+            Ty::Byte => format!("((uint8_t)({}))", expr_c),
+            Ty::Shared(inner) | Ty::Boxed(inner) => {
+                let ict = self.c_type(inner);
+                format!("(({} *)(intptr_t)({}))", ict, expr_c)
+            }
+            Ty::Struct(scn) => {
+                if let Some(fname) = self.single_int_field(scn) {
+                    format!("(({}){{ .{} = ({}) }})", scn, sanitize_c_ident(&fname), expr_c)
+                } else {
+                    expr_c.to_string()
+                }
+            }
+            _ => expr_c.to_string(),
+        }
+    }
+
+    fn emit_shared_owned_cleanup(&self, fv: &str, inner: &Ty, out: &mut String) {
+        if *inner == Ty::Str {
+            out.push_str(&format!("    keel_str_free_persist(*{});\n", fv));
+        } else if let Ty::Struct(scn) = inner {
+            if let Some(si) = self.structs.get(scn) {
+                for (fname, fty, _, _) in &si.fields {
+                    let sfn = sanitize_c_ident(fname);
+                    match fty {
+                        Ty::Str => {
+                            out.push_str(&format!("    keel_str_free_persist({}->{});\n", fv, sfn));
+                        }
+                        Ty::SharedVec(_) => {
+                            out.push_str(&format!("    keel_intvec_free({}->{});\n", fv, sfn));
+                        }
+                        Ty::SharedMap(_) => {
+                            out.push_str(&format!("    keel_strmap_free({}->{});\n", fv, sfn));
+                        }
+                        Ty::Struct(fcn) if fcn == "m_std_sync__IntVec" => {
+                            out.push_str(&format!("    keel_intvec_free({}->{}.handle);\n", fv, sfn));
+                        }
+                        Ty::Struct(fcn) if fcn == "m_std_sync__StrMap" => {
+                            out.push_str(&format!("    keel_strmap_free({}->{}.handle);\n", fv, sfn));
+                        }
+                        Ty::Struct(fcn) if fcn == "m_std_sync__AtomicInt" => {
+                            out.push_str(&format!("    keel_atomic_free({}->{}.handle);\n", fv, sfn));
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -252,6 +335,14 @@ impl<'a> Codegen<'a> {
                 "Shared" => {
                     let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
                     Ty::Shared(Box::new(t))
+                }
+                "SharedVec" => {
+                    let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
+                    Ty::SharedVec(Box::new(t))
+                }
+                "SharedMap" => {
+                    let v = args.last().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
+                    Ty::SharedMap(Box::new(v))
                 }
                 _ => {
                     // Qualified name like http.Request or sql.Db
@@ -418,7 +509,7 @@ impl<'a> Codegen<'a> {
                             (cn.clone(), "validate".to_string()),
                             FnSig {
                                 c_name: format!("{}__validate", cn),
-                                params: vec![("self".to_string(), Ty::Struct(cn.clone()), false)],
+                                params: vec![("self".to_string(), Ty::Struct(cn.clone()), false, false)],
                                 ret: Ty::Result(Box::new(Ty::Unit)),
                                 is_fallible: true,
                                 is_extern: false,
@@ -428,7 +519,7 @@ impl<'a> Codegen<'a> {
                             (cn.clone(), "to_json".to_string()),
                             FnSig {
                                 c_name: format!("{}__to_json", cn),
-                                params: vec![("self".to_string(), Ty::Struct(cn.clone()), false)],
+                                params: vec![("self".to_string(), Ty::Struct(cn.clone()), false, false)],
                                 ret: Ty::Str,
                                 is_fallible: false,
                                 is_extern: false,
@@ -438,7 +529,7 @@ impl<'a> Codegen<'a> {
                             (cn.clone(), "from_json".to_string()),
                             FnSig {
                                 c_name: format!("{}__from_json", cn),
-                                params: vec![("raw".to_string(), Ty::Str, false)],
+                                params: vec![("raw".to_string(), Ty::Str, false, false)],
                                 ret: Ty::Result(Box::new(Ty::Struct(cn.clone()))),
                                 is_fallible: true,
                                 is_extern: false,
@@ -483,7 +574,7 @@ impl<'a> Codegen<'a> {
                         let params = f
                             .params
                             .iter()
-                            .map(|p| (p.name.clone(), self.resolve_type(i, &p.ty), p.is_mut))
+                            .map(|p| (p.name.clone(), self.resolve_type(i, &p.ty), p.is_mut, p.is_inout))
                             .collect();
                         let base_ret = self.resolve_type(i, &f.ret_ty);
                         let is_fallible = !f.err_union.is_empty();
@@ -507,7 +598,7 @@ impl<'a> Codegen<'a> {
                         let params = ef
                             .params
                             .iter()
-                            .map(|p| (p.name.clone(), self.resolve_type(i, &p.ty), p.is_mut))
+                            .map(|p| (p.name.clone(), self.resolve_type(i, &p.ty), p.is_mut, p.is_inout))
                             .collect();
                         let ret = self.resolve_type(i, &ef.ret_ty);
                         self.fns.insert(
@@ -543,7 +634,7 @@ impl<'a> Codegen<'a> {
                                     } else {
                                         self.resolve_type(i, &p.ty)
                                     };
-                                    (p.name.clone(), t, p.is_mut)
+                                    (p.name.clone(), t, p.is_mut, p.is_inout)
                                 })
                                 .collect();
                             let base_ret = self.resolve_type(i, &meth.ret_ty);
@@ -1249,10 +1340,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
 
-        for (pname, pty, is_mut) in &sig.params {
+        for (pname, pty, is_mut, is_inout) in &sig.params {
             let p_ct = self.c_type(pty);
             let c_pname = sanitize_c_ident(pname);
-            if *is_mut && pname == "self" {
+            if *is_inout || (*is_mut && pname == "self") {
                 param_strs.push(format!("{} *{}", p_ct, c_pname));
                 self.scopes.last_mut().unwrap().insert(
                     pname.clone(),
@@ -1574,7 +1665,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             } => {
                 let (pi, ic, it) = self.emit_expr(iter, None)?;
                 let elem_ty = match &it {
-                    Ty::List(e) => (**e).clone(),
+                    Ty::List(e) | Ty::SharedVec(e) => (**e).clone(),
                     Ty::Str => Ty::Byte,
                     _ => Ty::Int,
                 };
@@ -1601,6 +1692,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Ok(format!(
                         "{}KeelStr {} = {};\nfor (int64_t {} = 0; {} < {}.len; {}++) {{\nuint8_t {} = (uint8_t){}.ptr[{}];\n{}}}\n",
                         pi, lv, ic, idxv, idxv, lv, idxv, iv, lv, idxv, bc
+                    ))
+                } else if matches!(it, Ty::SharedVec(_)) {
+                    let lenv = format!("__len_{}", self.next_tmp());
+                    let raw = format!("keel_intvec_get({}, {})", lv, idxv);
+                    let unpacked = self.unpack_shared_i64(&raw, &elem_ty);
+                    Ok(format!(
+                        "{}int64_t {} = {};\nint64_t {} = keel_intvec_len({});\nfor (int64_t {} = 0; {} < {}; {}++) {{\n{} {} = {};\n{}}}\n",
+                        pi, lv, ic, lenv, lv, idxv, idxv, lenv, idxv, ect, iv, unpacked, bc
                     ))
                 } else {
                     Ok(format!(
@@ -1899,9 +1998,29 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 };
                 let res_ty = match op {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => Ty::Bool,
-                    _ => if lt == Ty::Float || rt == Ty::Float { Ty::Float } else { lt },
+                    _ => {
+                        if lt == Ty::Float || rt == Ty::Float {
+                            Ty::Float
+                        } else if (lt == Ty::Byte && rt == Ty::Int) || (lt == Ty::Int && rt == Ty::Byte) {
+                            Ty::Int
+                        } else {
+                            lt
+                        }
+                    }
                 };
                 Ok((pre, format!("(({}) {} ({}))", lc, op_s, rc), res_ty))
+            }
+
+            Expr::Inout { expr: inner, .. } => {
+                if let Expr::Ident(name, _) = inner.as_ref() {
+                    if let Some(lv) = self.lookup_var(name) {
+                        if lv.is_ptr {
+                            return Ok((String::new(), lv.c_name, lv.ty));
+                        }
+                    }
+                }
+                let (pre, ic, it) = self.emit_expr(inner, expected)?;
+                Ok((pre, format!("(&({}))", ic), it))
             }
 
             Expr::Cast { expr: inner, ty, .. } => {
@@ -2002,6 +2121,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             format!("(*({} *)keel_list_get_ptr({}, {}))", ect, oc, ic),
                             *elem_t,
                         ))
+                    }
+                    Ty::SharedVec(elem_t) => {
+                        let raw = format!("keel_intvec_get({}, {})", oc, ic);
+                        let unpacked = self.unpack_shared_i64(&raw, &elem_t);
+                        Ok((pre, unpacked, *elem_t))
                     }
                     Ty::Str => Ok((pre, format!("keel_str_byte_at({}, {})", oc, ic), Ty::Byte)),
                     _ => Ok((pre, format!("({})[{}]", oc, ic), Ty::Unknown)),
@@ -2619,7 +2743,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let ct = self.c_type(&at);
                         let sv = format!("__sh_{}", self.next_tmp());
                         let mut pre = format!(
-                            "{}{} *{} = ({} *)keel_alloc_global(sizeof({}));\n*{} = {};\n",
+                            "{}{} *{} = ({} *)keel_shared_alloc(sizeof({}));\n*{} = {};\n",
                             pa, ct, sv, ct, ct, sv, ac
                         );
                         if at == Ty::Str {
@@ -2628,9 +2752,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             if let Some(si) = self.structs.get(scn).cloned() {
                                 for (fname, fty, _, _) in &si.fields {
                                     if *fty == Ty::Str {
+                                        let sfn = sanitize_c_ident(fname);
                                         pre.push_str(&format!(
                                             "{}->{} = keel_str_persist({}->{});\n",
-                                            sv, fname, sv, fname
+                                            sv, sfn, sv, sfn
                                         ));
                                     }
                                 }
@@ -2661,6 +2786,50 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             pa,
                             format!("(({} *)(intptr_t)({}))", ct, ac),
                             Ty::Shared(Box::new(inner)),
+                        ));
+                    }
+                    ("SharedVec", "new") => {
+                        let inner = match expected {
+                            Some(Ty::SharedVec(t)) => (**t).clone(),
+                            _ => Ty::Int,
+                        };
+                        return Ok((
+                            String::new(),
+                            "keel_intvec_new()".to_string(),
+                            Ty::SharedVec(Box::new(inner)),
+                        ));
+                    }
+                    ("SharedVec", "null") => {
+                        let inner = match expected {
+                            Some(Ty::SharedVec(t)) => (**t).clone(),
+                            _ => Ty::Int,
+                        };
+                        return Ok((
+                            String::new(),
+                            "0LL".to_string(),
+                            Ty::SharedVec(Box::new(inner)),
+                        ));
+                    }
+                    ("SharedMap", "new") => {
+                        let inner = match expected {
+                            Some(Ty::SharedMap(t)) => (**t).clone(),
+                            _ => Ty::Int,
+                        };
+                        return Ok((
+                            String::new(),
+                            "keel_strmap_new()".to_string(),
+                            Ty::SharedMap(Box::new(inner)),
+                        ));
+                    }
+                    ("SharedMap", "null") => {
+                        let inner = match expected {
+                            Some(Ty::SharedMap(t)) => (**t).clone(),
+                            _ => Ty::Int,
+                        };
+                        return Ok((
+                            String::new(),
+                            "0LL".to_string(),
+                            Ty::SharedMap(Box::new(inner)),
                         ));
                     }
                     ("Decimal", "from_int") => {
@@ -2788,7 +2957,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         let mut pre = String::new();
         let mut c_args = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            let expected = sig.params.get(i).map(|(_, t, _)| t);
+            let expected = sig.params.get(i).map(|(_, t, _, _)| t);
             let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
             pre.push_str(&pa);
             let coerced = if let Some(exp) = expected {
@@ -2819,14 +2988,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         if let Ty::Struct(ref cn) | Ty::Enum(ref cn) = ot {
             if let Some(sig) = self.methods.get(&(cn.clone(), method.to_string())).cloned() {
                 let mut c_args = Vec::new();
-                let self_is_mut = sig.params.first().map(|(_, _, m)| *m).unwrap_or(false);
+                let self_is_mut = sig.params.first().map(|(_, _, m, _)| *m).unwrap_or(false);
                 if self_is_mut {
                     c_args.push(format!("&({})", oc));
                 } else {
                     c_args.push(oc);
                 }
                 for (i, a) in args.iter().enumerate() {
-                    let expected = sig.params.get(i + 1).map(|(_, t, _)| t);
+                    let expected = sig.params.get(i + 1).map(|(_, t, _, _)| t);
                     let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
                     pre.push_str(&pa);
                     let coerced = if let Some(exp) = expected {
@@ -3109,36 +3278,34 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 "handle" => Ok((pre, format!("((int64_t)(intptr_t)({}))", oc), Ty::Int)),
                 "is_null" => Ok((pre, format!("(({}) == NULL)", oc), Ty::Bool)),
                 "get" => Ok((pre, format!("(*({}))", oc), *inner)),
-                "free" => {
+                "retain" => {
+                    pre.push_str(&format!("keel_shared_retain({});\n", oc));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "free" | "release" => {
                     let fv = format!("__sf_{}", self.next_tmp());
                     let ct = self.c_type(&inner);
-                    pre.push_str(&format!("{} *{} = {};\nif ({} != NULL) {{\n", ct, fv, oc, fv));
-                    if *inner == Ty::Str {
-                        pre.push_str(&format!("    keel_str_free_persist(*{});\n", fv));
-                    } else if let Ty::Struct(ref scn) = inner.as_ref() {
-                        if let Some(si) = self.structs.get(scn).cloned() {
-                            for (fname, fty, _, _) in &si.fields {
-                                if *fty == Ty::Str {
-                                    pre.push_str(&format!("    keel_str_free_persist({}->{});\n", fv, fname));
-                                }
-                            }
-                        }
+                    if method == "release" {
+                        pre.push_str(&format!("{} *{} = {};\nif (keel_shared_dec({})) {{\n", ct, fv, oc, fv));
+                    } else {
+                        pre.push_str(&format!("{} *{} = {};\nif ({} != NULL) {{\n", ct, fv, oc, fv));
                     }
-                    pre.push_str(&format!("    free({});\n}}\n", fv));
+                    self.emit_shared_owned_cleanup(&fv, &inner, &mut pre);
+                    pre.push_str(&format!("    keel_shared_free_raw({});\n}}\n", fv));
                     Ok((pre, "0".to_string(), Ty::Unit))
                 }
                 _ => {
                     if let Ty::Struct(ref cn) | Ty::Enum(ref cn) = inner.as_ref() {
                         if let Some(sig) = self.methods.get(&(cn.clone(), method.to_string())).cloned() {
                             let mut c_args = Vec::new();
-                            let self_is_mut = sig.params.first().map(|(_, _, m)| *m).unwrap_or(false);
+                            let self_is_mut = sig.params.first().map(|(_, _, m, _)| *m).unwrap_or(false);
                             if self_is_mut {
                                 c_args.push(oc);
                             } else {
                                 c_args.push(format!("(*({}))", oc));
                             }
                             for (i, a) in args.iter().enumerate() {
-                                let expected = sig.params.get(i + 1).map(|(_, t, _)| t);
+                                let expected = sig.params.get(i + 1).map(|(_, t, _, _)| t);
                                 let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
                                 pre.push_str(&pa);
                                 let coerced = if let Some(exp) = expected {
@@ -3153,6 +3320,104 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     }
                     Err(format!("unknown Shared method '{}'", method))
                 }
+            },
+
+            Ty::SharedVec(inner) => match method {
+                "is_null" => Ok((pre, format!("(({}) == 0)", oc), Ty::Bool)),
+                "is_empty" => Ok((pre, format!("(keel_intvec_len({}) == 0)", oc), Ty::Bool)),
+                "len" => Ok((pre, format!("keel_intvec_len({})", oc), Ty::Int)),
+                "get" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                    pre.push_str(&p1);
+                    let raw = format!("keel_intvec_get({}, {})", oc, c1);
+                    let unpacked = self.unpack_shared_i64(&raw, &inner);
+                    Ok((pre, unpacked, *inner))
+                }
+                "set" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
+                    pre.push_str(&p1);
+                    pre.push_str(&p2);
+                    let packed = self.pack_shared_i64(&c2, &t2);
+                    pre.push_str(&format!("keel_intvec_set({}, {}, {});\n", oc, c1, packed));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "push" => {
+                    let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&inner))?;
+                    pre.push_str(&p1);
+                    let packed = self.pack_shared_i64(&c1, &t1);
+                    pre.push_str(&format!("keel_intvec_push({}, {});\n", oc, packed));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "remove_swap" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                    pre.push_str(&p1);
+                    pre.push_str(&format!("keel_intvec_remove_swap({}, {});\n", oc, c1));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "remove_val" => {
+                    let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&inner))?;
+                    pre.push_str(&p1);
+                    let packed = self.pack_shared_i64(&c1, &t1);
+                    Ok((pre, format!("keel_intvec_remove_val({}, {})", oc, packed), Ty::Bool))
+                }
+                "clear" => {
+                    pre.push_str(&format!("keel_intvec_clear({});\n", oc));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "free" => {
+                    pre.push_str(&format!("keel_intvec_free({});\n", oc));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                _ => Err(format!("unknown SharedVec method '{}'", method)),
+            },
+
+            Ty::SharedMap(inner) => match method {
+                "is_null" => Ok((pre, format!("(({}) == 0)", oc), Ty::Bool)),
+                "is_empty" => Ok((pre, format!("(keel_strmap_len({}) == 0)", oc), Ty::Bool)),
+                "len" => Ok((pre, format!("keel_strmap_len({})", oc), Ty::Int)),
+                "has" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
+                    pre.push_str(&p1);
+                    Ok((pre, format!("keel_strmap_has({}, {})", oc, c1), Ty::Bool))
+                }
+                "get" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
+                    pre.push_str(&p1);
+                    let raw = format!("keel_strmap_get({}, {}, 0LL)", oc, c1);
+                    let unpacked = self.unpack_shared_i64(&raw, &inner);
+                    Ok((pre, unpacked, *inner))
+                }
+                "get_or" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
+                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
+                    pre.push_str(&p1);
+                    pre.push_str(&p2);
+                    let def_packed = self.pack_shared_i64(&c2, &t2);
+                    let raw = format!("keel_strmap_get({}, {}, {})", oc, c1, def_packed);
+                    let unpacked = self.unpack_shared_i64(&raw, &inner);
+                    Ok((pre, unpacked, *inner))
+                }
+                "set" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
+                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
+                    pre.push_str(&p1);
+                    pre.push_str(&p2);
+                    let packed = self.pack_shared_i64(&c2, &t2);
+                    pre.push_str(&format!("keel_strmap_set({}, {}, {});\n", oc, c1, packed));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "del" => {
+                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
+                    pre.push_str(&p1);
+                    pre.push_str(&format!("keel_strmap_del({}, {});\n", oc, c1));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                "free" => {
+                    pre.push_str(&format!("keel_strmap_free({});\n", oc));
+                    Ok((pre, "0".to_string(), Ty::Unit))
+                }
+                _ => Err(format!("unknown SharedMap method '{}'", method)),
             },
 
             Ty::Decimal => match method {

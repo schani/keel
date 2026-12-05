@@ -466,6 +466,41 @@ static inline int64_t keel_intvec_len(int64_t h) {
     return ((KeelIntVec *)(uintptr_t)h)->len;
 }
 
+static inline void *keel_shared_alloc(size_t sz) {
+    char *raw = (char *)calloc(1, sz + 16);
+    if (!raw) abort();
+    __atomic_store_n((int64_t *)raw, 1, __ATOMIC_RELAXED);
+    return (void *)(raw + 16);
+}
+
+static inline void keel_shared_retain(void *p) {
+    if (!p) return;
+    __atomic_add_fetch((int64_t *)((char *)p - 16), 1, __ATOMIC_RELAXED);
+}
+
+static inline bool keel_shared_dec(void *p) {
+    if (!p) return false;
+    return __atomic_sub_fetch((int64_t *)((char *)p - 16), 1, __ATOMIC_ACQ_REL) == 0;
+}
+
+static inline void keel_shared_free_raw(void *p) {
+    if (!p) return;
+    free((char *)p - 16);
+}
+
+static inline bool keel_intvec_remove_val(int64_t h, int64_t val) {
+    if (!h) return false;
+    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
+    for (int64_t i = 0; i < v->len; i++) {
+        if (v->data[i] == val) {
+            v->len--;
+            if (i < v->len) v->data[i] = v->data[v->len];
+            return true;
+        }
+    }
+    return false;
+}
+
 void    keel_intvec_remove_swap(int64_t h, int64_t idx);
 void    keel_intvec_clear(int64_t h);
 void    keel_intvec_free(int64_t h);

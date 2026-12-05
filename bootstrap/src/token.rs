@@ -23,6 +23,7 @@ pub enum TokenKind {
     Extern,
     Let,
     Mut,
+    Inout,
     If,
     Else,
     While,
@@ -381,8 +382,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        // Char / byte literal 'a'
-        if c == b'\'' {
+        // Char / byte literal 'a' or b'a'
+        if c == b'\'' || (c == b'b' && i + 1 < n && bytes[i + 1] == b'\'') {
+            if c == b'b' {
+                i += 1;
+                col += 1;
+            }
             i += 1;
             col += 1;
             let val: i64;
@@ -492,6 +497,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 "extern" => TokenKind::Extern,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,
+                "inout" => TokenKind::Inout,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,

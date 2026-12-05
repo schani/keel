@@ -202,3 +202,99 @@ test "defer survives os.arena_reset_current" {
     st.free()
 }
 
+struct InoutCounter {
+    val: Int,
+    tag: String,
+}
+
+impl InoutCounter {
+    fn bump(mut self, n: Int) {
+        self.val += n
+    }
+}
+
+fn inout_forward(inout c: InoutCounter, n: Int) {
+    c.bump(n)
+    c.tag = "fwd"
+}
+
+fn inout_add(inout c: InoutCounter, a: Int, b: Int) {
+    c.val += a
+    inout_forward(inout c, b)
+}
+
+struct HandleWrap {
+    handle: Int,
+}
+
+struct SharedBag {
+    name: String,
+    items: SharedVec[Shared[SharedNode]],
+    index: SharedMap[String, Shared[SharedNode]],
+}
+
+test "byte literals and string indexing" {
+    let s = "PUB 42\r\n"
+    assert(s[0] == b'P' && s[1] == b'U' && s[2] == b'B')
+    assert(s[3] == b' ')
+    assert(s[6] == b'\r' && s[7] == b'\n')
+    let n = (s[4] - b'0') * 10 + (s[5] - b'0')
+    assert_eq(n, 42)
+}
+
+test "inout reference parameters and forwarding" {
+    let mut c = InoutCounter { val: 10, tag: "init" }
+    inout_add(inout c, 5, 7)
+    assert_eq(c.val, 22)
+    assert_eq(c.tag, "fwd")
+}
+
+test "SharedVec and SharedMap typed collections and retain/release" {
+    let n1 = Shared.new(SharedNode { label: "alpha", count: 1, next: Shared.null() })
+    let n2 = Shared.new(SharedNode { label: "beta", count: 2, next: Shared.null() })
+    n1.retain()
+    n2.retain()
+
+    let bag = Shared.new(SharedBag {
+        name: "bag1",
+        items: SharedVec.new(),
+        index: SharedMap.new(),
+    })
+    bag.items.push(n1)
+    bag.items.push(n2)
+    bag.index.set("a", n1)
+    bag.index.set("b", n2)
+
+    assert_eq(bag.items.len(), 2)
+    assert_eq(bag.items[0].label, "alpha")
+    assert_eq(bag.index.get("b").label, "beta")
+    let missing = bag.index.get("missing")
+    assert(missing.is_null())
+
+    let mut total = 0
+    for item in bag.items {
+        total += item.count
+    }
+    assert_eq(total, 3)
+
+    assert(bag.items.remove_val(n1))
+    assert(!bag.items.remove_val(n1))
+    assert_eq(bag.items.len(), 1)
+    assert_eq(bag.items[0].label, "beta")
+
+    // Single-Int-field wrapper struct in SharedVec
+    let hw: SharedVec[HandleWrap] = SharedVec.new()
+    hw.push(HandleWrap { handle: 99 })
+    assert_eq(hw.get(0).handle, 99)
+    hw.free()
+
+    // Release retained refs; bag.release() auto-frees name, items, index
+    n1.release()
+    assert_eq(n1.label, "alpha")
+    n1.release()
+    n2.release()
+    n2.release()
+    bag.release()
+}
+
+

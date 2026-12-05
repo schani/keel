@@ -46,6 +46,7 @@ pub const TK_FALSE: Int = 41
 pub const TK_AND: Int = 42
 pub const TK_OR: Int = 43
 pub const TK_NOT: Int = 44
+pub const TK_INOUT: Int = 45
 
 // Punctuation & operators
 pub const TK_LPAREN: Int = 50
@@ -133,6 +134,7 @@ fn keyword_kind(w: String) -> Int {
     if w == "with" { return TK_WITH }
     if w == "let" { return TK_LET }
     if w == "mut" { return TK_MUT }
+    if w == "inout" { return TK_INOUT }
     if w == "const" { return TK_CONST }
     if w == "if" { return TK_IF }
     if w == "else" { return TK_ELSE }
@@ -352,8 +354,12 @@ pub fn lex(src: String) -> List[Token] ! String {
             continue
         }
 
-        // Char literal 'a' -> Int
-        if b == 39 {
+        // Char / byte literal 'a' or b'a' -> Int
+        if b == 39 || (b == 98 && i + 1 < n && (src.byte_at(i + 1) as Int) == 39) {
+            if b == 98 {
+                i += 1
+                col += 1
+            }
             i += 1
             col += 1
             let mut val = 0

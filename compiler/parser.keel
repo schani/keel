@@ -341,7 +341,8 @@ impl Parser {
         self.expect(TK_LPAREN, "'('")?
         let mut params: List[Int] = List.new()
         while !self.check(TK_RPAREN) && !self.check(TK_EOF) {
-            let is_mut = self.eat(TK_MUT)
+            let is_inout = self.eat(TK_INOUT)
+            let is_mut = is_inout || self.eat(TK_MUT)
             let pname = self.expect_ident()?
             let mut ty_id = -1
             if self.eat(TK_COLON) {
@@ -350,6 +351,7 @@ impl Parser {
             params.push(self.pool.add_param(ParamNode {
                 name: pname,
                 is_mut: is_mut,
+                is_inout: is_inout,
                 ty_id: ty_id,
             }))
             if !self.eat(TK_COMMA) { break }
@@ -1008,6 +1010,13 @@ impl Parser {
             let inner = self.parse_unary()?
             let mut n = empty_expr(EXPR_UNARY, t.line)
             n.i1 = 3; n.a = inner
+            return self.pool.add_expr(n)
+        }
+        if t.kind == TK_INOUT {
+            self.bump()
+            let inner = self.parse_postfix()?
+            let mut n = empty_expr(EXPR_INOUT, t.line)
+            n.a = inner
             return self.pool.add_expr(n)
         }
         self.parse_postfix()

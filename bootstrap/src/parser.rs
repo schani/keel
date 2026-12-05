@@ -300,7 +300,8 @@ impl Parser {
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-            let is_mut = self.eat(&TokenKind::Mut);
+            let is_inout = self.eat(&TokenKind::Inout);
+            let is_mut = is_inout || self.eat(&TokenKind::Mut);
             let name = self.expect_ident()?;
             let ty = if name == "self" && !self.check(&TokenKind::Colon) {
                 TypeExpr::Named("Self".to_string(), vec![])
@@ -308,7 +309,7 @@ impl Parser {
                 self.expect(&TokenKind::Colon, "':'")?;
                 self.parse_type()?
             };
-            params.push(Param { name, ty, is_mut });
+            params.push(Param { name, ty, is_mut, is_inout });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -983,6 +984,13 @@ impl Parser {
             let e = self.parse_unary()?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
+                expr: Box::new(e),
+                line,
+            });
+        }
+        if self.eat(&TokenKind::Inout) {
+            let e = self.parse_postfix()?;
+            return Ok(Expr::Inout {
                 expr: Box::new(e),
                 line,
             });

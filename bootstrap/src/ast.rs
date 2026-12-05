@@ -63,6 +63,7 @@ pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
     pub is_mut: bool,
+    pub is_inout: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +312,10 @@ pub enum Expr {
     Cast {
         expr: Box<Expr>,
         ty: TypeExpr,
+        line: usize,
+    },
+    Inout {
+        expr: Box<Expr>,
         line: usize,
     },
 }

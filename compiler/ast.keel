@@ -58,6 +58,7 @@ pub const EXPR_TRY_TASK: Int = 24 // a (max_mem expr or -1), b (block_id)
 pub const EXPR_LAMBDA: Int = 25   // strs (param names), a (body expr)
 pub const EXPR_CAST: Int = 26     // a (expr), b (TypeNode id)
 pub const EXPR_UNIT: Int = 27     // ()
+pub const EXPR_INOUT: Int = 28    // a (inner lvalue expr)
 
 // Binary op codes
 pub const BOP_ADD: Int = 1
@@ -106,6 +107,7 @@ pub struct AttrNode {
 pub struct ParamNode {
     pub name: String,
     pub is_mut: Bool,
+    pub is_inout: Bool,
     pub ty_id: Int,
 }
 

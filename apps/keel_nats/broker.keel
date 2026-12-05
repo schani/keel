@@ -5,36 +5,15 @@ import std.sync
 import std.net
 import std.crypto
 import protocol
+import types
 import sublist
 
-// Thread-safe NATS 2.x Broker written in pure, idiomatic Keel.
-// Shared domain objects (Broker, Client, Sub) live on the global heap via Shared[T]
-// so per-connection fiber arenas can reset on every recv() chunk with zero memory growth.
+// Thread-safe NATS 2.x Broker in pure, idiomatic Keel.
+// Shared domain objects live on the global heap via Shared[T] so per-connection
+// fiber arenas can reset on every recv() chunk with zero memory growth.
 
 const STAGE_FLUSH_BYTES: Int = 131072
 const STAGE_MAX_SLOTS: Int = 32
-
-pub struct Client {
-    cid: Int
-    fd: Int
-    out: net.OutBuf
-    flags: Int
-    subs: sync.IntVec         // handles of Shared[Sub]
-    by_sid: sync.StrMap       // sid -> Shared[Sub].handle()
-}
-
-pub struct Sub {
-    client: Shared[Client]
-    out: net.OutBuf
-    sid: String
-    subject: String
-    queue: String
-    prefix: String            // Pre-built "MSG <subject> <sid> " for exact subs ("" for wildcards)
-    delivered: sync.AtomicInt
-    refs: sync.AtomicInt
-    max_msgs: Int             // -1 = unlimited; mutated under wlock, read under rlock
-    active: Bool
-}
 
 pub struct Broker {
     server_id: String
@@ -61,17 +40,11 @@ pub struct Broker {
 // Per-chunk multi-subscriber coalescing stage (arena-allocated; O(1) freed on chunk reset).
 // Valid strictly inside a single rlock batch.
 pub struct PubStage {
-    obs: List[Int]
+    obs: List[net.OutBuf]
     bufs: List[Buf]
     last_subj: String
     last_bkt: Shared[sublist.ExactBucket]
     has_last_bkt: Bool
-}
-
-pub struct PublishStep {
-    delivered: Int
-    out_bytes: Int
-    stage: PubStage
 }
 
 pub fn new_stage() -> PubStage {
@@ -84,41 +57,40 @@ pub fn new_stage() -> PubStage {
     }
 }
 
-pub fn push_touched_unique(touched: sync.IntVec, ob_h: Int) {
+pub fn push_touched_unique(touched: SharedVec[net.OutBuf], ob: net.OutBuf) {
     let n = touched.len()
-    if n > 0 && touched.get(n - 1) == ob_h { return }
-    for i in 0..n {
-        if touched.get(i) == ob_h { return }
+    if n > 0 && touched.get(n - 1).handle == ob.handle { return }
+    for existing in touched {
+        if existing.handle == ob.handle { return }
     }
-    touched.push(ob_h)
+    touched.push(ob)
 }
 
-pub fn flush_stage(st: PubStage, touched: sync.IntVec) -> PubStage {
+pub fn flush_stage(inout st: PubStage, touched: SharedVec[net.OutBuf]) {
     let n = st.obs.len()
     for i in 0..n {
         let mut sb = st.bufs.get(i)
         if sb.len() > 0 {
-            let ob_h = st.obs.get(i)
-            let _ = net.outbuf_from_handle(ob_h).append(sb.finish())
+            let ob = st.obs.get(i)
+            let _ = ob.append(sb.finish())
             sb.clear()
-            push_touched_unique(touched, ob_h)
+            push_touched_unique(touched, ob)
         }
     }
-    new_stage()
+    st = new_stage()
 }
 
-fn stage_append2(mut st: PubStage, ob: net.OutBuf, a: String, b: String,
-                 touched: sync.IntVec) -> PubStage {
-    let ob_h = ob.handle
+fn stage_append2(inout st: PubStage, ob: net.OutBuf, a: String, b: String,
+                 touched: SharedVec[net.OutBuf]) {
     let n = st.obs.len()
     let mut idx = -1
 
     // Fast path for 1p/1s single-subscriber stream
-    if n == 1 && st.obs.get(0) == ob_h {
+    if n == 1 && st.obs.get(0).handle == ob.handle {
         idx = 0
     } else {
         for i in 0..n {
-            if st.obs.get(i) == ob_h {
+            if st.obs.get(i).handle == ob.handle {
                 idx = i
                 break
             }
@@ -126,11 +98,11 @@ fn stage_append2(mut st: PubStage, ob: net.OutBuf, a: String, b: String,
         if idx < 0 {
             if n >= STAGE_MAX_SLOTS {
                 let _ = ob.append2(a, b)
-                push_touched_unique(touched, ob_h)
-                return st
+                push_touched_unique(touched, ob)
+                return
             }
             idx = n
-            st.obs.push(ob_h)
+            st.obs.push(ob)
             st.bufs.push(Buf.new(65536))
         }
     }
@@ -142,17 +114,16 @@ fn stage_append2(mut st: PubStage, ob: net.OutBuf, a: String, b: String,
             sb.clear()
         }
         let _ = ob.append2(a, b)
-        push_touched_unique(touched, ob_h)
-        return st
+        push_touched_unique(touched, ob)
+        return
     }
     sb.push(a)
     sb.push(b)
     if sb.len() >= STAGE_FLUSH_BYTES {
         let _ = ob.append(sb.finish())
         sb.clear()
-        push_touched_unique(touched, ob_h)
+        push_touched_unique(touched, ob)
     }
-    st
 }
 
 pub fn new_broker(host: String, port: Int, max_payload: Int,
@@ -187,35 +158,20 @@ pub fn new_broker(host: String, port: Int, max_payload: Int,
     })
 }
 
-fn release_sub(sub: Shared[Sub]) {
-    if sub.refs.add(-1) == 0 {
-        sub.delivered.free()
-        sub.refs.free()
-        sub.free()
-    }
-}
-
-fn remove_sub_locked(b: Shared[Broker], sub: Shared[Sub]) {
+fn remove_sub_locked(b: Shared[Broker], sub: Shared[types.Sub]) {
     if !sub.active { return }
     sub.active = false
-    let sh = sub.handle()
-    b.sl.remove(sub.subject, sub.queue, sh)
+    b.sl.remove(sub)
     let cli = sub.client
     if !cli.is_null() {
-        let _ = cli.by_sid.del(sub.sid)
-        let sn = cli.subs.len()
-        for i in 0..sn {
-            if cli.subs.get(i) == sh {
-                cli.subs.remove_swap(i)
-                break
-            }
-        }
+        cli.by_sid.del(sub.sid)
+        let _ = cli.subs.remove_val(sub)
     }
     let _ = b.active_subs.add_relaxed(-1)
-    release_sub(sub)
+    sub.release()
 }
 
-fn is_sub_eligible_rlocked(sub: Shared[Sub], pub_cli: Shared[Client], pub_flags: Int) -> Bool {
+fn is_sub_eligible_rlocked(sub: Shared[types.Sub], pub_cli: Shared[types.Client], pub_flags: Int) -> Bool {
     if !sub.active { return false }
     if sub.client == pub_cli && (pub_flags & protocol.FLAG_ECHO) == 0 {
         return false
@@ -227,100 +183,82 @@ fn is_sub_eligible_rlocked(sub: Shared[Sub], pub_cli: Shared[Client], pub_flags:
     true
 }
 
-fn deliver_sub_rlocked(sub: Shared[Sub], pub_cli: Shared[Client], pub_flags: Int,
+fn deliver_sub_rlocked(sub: Shared[types.Sub], pub_cli: Shared[types.Client], pub_flags: Int,
                        subject: String, reply: String, hdr_len: Int,
                        fast_tail: String, payload_and_crlf: String, payload_bytes: Int,
-                       touched: sync.IntVec, exhausted: sync.IntVec,
-                       st_in: PubStage) -> PublishStep {
-    if !sub.active {
-        return PublishStep { delivered: 0, out_bytes: 0, stage: st_in }
-    }
-    if sub.client == pub_cli && (pub_flags & protocol.FLAG_ECHO) == 0 {
-        return PublishStep { delivered: 0, out_bytes: 0, stage: st_in }
-    }
-    if sub.out.handle == 0 {
-        return PublishStep { delivered: 0, out_bytes: 0, stage: st_in }
-    }
+                       touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]],
+                       inout st: PubStage) -> Bool {
+    if !sub.active { return false }
+    if sub.client == pub_cli && (pub_flags & protocol.FLAG_ECHO) == 0 { return false }
+    if sub.out.handle == 0 { return false }
 
     if sub.max_msgs >= 0 {
         let n = sub.delivered.add(1)
-        if n > sub.max_msgs {
-            return PublishStep { delivered: 0, out_bytes: 0, stage: st_in }
-        }
+        if n > sub.max_msgs { return false }
         if n == sub.max_msgs {
-            let _ = sub.refs.add_relaxed(1)
-            exhausted.push(sub.handle())
+            sub.retain()
+            exhausted.push(sub)
         }
     } else {
         let _ = sub.delivered.add_relaxed(1)
     }
 
-    let mut st = st_in
     if hdr_len == 0 {
         if fast_tail.len() > 0 && sub.prefix.len() > 0 {
-            st = stage_append2(st, sub.out, sub.prefix, fast_tail, touched)
+            stage_append2(inout st, sub.out, sub.prefix, fast_tail, touched)
         } else {
             let hdr = protocol.msg_header(subject, sub.sid, reply, payload_bytes)
-            st = stage_append2(st, sub.out, hdr, payload_and_crlf, touched)
+            stage_append2(inout st, sub.out, hdr, payload_and_crlf, touched)
         }
+    } else if (sub.client.flags & protocol.FLAG_HEADERS) != 0 {
+        let hdr = protocol.hmsg_header(subject, sub.sid, reply, hdr_len, payload_bytes)
+        stage_append2(inout st, sub.out, hdr, payload_and_crlf, touched)
     } else {
-        if (sub.client.flags & protocol.FLAG_HEADERS) != 0 {
-            let hdr = protocol.hmsg_header(subject, sub.sid, reply, hdr_len, payload_bytes)
-            st = stage_append2(st, sub.out, hdr, payload_and_crlf, touched)
-        } else {
-            let body_len = payload_bytes - hdr_len
-            let body_crlf = payload_and_crlf.slice(hdr_len, payload_and_crlf.len())
-            let hdr = protocol.msg_header(subject, sub.sid, reply, body_len)
-            st = stage_append2(st, sub.out, hdr, body_crlf, touched)
-        }
+        let body_len = payload_bytes - hdr_len
+        let body_crlf = payload_and_crlf.slice(hdr_len, payload_and_crlf.len())
+        let hdr = protocol.msg_header(subject, sub.sid, reply, body_len)
+        stage_append2(inout st, sub.out, hdr, body_crlf, touched)
     }
-    PublishStep { delivered: 1, out_bytes: payload_bytes, stage: st }
+    true
 }
 
-fn send_no_responders_rlocked(b: Shared[Broker], pub_cli: Shared[Client],
-                              reply: String, touched: sync.IntVec,
-                              exhausted: sync.IntVec) {
-    let matches = sublist.match_all(b.sl, reply)
-    let n = matches.len()
-    for i in 0..n {
-        let sub: Shared[Sub] = Shared.from_handle(matches.get(i))
+fn send_no_responders_rlocked(b: Shared[Broker], pub_cli: Shared[types.Client],
+                              reply: String, touched: SharedVec[net.OutBuf],
+                              exhausted: SharedVec[Shared[types.Sub]]) {
+    for sub in sublist.match_all(b.sl, reply) {
         if sub.active && sub.client == pub_cli {
             if sub.max_msgs >= 0 {
                 let dn = sub.delivered.add(1)
                 if dn > sub.max_msgs { continue }
                 if dn == sub.max_msgs {
-                    let _ = sub.refs.add_relaxed(1)
-                    exhausted.push(sub.handle())
+                    sub.retain()
+                    exhausted.push(sub)
                 }
             } else {
                 let _ = sub.delivered.add_relaxed(1)
             }
-            let frame = protocol.no_responders_frame(reply, sub.sid)
-            let _ = pub_cli.out.append(frame)
-            push_touched_unique(touched, pub_cli.out.handle)
+            let _ = pub_cli.out.append(protocol.no_responders_frame(reply, sub.sid))
+            push_touched_unique(touched, pub_cli.out)
             return
         }
     }
 }
 
-fn deliver_wild_queue_groups(q_names: List[String], q_subs: List[Shared[Sub]],
-                             pub_cli: Shared[Client], pub_flags: Int,
+fn deliver_wild_queue_groups(q_names: List[String], q_subs: List[Shared[types.Sub]],
+                             pub_cli: Shared[types.Client], pub_flags: Int,
                              subject: String, reply: String, hdr_len: Int,
                              fast_tail: String, payload_and_crlf: String, payload_bytes: Int,
-                             touched: sync.IntVec, exhausted: sync.IntVec,
-                             st_in: PubStage) -> PublishStep {
+                             touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]],
+                             inout st: PubStage) -> Int {
     let qn = q_subs.len()
-    if qn == 0 {
-        return PublishStep { delivered: 0, out_bytes: 0, stage: st_in }
-    }
-    let mut st = st_in
+    if qn == 0 { return 0 }
     let mut delivered = 0
     let mut handled: List[String] = List.new()
     for i in 0..qn {
         let gname = q_names.get(i)
         let mut seen = false
-        for h in 0..handled.len() {
-            if handled.get(h) == gname {
+        for h in handled {
+            if h == gname {
                 seen = true
                 break
             }
@@ -328,7 +266,7 @@ fn deliver_wild_queue_groups(q_names: List[String], q_subs: List[Shared[Sub]],
         if seen { continue }
         handled.push(gname)
 
-        let mut group: List[Shared[Sub]] = List.new()
+        let mut group: List[Shared[types.Sub]] = List.new()
         for j in i..qn {
             if q_names.get(j) == gname {
                 group.push(q_subs.get(j))
@@ -337,18 +275,16 @@ fn deliver_wild_queue_groups(q_names: List[String], q_subs: List[Shared[Sub]],
         let glen = group.len()
         let start = if glen == 1 { 0 } else { os.fast_rand_range(0, glen - 1) }
         for k in 0..glen {
-            let idx = (start + k) % glen
-            let r = deliver_sub_rlocked(group.get(idx), pub_cli, pub_flags, subject, reply,
-                                        hdr_len, fast_tail, payload_and_crlf, payload_bytes,
-                                        touched, exhausted, st)
-            st = r.stage
-            if r.delivered > 0 {
+            let sub = group.get((start + k) % glen)
+            if deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
+                                   hdr_len, fast_tail, payload_and_crlf, payload_bytes,
+                                   touched, exhausted, inout st) {
                 delivered += 1
                 break
             }
         }
     }
-    PublishStep { delivered: delivered, out_bytes: delivered * payload_bytes, stage: st }
+    delivered
 }
 
 pub fn info_for_client(b: Shared[Broker], cid: Int) -> String {
@@ -367,33 +303,33 @@ pub fn check_auth(b: Shared[Broker], opts: protocol.ConnectOpts) -> Bool {
     crypto.constant_time_eq(opts.pass, b.auth_pass)
 }
 
-pub fn register_client(b: Shared[Broker], fd: Int, max_pending: Int) -> Shared[Client] {
+pub fn register_client(b: Shared[Broker], fd: Int, max_pending: Int) -> Shared[types.Client] {
     let ob = net.outbuf(fd, max_pending)
     let cid = b.next_cid.add(1)
     let mut init_flags = protocol.FLAG_ECHO | protocol.FLAG_VERBOSE
     if b.auth_mode == 0 {
         init_flags = init_flags | protocol.FLAG_AUTHED
     }
-    let cli = Shared.new(Client {
+    let cli = Shared.new(types.Client {
         cid: cid,
         fd: fd,
         out: ob,
         flags: init_flags,
-        subs: sync.intvec(),
-        by_sid: sync.strmap()
+        subs: SharedVec.new(),
+        by_sid: SharedMap.new()
     })
     let _ = b.total_conns.add_relaxed(1)
     let _ = b.active_conns.add_relaxed(1)
     cli
 }
 
-pub fn set_client_flags(b: Shared[Broker], cli: Shared[Client], flags: Int) {
+pub fn set_client_flags(b: Shared[Broker], cli: Shared[types.Client], flags: Int) {
     b.rw.wlock()
     cli.flags = flags
     b.rw.wunlock()
 }
 
-pub fn subscribe(b: Shared[Broker], cli: Shared[Client], subject: String, queue: String, sid: String) {
+pub fn subscribe(b: Shared[Broker], cli: Shared[types.Client], subject: String, queue: String, sid: String) {
     let prefix = if protocol.has_wildcard(subject) {
         ""
     } else {
@@ -405,7 +341,7 @@ pub fn subscribe(b: Shared[Broker], cli: Shared[Client], subject: String, queue:
         b.rw.wunlock()
         return
     }
-    let sub = Shared.new(Sub {
+    let sub = Shared.new(types.Sub {
         client: cli,
         out: cli.out,
         sid: sid,
@@ -413,21 +349,19 @@ pub fn subscribe(b: Shared[Broker], cli: Shared[Client], subject: String, queue:
         queue: queue,
         prefix: prefix,
         delivered: sync.atomic_int(0),
-        refs: sync.atomic_int(1),
         max_msgs: -1,
         active: true
     })
-    let sh = sub.handle()
-    cli.by_sid.set(sid, sh)
-    cli.subs.push(sh)
-    b.sl.insert(subject, queue, sh)
+    cli.by_sid.set(sid, sub)
+    cli.subs.push(sub)
+    b.sl.insert(sub)
     let _ = b.active_subs.add_relaxed(1)
     b.rw.wunlock()
 }
 
-pub fn unsubscribe(b: Shared[Broker], cli: Shared[Client], sid: String, max_msgs: Int) {
+pub fn unsubscribe(b: Shared[Broker], cli: Shared[types.Client], sid: String, max_msgs: Int) {
     b.rw.wlock()
-    let sub: Shared[Sub] = Shared.from_handle(cli.by_sid.get(sid, 0))
+    let sub = cli.by_sid.get(sid)
     if !sub.is_null() {
         if max_msgs <= 0 {
             remove_sub_locked(b, sub)
@@ -441,35 +375,29 @@ pub fn unsubscribe(b: Shared[Broker], cli: Shared[Client], sid: String, max_msgs
     b.rw.wunlock()
 }
 
-pub fn cleanup_exhausted(b: Shared[Broker], exhausted: sync.IntVec) {
-    let n = exhausted.len()
-    if n == 0 { return }
+pub fn cleanup_exhausted(b: Shared[Broker], exhausted: SharedVec[Shared[types.Sub]]) {
+    if exhausted.is_empty() { return }
     b.rw.wlock()
-    for i in 0..n {
-        let sub: Shared[Sub] = Shared.from_handle(exhausted.get(i))
+    for sub in exhausted {
         if sub.active && sub.max_msgs >= 0 && sub.delivered.load() >= sub.max_msgs {
             remove_sub_locked(b, sub)
         }
-        release_sub(sub)
+        sub.release()
     }
     b.rw.wunlock()
     exhausted.clear()
 }
 
-pub fn remove_client(b: Shared[Broker], cli: Shared[Client]) {
+pub fn remove_client(b: Shared[Broker], cli: Shared[types.Client]) {
     b.rw.wlock()
-    let sn = cli.subs.len()
-    for i in 0..sn {
-        let sub: Shared[Sub] = Shared.from_handle(cli.subs.get(i))
+    for sub in cli.subs {
         if sub.active {
             sub.active = false
-            b.sl.remove(sub.subject, sub.queue, sub.handle())
+            b.sl.remove(sub)
             let _ = b.active_subs.add_relaxed(-1)
-            release_sub(sub)
+            sub.release()
         }
     }
-    cli.subs.free()
-    cli.by_sid.free()
     let ob = cli.out
     cli.free()
     b.rw.wunlock()
@@ -479,12 +407,11 @@ pub fn remove_client(b: Shared[Broker], cli: Shared[Client]) {
 }
 
 // Fast publish path called while caller holds b.rw.rlock() across batched PUBs.
-pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[Client], pub_flags: Int,
+pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[types.Client], pub_flags: Int,
                        subject: String, reply: String, hdr_len: Int,
                        fast_tail: String, payload_and_crlf: String, payload_bytes: Int,
-                       touched: sync.IntVec, exhausted: sync.IntVec,
-                       stage_in: PubStage) -> PublishStep {
-    let mut st = stage_in
+                       touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]],
+                       inout st: PubStage) -> Int {
     let mut delivered = 0
 
     if !b.sl.has_wildcards() {
@@ -496,30 +423,22 @@ pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[Client], pub_flags: In
             st.has_last_bkt = true
         }
         if !bkt.is_null() {
-            let nn = bkt.normal.len()
-            for i in 0..nn {
-                let sub: Shared[Sub] = Shared.from_handle(bkt.normal.get(i))
-                let r = deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
-                                            hdr_len, fast_tail, payload_and_crlf, payload_bytes,
-                                            touched, exhausted, st)
-                st = r.stage
-                delivered += r.delivered
+            for sub in bkt.normal {
+                if deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
+                                       hdr_len, fast_tail, payload_and_crlf, payload_bytes,
+                                       touched, exhausted, inout st) {
+                    delivered += 1
+                }
             }
-
-            let qn = bkt.qvecs.len()
-            for qi in 0..qn {
-                let qv = sync.intvec_from_handle(bkt.qvecs.get(qi))
+            for qv in bkt.qvecs {
                 let glen = qv.len()
                 if glen == 0 { continue }
                 let start = if glen == 1 { 0 } else { os.fast_rand_range(0, glen - 1) }
                 for k in 0..glen {
-                    let idx = (start + k) % glen
-                    let sub: Shared[Sub] = Shared.from_handle(qv.get(idx))
-                    let r = deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
-                                                hdr_len, fast_tail, payload_and_crlf, payload_bytes,
-                                                touched, exhausted, st)
-                    st = r.stage
-                    if r.delivered > 0 {
+                    let sub = qv.get((start + k) % glen)
+                    if deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
+                                           hdr_len, fast_tail, payload_and_crlf, payload_bytes,
+                                           touched, exhausted, inout st) {
                         delivered += 1
                         break
                     }
@@ -527,30 +446,25 @@ pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[Client], pub_flags: In
             }
         }
     } else {
-        let matches = sublist.match_all(b.sl, subject)
-        let mn = matches.len()
         let mut q_names: List[String] = List.new()
-        let mut q_subs: List[Shared[Sub]] = List.new()
-        for i in 0..mn {
-            let sub: Shared[Sub] = Shared.from_handle(matches.get(i))
+        let mut q_subs: List[Shared[types.Sub]] = List.new()
+        for sub in sublist.match_all(b.sl, subject) {
             if sub.queue.len() == 0 {
-                let r = deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
-                                            hdr_len, fast_tail, payload_and_crlf, payload_bytes,
-                                            touched, exhausted, st)
-                st = r.stage
-                delivered += r.delivered
+                if deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
+                                       hdr_len, fast_tail, payload_and_crlf, payload_bytes,
+                                       touched, exhausted, inout st) {
+                    delivered += 1
+                }
             } else if is_sub_eligible_rlocked(sub, pub_cli, pub_flags) {
                 q_names.push(sub.queue)
                 q_subs.push(sub)
             }
         }
         if q_subs.len() > 0 {
-            let qr = deliver_wild_queue_groups(q_names, q_subs, pub_cli, pub_flags,
-                                               subject, reply, hdr_len, fast_tail,
-                                               payload_and_crlf, payload_bytes,
-                                               touched, exhausted, st)
-            st = qr.stage
-            delivered += qr.delivered
+            delivered += deliver_wild_queue_groups(q_names, q_subs, pub_cli, pub_flags,
+                                                   subject, reply, hdr_len, fast_tail,
+                                                   payload_and_crlf, payload_bytes,
+                                                   touched, exhausted, inout st)
         }
     }
 
@@ -560,7 +474,7 @@ pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[Client], pub_flags: In
         send_no_responders_rlocked(b, pub_cli, reply, touched, exhausted)
     }
 
-    PublishStep { delivered: delivered, out_bytes: delivered * payload_bytes, stage: st }
+    delivered
 }
 
 pub fn add_stats(b: Shared[Broker], in_m: Int, out_m: Int, in_b: Int, out_b: Int) {
