@@ -602,4 +602,20 @@ test "stack-env closures with immutable, mutable, and function captures" {
     assert_eq(items[3].0, "d")
 }
 
-
+test "bit intrinsics (popcount, ctz, clz) and unsigned right shift >>>" {
+    assert_eq(0.popcount(), 0)
+    assert_eq(0.ctz(), 64)
+    assert_eq(0.clz(), 64)
+    assert_eq((-1).popcount(), 64)
+    assert_eq((-1).ctz(), 0)
+    assert_eq((-1).clz(), 0)
+    assert_eq((1 << 40).popcount(), 1)
+    assert_eq((1 << 40).ctz(), 40)
+    assert_eq((1 << 40).clz(), 23)
+    assert_eq((0xF0F0).popcount(), 8)
+    assert_eq((0xF0F0).ctz(), 4)
+    assert_eq((-1) >>> 63, 1)
+    assert_eq((-1) >>> 1, 9223372036854775807)
+    assert_eq((1 << 63) >>> 63, 1)
+    assert_eq((0x123400) >>> 8, 0x1234)
+}

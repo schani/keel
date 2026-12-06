@@ -81,6 +81,7 @@ pub const TK_PLUSEQ: Int = 86
 pub const TK_MINUSEQ: Int = 87
 pub const TK_STAREQ: Int = 88
 pub const TK_SLASHEQ: Int = 89
+pub const TK_USHR: Int = 90
 
 pub struct Token {
     pub kind: Int,
@@ -427,6 +428,10 @@ pub fn lex(src: String) -> List[Token] ! String {
             i += 2; col += 2; continue
         }
         if b == 62 && b2 == 62 {
+            if i + 2 < n && (src.byte_at(i + 2) as Int) == 62 {
+                out.push(Token { kind: TK_USHR, text: ">>>", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+                i += 3; col += 3; continue
+            }
             out.push(Token { kind: TK_SHR, text: ">>", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
             i += 2; col += 2; continue
         }

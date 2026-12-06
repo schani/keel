@@ -1687,6 +1687,9 @@ impl Codegen {
             else if op == BOP_BITXOR { ops = "^" }
             else if op == BOP_SHL { ops = "<<" }
             else if op == BOP_SHR { ops = ">>" }
+            else if op == BOP_USHR {
+                return ExprRes { pre: pre, code: "keel_ushr64(" + el.code + ", " + er.code + ")", ty: "Int" }
+            }
             return ExprRes { pre: pre, code: "((" + el.code + ") " + ops + " (" + er.code + "))", ty: rty }
         }
         if e.kind == EXPR_INOUT {
@@ -3475,6 +3478,17 @@ impl Codegen {
             if method == "free" {
                 pre.push("keel_strmap_free(" + oc + ");\n")
                 return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+        }
+        if ot == "Int" {
+            if method == "popcount" {
+                return ExprRes { pre: pre.finish(), code: "keel_popcount64(" + oc + ")", ty: "Int" }
+            }
+            if method == "ctz" {
+                return ExprRes { pre: pre.finish(), code: "keel_ctz64(" + oc + ")", ty: "Int" }
+            }
+            if method == "clz" {
+                return ExprRes { pre: pre.finish(), code: "keel_clz64(" + oc + ")", ty: "Int" }
             }
         }
         if (ot == "Int" || ot == "Float" || ot == "Bool" || ot == "Byte") && method == "to_string" {

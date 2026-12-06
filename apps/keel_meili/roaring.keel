@@ -13,19 +13,6 @@ pub const SERIAL_COOKIE_RUN: Int = 12347
 pub const CBO_THRESHOLD: Int = 7
 pub const ARRAY_MAX_SIZE: Int = 4096
 
-// Fast popcount for 64-bit integer
-pub fn popcount64(v: Int) -> Int {
-    let mut x = v
-    x = x - ((x >> 1) & 6148914691236517205)
-    x = (x & 3689348814741910323) + ((x >> 2) & 3689348814741910323)
-    x = (x + (x >> 4)) & 1085102592571150095
-    // Sum 8 bytes via shifts (avoids signed overflow on multiply)
-    x = x + (x >> 8)
-    x = x + (x >> 16)
-    x = x + (x >> 32)
-    x & 127
-}
-
 // ============================================================================
 // Standard Roaring Bitmap Encoder (always Roaring format, even for <= 7 items)
 // Input `ids` MUST be strictly ascending non-negative 32-bit doc IDs.
@@ -338,10 +325,9 @@ pub fn roaring_append_ids(raw: String, inout out: List[Int]) {
                 let mut w = obkv.read_u64_le(raw, data_off + wi * 8)
                 if w == 0 { continue }
                 let base = hi_shifted | (wi << 6)
-                for bit in 0..64 {
-                    if ((w >> bit) & 1) != 0 {
-                        out.push(base | bit)
-                    }
+                while w != 0 {
+                    out.push(base | w.ctz())
+                    w = w & (w - 1)
                 }
             }
         }
@@ -556,10 +542,7 @@ pub fn cbo_first_id(raw: String) -> Int {
     for w in 0..1024 {
         let word = obkv.read_u64_le(raw, data_off + w * 8)
         if word != 0 {
-            let base = hi | (w << 6)
-            for bit in 0..64 {
-                if ((word >> bit) & 1) != 0 { return base + bit }
-            }
+            return hi | (w << 6) | word.ctz()
         }
     }
     -1
@@ -645,13 +628,6 @@ pub fn dense_bitset_from_sorted(ids: List[Int], max_doc: Int) -> DenseBitset {
 pub fn dense_bitset_has(bs: DenseBitset, doc_id: Int) -> Bool {
     if doc_id < 0 || doc_id > bs.max_doc { return false }
     ((bs.words.get(doc_id >> 6) >> (doc_id & 63)) & 1) != 0
-}
-
-fn first_set_bit64(w: Int) -> Int {
-    for bit in 0..64 {
-        if ((w >> bit) & 1) != 0 { return bit }
-    }
-    0
 }
 
 pub struct BitsetIntersectRes {
@@ -740,9 +716,9 @@ pub fn cbo_intersect_bitset_res(raw: String, bs: DenseBitset) -> BitsetIntersect
                 let m = bw & obkv.read_u64_le(raw, data_off + w * 8)
                 if m != 0 {
                     if first < 0 {
-                        first = hi | (w << 6) | first_set_bit64(m)
+                        first = hi | (w << 6) | m.ctz()
                     }
-                    hits += popcount64(m)
+                    hits += m.popcount()
                 }
             }
         }
@@ -899,19 +875,12 @@ pub fn list_bitset_to_ids(words: List[Int]) -> List[Int] {
     let mut out: List[Int] = List.new()
     let nw = words.len()
     for wi in 0..nw {
-        let w = words.get(wi)
+        let mut w = words.get(wi)
         if w == 0 { continue }
         let base = wi << 6
-        for b in 0..8 {
-            let sh = b << 3
-            let bt = (w >> sh) & 255
-            if bt == 0 { continue }
-            let bb = base + sh
-            for k in 0..8 {
-                if ((bt >> k) & 1) != 0 {
-                    out.push(bb + k)
-                }
-            }
+        while w != 0 {
+            out.push(base + w.ctz())
+            w = w & (w - 1)
         }
     }
     out
@@ -949,14 +918,13 @@ pub fn svec_bitset_extract_clear(bs: SharedVec[Int]) -> List[Int] {
     let mut out: List[Int] = List.new()
     let nw = bs.len()
     for wi in 0..nw {
-        let w = bs[wi]
+        let mut w = bs[wi]
         if w == 0 { continue }
         bs.set(wi, 0)
         let base = wi << 6
-        for bit in 0..64 {
-            if ((w >> bit) & 1) != 0 {
-                out.push(base + bit)
-            }
+        while w != 0 {
+            out.push(base + w.ctz())
+            w = w & (w - 1)
         }
     }
     out
@@ -978,7 +946,7 @@ pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
         let mut card = 0
         for wi in base..lim {
             let w = words.get(wi)
-            if w != 0 { card += popcount64(w) }
+            if w != 0 { card += w.popcount() }
         }
         if card > 0 {
             c_keys.push(ch)
@@ -995,17 +963,12 @@ pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
             let mut lim = base + 1024
             if lim > nw { lim = nw }
             for wi in base..lim {
-                let w = words.get(wi)
+                let mut w = words.get(wi)
                 if w == 0 { continue }
                 let dbase = wi << 6
-                for bi in 0..8 {
-                    let sh = bi << 3
-                    let bt = (w >> sh) & 255
-                    if bt == 0 { continue }
-                    let bb = dbase + sh
-                    for k in 0..8 {
-                        if ((bt >> k) & 1) != 0 { obkv.push_u32_le(inout b, bb + k) }
-                    }
+                while w != 0 {
+                    obkv.push_u32_le(inout b, dbase + w.ctz())
+                    w = w & (w - 1)
                 }
             }
         }
@@ -1039,17 +1002,12 @@ pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
         if lim > nw { lim = nw }
         if card <= ARRAY_MAX_SIZE {
             for wi in base..lim {
-                let w = words.get(wi)
+                let mut w = words.get(wi)
                 if w == 0 { continue }
                 let lbase = (wi - base) << 6
-                for bi in 0..8 {
-                    let sh = bi << 3
-                    let bt = (w >> sh) & 255
-                    if bt == 0 { continue }
-                    let bb = lbase + sh
-                    for k in 0..8 {
-                        if ((bt >> k) & 1) != 0 { obkv.push_u16_le(inout b, bb + k) }
-                    }
+                while w != 0 {
+                    obkv.push_u16_le(inout b, lbase + w.ctz())
+                    w = w & (w - 1)
                 }
             }
         } else {

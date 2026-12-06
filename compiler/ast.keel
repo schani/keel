@@ -76,6 +76,7 @@ pub const BOP_BITOR: Int = 15
 pub const BOP_BITXOR: Int = 16
 pub const BOP_SHL: Int = 17
 pub const BOP_SHR: Int = 18
+pub const BOP_USHR: Int = 19
 
 // Pattern kinds in ArmNode
 pub const PAT_WILD: Int = 1

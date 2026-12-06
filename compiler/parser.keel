@@ -906,12 +906,12 @@ impl Parser {
         let mut lhs = self.parse_add()?
         while true {
             let k = self.peek().kind
-            if k == TK_SHL || k == TK_SHR {
+            if k == TK_SHL || k == TK_SHR || k == TK_USHR {
                 let line = self.peek().line
                 self.bump()
                 let rhs = self.parse_add()?
                 let mut n = empty_expr(EXPR_BINARY, line)
-                n.i1 = if k == TK_SHL { BOP_SHL } else { BOP_SHR }
+                n.i1 = if k == TK_SHL { BOP_SHL } else if k == TK_SHR { BOP_SHR } else { BOP_USHR }
                 n.a = lhs; n.b = rhs
                 lhs = self.pool.add_expr(n)
             } else {

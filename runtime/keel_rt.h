@@ -223,6 +223,22 @@ static inline int64_t keel_bytes_u64_le(KeelStr s, int64_t off) {
     return (int64_t)v;
 }
 
+static inline int64_t keel_popcount64(int64_t x) {
+    return (int64_t)__builtin_popcountll((uint64_t)x);
+}
+
+static inline int64_t keel_ctz64(int64_t x) {
+    return x == 0 ? 64 : (int64_t)__builtin_ctzll((uint64_t)x);
+}
+
+static inline int64_t keel_clz64(int64_t x) {
+    return x == 0 ? 64 : (int64_t)__builtin_clzll((uint64_t)x);
+}
+
+static inline int64_t keel_ushr64(int64_t x, int64_t n) {
+    return (int64_t)((uint64_t)x >> ((uint64_t)n & 63ULL));
+}
+
 const char *keel_str_to_cstr(KeelStr s);
 
 /* StringBuilder (fast arena-backed string buffer) */
