@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,14 @@ CLI_SCENARIOS = [
     ("cli_1p_16s", 1, 16, 250_000),
     ("cli_4p_4s", 4, 4, 500_000),
 ]
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def free_port() -> int:
@@ -101,8 +110,10 @@ def run_cli_scenario_once(bin_path: Path, extra_args: list[str], pubs: int, subs
     port = free_port()
     cmd = [str(bin_path), "-a", "127.0.0.1", "-p", str(port)] + extra_args
     srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    mon = RssMonitor(srv.pid)
     try:
         wait_port(port)
+        mon.start()
         url = f"nats://127.0.0.1:{port}"
         sub_p = subprocess.Popen(
             [
@@ -113,7 +124,7 @@ def run_cli_scenario_once(bin_path: Path, extra_args: list[str], pubs: int, subs
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.30)
+        time.sleep(0.35)
         t0 = time.perf_counter()
         pub_out = subprocess.check_output(
             [
@@ -124,8 +135,11 @@ def run_cli_scenario_once(bin_path: Path, extra_args: list[str], pubs: int, subs
             text=True,
         )
         sub_stdout, sub_stderr = sub_p.communicate(timeout=45)
+        if sub_p.returncode != 0:
+            raise RuntimeError(f"nats bench sub exited with {sub_p.returncode}: {sub_stderr}")
         wall = time.perf_counter() - t0
     finally:
+        cli_peak_mb = mon.stop()
         srv.terminate()
         try:
             _, _, ru = os.wait4(srv.pid, 0)
@@ -144,6 +158,7 @@ def run_cli_scenario_once(bin_path: Path, extra_args: list[str], pubs: int, subs
         "cli_pub_msgs_sec": parse_nats_cli_stats(pub_out),
         "cli_sub_agg_msgs_sec": parse_nats_cli_stats(sub_out),
         "wall_sec": wall,
+        "peak_rss_mb": cli_peak_mb,
         "user_ns_per_del": user_ns,
         "sys_ns_per_del": sys_ns,
         "total_ns_per_del": user_ns + sys_ns,
@@ -166,7 +181,7 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
             all_rounds.append(json.loads(out))
         rtt_us = run_cli_rtt(port)
     finally:
-        peak_mb = mon.stop()
+        suite_peak_mb = mon.stop()
         proc.terminate()
         try:
             proc.wait(timeout=3)
@@ -178,19 +193,26 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
     for entry in all_rounds[0]:
         sc = entry["scenario"]
         entries = [rnd[i] for rnd in all_rounds for i in range(len(rnd)) if rnd[i]["scenario"] == sc]
-        scenarios[sc] = {
+        rec = {
             "pub_msg_sec": statistics.median(e["pub_msg_sec"] for e in entries),
             "del_msg_sec": statistics.median(e["del_msg_sec"] for e in entries),
             "total_msg_sec": statistics.median(e["total_msg_sec"] for e in entries),
             "mb_sec": statistics.median(e["mb_sec"] for e in entries),
-            "p50_us": statistics.median(e.get("p50_us", 0.0) for e in entries),
-            "p99_us": statistics.median(e.get("p99_us", 0.0) for e in entries),
+            "raw_del_msg_sec": [e["del_msg_sec"] for e in entries],
         }
+        if any(e.get("p50_us", 0.0) > 0 for e in entries):
+            rec["p50_us"] = statistics.median(e.get("p50_us", 0.0) for e in entries)
+            rec["p99_us"] = statistics.median(e.get("p99_us", 0.0) for e in entries)
+        scenarios[sc] = rec
 
     # 2. Run official `nats bench` CLI multi-subscriber suite with fresh-process wait4 CPU accounting
     cli_scenarios = {}
+    cli_peak_mb = 0.0
     for sc_name, pubs, subs, msgs in CLI_SCENARIOS:
         runs = [run_cli_scenario_once(bin_path, extra_args, pubs, subs, msgs) for _ in range(rounds)]
+        sc_peak = max(r["peak_rss_mb"] for r in runs)
+        if sc_peak > cli_peak_mb:
+            cli_peak_mb = sc_peak
         cli_scenarios[sc_name] = {
             "pubs": pubs,
             "subs": subs,
@@ -199,6 +221,7 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
             "cli_pub_msgs_sec": statistics.median(r["cli_pub_msgs_sec"] for r in runs),
             "cli_sub_agg_msgs_sec": statistics.median(r["cli_sub_agg_msgs_sec"] for r in runs),
             "wall_sec": statistics.median(r["wall_sec"] for r in runs),
+            "peak_rss_mb": sc_peak,
             "user_ns_per_del": statistics.median(r["user_ns_per_del"] for r in runs),
             "sys_ns_per_del": statistics.median(r["sys_ns_per_del"] for r in runs),
             "total_ns_per_del": statistics.median(r["total_ns_per_del"] for r in runs),
@@ -206,8 +229,13 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
 
     return {
         "name": name,
+        "binary_path": str(bin_path),
         "binary_bytes": bin_path.stat().st_size,
-        "peak_rss_mb": peak_mb,
+        "binary_sha256": sha256_file(bin_path),
+        "rounds": rounds,
+        "suite_peak_rss_mb": suite_peak_mb,
+        "cli_peak_rss_mb": cli_peak_mb,
+        "peak_rss_mb": max(suite_peak_mb, cli_peak_mb),
         "cli": {
             "rtt_median_us": rtt_us,
             "scenarios": cli_scenarios,
@@ -218,14 +246,15 @@ def bench_server(name: str, bin_path: Path, extra_args: list[str], rounds: int =
 
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+    go_ver = subprocess.check_output([str(GO_BIN), "-v"], text=True).strip()
     print(f"Building Go natsbench client -> {BENCH_BIN} ...")
     subprocess.check_call(
         ["go", "build", "-o", str(BENCH_BIN), "./cmd/natsbench"],
         cwd=str(CONF_DIR),
     )
 
-    print(f"Benchmarking Go nats-server v2.15.3 ({rounds} rounds)...")
-    go_res = bench_server("Go nats-server v2.15.3", GO_BIN, [], rounds=rounds)
+    print(f"Benchmarking Go {go_ver} ({rounds} rounds)...")
+    go_res = bench_server(f"Go {go_ver}", GO_BIN, [], rounds=rounds)
 
     print(f"Benchmarking Keel keel-nats ({rounds} rounds)...")
     keel_res = bench_server("Keel keel-nats", KEEL_BIN, ["-q"], rounds=rounds)
@@ -242,8 +271,11 @@ def main():
         k = keel_res["scenarios"][sc]["del_msg_sec"]
         ratio = k / g if g > 0 else 0.0
         extra = ""
-        if sc.startswith("reqreply"):
-            extra = f"  (p50: Go {go_res['scenarios'][sc]['p50_us']:.0f}us vs Keel {keel_res['scenarios'][sc]['p50_us']:.0f}us)"
+        if "p50_us" in go_res["scenarios"][sc]:
+            extra = (
+                f"  (p50/p99: Go {go_res['scenarios'][sc]['p50_us']:.0f}/{go_res['scenarios'][sc]['p99_us']:.0f}us"
+                f" vs Keel {keel_res['scenarios'][sc]['p50_us']:.0f}/{keel_res['scenarios'][sc]['p99_us']:.0f}us)"
+            )
         print(f"{sc:<22} | {g:>12,.0f}/s | {k:>12,.0f}/s | {ratio:>8.2f}x{extra}")
 
     print(f"\n=== 2. Official `nats bench` CLI Multi-Sub Suite + Server CPU (median of {rounds} rounds) ===")
@@ -271,7 +303,8 @@ def main():
     g_rtt = go_res["cli"]["rtt_median_us"]
     k_rtt = keel_res["cli"]["rtt_median_us"]
     print(f"{'nats rtt (CLI)':<22} | {g_rtt:>13.1f} us | {k_rtt:>13.1f} us | {g_rtt/max(k_rtt,0.1):>8.2f}x")
-    print(f"{'Peak RSS':<22} | {go_res['peak_rss_mb']:>13.2f} MB | {keel_res['peak_rss_mb']:>13.2f} MB | {go_res['peak_rss_mb']/max(keel_res['peak_rss_mb'],0.01):>7.2f}x less")
+    print(f"{'Suite Peak RSS':<22} | {go_res['suite_peak_rss_mb']:>13.2f} MB | {keel_res['suite_peak_rss_mb']:>13.2f} MB | {go_res['suite_peak_rss_mb']/max(keel_res['suite_peak_rss_mb'],0.01):>7.2f}x less")
+    print(f"{'CLI Peak RSS':<22} | {go_res['cli_peak_rss_mb']:>13.2f} MB | {keel_res['cli_peak_rss_mb']:>13.2f} MB | {go_res['cli_peak_rss_mb']/max(keel_res['cli_peak_rss_mb'],0.01):>7.2f}x less")
     print(f"{'Binary Size':<22} | {go_res['binary_bytes']/1e6:>13.2f} MB | {keel_res['binary_bytes']/1e6:>13.2f} MB | {go_res['binary_bytes']/max(keel_res['binary_bytes'],1):>6.1f}x smaller")
 
 

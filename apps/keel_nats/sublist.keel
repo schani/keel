@@ -139,27 +139,65 @@ impl Sublist {
             return
         }
 
-        let mut node = self.root
-        for tok in subject.split(".") {
-            if tok == ">" {
-                if node.pwc_subs.remove_val(sub) && self.wild_count > 0 {
-                    self.wild_count -= 1
-                }
-                return
-            } else if tok == "*" {
-                if node.star.is_null() { return }
-                node = node.star
-            } else {
-                if node.children.is_null() { return }
-                let next = node.children.get(tok)
-                if next.is_null() { return }
-                node = next
-            }
-        }
-        if node.subs.remove_val(sub) && self.wild_count > 0 {
+        let tokens = subject.split(".")
+        if remove_trie_rec(self.root, tokens, 0, sub) && self.wild_count > 0 {
             self.wild_count -= 1
         }
     }
+}
+
+fn trie_node_is_empty(node: Shared[TrieNode]) -> Bool {
+    if !node.star.is_null() { return false }
+    if !node.subs.is_null() && !node.subs.is_empty() { return false }
+    if !node.pwc_subs.is_null() && !node.pwc_subs.is_empty() { return false }
+    if !node.children.is_null() && node.children.len() > 0 { return false }
+    true
+}
+
+fn remove_trie_rec(mut node: Shared[TrieNode], tokens: List[String], idx: Int,
+                   sub: Shared[types.Sub]) -> Bool {
+    if idx >= tokens.len() {
+        if node.subs.is_null() { return false }
+        let removed = node.subs.remove_val(sub)
+        if removed && node.subs.is_empty() {
+            node.subs.free()
+            node.subs = SharedVec.null()
+        }
+        return removed
+    }
+    let tok = tokens.get(idx)
+    if tok == ">" {
+        if node.pwc_subs.is_null() { return false }
+        let removed = node.pwc_subs.remove_val(sub)
+        if removed && node.pwc_subs.is_empty() {
+            node.pwc_subs.free()
+            node.pwc_subs = SharedVec.null()
+        }
+        return removed
+    }
+    if tok == "*" {
+        if node.star.is_null() { return false }
+        let child = node.star
+        let removed = remove_trie_rec(child, tokens, idx + 1, sub)
+        if removed && trie_node_is_empty(child) {
+            node.star = Shared.null()
+            child.free()
+        }
+        return removed
+    }
+    if node.children.is_null() { return false }
+    let child = node.children.get(tok)
+    if child.is_null() { return false }
+    let removed = remove_trie_rec(child, tokens, idx + 1, sub)
+    if removed && trie_node_is_empty(child) {
+        node.children.del(tok)
+        child.free()
+        if node.children.len() == 0 {
+            node.children.free()
+            node.children = SharedMap.null()
+        }
+    }
+    removed
 }
 
 fn match_trie_rec(node: Shared[TrieNode], tokens: List[String], idx: Int,

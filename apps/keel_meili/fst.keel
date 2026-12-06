@@ -1,5 +1,6 @@
 module fst
 
+import std.utf8
 import obkv
 
 // Complete BurntSushi `fst` v3 Set Builder & Reader in pure Keel!
@@ -18,17 +19,23 @@ pub const TRANS_INDEX_THRESHOLD: Int = 32
 // ============================================================================
 
 fn crc32c_raw(data: String) -> Int {
+    let mut tbl: List[Int] = List.with_cap(256)
+    for i in 0..256 {
+        let mut c = i
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 2197175160 // 0x82F63B78
+            } else {
+                c = c >> 1
+            }
+        }
+        tbl.push(c)
+    }
     let mut crc = 4294967295 // 0xFFFFFFFF
     let n = data.len()
     for i in 0..n {
-        crc = crc ^ ((data[i] as Int) & 255)
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 2197175160 // 0x82F63B78
-            } else {
-                crc = crc >> 1
-            }
-        }
+        let idx = (crc ^ ((data[i] as Int) & 255)) & 255
+        crc = ((crc >> 8) & 16777215) ^ tbl.get(idx)
     }
     (crc ^ 4294967295) & 4294967295
 }
@@ -111,6 +118,14 @@ fn common_input_byte(idx: Int) -> Int {
     0
 }
 
+fn build_common_input_table() -> List[Int] {
+    let mut tbl: List[Int] = List.filled(256, 0)
+    for idx in 1..64 {
+        tbl.set(common_input_byte(idx), idx)
+    }
+    tbl
+}
+
 fn pack_uint_size(v: Int) -> Int {
     if v < 256 { return 1 }
     if v < 65536 { return 2 }
@@ -150,12 +165,37 @@ fn new_unfin() -> UnfinNode {
     UnfinNode { is_final: false, trans_inp: List.new(), trans_addr: List.new() }
 }
 
-fn compile_node(inout b: Buf, node: UnfinNode) -> Int {
+fn compile_node(inout b: Buf, node: UnfinNode, common_tbl: List[Int]) -> Int {
     let nt = node.trans_inp.len()
     if nt == 0 && node.is_final {
         return EMPTY_ADDR
     }
     let addr = b.len()
+
+    // Compact BurntSushi FST v3 encodings for single non-final transitions (1-2 bytes!)
+    if nt == 1 && !node.is_final {
+        let inp = node.trans_inp.get(0)
+        let ta = node.trans_addr.get(0)
+        let cidx = common_tbl.get(inp)
+        if ta != EMPTY_ADDR && ta == addr - 1 {
+            // StateOneTransNext: top2 = 3 (0xC0)
+            if cidx == 0 {
+                b.push_byte(inp)
+            }
+            b.push_byte(192 | cidx)
+            return b.len() - 1
+        }
+        // StateOneTrans: top2 = 2 (0x80)
+        let delta = if ta == EMPTY_ADDR { 0 } else { addr - ta }
+        let tsize = pack_uint_size(delta)
+        push_packed_uint(inout b, delta, tsize)
+        b.push_byte((tsize & 15) << 4)
+        if cidx == 0 {
+            b.push_byte(inp)
+        }
+        b.push_byte(128 | cidx)
+        return b.len() - 1
+    }
 
     // Compute transition delta pack size
     let mut tsize = 0
@@ -184,8 +224,7 @@ fn compile_node(inout b: Buf, node: UnfinNode) -> Int {
 
     // Write 256-byte transition index if nt > TRANS_INDEX_THRESHOLD (32)
     if nt > TRANS_INDEX_THRESHOLD {
-        let mut idx_tbl: List[Int] = List.new()
-        for _ in 0..256 { idx_tbl.push(255) }
+        let mut idx_tbl: List[Int] = List.filled(256, 255)
         for i in 0..nt {
             idx_tbl.set(node.trans_inp.get(i), i)
         }
@@ -211,7 +250,8 @@ fn compile_node(inout b: Buf, node: UnfinNode) -> Int {
 
 // Build a complete BurntSushi fst v3 Set from strictly sorted unique strings.
 pub fn build_set(words: List[String]) -> String {
-    let mut b = Buf.new(words.len() * 12 + 64)
+    let common_tbl = build_common_input_table()
+    let mut b = Buf.new(words.len() * 6 + 64)
     // 16-byte header: version=3, type=0
     obkv.push_u64_le(inout b, FST_VERSION)
     obkv.push_u64_le(inout b, 0)
@@ -219,7 +259,7 @@ pub fn build_set(words: List[String]) -> String {
     let nw = words.len()
     if nw == 0 {
         // Empty FST: compile empty non-final root node (3 bytes)
-        let root_addr = compile_node(inout b, new_unfin())
+        let root_addr = compile_node(inout b, new_unfin(), common_tbl)
         obkv.push_u64_le(inout b, 0)
         obkv.push_u64_le(inout b, root_addr)
         let raw_no_crc = b.finish()
@@ -230,16 +270,19 @@ pub fn build_set(words: List[String]) -> String {
         return fin.finish()
     }
 
-    let mut stack: List[UnfinNode] = List.new()
-    let mut stack_inps: List[Int] = List.new() // incoming byte for stack[i+1]
+    // Reusable node stack (avoids allocating 2 Lists per character!)
+    let mut stack: List[UnfinNode] = List.with_cap(64)
+    let mut stack_inps: List[Int] = List.with_cap(64)
     stack.push(new_unfin())
+    let mut depth = 1
 
     let mut prev = ""
     let mut count = 0
 
     for wi in 0..nw {
         let w = words.get(wi)
-        if w.len() == 0 {
+        let wl = w.len()
+        if wl == 0 {
             let mut r = stack.get(0)
             r.is_final = true
             stack.set(0, r)
@@ -248,32 +291,48 @@ pub fn build_set(words: List[String]) -> String {
             continue
         }
         // Common prefix length with prev
-        let min_l = if prev.len() < w.len() { prev.len() } else { w.len() }
+        let pl = prev.len()
+        let min_l = if pl < wl { pl } else { wl }
         let mut pref = 0
         while pref < min_l && prev[pref] == w[pref] {
             pref += 1
         }
         // Skip exact duplicate if any
-        if wi > 0 && pref == w.len() && pref == prev.len() {
+        if wi > 0 && pref == wl && pref == pl {
             continue
         }
         // Compile nodes deeper than `pref`
-        while stack.len() > pref + 1 {
-            let child = stack.pop()
-            let ch_inp = stack_inps.pop()
-            let caddr = compile_node(inout b, child)
-            let p_idx = stack.len() - 1
+        while depth > pref + 1 {
+            depth -= 1
+            let mut child = stack.get(depth)
+            let ch_inp = stack_inps.get(depth - 1)
+            let caddr = compile_node(inout b, child, common_tbl)
+            child.is_final = false
+            while child.trans_inp.len() > 0 {
+                let _ = child.trans_inp.pop()
+                let _ = child.trans_addr.pop()
+            }
+            stack.set(depth, child)
+            let p_idx = depth - 1
             let mut par = stack.get(p_idx)
             par.trans_inp.push(ch_inp)
             par.trans_addr.push(caddr)
             stack.set(p_idx, par)
         }
-        // Push suffix nodes for w[pref..]
-        for k in pref..w.len() {
-            stack_inps.push((w[k] as Int) & 255)
-            stack.push(new_unfin())
+        // Push/reuse suffix nodes for w[pref..]
+        for k in pref..wl {
+            let bval = (w[k] as Int) & 255
+            if depth - 1 < stack_inps.len() {
+                stack_inps.set(depth - 1, bval)
+            } else {
+                stack_inps.push(bval)
+            }
+            if depth >= stack.len() {
+                stack.push(new_unfin())
+            }
+            depth += 1
         }
-        let top_idx = stack.len() - 1
+        let top_idx = depth - 1
         let mut top = stack.get(top_idx)
         top.is_final = true
         stack.set(top_idx, top)
@@ -282,18 +341,19 @@ pub fn build_set(words: List[String]) -> String {
     }
 
     // Flush remaining stack down to root
-    while stack.len() > 1 {
-        let child = stack.pop()
-        let ch_inp = stack_inps.pop()
-        let caddr = compile_node(inout b, child)
-        let p_idx = stack.len() - 1
+    while depth > 1 {
+        depth -= 1
+        let child = stack.get(depth)
+        let ch_inp = stack_inps.get(depth - 1)
+        let caddr = compile_node(inout b, child, common_tbl)
+        let p_idx = depth - 1
         let mut par = stack.get(p_idx)
         par.trans_inp.push(ch_inp)
         par.trans_addr.push(caddr)
         stack.set(p_idx, par)
     }
 
-    let root_addr = compile_node(inout b, stack.pop())
+    let root_addr = compile_node(inout b, stack.get(0), common_tbl)
     obkv.push_u64_le(inout b, count)
     obkv.push_u64_le(inout b, root_addr)
     let raw_no_crc = b.finish()
@@ -782,6 +842,178 @@ fn exact_suffix_walk(data: String, start_nd: FstNode, qbytes: List[Int], start_k
     for _ in 0..pushed { let _ = cur_bytes.pop() }
 }
 
+// Codepoint-level OSA Damerau-Levenshtein DFS over a UTF-8 FST for non-ASCII queries.
+// Decodes complete 1..4-byte UTF-8 codepoints before advancing the DP row so every Unicode
+// character counts as 1 edit (matching Milli's character-based typo automaton!).
+fn utf8_cp_step(data: String, addr: Int, qcps: List[Int], qlen: Int,
+                min_d: Int, max_d: Int, allow_prefix: Bool,
+                depth: Int, prev_cp: Int, prev_min: Int,
+                inout dp: List[Int], inout cur_bytes: List[Int],
+                max_matches: Int, inout out: List[FstMatch]) {
+    if max_matches > 0 && out.len() >= max_matches { return }
+    let nd = fst_node(data, addr)
+    let stride = qlen + 1
+    let cur_off = depth * stride
+    let dist_at_end = dp.get(cur_off + qlen)
+
+    if dist_at_end <= max_d {
+        if dist_at_end >= min_d {
+            if nd.is_final {
+                let mut b = Buf.new(cur_bytes.len())
+                for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+                out.push(FstMatch { word: b.finish(), typos: dist_at_end, is_exact: 1 })
+            }
+            if allow_prefix && cur_bytes.len() > 0 && (max_matches <= 0 || out.len() < max_matches) {
+                for i in 0..nd.ntrans {
+                    let ch = node_trans_input(data, nd, i)
+                    let next_a = node_trans_addr(data, nd, i)
+                    let mut sub_words: List[String] = List.new()
+                    cur_bytes.push(ch)
+                    let rem = if max_matches > 0 { max_matches - out.len() } else { 0 }
+                    collect_subtree(data, next_a, inout cur_bytes, rem, inout sub_words)
+                    let _ = cur_bytes.pop()
+                    for sw in sub_words {
+                        out.push(FstMatch { word: sw, typos: dist_at_end, is_exact: 0 })
+                        if max_matches > 0 && out.len() >= max_matches { break }
+                    }
+                    if max_matches > 0 && out.len() >= max_matches { break }
+                }
+                return
+            }
+        } else if allow_prefix {
+            return
+        }
+    }
+
+    if depth >= qlen + max_d { return }
+    let prev2_off = if depth >= 1 { (depth - 1) * stride } else { 0 }
+    let prev_off = cur_off
+    let next_off = (depth + 1) * stride
+
+    for ti in 0..nd.ntrans {
+        if max_matches > 0 && out.len() >= max_matches { return }
+        let b0 = node_trans_input(data, nd, ti)
+        let a1 = node_trans_addr(data, nd, ti)
+        if b0 < 128 {
+            let row_min = dfa_step_row(qcps, qlen, max_d, depth, prev_cp, b0, prev2_off, prev_off, next_off, inout dp)
+            if row_min <= max_d {
+                cur_bytes.push(b0)
+                utf8_cp_step(data, a1, qcps, qlen, min_d, max_d, allow_prefix, depth + 1, b0, row_min, inout dp, inout cur_bytes, max_matches, inout out)
+                let _ = cur_bytes.pop()
+            }
+        } else if b0 >= 194 && b0 <= 223 {
+            let n1 = fst_node(data, a1)
+            for t1 in 0..n1.ntrans {
+                if max_matches > 0 && out.len() >= max_matches { return }
+                let b1 = node_trans_input(data, n1, t1)
+                let cp = ((b0 & 31) << 6) | (b1 & 63)
+                let row_min = dfa_step_row(qcps, qlen, max_d, depth, prev_cp, cp, prev2_off, prev_off, next_off, inout dp)
+                if row_min <= max_d {
+                    cur_bytes.push(b0); cur_bytes.push(b1)
+                    utf8_cp_step(data, node_trans_addr(data, n1, t1), qcps, qlen, min_d, max_d, allow_prefix, depth + 1, cp, row_min, inout dp, inout cur_bytes, max_matches, inout out)
+                    let _ = cur_bytes.pop(); let _ = cur_bytes.pop()
+                }
+            }
+        } else if b0 >= 224 && b0 <= 239 {
+            let n1 = fst_node(data, a1)
+            for t1 in 0..n1.ntrans {
+                if max_matches > 0 && out.len() >= max_matches { return }
+                let b1 = node_trans_input(data, n1, t1)
+                let n2 = fst_node(data, node_trans_addr(data, n1, t1))
+                for t2 in 0..n2.ntrans {
+                    if max_matches > 0 && out.len() >= max_matches { return }
+                    let b2 = node_trans_input(data, n2, t2)
+                    let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                    let row_min = dfa_step_row(qcps, qlen, max_d, depth, prev_cp, cp, prev2_off, prev_off, next_off, inout dp)
+                    if row_min <= max_d {
+                        cur_bytes.push(b0); cur_bytes.push(b1); cur_bytes.push(b2)
+                        utf8_cp_step(data, node_trans_addr(data, n2, t2), qcps, qlen, min_d, max_d, allow_prefix, depth + 1, cp, row_min, inout dp, inout cur_bytes, max_matches, inout out)
+                        let _ = cur_bytes.pop(); let _ = cur_bytes.pop(); let _ = cur_bytes.pop()
+                    }
+                }
+            }
+        } else if b0 >= 240 && b0 <= 244 {
+            let n1 = fst_node(data, a1)
+            for t1 in 0..n1.ntrans {
+                if max_matches > 0 && out.len() >= max_matches { return }
+                let b1 = node_trans_input(data, n1, t1)
+                let n2 = fst_node(data, node_trans_addr(data, n1, t1))
+                for t2 in 0..n2.ntrans {
+                    if max_matches > 0 && out.len() >= max_matches { return }
+                    let b2 = node_trans_input(data, n2, t2)
+                    let n3 = fst_node(data, node_trans_addr(data, n2, t2))
+                    for t3 in 0..n3.ntrans {
+                        if max_matches > 0 && out.len() >= max_matches { return }
+                        let b3 = node_trans_input(data, n3, t3)
+                        let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                        let row_min = dfa_step_row(qcps, qlen, max_d, depth, prev_cp, cp, prev2_off, prev_off, next_off, inout dp)
+                        if row_min <= max_d {
+                            cur_bytes.push(b0); cur_bytes.push(b1); cur_bytes.push(b2); cur_bytes.push(b3)
+                            utf8_cp_step(data, node_trans_addr(data, n3, t3), qcps, qlen, min_d, max_d, allow_prefix, depth + 1, cp, row_min, inout dp, inout cur_bytes, max_matches, inout out)
+                            let _ = cur_bytes.pop(); let _ = cur_bytes.pop(); let _ = cur_bytes.pop(); let _ = cur_bytes.pop()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fst_typo_search_utf8(data: String, root: Int, q: String, min_typos: Int, max_typos: Int,
+                        allow_prefix: Bool, max_matches: Int) -> List[FstMatch] {
+    let mut out: List[FstMatch] = List.new()
+    let mut qcps: List[Int] = List.new()
+    let mut bi = 0
+    let mut first_end = 0
+    while bi < q.len() {
+        let (cp, next_bi) = utf8.decode_at(q, bi)
+        if qcps.len() == 0 { first_end = next_bi }
+        qcps.push(cp)
+        if next_bi <= bi { break }
+        bi = next_bi
+    }
+    let ncp = qcps.len()
+    if ncp == 0 { return out }
+    let first_b = q.slice(0, first_end)
+    let mut cur: List[Int] = List.new()
+
+    // Branch A: first codepoint matches exactly -> run codepoint OSA DFS on qcps[1..]
+    let mut nd = fst_node(data, root)
+    let mut a = root
+    let mut matched0 = true
+    for k in 0..first_b.len() {
+        let ch = (first_b[k] as Int) & 255
+        let ti = node_find_input(data, nd, ch)
+        if ti < 0 { matched0 = false; break }
+        a = node_trans_addr(data, nd, ti)
+        nd = fst_node(data, a)
+        cur.push(ch)
+    }
+    if matched0 {
+        let mut suf_cps: List[Int] = List.new()
+        for i in 1..ncp { suf_cps.push(qcps.get(i)) }
+        let slen = ncp - 1
+        let stride = slen + 1
+        let max_rows = slen + max_typos + 2
+        let mut dp: List[Int] = List.new()
+        for j in 0..stride { dp.push(j) }
+        for _ in stride..(max_rows * stride) { dp.push(max_typos + 1) }
+        utf8_cp_step(data, a, suf_cps, slen, min_typos, max_typos, allow_prefix,
+                     0, -1, 0, inout dp, inout cur, max_matches, inout out)
+    }
+    while cur.len() > 0 { let _ = cur.pop() }
+
+    // Branch B: first-character typo costs 2 typos -> exact UTF-8 byte suffix walk on q[first_b.len()..]
+    if max_typos >= 2 && ncp >= 2 && (max_matches <= 0 || out.len() < max_matches) {
+        let mut suf_bytes: List[Int] = List.new()
+        for k in first_b.len()..q.len() { suf_bytes.push((q[k] as Int) & 255) }
+        let root_nd = fst_node(data, root)
+        // Deletion of first codepoint
+        exact_suffix_walk(data, root_nd, suf_bytes, 0, suf_bytes.len(), 2, min_typos, allow_prefix, inout cur, max_matches, inout out)
+    }
+    out
+}
+
 // Search FST for words with Meilisearch OSA Damerau-Levenshtein distance in `[min_typos, max_typos]`.
 // Exact Meilisearch 1.59.0 semantics: a typo on the first character counts as 2 typos!
 //   - For `max_typos == 1`: first character MUST match `q[0]`, followed by `<= 1` typo on `q[1..]`.
@@ -810,6 +1042,11 @@ pub fn fst_typo_search_range(data: String, q: String, min_typos: Int, max_typos:
             }
         }
         return out
+    }
+
+    // Non-ASCII queries use codepoint-level OSA Damerau-Levenshtein matching Milli's char distance
+    if utf8.char_count(q) < qlen {
+        return fst_typo_search_utf8(data, root, q, min_typos, max_typos, allow_prefix, max_matches)
     }
 
     let mut qbytes: List[Int] = List.new()

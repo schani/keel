@@ -4,6 +4,7 @@ on Meilisearch's official 31,944-movie dataset (movies.json, 15 MB) with real --
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -20,6 +21,17 @@ BENCH_DIR = os.path.dirname(os.path.abspath(__file__))
 MOVIES_JSON = os.path.join(BENCH_DIR, "movies.json")
 CONFORMANCE_DIR = os.path.join(BENCH_DIR, "conformance")
 MEILIBENCH_BIN = os.path.join(BENCH_DIR, "meilibench")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def ensure_movies_json():
@@ -98,6 +110,7 @@ def bench_server(kind, bin_path, workers=16, duration=2.0):
     db_dir = tempfile.mkdtemp(prefix=f"meilibench_{kind}_")
     try:
         bin_mb = os.path.getsize(bin_path) / (1024 * 1024)
+        bin_sha = file_sha256(bin_path)
 
         # 1. Cold start + Indexing 31,944 movies
         port = free_port()
@@ -114,6 +127,14 @@ def bench_server(kind, bin_path, workers=16, duration=2.0):
         idx_data["server_sys_s"] = round(idx_sys, 4)
         idx_data["server_rss_mb"] = round(idx_rss_mb, 2)
         idx_data["cold_empty_start_ms"] = round(cold_empty_ms, 2)
+
+        # Compute db size on disk (canonical 31,944-movie index)
+        db_bytes = 0
+        for dirpath, _, filenames in os.walk(db_dir):
+            for f in filenames:
+                fp = os.path.join(dirpath, f)
+                if os.path.isfile(fp):
+                    db_bytes += os.path.getsize(fp)
 
         # 2. Cold restart / WAL recovery on persisted --db-path + first query
         port2 = free_port()
@@ -156,21 +177,30 @@ def bench_server(kind, bin_path, workers=16, duration=2.0):
         search_json = json.loads(search_out)
         s_user, s_sys, s_rss_mb = stop_and_rusage(proc3)
 
-        # Compute db size on disk
-        db_bytes = 0
-        for dirpath, _, filenames in os.walk(db_dir):
-            for f in filenames:
-                fp = os.path.join(dirpath, f)
-                if os.path.isfile(fp):
-                    db_bytes += os.path.getsize(fp)
+        # 5. Incremental mutation benchmark (100-doc upsert + 20-doc delete on live 31,944-movie index)
+        port4 = free_port()
+        proc4, url4 = spawn_server(kind, bin_path, db_dir, port4)
+        wait_healthy(url4)
+        inc_out = subprocess.check_output(
+            [MEILIBENCH_BIN, "-mode", "incremental", "-url", url4],
+            text=True,
+        )
+        inc_data = json.loads(inc_out)["incremental"]
+        inc_user, inc_sys, inc_rss_mb = stop_and_rusage(proc4)
+        inc_data["server_user_s"] = round(inc_user, 4)
+        inc_data["server_sys_s"] = round(inc_sys, 4)
+        inc_data["server_rss_mb"] = round(inc_rss_mb, 2)
 
         return {
             "kind": kind,
+            "binary_path": bin_path,
+            "binary_sha256": bin_sha,
             "binary_mb": round(bin_mb, 3),
             "db_disk_mb": round(db_bytes / (1024 * 1024), 2),
             "restart_ready_ms": round(restart_ms, 2),
             "restart_first_hit": first_top,
             "index": idx_data,
+            "incremental": inc_data,
             "single": single_scenarios,
             "concurrent": {
                 "workers": workers,
@@ -185,9 +215,9 @@ def bench_server(kind, bin_path, workers=16, duration=2.0):
 
 
 def print_comparison(keel, rust):
-    print("\n" + "=" * 98)
-    print("MEILISEARCH HEAD-TO-HEAD BENCHMARK (31,944 movies, 15 MB movies.json, --db-path enabled)")
-    print("=" * 98)
+    print("\n" + "=" * 102)
+    print("MEILISEARCH HEAD-TO-HEAD BENCHMARK (31,944 movies, 15 MB movies.json, --db-path + F_FULLFSYNC)")
+    print("=" * 102)
 
     def ratio(a, b, higher_better=True):
         if a <= 0 or b <= 0:
@@ -195,43 +225,47 @@ def print_comparison(keel, rust):
         r = (a / b) if higher_better else (b / a)
         return f"{r:.2f}x"
 
-    print(f"{'Metric':<34} {'Keel':>16} {'Rust 1.59':>16} {'Keel vs Rust':>16}")
-    print("-" * 98)
-    print(f"{'Binary Size (MB)':<34} {keel['binary_mb']:>15.3f}M {rust['binary_mb']:>15.1f}M {ratio(keel['binary_mb'], rust['binary_mb'], False):>16}")
-    print(f"{'Disk DB Size (MB)':<34} {keel['db_disk_mb']:>15.2f}M {rust['db_disk_mb']:>15.2f}M {ratio(keel['db_disk_mb'], rust['db_disk_mb'], False):>16}")
-    print(f"{'Index 31,944 Docs (ms)':<34} {keel['index']['total_ms']:>14.1f}ms {rust['index']['total_ms']:>14.1f}ms {ratio(keel['index']['total_ms'], rust['index']['total_ms'], False):>16}")
-    print(f"{'Index Throughput (docs/s)':<34} {keel['index']['docs_per_sec']:>16,.0f} {rust['index']['docs_per_sec']:>16,.0f} {ratio(keel['index']['docs_per_sec'], rust['index']['docs_per_sec'], True):>16}")
-    print(f"{'Index Server CPU (user+sys s)':<34} {keel['index']['server_user_s']+keel['index']['server_sys_s']:>15.3f}s {rust['index']['server_user_s']+rust['index']['server_sys_s']:>15.3f}s {ratio(keel['index']['server_user_s']+keel['index']['server_sys_s'], rust['index']['server_user_s']+rust['index']['server_sys_s'], False):>16}")
-    print(f"{'Index Peak RSS (MB)':<34} {keel['index']['server_rss_mb']:>15.1f}M {rust['index']['server_rss_mb']:>15.1f}M {ratio(keel['index']['server_rss_mb'], rust['index']['server_rss_mb'], False):>16}")
-    print(f"{'Cold Restart + 1st Query (ms)':<34} {keel['restart_ready_ms']:>14.1f}ms {rust['restart_ready_ms']:>14.1f}ms {ratio(keel['restart_ready_ms'], rust['restart_ready_ms'], False):>16}")
-    print(f"{'Search Peak RSS (MB)':<34} {keel['concurrent']['server_rss_mb']:>15.1f}M {rust['concurrent']['server_rss_mb']:>15.1f}M {ratio(keel['concurrent']['server_rss_mb'], rust['concurrent']['server_rss_mb'], False):>16}")
+    print(f"{'Metric':<36} {'Keel':>16} {'Rust 1.59':>16} {'Keel vs Rust':>16}")
+    print("-" * 102)
+    print(f"{'Binary Size (MB)':<36} {keel['binary_mb']:>15.3f}M {rust['binary_mb']:>15.1f}M {ratio(keel['binary_mb'], rust['binary_mb'], False):>16}")
+    print(f"{'Disk DB Size (MB)':<36} {keel['db_disk_mb']:>15.2f}M {rust['db_disk_mb']:>15.2f}M {ratio(keel['db_disk_mb'], rust['db_disk_mb'], False):>16}")
+    print(f"{'Index 31,944 Docs (ms)':<36} {keel['index']['total_ms']:>14.1f}ms {rust['index']['total_ms']:>14.1f}ms {ratio(keel['index']['total_ms'], rust['index']['total_ms'], False):>16}")
+    print(f"{'Index Throughput (docs/s)':<36} {keel['index']['docs_per_sec']:>16,.0f} {rust['index']['docs_per_sec']:>16,.0f} {ratio(keel['index']['docs_per_sec'], rust['index']['docs_per_sec'], True):>16}")
+    print(f"{'Index Server CPU (user+sys s)':<36} {keel['index']['server_user_s']+keel['index']['server_sys_s']:>15.3f}s {rust['index']['server_user_s']+rust['index']['server_sys_s']:>15.3f}s {ratio(keel['index']['server_user_s']+keel['index']['server_sys_s'], rust['index']['server_user_s']+rust['index']['server_sys_s'], False):>16}")
+    print(f"{'Index Peak RSS (MB)':<36} {keel['index']['server_rss_mb']:>15.1f}M {rust['index']['server_rss_mb']:>15.1f}M {ratio(keel['index']['server_rss_mb'], rust['index']['server_rss_mb'], False):>16}")
+    print(f"{'Incremental Upsert 100 Docs (ms)':<36} {keel['incremental']['upsert_100_ms']:>14.1f}ms {rust['incremental']['upsert_100_ms']:>14.1f}ms {ratio(keel['incremental']['upsert_100_ms'], rust['incremental']['upsert_100_ms'], False):>16}")
+    print(f"{'Incremental Delete 20 Docs (ms)':<36} {keel['incremental']['delete_20_ms']:>14.1f}ms {rust['incremental']['delete_20_ms']:>14.1f}ms {ratio(keel['incremental']['delete_20_ms'], rust['incremental']['delete_20_ms'], False):>16}")
+    print(f"{'Cold Restart + 1st Query (ms)':<36} {keel['restart_ready_ms']:>14.1f}ms {rust['restart_ready_ms']:>14.1f}ms {ratio(keel['restart_ready_ms'], rust['restart_ready_ms'], False):>16}")
+    print(f"{'Search Peak RSS (MB)':<36} {keel['concurrent']['server_rss_mb']:>15.1f}M {rust['concurrent']['server_rss_mb']:>15.1f}M {ratio(keel['concurrent']['server_rss_mb'], rust['concurrent']['server_rss_mb'], False):>16}")
 
-    print("\n--- 1-Worker Search Latency (p50 / p99 ms) ---")
-    print(f"{'Scenario':<22} {'Keel p50':>10} {'Rust p50':>10} {'Speedup':>9} {'Keel p99':>10} {'Rust p99':>10} {'Top Hit (Keel | Rust)'}")
-    print("-" * 98)
+    print("\n--- 1-Worker Search Latency (p50 / p99 ms) & Parity ---")
+    print(f"{'Scenario':<22} {'Keel p50':>10} {'Rust p50':>10} {'Speedup':>9} {'Keel p99':>10} {'Rust p99':>10} {'EstHits (K/R)':>14} {'Top Hit (Keel | Rust)'}")
+    print("-" * 102)
     r_single = {s["name"]: s for s in rust["single"]}
     for ks in keel["single"]:
         rs = r_single[ks["name"]]
+        est = f"{ks.get('sample_est_hits',0)}/{rs.get('sample_est_hits',0)}"
         print(
             f"{ks['name']:<22} {ks['p50_ms']:>8.3f}ms {rs['p50_ms']:>8.3f}ms "
             f"{ratio(ks['p50_ms'], rs['p50_ms'], False):>9} "
             f"{ks['p99_ms']:>8.3f}ms {rs['p99_ms']:>8.3f}ms "
-            f" {ks['sample_top']} | {rs['sample_top']}"
+            f"{est:>14}  {ks['sample_top']} | {rs['sample_top']}"
         )
 
     print(f"\n--- {keel['concurrent']['workers']}-Worker Concurrent Search QPS & p99 ---")
-    print(f"{'Scenario':<22} {'Keel QPS':>12} {'Rust QPS':>12} {'Speedup':>10} {'Keel p99':>10} {'Rust p99':>10} {'Errors'}")
-    print("-" * 98)
+    print(f"{'Scenario':<22} {'Keel QPS':>12} {'Rust QPS':>12} {'Speedup':>10} {'Keel p99':>10} {'Rust p99':>10} {'AvgHits (K/R)':>14} {'Errors'}")
+    print("-" * 102)
     r_conc = {s["name"]: s for s in rust["concurrent"]["scenarios"]}
     for ks in keel["concurrent"]["scenarios"]:
         rs = r_conc[ks["name"]]
+        ah = f"{ks['avg_hits']:.1f}/{rs['avg_hits']:.1f}"
         print(
             f"{ks['name']:<22} {ks['qps']:>12,.0f} {rs['qps']:>12,.0f} "
             f"{ratio(ks['qps'], rs['qps'], True):>10} "
             f"{ks['p99_ms']:>8.2f}ms {rs['p99_ms']:>8.2f}ms "
-            f" {ks['errors']}/{rs['errors']}"
+            f"{ah:>14}  {ks['errors']}/{rs['errors']}"
         )
-    print("=" * 98)
+    print("=" * 102)
 
 
 def main():
@@ -245,6 +279,7 @@ def main():
 
     ensure_movies_json()
     build_meilibench()
+    corpus_sha = file_sha256(MOVIES_JSON)
 
     print("Benchmarking Keel keel-meili ...")
     keel_res = bench_server("keel", args.keel_bin, workers=args.workers, duration=args.duration)
@@ -254,7 +289,16 @@ def main():
     print_comparison(keel_res, rust_res)
 
     with open(args.out, "w") as f:
-        json.dump({"keel": keel_res, "rust": rust_res}, f, indent=2)
+        json.dump(
+            {
+                "corpus_path": MOVIES_JSON,
+                "corpus_sha256": corpus_sha,
+                "keel": keel_res,
+                "rust": rust_res,
+            },
+            f,
+            indent=2,
+        )
     print(f"Saved results to {args.out}")
 
 

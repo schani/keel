@@ -12,8 +12,9 @@ import sublist
 // Shared domain objects live on the global heap via Shared[T] so per-connection
 // fiber arenas can reset on every recv() chunk with zero memory growth.
 
-const STAGE_FLUSH_BYTES: Int = 131072
-const STAGE_MAX_SLOTS: Int = 32
+const STAGE_FLUSH_BYTES: Int = 65536
+const STAGE_BUF_INIT: Int = 73728
+const STAGE_MAX_SLOTS: Int = 64
 
 pub struct Broker {
     server_id: String
@@ -42,6 +43,7 @@ pub struct Broker {
 pub struct PubStage {
     obs: List[net.OutBuf]
     bufs: List[Buf]
+    chunk_hint: Int
     last_subj: String
     last_bkt: Shared[sublist.ExactBucket]
     has_last_bkt: Bool
@@ -51,6 +53,18 @@ pub fn new_stage() -> PubStage {
     PubStage {
         obs: List.new(),
         bufs: List.new(),
+        chunk_hint: 0,
+        last_subj: "",
+        last_bkt: Shared.null(),
+        has_last_bkt: false
+    }
+}
+
+pub fn new_stage_hint(chunk_bytes: Int) -> PubStage {
+    PubStage {
+        obs: List.new(),
+        bufs: List.new(),
+        chunk_hint: chunk_bytes,
         last_subj: "",
         last_bkt: Shared.null(),
         has_last_bkt: false
@@ -68,6 +82,8 @@ pub fn push_touched_unique(touched: SharedVec[net.OutBuf], ob: net.OutBuf) {
 
 pub fn flush_stage(inout st: PubStage, touched: SharedVec[net.OutBuf]) {
     let n = st.obs.len()
+    if n == 0 { return }
+    let hint = st.chunk_hint
     for i in 0..n {
         let mut sb = st.bufs.get(i)
         if sb.len() > 0 {
@@ -77,11 +93,11 @@ pub fn flush_stage(inout st: PubStage, touched: SharedVec[net.OutBuf]) {
             push_touched_unique(touched, ob)
         }
     }
-    st = new_stage()
+    st = new_stage_hint(hint)
 }
 
-fn stage_append2(inout st: PubStage, ob: net.OutBuf, a: String, b: String,
-                 touched: SharedVec[net.OutBuf]) {
+fn stage_append2(inout st: PubStage, ob: net.OutBuf, max_pending: Int, a: String, b: String,
+                 touched: SharedVec[net.OutBuf]) -> Bool {
     let n = st.obs.len()
     let mut idx = -1
 
@@ -97,33 +113,42 @@ fn stage_append2(inout st: PubStage, ob: net.OutBuf, a: String, b: String,
         }
         if idx < 0 {
             if n >= STAGE_MAX_SLOTS {
-                let _ = ob.append2(a, b)
-                push_touched_unique(touched, ob)
-                return
+                let ok = ob.append2(a, b)
+                if ok { push_touched_unique(touched, ob) }
+                return ok
             }
             idx = n
             st.obs.push(ob)
-            st.bufs.push(Buf.new(65536))
+            let cap_max = if n == 0 { STAGE_BUF_INIT } else { 16384 }
+            let mut init_cap = if st.chunk_hint > 0 { st.chunk_hint + 256 } else { cap_max }
+            if init_cap < 2048 { init_cap = 2048 }
+            if init_cap > cap_max { init_cap = cap_max }
+            st.bufs.push(Buf.new(init_cap))
         }
     }
 
     let mut sb = st.bufs.get(idx)
-    if b.len() >= STAGE_FLUSH_BYTES {
+    let add_bytes = a.len() + b.len()
+    let over_pending = max_pending > 0 && (ob.pending() + sb.len() + add_bytes > max_pending)
+    if b.len() >= STAGE_FLUSH_BYTES || over_pending {
         if sb.len() > 0 {
-            let _ = ob.append(sb.finish())
+            let ok_prev = ob.append(sb.finish())
             sb.clear()
+            if !ok_prev { return false }
         }
-        let _ = ob.append2(a, b)
-        push_touched_unique(touched, ob)
-        return
+        let ok = ob.append2(a, b)
+        if ok { push_touched_unique(touched, ob) }
+        return ok
     }
     sb.push(a)
     sb.push(b)
     if sb.len() >= STAGE_FLUSH_BYTES {
-        let _ = ob.append(sb.finish())
+        let ok = ob.append(sb.finish())
         sb.clear()
+        if !ok { return false }
         push_touched_unique(touched, ob)
     }
+    true
 }
 
 pub fn new_broker(host: String, port: Int, max_payload: Int,
@@ -176,7 +201,7 @@ fn is_sub_eligible_rlocked(sub: Shared[types.Sub], pub_cli: Shared[types.Client]
     if sub.client == pub_cli && (pub_flags & protocol.FLAG_ECHO) == 0 {
         return false
     }
-    if sub.out.handle == 0 { return false }
+    if sub.out.handle == 0 || sub.out.is_closed() { return false }
     if sub.max_msgs >= 0 && sub.delivered.load_relaxed() >= sub.max_msgs {
         return false
     }
@@ -190,55 +215,84 @@ fn deliver_sub_rlocked(sub: Shared[types.Sub], pub_cli: Shared[types.Client], pu
                        inout st: PubStage) -> Bool {
     if !sub.active { return false }
     if sub.client == pub_cli && (pub_flags & protocol.FLAG_ECHO) == 0 { return false }
-    if sub.out.handle == 0 { return false }
+    if sub.out.handle == 0 || sub.out.is_closed() { return false }
+
+    let mut reserved = 0
+    if sub.max_msgs >= 0 {
+        reserved = sub.delivered.add(1)
+        if reserved > sub.max_msgs { return false }
+    }
+
+    let max_p = sub.client.max_pending
+    let mut enqueued = false
+    if hdr_len == 0 {
+        if fast_tail.len() > 0 && sub.prefix.len() > 0 {
+            enqueued = stage_append2(inout st, sub.out, max_p, sub.prefix, fast_tail, touched)
+        } else {
+            let hdr = protocol.msg_header(subject, sub.sid, reply, payload_bytes)
+            enqueued = stage_append2(inout st, sub.out, max_p, hdr, payload_and_crlf, touched)
+        }
+    } else if (sub.client.flags & protocol.FLAG_HEADERS) != 0 {
+        let hdr = protocol.hmsg_header(subject, sub.sid, reply, hdr_len, payload_bytes)
+        enqueued = stage_append2(inout st, sub.out, max_p, hdr, payload_and_crlf, touched)
+    } else {
+        let body_len = payload_bytes - hdr_len
+        let body_crlf = payload_and_crlf.slice(hdr_len, payload_and_crlf.len())
+        let hdr = protocol.msg_header(subject, sub.sid, reply, body_len)
+        enqueued = stage_append2(inout st, sub.out, max_p, hdr, body_crlf, touched)
+    }
+
+    if !enqueued {
+        if sub.max_msgs >= 0 {
+            let _ = sub.delivered.add(-1)
+        }
+        return false
+    }
 
     if sub.max_msgs >= 0 {
-        let n = sub.delivered.add(1)
-        if n > sub.max_msgs { return false }
-        if n == sub.max_msgs {
+        if reserved == sub.max_msgs {
             sub.retain()
             exhausted.push(sub)
         }
     } else {
         let _ = sub.delivered.add_relaxed(1)
     }
-
-    if hdr_len == 0 {
-        if fast_tail.len() > 0 && sub.prefix.len() > 0 {
-            stage_append2(inout st, sub.out, sub.prefix, fast_tail, touched)
-        } else {
-            let hdr = protocol.msg_header(subject, sub.sid, reply, payload_bytes)
-            stage_append2(inout st, sub.out, hdr, payload_and_crlf, touched)
-        }
-    } else if (sub.client.flags & protocol.FLAG_HEADERS) != 0 {
-        let hdr = protocol.hmsg_header(subject, sub.sid, reply, hdr_len, payload_bytes)
-        stage_append2(inout st, sub.out, hdr, payload_and_crlf, touched)
-    } else {
-        let body_len = payload_bytes - hdr_len
-        let body_crlf = payload_and_crlf.slice(hdr_len, payload_and_crlf.len())
-        let hdr = protocol.msg_header(subject, sub.sid, reply, body_len)
-        stage_append2(inout st, sub.out, hdr, body_crlf, touched)
-    }
+    let _ = sub.client.out_msgs.add_relaxed(1)
+    let _ = sub.client.out_bytes.add_relaxed(payload_bytes)
     true
 }
 
 fn send_no_responders_rlocked(b: Shared[Broker], pub_cli: Shared[types.Client],
-                              reply: String, touched: SharedVec[net.OutBuf],
-                              exhausted: SharedVec[Shared[types.Sub]]) {
+                              subject: String, reply: String,
+                              touched: SharedVec[net.OutBuf],
+                              exhausted: SharedVec[Shared[types.Sub]],
+                              inout st: PubStage) {
+    if pub_cli.out.is_closed() { return }
     for sub in sublist.match_all(b.sl, reply) {
-        if sub.active && sub.client == pub_cli {
+        // Go nats-server only delivers synthetic 503 No Responders to non-queue subscriptions
+        if sub.active && sub.client == pub_cli && sub.queue.len() == 0 {
+            let mut reserved = 0
             if sub.max_msgs >= 0 {
-                let dn = sub.delivered.add(1)
-                if dn > sub.max_msgs { continue }
-                if dn == sub.max_msgs {
+                reserved = sub.delivered.add(1)
+                if reserved > sub.max_msgs { continue }
+            }
+            let frame = protocol.no_responders_frame(reply, sub.sid, subject)
+            // Stage through PubStage so 503 strictly follows any prior staged MSG to pub_cli
+            if !stage_append2(inout st, pub_cli.out, pub_cli.max_pending, frame, "", touched) {
+                if sub.max_msgs >= 0 {
+                    let _ = sub.delivered.add(-1)
+                }
+                return
+            }
+            if sub.max_msgs >= 0 {
+                if reserved == sub.max_msgs {
                     sub.retain()
                     exhausted.push(sub)
                 }
             } else {
                 let _ = sub.delivered.add_relaxed(1)
             }
-            let _ = pub_cli.out.append(protocol.no_responders_frame(reply, sub.sid))
-            push_touched_unique(touched, pub_cli.out)
+            let _ = pub_cli.out_msgs.add_relaxed(1)
             return
         }
     }
@@ -287,10 +341,10 @@ fn deliver_wild_queue_groups(q_names: List[String], q_subs: List[Shared[types.Su
     delivered
 }
 
-pub fn info_for_client(b: Shared[Broker], cid: Int) -> String {
+pub fn info_for_client(b: Shared[Broker], cid: Int, connect_info: Bool) -> String {
     protocol.info_line(
         b.server_id, b.server_name, b.host, b.port,
-        b.max_payload, b.auth_mode != 0, cid
+        b.max_payload, b.auth_mode != 0, cid, connect_info
     )
 }
 
@@ -306,7 +360,7 @@ pub fn check_auth(b: Shared[Broker], opts: protocol.ConnectOpts) -> Bool {
 pub fn register_client(b: Shared[Broker], fd: Int, max_pending: Int) -> Shared[types.Client] {
     let ob = net.outbuf(fd, max_pending)
     let cid = b.next_cid.add(1)
-    let mut init_flags = protocol.FLAG_ECHO | protocol.FLAG_VERBOSE
+    let mut init_flags = protocol.FLAG_ECHO | protocol.FLAG_VERBOSE | protocol.FLAG_PEDANTIC
     if b.auth_mode == 0 {
         init_flags = init_flags | protocol.FLAG_AUTHED
     }
@@ -314,7 +368,12 @@ pub fn register_client(b: Shared[Broker], fd: Int, max_pending: Int) -> Shared[t
         cid: cid,
         fd: fd,
         out: ob,
+        max_pending: max_pending,
         flags: init_flags,
+        in_msgs: sync.atomic_int(0),
+        out_msgs: sync.atomic_int(0),
+        in_bytes: sync.atomic_int(0),
+        out_bytes: sync.atomic_int(0),
         subs: SharedVec.new(),
         by_sid: SharedMap.new()
     })
@@ -471,15 +530,22 @@ pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[types.Client], pub_fla
     if delivered == 0 && reply.len() > 0 &&
        (pub_flags & protocol.FLAG_NO_RESPONDERS) != 0 &&
        (pub_flags & protocol.FLAG_HEADERS) != 0 {
-        send_no_responders_rlocked(b, pub_cli, reply, touched, exhausted)
+        send_no_responders_rlocked(b, pub_cli, subject, reply, touched, exhausted, inout st)
     }
 
     delivered
 }
 
-pub fn add_stats(b: Shared[Broker], in_m: Int, out_m: Int, in_b: Int, out_b: Int) {
-    if in_m > 0 { let _ = b.in_msgs.add_relaxed(in_m) }
+pub fn add_stats(b: Shared[Broker], cli: Shared[types.Client],
+                 in_m: Int, out_m: Int, in_b: Int, out_b: Int) {
+    if in_m > 0 {
+        let _ = b.in_msgs.add_relaxed(in_m)
+        let _ = cli.in_msgs.add_relaxed(in_m)
+    }
     if out_m > 0 { let _ = b.out_msgs.add_relaxed(out_m) }
-    if in_b > 0 { let _ = b.in_bytes.add_relaxed(in_b) }
+    if in_b > 0 {
+        let _ = b.in_bytes.add_relaxed(in_b)
+        let _ = cli.in_bytes.add_relaxed(in_b)
+    }
     if out_b > 0 { let _ = b.out_bytes.add_relaxed(out_b) }
 }

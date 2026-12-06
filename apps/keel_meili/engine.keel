@@ -244,7 +244,7 @@ fn decode_milli_task_json(raw: String, fallback_uid: Int) -> TaskRecord {
     }
 }
 
-fn update_status_bitmap(txn: lmdb.Txn, db_status: Int, code: Int, tid: Int, add: Bool) {
+fn update_status_bitmap(txn: lmdb.Txn, db_status: Int, code: Int, tid: Int, add: Bool) -> Bool {
     let k = key_u32_le(code)
     let raw = txn.get_raw(db_status, k)
     let mut ids = if raw.len() >= 8 { roaring.roaring_to_ids(raw) } else { List.new() }
@@ -257,29 +257,38 @@ fn update_status_bitmap(txn: lmdb.Txn, db_status: Int, code: Int, tid: Int, add:
         single.push(tid)
         ids = roaring.difference_sorted(ids, single)
     }
-    let _ = txn.put(db_status, k, roaring.encode_roaring(ids))
+    txn.put(db_status, k, roaring.encode_roaring(ids)) == 0
 }
 
 fn persist_task_lmdb(eng: Shared[Engine], rec: TaskRecord, prev_status: String,
                      content_file: String, pk: String, is_partial: Bool,
-                     received: Int, indexed: Int, settings_raw: String) {
+                     received: Int, indexed: Int, settings_raw: String) -> Bool {
     let payload = encode_milli_task_json(rec, content_file, pk, is_partial, received, indexed, settings_raw)
     let tk = obkv.key_u32_be(rec.uid)
+    let mut ok_write = false
     eng.tasks_mu.lock()
     let wr = eng.tasks_env.begin_rw()
     if wr.is_ok() {
         let wtxn = wr.unwrap()
-        let _ = wtxn.put(eng.db_all_tasks, tk, payload)
-        if prev_status.len() > 0 && prev_status != rec.status {
-            update_status_bitmap(wtxn, eng.db_tasks_status, status_code(prev_status), rec.uid, false)
+        let mut put_ok = wtxn.put(eng.db_all_tasks, tk, payload) == 0
+        if put_ok && prev_status.len() > 0 && prev_status != rec.status {
+            put_ok = update_status_bitmap(wtxn, eng.db_tasks_status, status_code(prev_status), rec.uid, false)
         }
-        update_status_bitmap(wtxn, eng.db_tasks_status, status_code(rec.status), rec.uid, true)
-        let _ = wtxn.commit()
+        if put_ok {
+            put_ok = update_status_bitmap(wtxn, eng.db_tasks_status, status_code(rec.status), rec.uid, true)
+        }
+        if put_ok {
+            ok_write = wtxn.commit() == 0
+        } else {
+            wtxn.abort()
+        }
     }
     eng.tasks_mu.unlock()
+    ok_write
 }
 
-// Replay any unfinished staged payloads in `<db_path>/update_files/*.pending` after a crash!
+// Replay any unfinished staged payloads in `<db_path>/update_files/*.pending` after a crash,
+// reconciling the original task UID so completed work is never replayed and enqueued tasks transition cleanly.
 fn recover_pending_update_files(eng: Shared[Engine]) {
     let udir = eng.db_path + "/update_files"
     let files = os.fs_list_dir(udir)
@@ -291,25 +300,104 @@ fn recover_pending_update_files(eng: Shared[Engine]) {
             let _ = os.fs_remove(full_path)
             continue
         }
-        // Envelope format: "<index_uid>\n<primary_key>\n<0|1 is_partial>\n<raw_json_body>"
-        let nl1 = raw.index_of("\n", 0)
-        if nl1 < 0 { let _ = os.fs_remove(full_path); continue }
+        // Envelope format (v2): "T:<tid>\n<index_uid>\n<primary_key>\n<0|1 is_partial>\n<raw_json_body>"
+        let mut off = 0
+        let mut tid = -1
+        if raw.starts_with("T:") {
+            let nl0 = raw.index_of("\n", 0)
+            if nl0 < 0 { continue }
+            tid = raw.slice(2, nl0).to_int() ?? -1
+            off = nl0 + 1
+        }
+        let nl1 = raw.index_of("\n", off)
+        if nl1 < 0 { continue }
         let nl2 = raw.index_of("\n", nl1 + 1)
-        if nl2 < 0 { let _ = os.fs_remove(full_path); continue }
+        if nl2 < 0 { continue }
         let nl3 = raw.index_of("\n", nl2 + 1)
-        if nl3 < 0 { let _ = os.fs_remove(full_path); continue }
-        let uid = raw.slice(0, nl1)
+        if nl3 < 0 { continue }
+        let uid = raw.slice(off, nl1)
         let pk = raw.slice(nl1 + 1, nl2)
         let is_part = raw.slice(nl2 + 1, nl3) == "1"
         let body = raw.slice(nl3 + 1, raw.len())
+
+        // If the original task already reached a terminal state before crash, remove stale file without replaying.
+        let mut already_done = false
+        let mut orig_enq = os.iso8601_now()
+        if tid >= 0 {
+            eng.rw.rlock()
+            if tid < eng.tasks.len() {
+                let existing = eng.tasks.get(tid)
+                orig_enq = existing.enqueued_at
+                if existing.status == "succeeded" || existing.status == "failed" {
+                    already_done = true
+                }
+            }
+            eng.rw.runlock()
+        }
+        if already_done {
+            let _ = os.fs_remove(full_path)
+            continue
+        }
+
         if uid.len() > 0 && body.len() > 0 {
+            let t0 = os.clock_mono_ns()
+            let started = os.iso8601_now()
             let idx = ensure_index_internal(eng, uid, pk)
             let res = lmdb_write.upsert_documents(idx, body, pk, is_part)
-            if res.is_ok() {
-                update_tasks_index_stats(eng, idx)
+            let fin_at = os.iso8601_now()
+            let dur = format_duration_ns(os.clock_mono_ns() - t0)
+            match res {
+                Ok(ur) => {
+                    update_tasks_index_stats(eng, idx)
+                    if tid >= 0 && tid < eng.tasks.len() {
+                        let det = "{\"receivedDocuments\":" + ur.received.to_string() + ",\"indexedDocuments\":" + ur.indexed.to_string() + "}"
+                        let fin_rec = TaskRecord {
+                            uid: tid,
+                            index_uid: uid,
+                            status: "succeeded",
+                            task_type: "documentAdditionOrUpdate",
+                            details_json: det,
+                            error_json: "null",
+                            duration: dur,
+                            enqueued_at: orig_enq,
+                            started_at: started,
+                            finished_at: fin_at
+                        }
+                        eng.rw.wlock()
+                        eng.tasks.set(tid, Shared.new(fin_rec))
+                        eng.rw.wunlock()
+                        if persist_task_lmdb(eng, fin_rec, "enqueued", "", pk, is_part, ur.received, ur.indexed, "") {
+                            let _ = os.fs_remove(full_path)
+                        }
+                    } else {
+                        let _ = os.fs_remove(full_path)
+                    }
+                }
+                Err(e) => {
+                    if tid >= 0 && tid < eng.tasks.len() {
+                        let err_j = meili_err_json(e.code, e.message, "invalid_request")
+                        let fin_rec = TaskRecord {
+                            uid: tid,
+                            index_uid: uid,
+                            status: "failed",
+                            task_type: "documentAdditionOrUpdate",
+                            details_json: "{\"receivedDocuments\":0,\"indexedDocuments\":0}",
+                            error_json: err_j,
+                            duration: dur,
+                            enqueued_at: orig_enq,
+                            started_at: started,
+                            finished_at: fin_at
+                        }
+                        eng.rw.wlock()
+                        eng.tasks.set(tid, Shared.new(fin_rec))
+                        eng.rw.wunlock()
+                        if persist_task_lmdb(eng, fin_rec, "enqueued", "", pk, is_part, 0, 0, "") {
+                            let _ = os.fs_remove(full_path)
+                        }
+                    }
+                }
             }
         }
-        let _ = os.fs_remove(full_path)
     }
 }
 
@@ -491,7 +579,9 @@ fn record_task_full(eng: Shared[Engine], index_uid: String, task_type: String,
     eng.rw.wunlock()
 
     // ACID persist task record to `tasks/` LMDB!
-    persist_task_lmdb(eng, rec_val, "", content_file, pk, is_partial, received, indexed, settings_raw)
+    if !persist_task_lmdb(eng, rec_val, "", content_file, pk, is_partial, received, indexed, settings_raw) {
+        eprintln("warning: failed to commit task " + tid.to_string() + " to tasks LMDB")
+    }
 
     let mut ob = json.ObjBuilder.new()
     ob.int_field("taskUid", tid)
@@ -741,20 +831,7 @@ pub fn add_or_update_documents(eng: Shared[Engine], uid: String, raw_json: Strin
     let enq = os.iso8601_now()
     let t0 = os.clock_mono_ns()
 
-    // 1. Durably stage payload in `update_files/<uuid>.pending` with real `fsync`!
-    let content_uuid = obkv.uuid_bytes_to_str(obkv.new_uuid_v4_bytes())
-    let stage_path = eng.db_path + "/update_files/" + content_uuid + ".pending"
-    let mut env_buf = Buf.new(uid.len() + primary_key.len() + raw_json.len() + 8)
-    env_buf.push(uid)
-    env_buf.push_byte(10)
-    env_buf.push(primary_key)
-    env_buf.push_byte(10)
-    env_buf.push(if is_partial { "1" } else { "0" })
-    env_buf.push_byte(10)
-    env_buf.push(raw_json)
-    let _ = os.fs_write_sync(stage_path, env_buf.finish())
-
-    // 2. Reserve task UID and persist `enqueued` state in `tasks/` LMDB before indexing!
+    // 1. Reserve task UID first so staged payload and task record share a reconciled UID.
     eng.rw.wlock()
     let tid = eng.tasks.len()
     let enq_rec = TaskRecord {
@@ -771,14 +848,59 @@ pub fn add_or_update_documents(eng: Shared[Engine], uid: String, raw_json: Strin
     }
     eng.tasks.push(Shared.new(enq_rec))
     eng.rw.wunlock()
-    persist_task_lmdb(eng, enq_rec, "", content_uuid, primary_key, is_partial, 0, 0, "")
 
-    // 3. Execute indexing into LMDB (ACID fsync commit!)
+    // 2. Durably stage payload in `update_files/<uuid>.pending` with atomic temp+F_FULLFSYNC+rename+dir-sync!
+    let content_uuid = obkv.uuid_bytes_to_str(obkv.new_uuid_v4_bytes())
+    let stage_path = eng.db_path + "/update_files/" + content_uuid + ".pending"
+    let mut env_buf = Buf.new(uid.len() + primary_key.len() + raw_json.len() + 32)
+    env_buf.push("T:")
+    env_buf.push_int(tid)
+    env_buf.push_byte(10)
+    env_buf.push(uid)
+    env_buf.push_byte(10)
+    env_buf.push(primary_key)
+    env_buf.push_byte(10)
+    env_buf.push(if is_partial { "1" } else { "0" })
+    env_buf.push_byte(10)
+    env_buf.push(raw_json)
+    if !os.fs_write_sync(stage_path, env_buf.finish()) {
+        let err_j = meili_err_json("internal", "Failed to durably stage document update payload.", "internal")
+        let fail_rec = TaskRecord {
+            uid: tid,
+            index_uid: uid,
+            status: "failed",
+            task_type: "documentAdditionOrUpdate",
+            details_json: "{\"receivedDocuments\":0,\"indexedDocuments\":0}",
+            error_json: err_j,
+            duration: format_duration_ns(os.clock_mono_ns() - t0),
+            enqueued_at: enq,
+            started_at: enq,
+            finished_at: os.iso8601_now()
+        }
+        eng.rw.wlock()
+        eng.tasks.set(tid, Shared.new(fail_rec))
+        eng.rw.wunlock()
+        let _ = persist_task_lmdb(eng, fail_rec, "", content_uuid, primary_key, is_partial, 0, 0, "")
+        let mut ob = json.ObjBuilder.new()
+        ob.int_field("taskUid", tid)
+        ob.str_field("indexUid", uid)
+        ob.str_field("status", "enqueued")
+        ob.str_field("type", "documentAdditionOrUpdate")
+        ob.str_field("enqueuedAt", enq)
+        return ob.finish()
+    }
+
+    // 3. Persist `enqueued` state in `tasks/` LMDB before indexing!
+    if !persist_task_lmdb(eng, enq_rec, "", content_uuid, primary_key, is_partial, 0, 0, "") {
+        eprintln("warning: failed to persist enqueued task " + tid.to_string())
+    }
+
+    // 4. Execute indexing into LMDB (ACID F_FULLFSYNC commit!)
     let started = os.iso8601_now()
     let idx = ensure_index_internal(eng, uid, primary_key)
     let res = lmdb_write.upsert_documents(idx, raw_json, primary_key, is_partial)
 
-    // 4. Transition task to final state in `tasks/` LMDB and delete staged update_file!
+    // 5. Transition task to final state in `tasks/` LMDB and delete staged update_file only after commit!
     let finished_at = os.iso8601_now()
     let dur = format_duration_ns(os.clock_mono_ns() - t0)
     match res {
@@ -799,8 +921,9 @@ pub fn add_or_update_documents(eng: Shared[Engine], uid: String, raw_json: Strin
             eng.rw.wlock()
             eng.tasks.set(tid, Shared.new(fin_rec))
             eng.rw.wunlock()
-            persist_task_lmdb(eng, fin_rec, "enqueued", content_uuid, primary_key, is_partial, 0, 0, "")
-            let _ = os.fs_remove(stage_path)
+            if persist_task_lmdb(eng, fin_rec, "enqueued", content_uuid, primary_key, is_partial, 0, 0, "") {
+                let _ = os.fs_remove(stage_path)
+            }
         }
         Ok(ur) => {
             update_tasks_index_stats(eng, idx)
@@ -825,8 +948,9 @@ pub fn add_or_update_documents(eng: Shared[Engine], uid: String, raw_json: Strin
             eng.rw.wlock()
             eng.tasks.set(tid, Shared.new(fin_rec))
             eng.rw.wunlock()
-            persist_task_lmdb(eng, fin_rec, "enqueued", content_uuid, primary_key, is_partial, ur.received, ur.indexed, "")
-            let _ = os.fs_remove(stage_path)
+            if persist_task_lmdb(eng, fin_rec, "enqueued", content_uuid, primary_key, is_partial, ur.received, ur.indexed, "") {
+                let _ = os.fs_remove(stage_path)
+            }
         }
     }
 

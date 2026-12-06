@@ -11,7 +11,12 @@ pub struct Client {
     cid: Int
     fd: Int
     out: net.OutBuf
+    max_pending: Int
     flags: Int
+    in_msgs: sync.AtomicInt
+    out_msgs: sync.AtomicInt
+    in_bytes: sync.AtomicInt
+    out_bytes: sync.AtomicInt
     subs: SharedVec[Shared[Sub]]
     by_sid: SharedMap[String, Shared[Sub]]
 }

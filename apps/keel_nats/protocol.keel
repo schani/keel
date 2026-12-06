@@ -24,6 +24,7 @@ pub struct ConnectOpts {
     echo: Bool
     headers: Bool
     no_responders: Bool
+    protocol: Int
     auth_token: String
     user: String
     pass: String
@@ -37,7 +38,8 @@ pub fn err_line(msg: String) -> String {
 }
 
 pub fn info_line(server_id: String, server_name: String, host: String, port: Int,
-                 max_payload: Int, auth_required: Bool, client_id: Int) -> String {
+                 max_payload: Int, auth_required: Bool, client_id: Int,
+                 connect_info: Bool) -> String {
     let mut b = json.ObjBuilder.new()
     b.str_field("server_id", server_id)
     b.str_field("server_name", server_name)
@@ -50,6 +52,9 @@ pub fn info_line(server_id: String, server_name: String, host: String, port: Int
     b.int_field("client_id", client_id)
     if auth_required {
         b.bool_field("auth_required", true)
+    }
+    if connect_info {
+        b.bool_field("connect_info", true)
     }
     "INFO " + b.finish() + "\r\n"
 }
@@ -88,13 +93,25 @@ pub fn hmsg_header(subject: String, sid: String, reply: String, hdr_len: Int, to
     b.finish()
 }
 
-pub fn no_responders_frame(reply: String, sid: String) -> String {
+pub fn no_responders_frame(reply: String, sid: String, orig_subject: String) -> String {
+    let mut hb = Buf.new()
+    hb.push("NATS/1.0 503\r\nNats-Subject: ")
+    hb.push(orig_subject)
+    hb.push("\r\n\r\n")
+    let hdr = hb.finish()
+    let hlen = hdr.len()
     let mut b = Buf.new()
     b.push("HMSG ")
     b.push(reply)
     b.push_byte(b' ')
     b.push(sid)
-    b.push(" 16 16\r\nNATS/1.0 503\r\n\r\n\r\n")
+    b.push_byte(b' ')
+    b.push_int(hlen)
+    b.push_byte(b' ')
+    b.push_int(hlen)
+    b.push("\r\n")
+    b.push(hdr)
+    b.push("\r\n")
     b.finish()
 }
 
@@ -203,25 +220,36 @@ pub fn parse_pub_fast(buf: String, pos: Int, blen: Int) -> PubFast {
     fail
 }
 
+// Matches Go nats-server IsValidLiteralSubject: non-empty dot-separated tokens with no
+// whitespace and no standalone '*' or '>' wildcard tokens (embedded '*' / '>' are literal).
 pub fn is_valid_pub_subject(s: String) -> Bool {
     let n = s.len()
     if n == 0 { return false }
-    let mut tok_len = 0
+    let mut tok_start = 0
     for i in 0..n {
         let ch = s[i]
-        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' || ch == b'*' || ch == b'>' {
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
             return false
         }
         if ch == b'.' {
-            if tok_len == 0 { return false }
-            tok_len = 0
-        } else {
-            tok_len += 1
+            let tlen = i - tok_start
+            if tlen == 0 { return false }
+            if tlen == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+                return false
+            }
+            tok_start = i + 1
         }
     }
-    tok_len > 0
+    let last_len = n - tok_start
+    if last_len == 0 { return false }
+    if last_len == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+        return false
+    }
+    true
 }
 
+// Matches Go nats-server IsValidSubject: non-empty dot-separated tokens with no whitespace;
+// standalone '>' is only allowed as the final token; embedded '*' / '>' are literal characters.
 pub fn is_valid_sub_subject(s: String) -> Bool {
     let n = s.len()
     if n == 0 { return false }
@@ -237,56 +265,90 @@ pub fn is_valid_sub_subject(s: String) -> Bool {
             if tlen == 1 && s[tok_start] == b'>' {
                 return false // '>' must be the final token
             }
-            if tlen > 1 {
-                for j in tok_start..i {
-                    if s[j] == b'*' || s[j] == b'>' { return false }
-                }
+            tok_start = i + 1
+        }
+    }
+    let last_len = n - tok_start
+    last_len > 0
+}
+
+// True only when subject contains a standalone '*' or '>' wildcard token (delimited by '.' or edges).
+pub fn has_wildcard(s: String) -> Bool {
+    let n = s.len()
+    let mut tok_start = 0
+    for i in 0..n {
+        if s[i] == b'.' {
+            let tlen = i - tok_start
+            if tlen == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+                return true
             }
             tok_start = i + 1
         }
     }
     let last_len = n - tok_start
-    if last_len == 0 { return false }
-    if last_len > 1 {
-        for j in tok_start..n {
-            if s[j] == b'*' || s[j] == b'>' { return false }
-        }
-    }
-    true
+    last_len == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>')
 }
 
-pub fn has_wildcard(s: String) -> Bool {
-    for ch in s {
-        if ch == b'*' || ch == b'>' { return true }
-    }
-    false
-}
-
-fn opt_bool(jv: json.JsonVal, key: String, fallback: Bool) -> Bool {
+fn opt_bool_strict(jv: json.JsonVal, key: String, fallback: Bool) -> Bool ! Err {
     let v = json.obj_get(jv, key)
-    if v.is_none() { return fallback }
-    json.as_bool(v.unwrap()) ?? fallback
+    if v.is_none() { return ok(fallback) }
+    match v.unwrap() {
+        Null => ok(fallback)
+        Bool(b) => ok(b)
+        _ => err(http_err(400, "INVALID_CONNECT", "invalid connect option", key))
+    }
 }
 
-fn opt_str(jv: json.JsonVal, key: String) -> String {
+fn opt_int_strict(jv: json.JsonVal, key: String, fallback: Int) -> Int ! Err {
     let v = json.obj_get(jv, key)
-    if v.is_none() { return "" }
-    json.as_str(v.unwrap()) ?? ""
+    if v.is_none() { return ok(fallback) }
+    match v.unwrap() {
+        Null => ok(fallback)
+        Int(n) => ok(n)
+        _ => err(http_err(400, "INVALID_CONNECT", "invalid connect option", key))
+    }
+}
+
+fn opt_str_strict(jv: json.JsonVal, key: String) -> String ! Err {
+    let v = json.obj_get(jv, key)
+    if v.is_none() { return ok("") }
+    match v.unwrap() {
+        Null => ok("")
+        Str(s) => ok(s)
+        _ => err(http_err(400, "INVALID_CONNECT", "invalid connect option", key))
+    }
 }
 
 pub fn parse_connect(raw_json: String) -> ConnectOpts ! Err {
     let jv = json.parse(raw_json)?
+    match jv {
+        Obj(_, _) => {}
+        _ => { return err(http_err(400, "INVALID_CONNECT", "connect must be JSON object", "")) }
+    }
+    let verbose = opt_bool_strict(jv, "verbose", true)?
+    let pedantic = opt_bool_strict(jv, "pedantic", true)?
+    let echo = opt_bool_strict(jv, "echo", true)?
+    let headers = opt_bool_strict(jv, "headers", false)?
+    let no_responders = opt_bool_strict(jv, "no_responders", false)?
+    let protocol = opt_int_strict(jv, "protocol", 0)?
+    let auth_token = opt_str_strict(jv, "auth_token")?
+    let user = opt_str_strict(jv, "user")?
+    let pass = opt_str_strict(jv, "pass")?
+    let name = opt_str_strict(jv, "name")?
+    let lang = opt_str_strict(jv, "lang")?
+    let version = opt_str_strict(jv, "version")?
     ok(ConnectOpts {
-        verbose: opt_bool(jv, "verbose", true),
-        pedantic: opt_bool(jv, "pedantic", false),
-        echo: opt_bool(jv, "echo", true),
-        headers: opt_bool(jv, "headers", false),
-        no_responders: opt_bool(jv, "no_responders", false),
-        auth_token: opt_str(jv, "auth_token"),
-        user: opt_str(jv, "user"),
-        pass: opt_str(jv, "pass"),
-        name: opt_str(jv, "name"),
-        lang: opt_str(jv, "lang"),
-        version: opt_str(jv, "version")
+        verbose: verbose,
+        pedantic: pedantic,
+        echo: echo,
+        headers: headers,
+        no_responders: no_responders,
+        protocol: protocol,
+        auth_token: auth_token,
+        user: user,
+        pass: pass,
+        name: name,
+        lang: lang,
+        version: version
     })
 }

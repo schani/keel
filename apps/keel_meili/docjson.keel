@@ -43,112 +43,14 @@ pub struct StrScan {
     pub next_pos: Int
 }
 
-pub fn skip_ws(s: String, start: Int, n: Int) -> Int {
-    let mut p = start
-    while p < n {
-        let ch = s[p]
-        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' {
-            p += 1
-        } else {
-            break
-        }
-    }
-    p
-}
-
-fn hex_val(ch: Byte) -> Int {
-    if ch >= b'0' && ch <= b'9' { return ch - b'0' }
-    if ch >= b'a' && ch <= b'f' { return 10 + (ch - b'a') }
-    if ch >= b'A' && ch <= b'F' { return 10 + (ch - b'A') }
-    -1
-}
-
-fn push_utf8(b: Buf, cp: Int) {
-    if cp < 128 {
-        b.push_byte(cp)
-    } else if cp < 2048 {
-        b.push_byte(192 | (cp >> 6))
-        b.push_byte(128 | (cp & 63))
-    } else if cp < 65536 {
-        b.push_byte(224 | (cp >> 12))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
-    } else {
-        b.push_byte(240 | (cp >> 18))
-        b.push_byte(128 | ((cp >> 12) & 63))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
-    }
+pub fn skip_ws(s: String, start: Int, _n: Int) -> Int {
+    json.skip_ws(s, start)
 }
 
 // Fast JSON string scanner: zero-copy slice when string has no backslash escapes.
-pub fn scan_string(s: String, start: Int, n: Int) -> StrScan {
-    if start >= n || s[start] != b'"' {
-        return StrScan { ok: false, val: "", next_pos: start }
-    }
-    let mut p = start + 1
-    let mut has_esc = false
-    while p < n {
-        let ch = s[p]
-        if ch == b'"' {
-            if !has_esc {
-                return StrScan { ok: true, val: s.slice(start + 1, p), next_pos: p + 1 }
-            }
-            break
-        }
-        if ch == b'\\' {
-            has_esc = true
-            p += 2
-        } else {
-            p += 1
-        }
-    }
-    if p >= n {
-        return StrScan { ok: false, val: "", next_pos: n }
-    }
-
-    // Slow path: decode escapes into Buf
-    let mut b = Buf.new(p - start)
-    let mut i = start + 1
-    while i < n {
-        let ch = s[i]
-        if ch == b'"' {
-            return StrScan { ok: true, val: b.finish(), next_pos: i + 1 }
-        }
-        if ch == b'\\' && i + 1 < n {
-            i += 1
-            let esc = s[i]
-            if esc == b'n' { b.push_byte(10); i += 1 }
-            else if esc == b'r' { b.push_byte(13); i += 1 }
-            else if esc == b't' { b.push_byte(9); i += 1 }
-            else if esc == b'"' { b.push_byte(34); i += 1 }
-            else if esc == b'\\' { b.push_byte(92); i += 1 }
-            else if esc == b'/' { b.push_byte(47); i += 1 }
-            else if esc == b'b' { b.push_byte(8); i += 1 }
-            else if esc == b'f' { b.push_byte(12); i += 1 }
-            else if esc == b'u' && i + 4 < n {
-                let h0 = hex_val(s[i + 1])
-                let h1 = hex_val(s[i + 2])
-                let h2 = hex_val(s[i + 3])
-                let h3 = hex_val(s[i + 4])
-                if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
-                    let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
-                    push_utf8(b, cp)
-                    i += 5
-                } else {
-                    b.push_byte(esc as Int)
-                    i += 1
-                }
-            } else {
-                b.push_byte(esc as Int)
-                i += 1
-            }
-        } else {
-            b.push_byte(ch as Int)
-            i += 1
-        }
-    }
-    StrScan { ok: false, val: "", next_pos: n }
+pub fn scan_string(s: String, start: Int, _n: Int) -> StrScan {
+    let (val, next_pos, ok) = json.scan_string_at(s, start)
+    StrScan { ok: ok, val: val, next_pos: next_pos }
 }
 
 // Parse JSON number into fixed-point scaled Int (val * 10000).
@@ -213,54 +115,8 @@ pub fn parse_scaled_num(s: String) -> ScaledNum {
 }
 
 // Skip over any valid JSON value starting at `start`; returns index just past value (or -1 on error).
-pub fn skip_value(s: String, start: Int, n: Int) -> Int {
-    let p = skip_ws(s, start, n)
-    if p >= n { return -1 }
-    let ch = s[p]
-    if ch == b'"' {
-        let mut i = p + 1
-        while i < n {
-            let c = s[i]
-            if c == b'"' { return i + 1 }
-            if c == b'\\' { i += 2 } else { i += 1 }
-        }
-        return -1
-    }
-    if ch == b'{' || ch == b'[' {
-        let mut depth = 0
-        let mut i = p
-        while i < n {
-            let c = s[i]
-            if c == b'"' {
-                i += 1
-                while i < n {
-                    let sc = s[i]
-                    if sc == b'"' { i += 1; break }
-                    if sc == b'\\' { i += 2 } else { i += 1 }
-                }
-            } else if c == b'{' || c == b'[' {
-                depth += 1
-                i += 1
-            } else if c == b'}' || c == b']' {
-                depth -= 1
-                i += 1
-                if depth == 0 { return i }
-            } else {
-                i += 1
-            }
-        }
-        return -1
-    }
-    // Literal (number, true, false, null)
-    let mut i = p
-    while i < n {
-        let c = s[i]
-        if c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break
-        }
-        i += 1
-    }
-    if i == p { -1 } else { i }
+pub fn skip_value(s: String, start: Int, _n: Int) -> Int {
+    json.skip_value(s, start)
 }
 
 // Parse a single JSON object starting at `pos` (must point to '{'), advancing `pos` past '}'.

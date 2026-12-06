@@ -962,3 +962,327 @@ pub fn svec_bitset_extract_clear(bs: SharedVec[Int]) -> List[Int] {
     out
 }
 
+// Encode a dense `List[Int]` 64-bit word bitset directly into CboRoaringBitmapCodec
+// WITHOUT unpacking dense Bitmap containers (> 4096 bits) into List[Int]!
+pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
+    let nw = words.len()
+    if nw == 0 { return "" }
+    let num_chunks = (nw + 1023) >> 10
+    let mut c_keys: List[Int] = List.new()
+    let mut c_cards: List[Int] = List.new()
+    let mut total_card = 0
+    for ch in 0..num_chunks {
+        let base = ch << 10
+        let mut lim = base + 1024
+        if lim > nw { lim = nw }
+        let mut card = 0
+        for wi in base..lim {
+            let w = words.get(wi)
+            if w != 0 { card += popcount64(w) }
+        }
+        if card > 0 {
+            c_keys.push(ch)
+            c_cards.push(card)
+            total_card += card
+        }
+    }
+    if total_card == 0 { return "" }
+    if total_card <= CBO_THRESHOLD {
+        let mut b = Buf.new(total_card * 4)
+        for ci in 0..c_keys.len() {
+            let ch = c_keys.get(ci)
+            let base = ch << 10
+            let mut lim = base + 1024
+            if lim > nw { lim = nw }
+            for wi in base..lim {
+                let w = words.get(wi)
+                if w == 0 { continue }
+                let dbase = wi << 6
+                for bi in 0..8 {
+                    let sh = bi << 3
+                    let bt = (w >> sh) & 255
+                    if bt == 0 { continue }
+                    let bb = dbase + sh
+                    for k in 0..8 {
+                        if ((bt >> k) & 1) != 0 { obkv.push_u32_le(inout b, bb + k) }
+                    }
+                }
+            }
+        }
+        return b.finish()
+    }
+    let nc = c_keys.len()
+    let header_size = 8 + nc * 8
+    let mut total_size = header_size
+    for ci in 0..nc {
+        let card = c_cards.get(ci)
+        if card <= ARRAY_MAX_SIZE { total_size += card * 2 } else { total_size += 8192 }
+    }
+    let mut b = Buf.new(total_size)
+    obkv.push_u32_le(inout b, SERIAL_COOKIE_NO_RUN)
+    obkv.push_u32_le(inout b, nc)
+    for ci in 0..nc {
+        obkv.push_u16_le(inout b, c_keys.get(ci))
+        obkv.push_u16_le(inout b, c_cards.get(ci) - 1)
+    }
+    let mut off = header_size
+    for ci in 0..nc {
+        obkv.push_u32_le(inout b, off)
+        let card = c_cards.get(ci)
+        if card <= ARRAY_MAX_SIZE { off += card * 2 } else { off += 8192 }
+    }
+    for ci in 0..nc {
+        let ch = c_keys.get(ci)
+        let card = c_cards.get(ci)
+        let base = ch << 10
+        let mut lim = base + 1024
+        if lim > nw { lim = nw }
+        if card <= ARRAY_MAX_SIZE {
+            for wi in base..lim {
+                let w = words.get(wi)
+                if w == 0 { continue }
+                let lbase = (wi - base) << 6
+                for bi in 0..8 {
+                    let sh = bi << 3
+                    let bt = (w >> sh) & 255
+                    if bt == 0 { continue }
+                    let bb = lbase + sh
+                    for k in 0..8 {
+                        if ((bt >> k) & 1) != 0 { obkv.push_u16_le(inout b, bb + k) }
+                    }
+                }
+            }
+        } else {
+            for wi in base..lim {
+                obkv.push_u64_le(inout b, words.get(wi))
+            }
+            for _ in lim..(base + 1024) {
+                obkv.push_u64_le(inout b, 0)
+            }
+        }
+    }
+    b.finish()
+}
+
+pub struct CboPatchResult {
+    pub changed: Bool
+    pub empty: Bool
+    pub data: String
+}
+
+// Fast container-level incremental patch for CboRoaringBitmapCodec (or standard Roaring when force_roaring=true).
+// `rem_ids` and `add_ids` MUST be sorted strictly ascending and disjoint.
+pub fn patch_cbo_or_roaring(raw: String, rem_ids: List[Int], add_ids: List[Int], force_roaring: Bool) -> CboPatchResult {
+    let nrem = rem_ids.len()
+    let nadd = add_ids.len()
+    if nrem == 0 && nadd == 0 {
+        return CboPatchResult { changed: false, empty: raw.len() == 0, data: "" }
+    }
+    let n = raw.len()
+    if n == 0 {
+        if nadd == 0 {
+            return CboPatchResult { changed: false, empty: true, data: "" }
+        }
+        let enc = if force_roaring { encode_roaring(add_ids) } else { encode_cbo(add_ids) }
+        return CboPatchResult { changed: true, empty: false, data: enc }
+    }
+
+    // Small raw CBO (<= 7 u32s)
+    if !force_roaring && n <= CBO_THRESHOLD * 4 {
+        let mut ids = cbo_to_ids(raw)
+        let orig_len = ids.len()
+        let mut changed = false
+        if nrem > 0 {
+            let after_r = difference_sorted(ids, rem_ids)
+            if after_r.len() != ids.len() { changed = true }
+            ids = after_r
+        }
+        if nadd > 0 {
+            let after_a = union_sorted(ids, add_ids)
+            if after_a.len() != ids.len() { changed = true }
+            ids = after_a
+        }
+        if !changed && ids.len() == orig_len {
+            return CboPatchResult { changed: false, empty: ids.len() == 0, data: "" }
+        }
+        if ids.len() == 0 {
+            return CboPatchResult { changed: true, empty: true, data: "" }
+        }
+        return CboPatchResult { changed: true, empty: false, data: encode_cbo(ids) }
+    }
+
+    // Fast single-container Roaring path (no-run cookie 12346, nc == 1)
+    if n >= 16 && obkv.read_u16_le(raw, 0) == SERIAL_COOKIE_NO_RUN && obkv.read_u32_le(raw, 4) == 1 {
+        let hi_key = obkv.read_u16_le(raw, 8)
+        let all_same_hi =
+            (nrem == 0 || ((rem_ids.get(0) >> 16) == hi_key && (rem_ids.get(nrem - 1) >> 16) == hi_key)) &&
+            (nadd == 0 || ((add_ids.get(0) >> 16) == hi_key && (add_ids.get(nadd - 1) >> 16) == hi_key))
+        if all_same_hi {
+            let card = obkv.read_u16_le(raw, 10) + 1
+            let data_off = obkv.read_u32_le(raw, 12)
+            // Fast path A: Bitmap container (> 4096 bits) -> byte-level slice copy patch!
+            if card > ARRAY_MAX_SIZE && data_off + 8192 <= n {
+                let mut mod_offs: List[Int] = List.new()
+                let mut mod_vals: List[Int] = List.new()
+                let mut new_card = card
+                let mut ri = 0
+                let mut ai = 0
+                while ri < nrem || ai < nadd {
+                    let rb = if ri < nrem { (rem_ids.get(ri) & 65535) >> 3 } else { 99999 }
+                    let ab = if ai < nadd { (add_ids.get(ai) & 65535) >> 3 } else { 99999 }
+                    let bo = if rb < ab { rb } else { ab }
+                    let old_b = (raw[data_off + bo] as Int) & 255
+                    let mut nb = old_b
+                    while ri < nrem && ((rem_ids.get(ri) & 65535) >> 3) == bo {
+                        let bit = 1 << (rem_ids.get(ri) & 7)
+                        if (nb & bit) != 0 {
+                            nb = nb ^ bit
+                            new_card -= 1
+                        }
+                        ri += 1
+                    }
+                    while ai < nadd && ((add_ids.get(ai) & 65535) >> 3) == bo {
+                        let bit = 1 << (add_ids.get(ai) & 7)
+                        if (nb & bit) == 0 {
+                            nb = nb | bit
+                            new_card += 1
+                        }
+                        ai += 1
+                    }
+                    if nb != old_b {
+                        mod_offs.push(bo)
+                        mod_vals.push(nb)
+                    }
+                }
+                if mod_offs.len() == 0 {
+                    return CboPatchResult { changed: false, empty: false, data: "" }
+                }
+                if new_card > ARRAY_MAX_SIZE {
+                    let mut b = Buf.new(16 + 8192)
+                    obkv.push_u32_le(inout b, SERIAL_COOKIE_NO_RUN)
+                    obkv.push_u32_le(inout b, 1)
+                    obkv.push_u16_le(inout b, hi_key)
+                    obkv.push_u16_le(inout b, new_card - 1)
+                    obkv.push_u32_le(inout b, 16)
+                    let mut prev = 0
+                    for mi in 0..mod_offs.len() {
+                        let bo = mod_offs.get(mi)
+                        if bo > prev {
+                            b.push(raw.slice(data_off + prev, data_off + bo))
+                        }
+                        b.push_byte(mod_vals.get(mi))
+                        prev = bo + 1
+                    }
+                    if prev < 8192 {
+                        b.push(raw.slice(data_off + prev, data_off + 8192))
+                    }
+                    return CboPatchResult { changed: true, empty: false, data: b.finish() }
+                }
+            }
+            // Fast path B: Array container (<= 4096 u16s) -> single-pass sorted u16 merge/diff!
+            if card <= ARRAY_MAX_SIZE && data_off + card * 2 <= n {
+                let mut out_lo: List[Int] = List.with_cap(card + nadd)
+                let mut ci = 0
+                let mut ri = 0
+                let mut ai = 0
+                let mut changed = false
+                while ci < card || ai < nadd {
+                    if ci < card {
+                        let cv = obkv.read_u16_le(raw, data_off + ci * 2)
+                        while ri < nrem && (rem_ids.get(ri) & 65535) < cv { ri += 1 }
+                        if ri < nrem && (rem_ids.get(ri) & 65535) == cv {
+                            ci += 1
+                            ri += 1
+                            changed = true
+                            continue
+                        }
+                        if ai < nadd {
+                            let av = add_ids.get(ai) & 65535
+                            if av < cv {
+                                out_lo.push(av)
+                                ai += 1
+                                changed = true
+                            } else if av == cv {
+                                out_lo.push(cv)
+                                ci += 1
+                                ai += 1
+                            } else {
+                                out_lo.push(cv)
+                                ci += 1
+                            }
+                        } else {
+                            out_lo.push(cv)
+                            ci += 1
+                        }
+                    } else {
+                        out_lo.push(add_ids.get(ai) & 65535)
+                        ai += 1
+                        changed = true
+                    }
+                }
+                if !changed {
+                    return CboPatchResult { changed: false, empty: false, data: "" }
+                }
+                let nc2 = out_lo.len()
+                if nc2 == 0 {
+                    return CboPatchResult { changed: true, empty: true, data: "" }
+                }
+                let hi = hi_key << 16
+                if !force_roaring && nc2 <= CBO_THRESHOLD {
+                    let mut b = Buf.new(nc2 * 4)
+                    for i in 0..nc2 { obkv.push_u32_le(inout b, hi | out_lo.get(i)) }
+                    return CboPatchResult { changed: true, empty: false, data: b.finish() }
+                }
+                if nc2 <= ARRAY_MAX_SIZE {
+                    let mut b = Buf.new(16 + nc2 * 2)
+                    obkv.push_u32_le(inout b, SERIAL_COOKIE_NO_RUN)
+                    obkv.push_u32_le(inout b, 1)
+                    obkv.push_u16_le(inout b, hi_key)
+                    obkv.push_u16_le(inout b, nc2 - 1)
+                    obkv.push_u32_le(inout b, 16)
+                    for i in 0..nc2 { obkv.push_u16_le(inout b, out_lo.get(i)) }
+                    return CboPatchResult { changed: true, empty: false, data: b.finish() }
+                }
+                // Promoted Array -> Bitmap container
+                let mut b = Buf.new(16 + 8192)
+                obkv.push_u32_le(inout b, SERIAL_COOKIE_NO_RUN)
+                obkv.push_u32_le(inout b, 1)
+                obkv.push_u16_le(inout b, hi_key)
+                obkv.push_u16_le(inout b, nc2 - 1)
+                obkv.push_u32_le(inout b, 16)
+                let mut words: List[Int] = List.filled(1024, 0)
+                for i in 0..nc2 {
+                    let lo = out_lo.get(i)
+                    let wi = lo >> 6
+                    words.set(wi, words.get(wi) | (1 << (lo & 63)))
+                }
+                for w in 0..1024 { obkv.push_u64_le(inout b, words.get(w)) }
+                return CboPatchResult { changed: true, empty: false, data: b.finish() }
+            }
+        }
+    }
+
+    // General fallback (Run containers, multi-container, or Bitmap->Array shrink)
+    let mut ids = if force_roaring { roaring_to_ids(raw) } else { cbo_to_ids(raw) }
+    let mut changed = false
+    if nrem > 0 {
+        let after_r = difference_sorted(ids, rem_ids)
+        if after_r.len() != ids.len() { changed = true }
+        ids = after_r
+    }
+    if nadd > 0 {
+        let after_a = union_sorted(ids, add_ids)
+        if after_a.len() != ids.len() { changed = true }
+        ids = after_a
+    }
+    if !changed {
+        return CboPatchResult { changed: false, empty: ids.len() == 0, data: "" }
+    }
+    if ids.len() == 0 {
+        return CboPatchResult { changed: true, empty: true, data: "" }
+    }
+    let enc = if force_roaring { encode_roaring(ids) } else { encode_cbo(ids) }
+    CboPatchResult { changed: true, empty: false, data: enc }
+}
+
+

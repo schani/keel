@@ -23,31 +23,45 @@ type BenchScenario struct {
 }
 
 type ScenarioResult struct {
-	Name      string  `json:"name"`
-	Workers   int     `json:"workers"`
-	Requests  int64   `json:"requests"`
-	Errors    int64   `json:"errors"`
-	QPS       float64 `json:"qps"`
-	P50Ms     float64 `json:"p50_ms"`
-	P95Ms     float64 `json:"p95_ms"`
-	P99Ms     float64 `json:"p99_ms"`
-	AvgHits   float64 `json:"avg_hits"`
-	SampleTop string  `json:"sample_top"`
+	Name          string         `json:"name"`
+	Workers       int            `json:"workers"`
+	Requests      int64          `json:"requests"`
+	Errors        int64          `json:"errors"`
+	QPS           float64        `json:"qps"`
+	P50Ms         float64        `json:"p50_ms"`
+	P95Ms         float64        `json:"p95_ms"`
+	P99Ms         float64        `json:"p99_ms"`
+	AvgHits       float64        `json:"avg_hits"`
+	SampleTop     string         `json:"sample_top"`
+	SampleTop3    []string       `json:"sample_top3,omitempty"`
+	SampleEstHits int64          `json:"sample_est_hits"`
+	SampleFacets  map[string]int `json:"sample_facets,omitempty"`
 }
 
 type IndexResult struct {
 	Docs          int     `json:"docs"`
+	VerifiedDocs  int     `json:"verified_docs"`
 	SettingsMs    float64 `json:"settings_ms"`
 	UploadIndexMs float64 `json:"upload_index_ms"`
 	TotalMs       float64 `json:"total_ms"`
 	DocsPerSec    float64 `json:"docs_per_sec"`
 }
 
+type IncrementalResult struct {
+	UpsertDocs    int     `json:"upsert_docs"`
+	DeleteDocs    int     `json:"delete_docs"`
+	Upsert100Ms   float64 `json:"upsert_100_ms"`
+	Delete20Ms    float64 `json:"delete_20_ms"`
+	TotalMs       float64 `json:"total_ms"`
+	FinalDocCount int     `json:"final_doc_count"`
+}
+
 type Output struct {
-	Mode       string           `json:"mode"`
-	Index      *IndexResult     `json:"index,omitempty"`
-	Scenarios  []ScenarioResult `json:"scenarios,omitempty"`
-	TopHits    map[string]string `json:"top_hits,omitempty"`
+	Mode        string             `json:"mode"`
+	Index       *IndexResult       `json:"index,omitempty"`
+	Incremental *IncrementalResult `json:"incremental,omitempty"`
+	Scenarios   []ScenarioResult   `json:"scenarios,omitempty"`
+	TopHits     map[string]string  `json:"top_hits,omitempty"`
 }
 
 func makeClient(maxConns int) *http.Client {
@@ -111,6 +125,23 @@ func waitTask(client *http.Client, baseURL string, uid int64) error {
 	}
 }
 
+func getIndexDocCount(client *http.Client, baseURL string) (int, error) {
+	code, body, err := doJSON(client, "GET", baseURL+"/indexes/movies/stats", nil)
+	if err != nil {
+		return 0, err
+	}
+	if code != 200 {
+		return 0, fmt.Errorf("GET /indexes/movies/stats status=%d body=%s", code, string(body))
+	}
+	var st struct {
+		NumberOfDocuments int `json:"numberOfDocuments"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		return 0, err
+	}
+	return st.NumberOfDocuments, nil
+}
+
 func runIndex(baseURL, datasetPath string) (*IndexResult, error) {
 	raw, err := os.ReadFile(datasetPath)
 	if err != nil {
@@ -161,8 +192,18 @@ func runIndex(baseURL, datasetPath string) (*IndexResult, error) {
 	uploadMs := float64(time.Since(tUpload).Microseconds()) / 1000.0
 	totalMs := float64(time.Since(tTotal).Microseconds()) / 1000.0
 
+	// Verify /indexes/movies/stats reports exact imported doc count!
+	verified, err := getIndexDocCount(client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if verified != len(docs) {
+		return nil, fmt.Errorf("stats numberOfDocuments=%d != imported docs=%d", verified, len(docs))
+	}
+
 	return &IndexResult{
 		Docs:          len(docs),
+		VerifiedDocs:  verified,
 		SettingsMs:    settingsMs,
 		UploadIndexMs: uploadMs,
 		TotalMs:       totalMs,
@@ -170,35 +211,165 @@ func runIndex(baseURL, datasetPath string) (*IndexResult, error) {
 	}, nil
 }
 
-func extractTopHit(body []byte) (int, string) {
+func runIncremental(baseURL string) (*IncrementalResult, error) {
+	client := makeClient(4)
+	beforeCount, err := getIndexDocCount(client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	// Build 100-doc incremental batch: 50 brand-new docs + 50 overwrites of existing movie IDs
+	// Fetch 50 existing movie IDs first via a deterministic query.
+	code, respBody, err := doJSON(client, "POST", baseURL+"/indexes/movies/search", []byte(`{"q":"","limit":50}`))
+	if err != nil || code != 200 {
+		return nil, fmt.Errorf("fetch existing IDs failed: code=%d err=%v", code, err)
+	}
+	var existingResp struct {
+		Hits []map[string]any `json:"hits"`
+	}
+	if err := json.Unmarshal(respBody, &existingResp); err != nil {
+		return nil, err
+	}
+	batch := make([]map[string]any, 0, 100)
+	for i, h := range existingResp.Hits {
+		if i >= 50 {
+			break
+		}
+		batch = append(batch, map[string]any{
+			"id":           h["id"],
+			"title":        fmt.Sprintf("Updated Benchmark Film %d", i),
+			"overview":     fmt.Sprintf("Revised director cut edition number %d featuring remastered soundtrack", i),
+			"genres":       []string{"Action", "Drama"},
+			"release_date": 1700000000 + i*86400,
+		})
+	}
+	newIDs := make([]int, 0, 50)
+	for i := 0; i < 50; i++ {
+		id := 99000001 + i
+		newIDs = append(newIDs, id)
+		batch = append(batch, map[string]any{
+			"id":           id,
+			"title":        fmt.Sprintf("Quantum Horizon Chronicle %d", i),
+			"overview":     fmt.Sprintf("An interstellar expedition uncovers ancient nebula relics across sector %d", i),
+			"genres":       []string{"Science Fiction", "Adventure"},
+			"release_date": 1730000000 + i*86400,
+		})
+	}
+	upsertPayload, err := json.Marshal(batch)
+	if err != nil {
+		return nil, err
+	}
+
+	var ti struct {
+		TaskUID int64 `json:"taskUid"`
+	}
+
+	// 1. Timed incremental upsert of 100 documents (50 overwrites + 50 inserts)
+	tUpsert := time.Now()
+	code, respBody, err = doJSON(client, "POST", baseURL+"/indexes/movies/documents", upsertPayload)
+	if err != nil || (code != 202 && code != 200) {
+		return nil, fmt.Errorf("incremental upsert code=%d err=%v body=%s", code, err, string(respBody))
+	}
+	if err := json.Unmarshal(respBody, &ti); err != nil {
+		return nil, err
+	}
+	if err := waitTask(client, baseURL, ti.TaskUID); err != nil {
+		return nil, err
+	}
+	upsertMs := float64(time.Since(tUpsert).Microseconds()) / 1000.0
+
+	afterUpsert, err := getIndexDocCount(client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if afterUpsert != beforeCount+50 {
+		return nil, fmt.Errorf("after upsert doc count=%d, expected %d", afterUpsert, beforeCount+50)
+	}
+
+	// 2. Timed incremental batch delete of 20 documents
+	delIDs := newIDs[:20]
+	delPayload, err := json.Marshal(delIDs)
+	if err != nil {
+		return nil, err
+	}
+	tDel := time.Now()
+	code, respBody, err = doJSON(client, "POST", baseURL+"/indexes/movies/documents/delete-batch", delPayload)
+	if err != nil || (code != 202 && code != 200) {
+		return nil, fmt.Errorf("incremental delete-batch code=%d err=%v body=%s", code, err, string(respBody))
+	}
+	if err := json.Unmarshal(respBody, &ti); err != nil {
+		return nil, err
+	}
+	if err := waitTask(client, baseURL, ti.TaskUID); err != nil {
+		return nil, err
+	}
+	delMs := float64(time.Since(tDel).Microseconds()) / 1000.0
+
+	finalCount, err := getIndexDocCount(client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if finalCount != beforeCount+30 {
+		return nil, fmt.Errorf("after delete doc count=%d, expected %d", finalCount, beforeCount+30)
+	}
+
+	return &IncrementalResult{
+		UpsertDocs:    len(batch),
+		DeleteDocs:    len(delIDs),
+		Upsert100Ms:   upsertMs,
+		Delete20Ms:    delMs,
+		TotalMs:       upsertMs + delMs,
+		FinalDocCount: finalCount,
+	}, nil
+}
+
+func extractSampleDetails(body []byte) (int, string, []string, int64, map[string]int) {
 	var single struct {
-		Hits []struct {
+		EstimatedTotalHits int64 `json:"estimatedTotalHits"`
+		Hits               []struct {
 			Title string `json:"title"`
 		} `json:"hits"`
-		Results []struct {
-			Hits []struct {
+		FacetDistribution map[string]map[string]int `json:"facetDistribution"`
+		Results           []struct {
+			EstimatedTotalHits int64 `json:"estimatedTotalHits"`
+			Hits               []struct {
 				Title string `json:"title"`
 			} `json:"hits"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &single); err != nil {
-		return 0, ""
+		return 0, "", nil, 0, nil
 	}
 	if len(single.Results) > 0 {
 		total := 0
-		top := ""
+		var estSum int64
+		var top3 []string
 		for _, r := range single.Results {
 			total += len(r.Hits)
-			if top == "" && len(r.Hits) > 0 {
-				top = r.Hits[0].Title
+			estSum += r.EstimatedTotalHits
+			if len(r.Hits) > 0 && len(top3) < 3 {
+				top3 = append(top3, r.Hits[0].Title)
 			}
 		}
-		return total, top
+		top := ""
+		if len(top3) > 0 {
+			top = top3[0]
+		}
+		return total, top, top3, estSum, nil
 	}
-	if len(single.Hits) > 0 {
-		return len(single.Hits), single.Hits[0].Title
+	var top3 []string
+	for i := 0; i < len(single.Hits) && i < 3; i++ {
+		top3 = append(top3, single.Hits[i].Title)
 	}
-	return 0, ""
+	top := ""
+	if len(top3) > 0 {
+		top = top3[0]
+	}
+	var facets map[string]int
+	if g, ok := single.FacetDistribution["genres"]; ok && len(g) > 0 {
+		facets = g
+	}
+	return len(single.Hits), top, top3, single.EstimatedTotalHits, facets
 }
 
 func runScenario(client *http.Client, baseURL string, sc BenchScenario) ScenarioResult {
@@ -206,16 +377,20 @@ func runScenario(client *http.Client, baseURL string, sc BenchScenario) Scenario
 	// Warmup (200ms)
 	warmEnd := time.Now().Add(200 * time.Millisecond)
 	sampleTop := ""
+	var sampleTop3 []string
+	var sampleEstHits int64
+	var sampleFacets map[string]int
 	for i := 0; time.Now().Before(warmEnd) || i < len(sc.Bodies); i++ {
 		code, resp, err := doJSON(client, "POST", url, []byte(sc.Bodies[i%len(sc.Bodies)]))
 		if err == nil && code == 200 && i == 0 {
-			_, sampleTop = extractTopHit(resp)
+			_, sampleTop, sampleTop3, sampleEstHits, sampleFacets = extractSampleDetails(resp)
 		}
 	}
 
 	var totalReqs int64
 	var totalErrs int64
 	var totalHits int64
+	var totalSamples int64
 	latPerWorker := make([][]int64, sc.Workers)
 
 	start := time.Now()
@@ -228,7 +403,7 @@ func runScenario(client *http.Client, baseURL string, sc BenchScenario) Scenario
 			lats := make([]int64, 0, 16384)
 			nb := len(sc.Bodies)
 			idx := wid
-			var localReqs, localErrs, localHits int64
+			var localReqs, localErrs, localHits, localSamples int64
 			for time.Now().Before(deadline) {
 				b := []byte(sc.Bodies[idx%nb])
 				idx++
@@ -243,14 +418,16 @@ func runScenario(client *http.Client, baseURL string, sc BenchScenario) Scenario
 						lats = append(lats, dt)
 					}
 					if localReqs%64 == 1 {
-						nh, _ := extractTopHit(resp)
+						nh, _, _, _, _ := extractSampleDetails(resp)
 						localHits += int64(nh)
+						localSamples++
 					}
 				}
 			}
 			atomic.AddInt64(&totalReqs, localReqs)
 			atomic.AddInt64(&totalErrs, localErrs)
 			atomic.AddInt64(&totalHits, localHits)
+			atomic.AddInt64(&totalSamples, localSamples)
 			latPerWorker[wid] = lats
 		}(w)
 	}
@@ -269,22 +446,24 @@ func runScenario(client *http.Client, baseURL string, sc BenchScenario) Scenario
 		i := int(float64(len(allLats)-1) * p)
 		return float64(allLats[i]) / 1e6
 	}
-	sampledCount := (totalReqs + 63) / 64
 	avgHits := 0.0
-	if sampledCount > 0 {
-		avgHits = float64(totalHits) / float64(sampledCount)
+	if totalSamples > 0 {
+		avgHits = float64(totalHits) / float64(totalSamples)
 	}
 	return ScenarioResult{
-		Name:      sc.Name,
-		Workers:   sc.Workers,
-		Requests:  totalReqs,
-		Errors:    totalErrs,
-		QPS:       float64(totalReqs) / elapsed,
-		P50Ms:     pct(0.50),
-		P95Ms:     pct(0.95),
-		P99Ms:     pct(0.99),
-		AvgHits:   avgHits,
-		SampleTop: sampleTop,
+		Name:          sc.Name,
+		Workers:       sc.Workers,
+		Requests:      totalReqs,
+		Errors:        totalErrs,
+		QPS:           float64(totalReqs) / elapsed,
+		P50Ms:         pct(0.50),
+		P95Ms:         pct(0.95),
+		P99Ms:         pct(0.99),
+		AvgHits:       avgHits,
+		SampleTop:     sampleTop,
+		SampleTop3:    sampleTop3,
+		SampleEstHits: sampleEstHits,
+		SampleFacets:  sampleFacets,
 	}
 }
 
@@ -364,7 +543,7 @@ func defaultScenarios(workers int, dur float64) []BenchScenario {
 }
 
 func main() {
-	mode := flag.String("mode", "search", "index | search | single")
+	mode := flag.String("mode", "search", "index | search | single | incremental")
 	url := flag.String("url", "http://127.0.0.1:7700", "Meilisearch URL")
 	dataset := flag.String("dataset", "../movies.json", "Path to movies.json")
 	workers := flag.Int("workers", 16, "Concurrent workers for search")
@@ -381,6 +560,13 @@ func main() {
 			os.Exit(1)
 		}
 		out.Index = res
+	case "incremental":
+		res, err := runIncremental(*url)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "incremental error: %v\n", err)
+			os.Exit(1)
+		}
+		out.Incremental = res
 	case "search", "single":
 		w := *workers
 		if *mode == "single" {

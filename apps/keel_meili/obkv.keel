@@ -1,6 +1,8 @@
 module obkv
 
 import std.os
+import std.bytes
+import std.uuid
 
 // Binary codecs matching Meilisearch 1.59.0 (milli) on-disk LMDB format:
 // - Big-endian / little-endian integer encoding
@@ -69,32 +71,12 @@ pub struct ObkvEntry {
 }
 
 pub fn push_varint32(inout b: Buf, v: Int) {
-    if v < 128 {
-        b.push_byte(v)
-    } else if v < 16384 {
-        b.push_byte((v & 127) | 128)
-        b.push_byte(v >> 7)
-    } else if v < 2097152 {
-        b.push_byte((v & 127) | 128)
-        b.push_byte(((v >> 7) & 127) | 128)
-        b.push_byte(v >> 14)
-    } else if v < 268435456 {
-        b.push_byte((v & 127) | 128)
-        b.push_byte(((v >> 7) & 127) | 128)
-        b.push_byte(((v >> 14) & 127) | 128)
-        b.push_byte(v >> 21)
-    } else {
-        b.push_byte((v & 127) | 128)
-        b.push_byte(((v >> 7) & 127) | 128)
-        b.push_byte(((v >> 14) & 127) | 128)
-        b.push_byte(((v >> 21) & 127) | 128)
-        b.push_byte((v >> 28) & 15)
-    }
+    bytes.put_uvarint(b, v)
 }
 
 pub fn obkv_push(inout b: Buf, fid: Int, val_bytes: String) {
     b.put_u16_be(fid)
-    push_varint32(inout b, val_bytes.len())
+    bytes.put_uvarint(b, val_bytes.len())
     b.push(val_bytes)
 }
 
@@ -105,16 +87,8 @@ pub fn obkv_decode(raw: String) -> List[ObkvEntry] {
     let mut i = 0
     while i + 2 < n {
         let fid = bs.u16_be(i)
-        i += 2
-        let mut vlen = 0
-        let mut shift = 0
-        while i < n {
-            let bt = (bs[i] as Int) & 255
-            i += 1
-            vlen = vlen | ((bt & 127) << shift)
-            if (bt & 128) == 0 { break }
-            shift += 7
-        }
+        let (vlen, next_i) = bytes.read_uvarint(bs, i + 2)
+        i = next_i
         if i + vlen > n { break }
         out.push(ObkvEntry { fid: fid, val: raw.slice(i, i + vlen) })
         i += vlen
@@ -196,60 +170,19 @@ pub fn decode_bincode_str_vec(raw: String) -> List[String] {
 // 16-byte raw UUID <-> canonical hyphenated string (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
 // ============================================================================
 
-fn hex_char(n: Int) -> Int {
-    if n < 10 { 48 + n } else { 87 + n }
-}
-
-fn hex_val(c: Byte) -> Int {
-    if c >= b'0' && c <= b'9' { return (c - b'0') as Int }
-    if c >= b'a' && c <= b'f' { return 10 + ((c - b'a') as Int) }
-    if c >= b'A' && c <= b'F' { return 10 + ((c - b'A') as Int) }
-    0
-}
-
 pub fn uuid_bytes_to_str(raw: String) -> String {
-    if raw.len() != 16 { return "" }
-    let mut b = Buf.new(36)
-    for i in 0..16 {
-        if i == 4 || i == 6 || i == 8 || i == 10 {
-            b.push_byte(b'-' as Int)
-        }
-        let bt = (raw[i] as Int) & 255
-        b.push_byte(hex_char((bt >> 4) & 15))
-        b.push_byte(hex_char(bt & 15))
-    }
-    b.finish()
+    uuid.format(raw.as_bytes())
 }
 
 pub fn uuid_str_to_bytes(s: String) -> String {
-    let mut b = Buf.new(16)
-    let mut i = 0
-    let n = s.len()
-    while i + 1 < n && b.len() < 16 {
-        if s[i] == b'-' { i += 1; continue }
-        let hi = hex_val(s[i])
-        let lo = hex_val(s[i + 1])
-        b.push_byte((hi << 4) | lo)
-        i += 2
+    if let Some(b) = uuid.parse(s) {
+        return b.as_str()
     }
-    b.finish()
+    ""
 }
 
 pub fn new_uuid_v4_bytes() -> String {
-    let r1 = os.rand_u64()
-    let r2 = os.rand_u64()
-    let mut b = Buf.new(16)
-    for i in 0..8 {
-        let mut bt = (r1 >> (i * 8)) & 255
-        if i == 6 { bt = (bt & 15) | 64 }   // version 4
-        b.push_byte(bt)
-    }
-    for i in 0..8 {
-        let mut bt = (r2 >> (i * 8)) & 255
-        if i == 0 { bt = (bt & 63) | 128 }  // RFC 4122 variant
-        b.push_byte(bt)
-    }
-    b.finish()
+    uuid.v4_bytes().as_str()
 }
 
 pub fn encode_version_be(major: Int, minor: Int, patch: Int) -> String {

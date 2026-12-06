@@ -539,17 +539,27 @@ pub fn tokenize_words(s: String) -> List[String] {
     out
 }
 
-fn is_hard_sep_byte(c: Byte) -> Bool {
-    c == b'.' || c == b'!' || c == b'?' || c == b';' || c == b'\n' || c == b'\r'
+fn is_hard_sep_at(s: String, i: Int, n: Int) -> Bool {
+    let c = s[i]
+    if c == b'.' || c == b'!' || c == b'?' || c == b';' || c == b':' || c == b'\n' || c == b'\r' {
+        return true
+    }
+    if c == b',' && i + 1 < n {
+        let nxt = s[i + 1]
+        if nxt == b' ' || nxt == b'\t' || nxt == b'\n' || nxt == b'\r' {
+            return true
+        }
+    }
+    false
 }
 
 fn is_hard_sep_cp(cp: Int) -> Bool {
-    cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B || cp == 0x0964
+    cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B || cp == 0xFF0C || cp == 0x3001 || cp == 0x0964
 }
 
 // Indexing tokenizer: identical to `tokenize_words` but emits an empty-string `""`
-// marker on Charabia `SeparatorKind::Hard` boundaries (., !, ?, ;, \n, \r, 。, ！, ？)
-// so proximity pairs never bridge across sentence boundaries (matching Rust Meilisearch 1.59.0!).
+// marker on Charabia `SeparatorKind::Hard` boundaries (., !, ?, ;, :, ', ', \n, \r, 。, ！, ？, ，)
+// so proximity pairs never bridge across sentence/clause boundaries (matching Rust Meilisearch 1.59.0!).
 pub fn tokenize_for_indexing(s: String) -> List[String] {
     let mut out: List[String] = List.new()
     let n = s.len()
@@ -560,7 +570,7 @@ pub fn tokenize_for_indexing(s: String) -> List[String] {
         let b0 = (s[i] as Int) & 255
         if b0 < 128 {
             if !is_ascii_word_byte(s[i]) {
-                if saw_word && is_hard_sep_byte(s[i]) { pending_hard = true }
+                if saw_word && is_hard_sep_at(s, i, n) { pending_hard = true }
                 i += 1
                 continue
             }
