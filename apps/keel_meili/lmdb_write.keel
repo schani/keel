@@ -1081,7 +1081,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
         let f = fields.get(fi)
         let fid = name_to_id.get_or(f.name, -1)
         if fid < 0 { continue }
-        field_counts.set(fid, field_counts[fid] + 1)
+        field_counts[fid] += 1
 
         // Searchable text indexing
         let sw = field_search_weight(searchable, f.name, fid)
@@ -1804,7 +1804,7 @@ fn bitset_or_into(dst: Vec[Int], src: Vec[Int]) {
     for i in 0..n {
         let w = src[i]
         if w != 0 {
-            dst.set(i, dst[i] | w)
+            dst[i] |= w
         }
     }
 }
@@ -2981,7 +2981,7 @@ fn extract_doc_into_delta(doc_id: Int, fields: List[docjson.ParsedField],
         let fid = name_to_id.get_or(f.name, -1)
         if fid < 0 { continue }
         while field_delta_counts.len() <= fid { field_delta_counts.push(0) }
-        field_delta_counts.set(fid, field_delta_counts[fid] + count_sign)
+        field_delta_counts[fid] += count_sign
 
         let sw = field_search_weight(meta.searchable_attrs, f.name, fid)
         let ex_attr = is_exact_attr(meta, f.name)

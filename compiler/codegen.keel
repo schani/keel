@@ -87,6 +87,7 @@ struct Codegen {
     enum_order: List[String],
     fns: Map[String, FnSig],
     methods: Map[String, FnSig], // key: "<type_c_name>::<method>"
+    mut_method_names: Map[String, Bool],
 
     // Per-module name resolution
     // key: "<mod_idx>:<name>"
@@ -127,6 +128,7 @@ pub fn generate_c(prog: LoadedProgram, test_mode: Bool) -> String ! String {
         enum_order: List.new(),
         fns: Map.new(),
         methods: Map.new(),
+        mut_method_names: Map.new(),
         type_lookup: Map.new(),
         fn_lookup: Map.new(),
         mod_alias_lookup: Map.new(),
@@ -152,6 +154,18 @@ pub fn generate_c(prog: LoadedProgram, test_mode: Bool) -> String ! String {
 
 fn empty_fn_sig() -> FnSig {
     FnSig { c_name: "", params: List.new(), ret: "Unit", is_fallible: false, is_extern: false }
+}
+
+fn assign_op_str(op: Int) -> String {
+    if op == 1 { return "=" }
+    if op == 2 { return "+=" }
+    if op == 3 { return "-=" }
+    if op == 4 { return "*=" }
+    if op == 5 { return "/=" }
+    if op == 6 { return "|=" }
+    if op == 7 { return "&=" }
+    if op == 8 { return "^=" }
+    "="
 }
 
 impl Codegen {
@@ -924,6 +938,9 @@ impl Codegen {
                             let ret = if mit.is_fallible { "Result:" + base_ret } else { base_ret }
                             let _ = self.c_type(ret)
                             let sig = FnSig { c_name: m_cn, params: plist, ret: ret, is_fallible: mit.is_fallible, is_extern: false }
+                            if sig.params.len() > 0 && sig.params.get(0).is_mut {
+                                self.mut_method_names.set(mit.name, true)
+                            }
                             self.methods.set(target_cn + "::" + mit.name, sig)
                         }
                     }
@@ -1451,10 +1468,11 @@ impl Codegen {
         if st.kind == STMT_ASSIGN {
             let tgt_node = self.prog.pool.exprs.get(st.target_id)
             if tgt_node.kind == EXPR_FIELD {
-                let eo = self.emit_expr(tgt_node.a, "")?
+                let eo = self.emit_lvalue_expr(tgt_node.a, "")?
                 let mut fty = ""
                 let mut is_ptr_obj = false
                 let mut is_shared_obj = false
+                let mut fnm = sanitize_ident(tgt_node.s1)
                 if ty_is_shared(eo.ty) || ty_is_box(eo.ty) {
                     is_ptr_obj = true
                     is_shared_obj = ty_is_shared(eo.ty)
@@ -1476,13 +1494,22 @@ impl Codegen {
                             if fi.name == tgt_node.s1 { fty = fi.ty; break }
                         }
                     }
+                } else if ty_is_tuple(eo.ty) {
+                    let idx_opt = tgt_node.s1.to_int()
+                    if idx_opt.is_some() {
+                        let idx = idx_opt.unwrap()
+                        let elems = ty_tuple_elems(eo.ty)
+                        if idx >= 0 && idx < elems.len() {
+                            fty = elems.get(idx)
+                            fnm = "f" + idx.to_string()
+                        }
+                    }
                 }
                 let ev = self.emit_expr(st.expr_id, fty)?
                 if fty.len() > 0 {
                     self.check_nominal_compat(fty, ev.ty, st.line)?
                 }
                 let vc = if fty.len() > 0 { self.coerce(ev.code, ev.ty, fty) } else { ev.code }
-                let fnm = sanitize_ident(tgt_node.s1)
                 if is_shared_obj && (fty == "String" || fty == "Bytes") {
                     let shv = "__shs_" + self.next_tmp().to_string()
                     let ct = self.c_type(eo.ty)
@@ -1495,11 +1522,11 @@ impl Codegen {
                 if (fty == "String" || fty == "Bytes") && st.op == 2 {
                     return eo.pre + ev.pre + acc + " = keel_str_concat(" + acc + ", " + vc + ");\n"
                 }
-                let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
+                let ops = assign_op_str(st.op)
                 return eo.pre + ev.pre + acc + " " + ops + " " + vc + ";\n"
             }
             if tgt_node.kind == EXPR_INDEX {
-                let eo = self.emit_expr(tgt_node.a, "")?
+                let eo = self.emit_lvalue_expr(tgt_node.a, "")?
                 let ei = self.emit_expr(tgt_node.b, "Int")?
                 if ty_is_list(eo.ty) {
                     let elem_ty = ty_inner(eo.ty)
@@ -1509,18 +1536,14 @@ impl Codegen {
                     let ect = self.c_type(elem_ty)
                     let tmp = "__lv_" + self.next_tmp().to_string()
                     if st.op == 1 {
-                        return eo.pre + ei.pre + ev.pre + ect + " " + tmp + " = " + vc + ";\nkeel_list_set_sized(&" + eo.code + ", " + ei.code + ", &" + tmp + ", (int32_t)sizeof(" + ect + "));\n"
+                        return eo.pre + ei.pre + ev.pre + ect + " " + tmp + " = " + vc + ";\nkeel_list_set_sized(&(" + eo.code + "), " + ei.code + ", &" + tmp + ", (int32_t)sizeof(" + ect + "));\n"
                     }
-                    let iv = "__li_" + self.next_tmp().to_string()
-                    let cur = "(*(" + ect + " *)keel_list_get_ptr_sized(" + eo.code + ", " + iv + ", (int32_t)sizeof(" + ect + ")))"
-                    let mut rhs_expr = ""
                     if (elem_ty == "String" || elem_ty == "Bytes") && st.op == 2 {
-                        rhs_expr = "keel_str_concat(" + cur + ", " + vc + ")"
-                    } else {
-                        let bop = if st.op == 2 { "+" } else if st.op == 3 { "-" } else if st.op == 4 { "*" } else { "/" }
-                        rhs_expr = "(" + cur + " " + bop + " (" + vc + "))"
+                        let ptrv = "__lp_" + self.next_tmp().to_string()
+                        return eo.pre + ei.pre + ev.pre + ect + " " + tmp + " = " + vc + ";\n" + ect + " *" + ptrv + " = (" + ect + " *)keel_list_get_mut_ptr_sized(&(" + eo.code + "), " + ei.code + ", (int32_t)sizeof(" + ect + "));\n*" + ptrv + " = keel_str_concat(*" + ptrv + ", " + tmp + ");\n"
                     }
-                    return eo.pre + ei.pre + ev.pre + "int64_t " + iv + " = " + ei.code + ";\n" + ect + " " + tmp + " = " + rhs_expr + ";\nkeel_list_set_sized(&" + eo.code + ", " + iv + ", &" + tmp + ", (int32_t)sizeof(" + ect + "));\n"
+                    let ops = assign_op_str(st.op)
+                    return eo.pre + ei.pre + ev.pre + ect + " " + tmp + " = " + vc + ";\n(*(" + ect + " *)keel_list_get_mut_ptr_sized(&(" + eo.code + "), " + ei.code + ", (int32_t)sizeof(" + ect + "))) " + ops + " " + tmp + ";\n"
                 }
                 if ty_is_vec_like(eo.ty) {
                     let elem_ty = ty_inner(eo.ty)
@@ -1549,10 +1572,15 @@ impl Codegen {
                         let packed = self.pack_shared_i64(vc, elem_ty)
                         return eo.pre + ei.pre + ev.pre + "keel_intvec_set(" + eo.code + ", " + ei.code + ", " + packed + ");\n"
                     }
+                    if elem_ty == "Int" {
+                        let ops = assign_op_str(st.op)
+                        let tmp = "__svv_" + self.next_tmp().to_string()
+                        return eo.pre + ei.pre + ev.pre + "int64_t " + tmp + " = " + vc + ";\n(*keel_intvec_get_ptr_mut(" + eo.code + ", " + ei.code + ")) " + ops + " " + tmp + ";\n"
+                    }
                     let iv = "__svi_" + self.next_tmp().to_string()
                     let raw = "keel_intvec_get(" + eo.code + ", " + iv + ")"
                     let cur = self.unpack_shared_i64(raw, elem_ty)
-                    let bop = if st.op == 2 { "+" } else if st.op == 3 { "-" } else if st.op == 4 { "*" } else { "/" }
+                    let bop = if st.op == 2 { "+" } else if st.op == 3 { "-" } else if st.op == 4 { "*" } else if st.op == 5 { "/" } else if st.op == 6 { "|" } else if st.op == 7 { "&" } else { "^" }
                     let next_e = "((" + cur + ") " + bop + " (" + vc + "))"
                     let packed = self.pack_shared_i64(next_e, elem_ty)
                     return eo.pre + ei.pre + ev.pre + "int64_t " + iv + " = " + ei.code + ";\nkeel_intvec_set(" + eo.code + ", " + iv + ", " + packed + ");\n"
@@ -1587,7 +1615,7 @@ impl Codegen {
             if (et.ty == "String" || et.ty == "Bytes") && st.op == 2 {
                 return et.pre + ev.pre + et.code + " = keel_str_concat(" + et.code + ", " + vc + ");\n"
             }
-            let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
+            let ops = assign_op_str(st.op)
             return et.pre + ev.pre + et.code + " " + ops + " " + vc + ";\n"
         }
         if st.kind == STMT_EXPR {
@@ -1726,6 +1754,86 @@ impl Codegen {
             ps.push(p.ty)
         }
         ty_make_fn(ps, sig.ret)
+    }
+
+    fn expr_has_index(self, eid: Int) -> Bool {
+        if eid < 0 { return false }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_INDEX { return true }
+        if e.kind == EXPR_FIELD { return self.expr_has_index(e.a) }
+        false
+    }
+
+    fn is_mut_method_name(self, name: String) -> Bool {
+        if name == "push" || name == "pop" || name == "set" || name == "sort_by" ||
+           name == "delete" || name == "add" || name == "remove" || name == "clear" {
+            return true
+        }
+        self.mut_method_names.has(name)
+    }
+
+    fn emit_lvalue_expr(mut self, eid: Int, expected: String) -> ExprRes ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_INDEX {
+            let eo = self.emit_lvalue_expr(e.a, "")?
+            if ty_is_list(eo.ty) {
+                let ei = self.emit_expr(e.b, "Int")?
+                let elem_ty = ty_inner(eo.ty)
+                let ect = self.c_type(elem_ty)
+                return ExprRes { pre: eo.pre + ei.pre, code: "(*(" + ect + " *)keel_list_get_mut_ptr_sized(&(" + eo.code + "), " + ei.code + ", (int32_t)sizeof(" + ect + ")))", ty: elem_ty }
+            }
+            if ty_is_vec_like(eo.ty) {
+                let elem_ty = ty_inner(eo.ty)
+                if elem_ty == "Int" {
+                    let ei = self.emit_expr(e.b, "Int")?
+                    return ExprRes { pre: eo.pre + ei.pre, code: "(*keel_intvec_get_ptr_mut(" + eo.code + ", " + ei.code + "))", ty: "Int" }
+                }
+            }
+            return self.emit_expr(eid, expected)
+        }
+        if e.kind == EXPR_FIELD {
+            let eo = self.emit_lvalue_expr(e.a, "")?
+            let mut fty = ""
+            let mut is_ptr = false
+            let mut fnm = sanitize_ident(e.s1)
+            if ty_is_shared(eo.ty) || ty_is_box(eo.ty) {
+                is_ptr = true
+                let inner = ty_inner(eo.ty)
+                if ty_is_struct(inner) {
+                    let cn = inner.slice(7, inner.len())
+                    if self.structs.has(cn) {
+                        let si = self.structs.get(cn).unwrap()
+                        for fi in si.fields {
+                            if fi.name == e.s1 { fty = fi.ty; break }
+                        }
+                    }
+                }
+            } else if ty_is_struct(eo.ty) {
+                let cn = eo.ty.slice(7, eo.ty.len())
+                if self.structs.has(cn) {
+                    let si = self.structs.get(cn).unwrap()
+                    for fi in si.fields {
+                        if fi.name == e.s1 { fty = fi.ty; break }
+                    }
+                }
+            } else if ty_is_tuple(eo.ty) {
+                let idx_opt = e.s1.to_int()
+                if idx_opt.is_some() {
+                    let idx = idx_opt.unwrap()
+                    let elems = ty_tuple_elems(eo.ty)
+                    if idx >= 0 && idx < elems.len() {
+                        fty = elems.get(idx)
+                        fnm = "f" + idx.to_string()
+                    }
+                }
+            }
+            if fty.len() > 0 {
+                let acc = if is_ptr { "(" + eo.code + ")->" + fnm } else { "(" + eo.code + ")." + fnm }
+                return ExprRes { pre: eo.pre, code: acc, ty: fty }
+            }
+            return self.emit_expr(eid, expected)
+        }
+        self.emit_expr(eid, expected)
     }
 
     fn emit_expr(mut self, eid: Int, expected: String) -> ExprRes ! String {
@@ -1875,7 +1983,7 @@ impl Codegen {
                     }
                 }
             }
-            let er = self.emit_expr(e.a, expected)?
+            let er = self.emit_lvalue_expr(e.a, expected)?
             return ExprRes { pre: er.pre, code: "(&(" + er.code + "))", ty: er.ty }
         }
         if e.kind == EXPR_CAST {
@@ -3112,7 +3220,11 @@ impl Codegen {
             }
 
             // Receiver method call or calling a closure field on a struct/tuple
-            let eo = self.emit_expr(callee.a, "")?
+            let eo = if self.expr_has_index(callee.a) && self.is_mut_method_name(field) {
+                self.emit_lvalue_expr(callee.a, "")?
+            } else {
+                self.emit_expr(callee.a, "")?
+            }
             if ty_is_struct(eo.ty) {
                 let scn = eo.ty.slice(7, eo.ty.len())
                 if self.structs.has(scn) {

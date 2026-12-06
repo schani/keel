@@ -837,4 +837,81 @@ test "null-niche Option[Shared[T]] zero-overhead nullable pointer" {
     assert_eq(slots[1].unwrap().label, "one")
 }
 
+struct InoutCell {
+    val: Int,
+    items: List[Int],
+}
+
+impl InoutCell {
+    fn bump(mut self, d: Int) {
+        self.val += d
+    }
+}
+
+fn inc_int_inout(inout x: Int, d: Int) {
+    x += d
+}
+
+fn mutate_cell_inout(inout c: InoutCell, x: Int) {
+    c.val += x
+    c.items.push(x)
+}
+
+test "CoW-safe inout indexing, indexed field/method mutation, and bitwise compound ops" {
+    let mut cells: List[InoutCell] = List.new()
+    cells.push(InoutCell { val: 10, items: List.new() })
+    cells.push(InoutCell { val: 20, items: List.new() })
+
+    // Direct field assign, nested list push, mutating method, and inout element
+    cells[0].val = 15
+    cells[0].items.push(7)
+    cells[1].bump(5)
+    mutate_cell_inout(inout cells[1], 3)
+    inc_int_inout(inout cells[0].val, 4)
+
+    assert_eq(cells[0].val, 19)
+    assert_eq(cells[0].items.len(), 1)
+    assert_eq(cells[0].items[0], 7)
+    assert_eq(cells[1].val, 28)
+    assert_eq(cells[1].items.len(), 1)
+    assert_eq(cells[1].items[0], 3)
+
+    // Nested List[List[Int]] in-place push
+    let mut bins: List[List[Int]] = List.new()
+    bins.push(List.new())
+    bins.push(List.new())
+    bins[1].push(42)
+    bins[1].push(99)
+    assert_eq(bins[0].len(), 0)
+    assert_eq(bins[1].len(), 2)
+    assert_eq(bins[1][1], 99)
+
+    // Bitwise compound ops & inout on List[Int] and Vec[Int]
+    let mut mask = 0
+    mask |= 1 << 3
+    mask |= 1 << 5
+    mask &= ~(1 << 3)
+    mask ^= 1 << 1
+    assert_eq(mask, (1 << 5) | (1 << 1))
+
+    let mut lbits: List[Int] = List.new()
+    lbits.push(0)
+    lbits.push(7)
+    lbits[0] |= 1 << 4
+    lbits[1] &= 5
+    lbits[1] ^= 2
+    inc_int_inout(inout lbits[0], 2)
+    assert_eq(lbits[0], 18)
+    assert_eq(lbits[1], 7)
+
+    let vbits: Vec[Int] = Vec.filled(2, 0)
+    vbits[0] |= 1 << 6
+    vbits[1] = 15
+    vbits[1] &= 9
+    vbits[1] ^= 4
+    inc_int_inout(inout vbits[0], 1)
+    assert_eq(vbits[0], 65)
+    assert_eq(vbits[1], 13)
+}
+
 

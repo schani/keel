@@ -283,9 +283,7 @@ pub fn build_set(words: List[String]) -> String {
         let w = words.get(wi)
         let wl = w.len()
         if wl == 0 {
-            let mut r = stack.get(0)
-            r.is_final = true
-            stack.set(0, r)
+            stack[0].is_final = true
             count += 1
             prev = w
             continue
@@ -304,26 +302,22 @@ pub fn build_set(words: List[String]) -> String {
         // Compile nodes deeper than `pref`
         while depth > pref + 1 {
             depth -= 1
-            let mut child = stack.get(depth)
-            let ch_inp = stack_inps.get(depth - 1)
-            let caddr = compile_node(inout b, child, common_tbl)
-            child.is_final = false
-            while child.trans_inp.len() > 0 {
-                let _ = child.trans_inp.pop()
-                let _ = child.trans_addr.pop()
+            let ch_inp = stack_inps[depth - 1]
+            let caddr = compile_node(inout b, stack[depth], common_tbl)
+            stack[depth].is_final = false
+            while stack[depth].trans_inp.len() > 0 {
+                let _ = stack[depth].trans_inp.pop()
+                let _ = stack[depth].trans_addr.pop()
             }
-            stack.set(depth, child)
             let p_idx = depth - 1
-            let mut par = stack.get(p_idx)
-            par.trans_inp.push(ch_inp)
-            par.trans_addr.push(caddr)
-            stack.set(p_idx, par)
+            stack[p_idx].trans_inp.push(ch_inp)
+            stack[p_idx].trans_addr.push(caddr)
         }
         // Push/reuse suffix nodes for w[pref..]
         for k in pref..wl {
             let bval = (w[k] as Int) & 255
             if depth - 1 < stack_inps.len() {
-                stack_inps.set(depth - 1, bval)
+                stack_inps[depth - 1] = bval
             } else {
                 stack_inps.push(bval)
             }
@@ -332,10 +326,7 @@ pub fn build_set(words: List[String]) -> String {
             }
             depth += 1
         }
-        let top_idx = depth - 1
-        let mut top = stack.get(top_idx)
-        top.is_final = true
-        stack.set(top_idx, top)
+        stack[depth - 1].is_final = true
         prev = w
         count += 1
     }
@@ -343,17 +334,14 @@ pub fn build_set(words: List[String]) -> String {
     // Flush remaining stack down to root
     while depth > 1 {
         depth -= 1
-        let child = stack.get(depth)
-        let ch_inp = stack_inps.get(depth - 1)
-        let caddr = compile_node(inout b, child, common_tbl)
+        let ch_inp = stack_inps[depth - 1]
+        let caddr = compile_node(inout b, stack[depth], common_tbl)
         let p_idx = depth - 1
-        let mut par = stack.get(p_idx)
-        par.trans_inp.push(ch_inp)
-        par.trans_addr.push(caddr)
-        stack.set(p_idx, par)
+        stack[p_idx].trans_inp.push(ch_inp)
+        stack[p_idx].trans_addr.push(caddr)
     }
 
-    let root_addr = compile_node(inout b, stack.get(0), common_tbl)
+    let root_addr = compile_node(inout b, stack[0], common_tbl)
     obkv.push_u64_le(inout b, count)
     obkv.push_u64_le(inout b, root_addr)
     let raw_no_crc = b.finish()

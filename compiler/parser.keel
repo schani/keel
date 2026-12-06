@@ -773,6 +773,9 @@ impl Parser {
         else if nk == TK_MINUSEQ { aop = 3 }
         else if nk == TK_STAREQ { aop = 4 }
         else if nk == TK_SLASHEQ { aop = 5 }
+        else if nk == TK_PIPEEQ { aop = 6 }
+        else if nk == TK_AMPEQ { aop = 7 }
+        else if nk == TK_CARETEQ { aop = 8 }
         if aop != 0 {
             self.bump()
             let rhs = self.parse_expr()?

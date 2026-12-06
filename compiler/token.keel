@@ -82,6 +82,9 @@ pub const TK_MINUSEQ: Int = 87
 pub const TK_STAREQ: Int = 88
 pub const TK_SLASHEQ: Int = 89
 pub const TK_USHR: Int = 90
+pub const TK_PIPEEQ: Int = 91
+pub const TK_AMPEQ: Int = 92
+pub const TK_CARETEQ: Int = 93
 
 pub struct Token {
     pub kind: Int,
@@ -457,6 +460,18 @@ pub fn lex(src: String) -> List[Token] ! String {
         }
         if b == 47 && b2 == 61 {
             out.push(Token { kind: TK_SLASHEQ, text: "/=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 124 && b2 == 61 {
+            out.push(Token { kind: TK_PIPEEQ, text: "|=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 38 && b2 == 61 {
+            out.push(Token { kind: TK_AMPEQ, text: "&=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
+            i += 2; col += 2; continue
+        }
+        if b == 94 && b2 == 61 {
+            out.push(Token { kind: TK_CARETEQ, text: "^=", int_val: 0, float_val: 0.0, line: start_line, col: start_col })
             i += 2; col += 2; continue
         }
 

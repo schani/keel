@@ -605,7 +605,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                     for d in exact_docs {
                         let wi = d >> 6
                         while p_bs.len() <= wi { p_bs.push(0) }
-                        p_bs.set(wi, p_bs.get(wi) | (1 << (d & 63)))
+                        p_bs[wi] |= 1 << (d & 63)
                     }
                 }
                 zero_typo_docs = roaring.list_bitset_to_ids(p_bs)
@@ -1142,9 +1142,7 @@ fn bucket_group_by_score(bucket: List[Int], scores: List[Int], need: Int) -> Lis
         for _ in 0..span { bins.push(List.new()) }
         for i in 0..n {
             let bi = scores.get(i) - mn
-            let mut lst = bins.get(bi)
-            lst.push(bucket.get(i))
-            bins.set(bi, lst)
+            bins[bi].push(bucket[i])
         }
         let mut collected = 0
         for bi in 0..span {
@@ -1218,9 +1216,9 @@ fn split_bucket_by_typo(bucket: List[Int], terms: List[ResolvedTerm], active_t: 
             if p0 < z0.len() && z0.get(p0) == d { continue }
             while p1 < z1.len() && z1.get(p1) < d { p1 += 1 }
             if p1 < z1.len() && z1.get(p1) == d {
-                scores.set(i, scores.get(i) + 1)
+                scores[i] += 1
             } else {
-                scores.set(i, scores.get(i) + 2)
+                scores[i] += 2
             }
         }
     }
@@ -1363,7 +1361,7 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             for d in cdocs {
                 let wi = d >> 6
                 while bs0.len() <= wi { bs0.push(0) }
-                bs0.set(wi, bs0.get(wi) | (1 << (d & 63)))
+                bs0[wi] |= 1 << (d & 63)
             }
         }
         for w1 in ws1 {
@@ -1391,13 +1389,13 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             if bitset_has(bs0, d) {
                 continue
             } else if bitset_has(bs1, d) {
-                scores.set(i, scores.get(i) + 1)
+                scores[i] += 1
             } else if bitset_has(bs2, d) {
-                scores.set(i, scores.get(i) + 2)
+                scores[i] += 2
             } else if bitset_has(bs3, d) {
-                scores.set(i, scores.get(i) + 3)
+                scores[i] += 3
             } else {
-                scores.set(i, scores.get(i) + 7)
+                scores[i] += 7
             }
         }
     }
@@ -1500,7 +1498,7 @@ fn split_bucket_by_attribute_rank(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, 
             }
         }
         for i in 0..n {
-            scores.set(i, scores.get(i) + assigned.get(i))
+            scores[i] += assigned[i]
         }
     }
     bucket_group_by_score(bucket, scores, need)
@@ -1551,7 +1549,7 @@ fn split_bucket_by_word_position(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             }
         }
         for i in 0..fn_len {
-            pscores.set(i, pscores.get(i) + best_p.get(i))
+            pscores[i] += best_p[i]
         }
     }
     bucket_group_by_score(bucket, pscores, need)
@@ -1577,7 +1575,7 @@ fn split_bucket_by_exactness(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta:
             let d = bucket.get(i)
             while p < ex.len() && ex.get(p) < d { p += 1 }
             if p >= ex.len() || ex.get(p) != d {
-                scores.set(i, scores.get(i) + 2)
+                scores[i] += 2
             }
         }
     }
@@ -1616,7 +1614,7 @@ fn split_bucket_by_exactness(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta:
                 let d = bucket.get(i)
                 while p < exact_wc_docs.len() && exact_wc_docs.get(p) < d { p += 1 }
                 if p < exact_wc_docs.len() && exact_wc_docs.get(p) == d {
-                    scores.set(i, scores.get(i) - 1)
+                    scores[i] -= 1
                 }
             }
         }
@@ -1997,7 +1995,7 @@ fn compute_ranking_scores(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                 }
             }
             for i in 0..n {
-                best_attr_sum.set(i, best_attr_sum.get(i) + best_fi.get(i))
+                best_attr_sum[i] += best_fi[i]
             }
         }
     }

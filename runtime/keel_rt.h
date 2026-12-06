@@ -377,6 +377,16 @@ static inline void *keel_list_get_ptr_sized(KeelList l, int64_t idx, int32_t esz
     return l.hdr->data + (size_t)idx * (size_t)esz;
 }
 
+void *keel_list_get_mut_ptr_slow(KeelList *l, int64_t idx);
+static inline void *keel_list_get_mut_ptr_sized(KeelList *l, int64_t idx, int32_t esz) {
+    KeelListHdr *h = l->hdr;
+    if (__builtin_expect(h && h->rc == 1, 1)) {
+        keel_bounds_check(idx, h->len);
+        return h->data + (size_t)idx * (size_t)esz;
+    }
+    return keel_list_get_mut_ptr_slow(l, idx);
+}
+
 static inline void keel_list_push_sized(KeelList *l, const void *elem, int32_t esz) {
     KeelListHdr *h = l->hdr;
     if (__builtin_expect(h && h->rc == 1 && h->len < h->cap, 1)) {
@@ -638,6 +648,13 @@ static inline void keel_intvec_set(int64_t h, int64_t idx, int64_t val) {
     KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
     keel_bounds_check(idx, v->len);
     v->data[idx] = val;
+}
+
+static inline int64_t *keel_intvec_get_ptr_mut(int64_t h, int64_t idx) {
+    if (!h) keel_trap("index on null Vec");
+    KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
+    keel_bounds_check(idx, v->len);
+    return &v->data[idx];
 }
 
 static inline int64_t keel_intvec_len(int64_t h) {

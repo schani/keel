@@ -1457,6 +1457,14 @@ void keel_list_set_slow(KeelList *l, int64_t idx, const void *elem) {
     memcpy(h->data + (size_t)idx * (size_t)h->elem_size, elem, (size_t)h->elem_size);
 }
 
+void *keel_list_get_mut_ptr_slow(KeelList *l, int64_t idx) {
+    int64_t len = l->hdr ? l->hdr->len : 0;
+    keel_bounds_check(idx, len);
+    list_ensure_unique(l, len);
+    KeelListHdr *h = l->hdr;
+    return h->data + (size_t)idx * (size_t)h->elem_size;
+}
+
 void keel_list_pop_slow(KeelList *l, void *out_elem) {
     int64_t len = l->hdr ? l->hdr->len : 0;
     if (len <= 0) keel_trap("pop on empty list");
