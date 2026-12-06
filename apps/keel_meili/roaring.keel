@@ -886,8 +886,8 @@ pub fn list_bitset_to_ids(words: List[Int]) -> List[Int] {
     out
 }
 
-// Zero-alloc OR of a CboRoaringBitmap slice directly into a heap-backed SharedVec[Int] bitset!
-pub fn cbo_or_into_svec_bitset(raw: String, bs: SharedVec[Int]) {
+// Zero-alloc OR of a CboRoaringBitmap slice directly into a heap-backed Vec[Int] bitset!
+pub fn cbo_or_into_svec_bitset(raw: String, bs: Vec[Int]) {
     let n = raw.len()
     if n <= 0 { return }
     let nw = bs.len()
@@ -914,7 +914,7 @@ pub fn cbo_or_into_svec_bitset(raw: String, bs: SharedVec[Int]) {
 }
 
 // Extract all set bits in ascending order from `bs` and clear `bs` in place!
-pub fn svec_bitset_extract_clear(bs: SharedVec[Int]) -> List[Int] {
+pub fn svec_bitset_extract_clear(bs: Vec[Int]) -> List[Int] {
     let mut out: List[Int] = List.new()
     let nw = bs.len()
     for wi in 0..nw {

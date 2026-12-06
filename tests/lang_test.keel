@@ -701,3 +701,79 @@ test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
     assert_eq(sh_sset.to_list().len(), 1)
 }
 
+struct RaiiBag {
+    nums: Vec[Int]
+    nested: Vec[Vec[Int]]
+    counts: HeapMap[String, Int]
+    seen: HeapSet[Int]
+}
+
+fn make_raii_bag() -> RaiiBag {
+    let nums: Vec[Int] = Vec.new()
+    nums.push(10)
+    nums.push(20)
+    let nested: Vec[Vec[Int]] = Vec.new()
+    let row: Vec[Int] = Vec.new()
+    row.push(7)
+    row.push(8)
+    nested.push(row)
+    let counts: HeapMap[String, Int] = HeapMap.new()
+    counts.set("a", 3)
+    let seen: HeapSet[Int] = HeapSet.new()
+    seen.insert(42)
+    RaiiBag { nums: nums, nested: nested, counts: counts, seen: seen }
+}
+
+fn replace_vec_inout(inout v: Vec[Int]) {
+    v.push(99)
+    v = Vec.new()
+    v.push(123)
+}
+
+test "RAII heap collections (Vec, HeapMap, HeapSet) auto-drop and survive arena resets" {
+    let before = os.arena_used()
+    let mut bag = make_raii_bag()
+    arena {
+        // Heap collections survive arena resets with zero manual defer/free!
+        let row0 = bag.nested[0]
+        row0.push(9)
+        bag.nums.push(30)
+        bag.counts.set("b", 5)
+        bag.seen.insert(99)
+        let _junk = "temporary-arena-string-payload-1234567890"
+    }
+    assert_eq(os.arena_used(), before)
+    assert_eq(bag.nums.len(), 3)
+    assert_eq(bag.nums[2], 30)
+    assert_eq(bag.nested[0].len(), 3)
+    assert_eq(bag.nested[0][2], 9)
+    assert_eq(bag.counts.get("b"), 5)
+    assert(bag.seen.has(42))
+    assert(bag.seen.has(99))
+
+    let mut v: Vec[Int] = Vec.filled(4, 5)
+    v[1] += 10
+    assert_eq(v[1], 15)
+    replace_vec_inout(inout v)
+    assert_eq(v.len(), 1)
+    assert_eq(v[0], 123)
+
+    let hm: HeapMap[Int, Int] = HeapMap.new()
+    hm.set(7, 77)
+    assert_eq(hm.get(7), 77)
+
+    let hs: HeapSet[String] = HeapSet.new()
+    hs.insert("keel")
+    assert(hs.has("keel"))
+
+    // Loop creating and auto-dropping nested Vecs without leaking
+    for i in 0..50 {
+        let tmp: Vec[Vec[Int]] = Vec.with_cap(4)
+        for j in 0..4 {
+            tmp.push(Vec.filled(8, i + j))
+        }
+        assert_eq(tmp[3][7], i + 3)
+    }
+}
+
+

@@ -53,7 +53,7 @@ const PING_INTERVAL_MS: Int = 120000
 const MAX_PINGS_OUT: Int = 2
 
 fn flush_batch(b: Shared[broker.Broker], inout cs: ChunkState,
-               touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) {
+               touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) {
     if cs.stage.obs.len() > 0 {
         broker.flush_stage(inout cs.stage, touched)
     }
@@ -74,8 +74,8 @@ fn flush_batch(b: Shared[broker.Broker], inout cs: ChunkState,
 }
 
 fn fatal_err(b: Shared[broker.Broker], ob: net.OutBuf, msg: String,
-             inout cs: ChunkState, touched: SharedVec[net.OutBuf],
-             exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+             inout cs: ChunkState, touched: Vec[net.OutBuf],
+             exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     flush_batch(b, inout cs, touched, exhausted)
     let _ = ob.write_now(protocol.err_line(msg))
     CmdStatus.Close
@@ -84,7 +84,7 @@ fn fatal_err(b: Shared[broker.Broker], ob: net.OutBuf, msg: String,
 fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
               buf: String, cmd_end: Int, eol: Int, blen: Int,
               inout pos: Int, inout need_bytes: Int, inout cs: ChunkState,
-              touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+              touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     if (flags & protocol.FLAG_AUTHED) == 0 {
         return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
     }
@@ -173,7 +173,7 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
                buf: String, cmd_end: Int, eol: Int, blen: Int,
                inout pos: Int, inout need_bytes: Int, inout cs: ChunkState,
-               touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+               touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     if (flags & protocol.FLAG_AUTHED) == 0 {
         return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
     }
@@ -265,7 +265,7 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 
 fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
               buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
-              touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+              touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     flush_batch(b, inout cs, touched, exhausted)
     if (flags & protocol.FLAG_AUTHED) == 0 {
         return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
@@ -312,7 +312,7 @@ fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 
 fn handle_unsub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
                 buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
-                touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+                touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     flush_batch(b, inout cs, touched, exhausted)
     if (flags & protocol.FLAG_AUTHED) == 0 {
         return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
@@ -350,7 +350,7 @@ fn handle_unsub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout flags: Int,
                   inout pending_connect_info: Bool,
                   buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
-                  touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) -> CmdStatus {
+                  touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     flush_batch(b, inout cs, touched, exhausted)
     let js = protocol.skip_spaces(buf, cmd_end, eol)
     let opts_r = protocol.parse_connect(buf.slice(js, eol))
@@ -412,13 +412,9 @@ fn handle_conn(b: Shared[broker.Broker], cleanup_fn: fn(Int) -> Unit, fd: Int) {
 
     // Heap-owned per-connection scratch state (survives per-chunk arena resets)
     let carry = Shared.new(ConnCarry { tail: "", need_bytes: 0 })
-    let touched: SharedVec[net.OutBuf] = SharedVec.new()
-    let exhausted: SharedVec[Shared[types.Sub]] = SharedVec.new()
-    defer {
-        carry.free()
-        touched.free()
-        exhausted.free()
-    }
+    let touched: Vec[net.OutBuf] = Vec.new()
+    let exhausted: Vec[Shared[types.Sub]] = Vec.new()
+    defer carry.free()
 
     os.arena_reset_current()
 

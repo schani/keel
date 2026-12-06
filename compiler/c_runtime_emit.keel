@@ -77,6 +77,13 @@ pub fn ty_is_shared_vec(t: String) -> Bool { t.starts_with("SharedVec:") }
 pub fn ty_is_shared_map(t: String) -> Bool { t.starts_with("SharedMap:") }
 pub fn ty_is_shared_int_map(t: String) -> Bool { t.starts_with("SharedIntMap:") }
 pub fn ty_is_shared_set(t: String) -> Bool { t.starts_with("SharedSet:") }
+pub fn ty_is_vec(t: String) -> Bool { t.starts_with("Vec:") }
+pub fn ty_is_heap_map(t: String) -> Bool { t.starts_with("HeapMap:") }
+pub fn ty_is_heap_int_map(t: String) -> Bool { t.starts_with("HeapIntMap:") }
+pub fn ty_is_heap_set(t: String) -> Bool { t.starts_with("HeapSet:") }
+pub fn ty_is_vec_like(t: String) -> Bool { ty_is_shared_vec(t) || ty_is_vec(t) }
+pub fn ty_is_hmap_like(t: String) -> Bool { ty_is_shared_map(t) || ty_is_shared_int_map(t) || ty_is_heap_map(t) || ty_is_heap_int_map(t) }
+pub fn ty_is_hset_like(t: String) -> Bool { ty_is_shared_set(t) || ty_is_heap_set(t) }
 
 pub fn ty_inner(t: String) -> String {
     let idx = t.index_of(":", 0)
@@ -170,6 +177,10 @@ pub fn ty_mangle(t: String) -> String {
     if ty_is_shared_map(t) { return "SM_" + ty_mangle(ty_inner(t)) }
     if ty_is_shared_int_map(t) { return "SIM_" + ty_mangle(ty_inner(t)) }
     if ty_is_shared_set(t) { return "SS_" + ty_mangle(ty_inner(t)) }
+    if ty_is_vec(t) { return "V_" + ty_mangle(ty_inner(t)) }
+    if ty_is_heap_map(t) { return "HM_" + ty_mangle(ty_inner(t)) }
+    if ty_is_heap_int_map(t) { return "HIM_" + ty_mangle(ty_inner(t)) }
+    if ty_is_heap_set(t) { return "HS_" + ty_mangle(ty_inner(t)) }
     if ty_is_struct(t) { return t.slice(7, t.len()) }
     if ty_is_enum(t) { return t.slice(5, t.len()) }
     if ty_is_tuple(t) {

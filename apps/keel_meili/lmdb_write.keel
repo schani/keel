@@ -573,7 +573,7 @@ pub fn encode_json_str_array(items: List[String]) -> String {
 // Sorting Helpers (fast in-place introsort/quicksort for Ints, Strings, Floats)
 // ============================================================================
 
-fn sort_ints_svec(v: SharedVec[Int], lo_in: Int, hi_in: Int) {
+fn sort_ints_svec(v: Vec[Int], lo_in: Int, hi_in: Int) {
     // Iterative quicksort with insertion sort for small ranges (avoids stack overflow on 2M tuples)
     let mut st_lo: List[Int] = List.new()
     let mut st_hi: List[Int] = List.new()
@@ -629,9 +629,9 @@ fn sort_ints_svec(v: SharedVec[Int], lo_in: Int, hi_in: Int) {
 }
 
 // Linear O(N) 11-bit (2048-bucket, 16KB L1-resident) LSD radix sort for non-negative 64-bit tuples.
-// Uses inline SharedVec[Int] histogram (zero CoW keel_list_set overhead!) and `start_shift` to skip
+// Uses inline Vec[Int] histogram (zero CoW keel_list_set overhead!) and `start_shift` to skip
 // already-sorted low doc_id bits. Automatically skips zero upper lanes and single-bucket lanes!
-fn radix_sort_svec_from(v: SharedVec[Int], start_shift: Int) {
+fn radix_sort_svec_from(v: Vec[Int], start_shift: Int) {
     let n = v.len()
     if n <= 1 { return }
     if n < 2048 {
@@ -645,8 +645,7 @@ fn radix_sort_svec_from(v: SharedVec[Int], start_shift: Int) {
     }
     if max_v == 0 { return }
 
-    let tmp: SharedVec[Int] = SharedVec.filled(n, 0)
-    defer tmp.free()
+    let tmp: Vec[Int] = Vec.filled(n, 0)
 
     let mut counts = List.filled(2048, 0)
 
@@ -707,7 +706,7 @@ fn radix_sort_svec_from(v: SharedVec[Int], start_shift: Int) {
     }
 }
 
-fn radix_sort_svec(v: SharedVec[Int]) {
+fn radix_sort_svec(v: Vec[Int]) {
     radix_sort_svec_from(v, 0)
 }
 
@@ -844,27 +843,20 @@ fn write_f64_facet_tree(txn: lmdb.Txn, dbi: Int, fid: Int,
 // ============================================================================
 
 struct DeltaTable {
-    map: SharedMap[String, Int]
-    keys: SharedVec[String]
-    docs: SharedVec[SharedVec[Int]]
+    map: HeapMap[String, Int]
+    keys: Vec[String]
+    docs: Vec[Vec[Int]]
 }
 
 fn new_delta_table() -> DeltaTable {
     DeltaTable {
-        map: SharedMap.new(),
-        keys: SharedVec.new(),
-        docs: SharedVec.new()
+        map: HeapMap.new(),
+        keys: Vec.new(),
+        docs: Vec.new()
     }
 }
 
-fn free_delta_table(dt: DeltaTable) {
-    dt.map.free()
-    dt.keys.free()
-    for i in 0..dt.docs.len() { dt.docs[i].free() }
-    dt.docs.free()
-}
-
-fn push_unique_svec(sv: SharedVec[Int], val: Int) {
+fn push_unique_svec(sv: Vec[Int], val: Int) {
     let n = sv.len()
     if n == 0 || sv[n - 1] != val {
         sv.push(val)
@@ -877,7 +869,7 @@ fn delta_add(dt: DeltaTable, key: String, doc_id: Int) {
         ki = dt.keys.len()
         dt.keys.push(key)
         dt.map.set(key, ki)
-        let dv: SharedVec[Int] = SharedVec.new()
+        let dv: Vec[Int] = Vec.new()
         dt.docs.push(dv)
     }
     push_unique_svec(dt.docs[ki], doc_id)
@@ -889,53 +881,36 @@ fn delta_add(dt: DeltaTable, key: String, doc_id: Int) {
 
 struct FacetAccum {
     fid: Int
-    exists_docs: SharedVec[Int]
-    null_docs: SharedVec[Int]
-    empty_docs: SharedVec[Int]
+    exists_docs: Vec[Int]
+    null_docs: Vec[Int]
+    empty_docs: Vec[Int]
     // String facet values: norm_str -> idx into str_docs / str_origs (all unique raw variants)
-    str_map: SharedMap[String, Int]
-    str_norms: SharedVec[String]
-    str_origs: SharedVec[SharedVec[String]]
-    str_docs: SharedVec[SharedVec[Int]]
+    str_map: HeapMap[String, Int]
+    str_norms: Vec[String]
+    str_origs: Vec[Vec[String]]
+    str_docs: Vec[Vec[Int]]
     // F64 facet values: ordered-bit-key (Int) -> idx into f64_docs / f64_vals
-    f64_bits_docs: SharedVec[Int]
-    f64_map: SharedMap[String, Int]
-    f64_raw_vals: SharedVec[Int]   // IEEE-754 bits
-    f64_docs: SharedVec[SharedVec[Int]]
+    f64_bits_docs: Vec[Int]
+    f64_map: HeapMap[String, Int]
+    f64_raw_vals: Vec[Int]   // IEEE-754 bits
+    f64_docs: Vec[Vec[Int]]
 }
 
 fn new_facet_accum(fid: Int) -> Shared[FacetAccum] {
     Shared.new(FacetAccum {
         fid: fid,
-        exists_docs: SharedVec.new(),
-        null_docs: SharedVec.new(),
-        empty_docs: SharedVec.new(),
-        str_map: SharedMap.new(),
-        str_norms: SharedVec.new(),
-        str_origs: SharedVec.new(),
-        str_docs: SharedVec.new(),
-        f64_bits_docs: SharedVec.new(),
-        f64_map: SharedMap.new(),
-        f64_raw_vals: SharedVec.new(),
-        f64_docs: SharedVec.new()
+        exists_docs: Vec.new(),
+        null_docs: Vec.new(),
+        empty_docs: Vec.new(),
+        str_map: HeapMap.new(),
+        str_norms: Vec.new(),
+        str_origs: Vec.new(),
+        str_docs: Vec.new(),
+        f64_bits_docs: Vec.new(),
+        f64_map: HeapMap.new(),
+        f64_raw_vals: Vec.new(),
+        f64_docs: Vec.new()
     })
-}
-
-fn free_facet_accum(fa: Shared[FacetAccum]) {
-    fa.exists_docs.free()
-    fa.null_docs.free()
-    fa.empty_docs.free()
-    fa.str_map.free()
-    fa.str_norms.free()
-    for i in 0..fa.str_origs.len() { fa.str_origs[i].free() }
-    fa.str_origs.free()
-    for i in 0..fa.str_docs.len() { fa.str_docs[i].free() }
-    fa.str_docs.free()
-    fa.f64_bits_docs.free()
-    fa.f64_map.free()
-    fa.f64_raw_vals.free()
-    for i in 0..fa.f64_docs.len() { fa.f64_docs[i].free() }
-    fa.f64_docs.free()
 }
 
 fn facet_record_str_variant(fa: Shared[FacetAccum], si: Int, raw_val: String) {
@@ -947,7 +922,7 @@ fn facet_record_str_variant(fa: Shared[FacetAccum], si: Int, raw_val: String) {
     vs.push(raw_val)
 }
 
-fn svec_to_sorted_list(sv: SharedVec[Int]) -> List[Int] {
+fn svec_to_sorted_list(sv: Vec[Int]) -> List[Int] {
     let n = sv.len()
     let mut out: List[Int] = List.new()
     for i in 0..n { out.push(sv[i]) }
@@ -1005,9 +980,9 @@ fn is_exact_word(meta: IndexMeta, w: String) -> Bool {
 // Proximity pairs are collected into doc-local `doc_prox` as `((w1 << 32) | (w2 << 2) | dist)`
 // (30 bits per wid = 1B distinct words) so only the shortest distance per `(w1, w2)` is emitted.
 fn index_text_into_batch(s: String, doc_id: Int, fid: Int, exact_attr: Bool, meta: IndexMeta,
-                         vocab_map: SharedMap[String, Int], vocab_words: SharedVec[String],
-                         word_docs: SharedVec[SharedVec[Int]],
-                         wfid_tuples: SharedVec[Int], wpos_tuples: SharedVec[Int],
+                         vocab_map: HeapMap[String, Int], vocab_words: Vec[String],
+                         word_docs: Vec[Vec[Int]],
+                         wfid_tuples: Vec[Int], wpos_tuples: Vec[Int],
                          ovf_wfid: DeltaTable, ovf_wpos: DeltaTable, exact_word_dt: DeltaTable,
                          inout doc_prox: List[Int],
                          inout pos_in_field: Int, inout word_count: Int) {
@@ -1045,7 +1020,7 @@ fn index_text_into_batch(s: String, doc_id: Int, fid: Int, exact_attr: Bool, met
             wid = vocab_words.len()
             vocab_words.push(w)
             vocab_map.set(w, wid)
-            let dv: SharedVec[Int] = SharedVec.new()
+            let dv: Vec[Int] = Vec.new()
             word_docs.push(dv)
         }
         push_unique_svec(word_docs[wid], doc_id)
@@ -1087,17 +1062,17 @@ fn index_text_into_batch(s: String, doc_id: Int, fid: Int, exact_attr: Bool, met
 }
 
 fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField],
-                               id_to_name: SharedVec[String], name_to_id: SharedMap[String, Int],
-                               field_counts: SharedVec[Int],
+                               id_to_name: Vec[String], name_to_id: HeapMap[String, Int],
+                               field_counts: Vec[Int],
                                searchable: List[String], meta: IndexMeta,
-                               vocab_map: SharedMap[String, Int], vocab_words: SharedVec[String],
-                               word_docs: SharedVec[SharedVec[Int]],
-                               wfid_tuples: SharedVec[Int], wpos_tuples: SharedVec[Int],
-                               prox_tuples: SharedVec[Int], fwc_tuples: SharedVec[Int],
+                               vocab_map: HeapMap[String, Int], vocab_words: Vec[String],
+                               word_docs: Vec[Vec[Int]],
+                               wfid_tuples: Vec[Int], wpos_tuples: Vec[Int],
+                               prox_tuples: Vec[Int], fwc_tuples: Vec[Int],
                                ovf_wfid: DeltaTable, ovf_wpos: DeltaTable,
                                ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                                exact_word_dt: DeltaTable,
-                               facet_accums: SharedVec[Shared[FacetAccum]],
+                               facet_accums: Vec[Shared[FacetAccum]],
                                txn: lmdb.Txn, idx: Shared[Index]) -> Unit ! Err {
     let fields = docjson.expand_nested_fields(raw_fields)
     let nf = fields.len()
@@ -1166,11 +1141,11 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                 if si < 0 {
                     si = fa.str_norms.len()
                     fa.str_norms.push(norm)
-                    let ov: SharedVec[String] = SharedVec.new()
+                    let ov: Vec[String] = Vec.new()
                     ov.push(f.text)
                     fa.str_origs.push(ov)
                     fa.str_map.set(norm, si)
-                    let dv: SharedVec[Int] = SharedVec.new()
+                    let dv: Vec[Int] = Vec.new()
                     fa.str_docs.push(dv)
                 } else {
                     facet_record_str_variant(fa, si, f.text)
@@ -1198,7 +1173,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                                 ni = fa.f64_raw_vals.len()
                                 fa.f64_raw_vals.push(fbits)
                                 fa.f64_map.set(bks, ni)
-                                let dv: SharedVec[Int] = SharedVec.new()
+                                let dv: Vec[Int] = Vec.new()
                                 fa.f64_docs.push(dv)
                             }
                             push_unique_svec(fa.f64_docs[ni], doc_id)
@@ -1214,11 +1189,11 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                         if si < 0 {
                             si = fa.str_norms.len()
                             fa.str_norms.push(norm)
-                            let ov: SharedVec[String] = SharedVec.new()
+                            let ov: Vec[String] = Vec.new()
                             ov.push(item)
                             fa.str_origs.push(ov)
                             fa.str_map.set(norm, si)
-                            let dv: SharedVec[Int] = SharedVec.new()
+                            let dv: Vec[Int] = Vec.new()
                             fa.str_docs.push(dv)
                         } else {
                             facet_record_str_variant(fa, si, item)
@@ -1244,7 +1219,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                         ni = fa.f64_raw_vals.len()
                         fa.f64_raw_vals.push(fbits)
                         fa.f64_map.set(bks, ni)
-                        let dv: SharedVec[Int] = SharedVec.new()
+                        let dv: Vec[Int] = Vec.new()
                         fa.f64_docs.push(dv)
                     }
                     push_unique_svec(fa.f64_docs[ni], doc_id)
@@ -1260,11 +1235,11 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                 if si < 0 {
                     si = fa.str_norms.len()
                     fa.str_norms.push(norm)
-                    let ov: SharedVec[String] = SharedVec.new()
+                    let ov: Vec[String] = Vec.new()
                     ov.push(norm)
                     fa.str_origs.push(ov)
                     fa.str_map.set(norm, si)
-                    let dv: SharedVec[Int] = SharedVec.new()
+                    let dv: Vec[Int] = Vec.new()
                     fa.str_docs.push(dv)
                 }
                 push_unique_svec(fa.str_docs[si], doc_id)
@@ -1300,7 +1275,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
 }
 
 // Re-encode a ParsedDoc's fields into canonical OBKV (ascending fid order!)
-fn encode_doc_obkv(fields: List[docjson.ParsedField], name_to_id: SharedMap[String, Int]) -> String {
+fn encode_doc_obkv(fields: List[docjson.ParsedField], name_to_id: HeapMap[String, Int]) -> String {
     let nf = fields.len()
     let mut fids: List[Int] = List.new()
     let mut fidxs: List[Int] = List.new()
@@ -1389,10 +1364,10 @@ fn clear_derived_tables(idx: Shared[Index], txn: lmdb.Txn) -> Unit ! Err {
 // ============================================================================
 
 struct SpillState {
-    wfid_runs: SharedVec[String]
-    wpos_runs: SharedVec[String]
-    prox_runs: SharedVec[String]
-    fwc_runs: SharedVec[String]
+    wfid_runs: Vec[String]
+    wpos_runs: Vec[String]
+    prox_runs: Vec[String]
+    fwc_runs: Vec[String]
     run_seq: Int
     budget_bytes: Int
     spill_dir: String
@@ -1401,10 +1376,10 @@ struct SpillState {
 
 fn new_spill_state(idx: Shared[Index]) -> SpillState {
     SpillState {
-        wfid_runs: SharedVec.new(),
-        wpos_runs: SharedVec.new(),
-        prox_runs: SharedVec.new(),
-        fwc_runs: SharedVec.new(),
+        wfid_runs: Vec.new(),
+        wpos_runs: Vec.new(),
+        prox_runs: Vec.new(),
+        fwc_runs: Vec.new(),
         run_seq: 0,
         budget_bytes: idx.max_indexing_memory,
         spill_dir: idx.spill_dir,
@@ -1412,15 +1387,13 @@ fn new_spill_state(idx: Shared[Index]) -> SpillState {
     }
 }
 
-fn free_spill_state(sp: SpillState) {
-    for i in 0..sp.wfid_runs.len() { let _ = os.fs_remove(sp.wfid_runs[i]) }
-    for i in 0..sp.wpos_runs.len() { let _ = os.fs_remove(sp.wpos_runs[i]) }
-    for i in 0..sp.prox_runs.len() { let _ = os.fs_remove(sp.prox_runs[i]) }
-    for i in 0..sp.fwc_runs.len() { let _ = os.fs_remove(sp.fwc_runs[i]) }
-    sp.wfid_runs.free()
-    sp.wpos_runs.free()
-    sp.prox_runs.free()
-    sp.fwc_runs.free()
+impl SpillState {
+    fn drop(self) {
+        for i in 0..self.wfid_runs.len() { let _ = os.fs_remove(self.wfid_runs[i]) }
+        for i in 0..self.wpos_runs.len() { let _ = os.fs_remove(self.wpos_runs[i]) }
+        for i in 0..self.prox_runs.len() { let _ = os.fs_remove(self.prox_runs[i]) }
+        for i in 0..self.fwc_runs.len() { let _ = os.fs_remove(self.fwc_runs[i]) }
+    }
 }
 
 fn flush_write_buf(fd: Int, inout wb: Buf) -> Unit ! Err {
@@ -1448,9 +1421,9 @@ fn push_spill_rec(fd: Int, inout wb: Buf, key: String, doc_id: Int) -> Unit ! Er
 
 // Spill current in-RAM tuple buffers as lexicographically sorted binary run files
 // in `update_files/` and immediately free the in-RAM buffers to bound peak RSS!
-fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
-                        inout wfid_tuples: SharedVec[Int], inout wpos_tuples: SharedVec[Int],
-                        inout prox_tuples: SharedVec[Int], inout fwc_tuples: SharedVec[Int]) -> Unit ! Err {
+fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
+                        inout wfid_tuples: Vec[Int], inout wpos_tuples: Vec[Int],
+                        inout prox_tuples: Vec[Int], inout fwc_tuples: Vec[Int]) -> Unit ! Err {
     let nv = vocab_words.len()
     if nv == 0 && fwc_tuples.len() == 0 { return ok(()) }
 
@@ -1463,8 +1436,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
         }
         sort_str_idx_pairs(inout sorted_words, inout orig_wids)
 
-        let old_to_new: SharedVec[Int] = SharedVec.filled(nv, 0)
-        defer old_to_new.free()
+        let old_to_new: Vec[Int] = Vec.filled(nv, 0)
         for new_i in 0..nv {
             old_to_new[orig_wids.get(new_i)] = new_i
         }
@@ -1498,8 +1470,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
                 }
                 flush_write_buf(f.fd, inout wb)?
                 f.close()
-                wfid_tuples.free()
-                wfid_tuples = SharedVec.new()
+                wfid_tuples = Vec.new()
             }
 
             // 2. Spill wpos_tuples
@@ -1527,8 +1498,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
                 }
                 flush_write_buf(f.fd, inout wb)?
                 f.close()
-                wpos_tuples.free()
-                wpos_tuples = SharedVec.new()
+                wpos_tuples = Vec.new()
             }
 
             // 3. Spill prox_tuples
@@ -1561,8 +1531,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
                 }
                 flush_write_buf(f.fd, inout wb)?
                 f.close()
-                prox_tuples.free()
-                prox_tuples = SharedVec.new()
+                prox_tuples = Vec.new()
             }
 
             // 4. Spill fwc_tuples
@@ -1586,8 +1555,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
                 }
                 flush_write_buf(f.fd, inout wb)?
                 f.close()
-                fwc_tuples.free()
-                fwc_tuples = SharedVec.new()
+                fwc_tuples = Vec.new()
             }
         }
     }
@@ -1595,8 +1563,8 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: SharedVec[String],
 }
 
 // Refill arena-local streaming 64KB run reader buffer (zero-copy reads in hot loop!).
-fn run_ensure_bytes_local(r_idx: Int, fds: SharedVec[Int], inout bufs: List[String],
-                          poss: SharedVec[Int], eofs: SharedVec[Int], need: Int) -> Bool {
+fn run_ensure_bytes_local(r_idx: Int, fds: Vec[Int], inout bufs: List[String],
+                          poss: Vec[Int], eofs: Vec[Int], need: Int) -> Bool {
     let cur = bufs.get(r_idx)
     let pos = poss[r_idx]
     let avail = cur.len() - pos
@@ -1619,9 +1587,9 @@ fn run_ensure_bytes_local(r_idx: Int, fds: SharedVec[Int], inout bufs: List[Stri
     (bufs.get(r_idx).len() - poss[r_idx]) >= need
 }
 
-fn run_advance_local(r_idx: Int, fds: SharedVec[Int], inout bufs: List[String],
-                     poss: SharedVec[Int], eofs: SharedVec[Int],
-                     inout cur_keys: List[String], cur_docs: SharedVec[Int]) -> Bool {
+fn run_advance_local(r_idx: Int, fds: Vec[Int], inout bufs: List[String],
+                     poss: Vec[Int], eofs: Vec[Int],
+                     inout cur_keys: List[String], cur_docs: Vec[Int]) -> Bool {
     if !run_ensure_bytes_local(r_idx, fds, inout bufs, poss, eofs, 2) {
         return false
     }
@@ -1641,14 +1609,14 @@ fn run_advance_local(r_idx: Int, fds: SharedVec[Int], inout bufs: List[String],
     true
 }
 
-fn merge_run_lt(a: Int, b: Int, cur_keys: List[String], cur_docs: SharedVec[Int]) -> Bool {
+fn merge_run_lt(a: Int, b: Int, cur_keys: List[String], cur_docs: Vec[Int]) -> Bool {
     let ka = cur_keys.get(a)
     let kb = cur_keys.get(b)
     ka < kb || (ka == kb && cur_docs[a] < cur_docs[b])
 }
 
 fn merge_heap_push(inout heap: List[Int], r_idx: Int,
-                   cur_keys: List[String], cur_docs: SharedVec[Int]) {
+                   cur_keys: List[String], cur_docs: Vec[Int]) {
     let mut pos = heap.len()
     heap.push(r_idx)
     while pos > 0 {
@@ -1666,7 +1634,7 @@ fn merge_heap_push(inout heap: List[Int], r_idx: Int,
 }
 
 fn merge_heap_sift_down(inout heap: List[Int], start: Int,
-                        cur_keys: List[String], cur_docs: SharedVec[Int]) {
+                        cur_keys: List[String], cur_docs: Vec[Int]) {
     let n = heap.len()
     let mut pos = start
     while true {
@@ -1691,19 +1659,18 @@ fn merge_heap_sift_down(inout heap: List[Int], start: Int,
 
 // True k-way streaming external merge of sorted binary spill runs straight into LMDB MDB_APPEND!
 // Uses zero-copy arena-local 64KB buffers + O(log k) binary min-heap + periodic arena compaction!
-fn merge_spill_runs_to_lmdb(runs: SharedVec[String], txn: lmdb.Txn, dbi: Int) -> Unit ! Err {
+fn merge_spill_runs_to_lmdb(runs: Vec[String], txn: lmdb.Txn, dbi: Int) -> Unit ! Err {
     let k = runs.len()
     if k == 0 { return ok(()) }
-    let fds: SharedVec[Int] = SharedVec.new()
-    let poss: SharedVec[Int] = SharedVec.new()
-    let eofs: SharedVec[Int] = SharedVec.new()
-    let cur_docs: SharedVec[Int] = SharedVec.new()
+    let fds: Vec[Int] = Vec.new()
+    let poss: Vec[Int] = Vec.new()
+    let eofs: Vec[Int] = Vec.new()
+    let cur_docs: Vec[Int] = Vec.new()
     defer {
         for i in 0..fds.len() {
             if fds[i] >= 0 { os.fs_close_fd(fds[i]) }
         }
         for i in 0..k { let _ = os.fs_remove(runs[i]) }
-        fds.free(); poss.free(); eofs.free(); cur_docs.free()
     }
 
     os.arena_save()
@@ -1759,9 +1726,9 @@ fn merge_spill_runs_to_lmdb(runs: SharedVec[String], txn: lmdb.Txn, dbi: Int) ->
             flushed += 1
             if (flushed & 4095) == 0 {
                 // Compact arena while preserving only the k live unread buffer tails & keys
-                let keep_bufs: SharedVec[String] = SharedVec.new()
-                let keep_keys: SharedVec[String] = SharedVec.new()
-                let keep_heap: SharedVec[Int] = SharedVec.new()
+                let keep_bufs: Vec[String] = Vec.new()
+                let keep_keys: Vec[String] = Vec.new()
+                let keep_heap: Vec[Int] = Vec.new()
                 for i in 0..k {
                     let b = bufs.get(i)
                     let p = poss[i]
@@ -1782,9 +1749,6 @@ fn merge_spill_runs_to_lmdb(runs: SharedVec[String], txn: lmdb.Txn, dbi: Int) ->
                 }
                 cur_emit_key = keep_keys.get_copy(k)
                 for hi in 0..keep_heap.len() { heap.push(keep_heap[hi]) }
-                keep_bufs.free()
-                keep_keys.free()
-                keep_heap.free()
             } else {
                 cur_emit_key = bk
             }
@@ -1832,7 +1796,7 @@ fn slot_to_bpos(slot: Int) -> Int {
     32 << (slot - 17)
 }
 
-fn bitset_or_into(dst: SharedVec[Int], src: SharedVec[Int]) {
+fn bitset_or_into(dst: Vec[Int], src: Vec[Int]) {
     let n = src.len()
     for i in 0..n {
         let w = src[i]
@@ -1843,7 +1807,7 @@ fn bitset_or_into(dst: SharedVec[Int], src: SharedVec[Int]) {
 }
 
 fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: List[String],
-                             pool: SharedVec[SharedVec[Int]], dirty: SharedVec[Int],
+                             pool: Vec[Vec[Int]], dirty: Vec[Int],
                              num_slots: Int, bs_words: Int, is_pos: Bool,
                              txn: lmdb.Txn, out_dbi: Int) -> Int {
     // Find deepest still-active ancestor prefix (< d) to propagate bitsets into!
@@ -1884,21 +1848,16 @@ fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: List[String],
 // Scans source LMDB table ONCE, decodes each value AT MOST ONCE (into deepest active prefix),
 // propagates child bitsets upward on prefix close, and reuses pre-allocated bitset pools with zero churn!
 fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
-                                pref_set: SharedSet[String],
+                                pref_set: HeapSet[String],
                                 num_slots: Int, bs_words: Int, is_pos: Bool) -> Unit ! Err {
     if num_slots <= 0 { return ok(()) }
     let total_slots = 4 * num_slots
-    let pool: SharedVec[SharedVec[Int]] = SharedVec.new()
-    let dirty: SharedVec[Int] = SharedVec.new()
+    let pool: Vec[Vec[Int]] = Vec.new()
+    let dirty: Vec[Int] = Vec.new()
     for _ in 0..total_slots {
-        let bs: SharedVec[Int] = SharedVec.new()
+        let bs: Vec[Int] = Vec.new()
         pool.push(bs)
         dirty.push(0)
-    }
-    defer {
-        for i in 0..total_slots { pool[i].free() }
-        pool.free()
-        dirty.free()
     }
 
     let cur = txn.cursor(src_dbi)
@@ -1974,7 +1933,7 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
             }
             step += 1
             if (step & 1023) == 0 {
-                let keep_p: SharedVec[String] = SharedVec.new()
+                let keep_p: Vec[String] = Vec.new()
                 for pd in 0..4 { keep_p.push(cur_p.get(pd)) }
                 os.arena_restore()
                 os.arena_save()
@@ -1984,7 +1943,6 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
                     cur_p.push(keep_p.get_copy(pd))
                     new_p.push("")
                 }
-                keep_p.free()
             }
             ok_c = cur.next()
         }
@@ -2009,16 +1967,16 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
 // k-way streaming external merge when spill runs were written to disk!
 fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                        all_doc_ids: List[Int],
-                       id_to_name: SharedVec[String], field_counts: SharedVec[Int],
+                       id_to_name: Vec[String], field_counts: Vec[Int],
                        searchable: List[String], pk: String,
-                       vocab_words: SharedVec[String], word_docs: SharedVec[SharedVec[Int]],
-                       inout wfid_tuples: SharedVec[Int], inout wpos_tuples: SharedVec[Int],
-                       inout prox_tuples: SharedVec[Int], inout fwc_tuples: SharedVec[Int],
+                       vocab_words: Vec[String], word_docs: Vec[Vec[Int]],
+                       inout wfid_tuples: Vec[Int], inout wpos_tuples: Vec[Int],
+                       inout prox_tuples: Vec[Int], inout fwc_tuples: Vec[Int],
                        ovf_wfid: DeltaTable, ovf_wpos: DeltaTable,
                        ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                        exact_word_dt: DeltaTable,
                        inout sp: SpillState,
-                       facet_accums: SharedVec[Shared[FacetAccum]]) -> Unit ! Err {
+                       facet_accums: Vec[Shared[FacetAccum]]) -> Unit ! Err {
     let prof = os.env_get_or("MEILI_PROFILE", "") == "1"
     let t0 = if prof { os.clock_mono_ns() } else { 0 }
     let nv = vocab_words.len()
@@ -2032,8 +1990,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     }
     sort_str_idx_pairs(inout sorted_words, inout orig_wids)
 
-    let old_to_new: SharedVec[Int] = SharedVec.filled(nv, 0)
-    defer old_to_new.free()
+    let old_to_new: Vec[Int] = Vec.filled(nv, 0)
     for new_i in 0..nv {
         old_to_new[orig_wids.get(new_i)] = new_i
     }
@@ -2252,11 +2209,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     if ovf_wfid.keys.len() > 0 || ovf_wpos.keys.len() > 0 || ovf_prox.keys.len() > 0 ||
        ovf_fwc.keys.len() > 0 || exact_word_dt.keys.len() > 0 {
         let empty_dt = new_delta_table()
-        let dummy_s: SharedVec[String] = SharedVec.new()
-        defer {
-            free_delta_table(empty_dt)
-            dummy_s.free()
-        }
+        let dummy_s: Vec[String] = Vec.new()
         if ovf_wfid.keys.len() > 0 {
             apply_delta_table(txn, idx.db_word_fid, empty_dt, ovf_wfid, false, false, dummy_s, dummy_s, false, dummy_s)?
         }
@@ -2318,12 +2271,8 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
             for i in 0..keep_n { chosen.push(pref_pairs.get(i).0) }
             sort_strs_list(inout chosen)
 
-            let uniq_prefs_sv: SharedVec[String] = SharedVec.new()
-            let pref_set: SharedSet[String] = SharedSet.new()
-            defer {
-                pref_set.free()
-                uniq_prefs_sv.free()
-            }
+            let uniq_prefs_sv: Vec[String] = Vec.new()
+            let pref_set: HeapSet[String] = HeapSet.new()
             for pi in 0..chosen.len() {
                 let p = chosen.get(pi)
                 if uniq_prefs_sv.len() == 0 || uniq_prefs_sv[uniq_prefs_sv.len() - 1] != p {
@@ -2334,18 +2283,12 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
 
             // (a) Single-pass depth-4 stack for `word-prefix-docids` (only 4 reusable bitsets = ~16KB!)
             arena {
-                let doc_pool: SharedVec[SharedVec[Int]] = SharedVec.with_cap(4)
-                let doc_dirty: SharedVec[Int] = SharedVec.filled(4, 0)
+                let doc_pool: Vec[Vec[Int]] = Vec.with_cap(4)
+                let doc_dirty: Vec[Int] = Vec.filled(4, 0)
                 for _ in 0..4 {
-                    doc_pool.push(SharedVec.filled(bs_words, 0))
+                    doc_pool.push(Vec.filled(bs_words, 0))
                 }
-                defer {
-                    for pd in 0..4 { doc_pool[pd].free() }
-                    doc_pool.free()
-                    doc_dirty.free()
-                }
-                let cur_p: SharedVec[String] = SharedVec.filled(4, "")
-                defer cur_p.free()
+                let cur_p: Vec[String] = Vec.filled(4, "")
                 let mut wi = 0
                 while wi < nv {
                     arena {
@@ -2447,12 +2390,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
             if exact_word_dt.keys.len() > 0 {
                 let exact_pref_dt = new_delta_table()
                 let empty_dt = new_delta_table()
-                let dummy_s: SharedVec[String] = SharedVec.new()
-                defer {
-                    free_delta_table(exact_pref_dt)
-                    free_delta_table(empty_dt)
-                    dummy_s.free()
-                }
+                let dummy_s: Vec[String] = Vec.new()
                 for ei in 0..exact_word_dt.keys.len() {
                     let ew = exact_word_dt.keys.get_copy(ei)
                     let wl = ew.len()
@@ -2621,8 +2559,8 @@ pub struct UpsertResult {
     pub indexed: Int
 }
 
-fn ensure_field_id(fname: String, id_to_name: SharedVec[String], name_to_id: SharedMap[String, Int],
-                   field_counts: SharedVec[Int]) -> Int {
+fn ensure_field_id(fname: String, id_to_name: Vec[String], name_to_id: HeapMap[String, Int],
+                   field_counts: Vec[Int]) -> Int {
     let existing = name_to_id.get_or(fname, -1)
     if existing >= 0 { return existing }
     let fid = id_to_name.len()
@@ -2657,12 +2595,11 @@ fn infer_primary_key(fields: List[docjson.ParsedField]) -> String {
     ""
 }
 
-fn free_facet_accums(facet_accums: SharedVec[Shared[FacetAccum]]) {
+fn free_facet_accums(facet_accums: Vec[Shared[FacetAccum]]) {
     for i in 0..facet_accums.len() {
         let fa = facet_accums[i]
-        if !fa.is_null() { free_facet_accum(fa) }
+        if !fa.is_null() { fa.free() }
     }
-    facet_accums.free()
 }
 
 // Rebuild all inverted & facet LMDB tables from existing `documents` OBKV table inside an open `wtxn`!
@@ -2670,9 +2607,9 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
     let meta = load_meta(idx, txn)
     clear_derived_tables(idx, txn)?
 
-    let id_to_name: SharedVec[String] = SharedVec.new()
-    let name_to_id: SharedMap[String, Int] = SharedMap.new()
-    let field_counts: SharedVec[Int] = SharedVec.new()
+    let id_to_name: Vec[String] = Vec.new()
+    let name_to_id: HeapMap[String, Int] = HeapMap.new()
+    let field_counts: Vec[Int] = Vec.new()
     for i in 0..meta.id_to_name.len() {
         let nm = meta.id_to_name.get(i)
         id_to_name.push(nm)
@@ -2680,42 +2617,22 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
         field_counts.push(0)
     }
 
-    let vocab_map: SharedMap[String, Int] = SharedMap.new()
-    let vocab_words: SharedVec[String] = SharedVec.new()
-    let word_docs: SharedVec[SharedVec[Int]] = SharedVec.new()
-    let mut wfid_tuples: SharedVec[Int] = SharedVec.new()
-    let mut wpos_tuples: SharedVec[Int] = SharedVec.new()
-    let mut prox_tuples: SharedVec[Int] = SharedVec.new()
-    let mut fwc_tuples: SharedVec[Int] = SharedVec.new()
+    let vocab_map: HeapMap[String, Int] = HeapMap.new()
+    let vocab_words: Vec[String] = Vec.new()
+    let word_docs: Vec[Vec[Int]] = Vec.new()
+    let mut wfid_tuples: Vec[Int] = Vec.new()
+    let mut wpos_tuples: Vec[Int] = Vec.new()
+    let mut prox_tuples: Vec[Int] = Vec.new()
+    let mut fwc_tuples: Vec[Int] = Vec.new()
     let ovf_wfid = new_delta_table()
     let ovf_wpos = new_delta_table()
     let ovf_prox = new_delta_table()
     let ovf_fwc = new_delta_table()
     let exact_word_dt = new_delta_table()
     let mut sp = new_spill_state(idx)
-    let facet_accums: SharedVec[Shared[FacetAccum]] = SharedVec.new()
-    let all_doc_ids_sv: SharedVec[Int] = SharedVec.new()
-    defer {
-        free_spill_state(sp)
-        free_delta_table(ovf_wfid)
-        free_delta_table(ovf_wpos)
-        free_delta_table(ovf_prox)
-        free_delta_table(ovf_fwc)
-        free_delta_table(exact_word_dt)
-        all_doc_ids_sv.free()
-        id_to_name.free()
-        name_to_id.free()
-        field_counts.free()
-        vocab_map.free()
-        vocab_words.free()
-        for i in 0..word_docs.len() { word_docs[i].free() }
-        word_docs.free()
-        wfid_tuples.free()
-        wpos_tuples.free()
-        prox_tuples.free()
-        fwc_tuples.free()
-        free_facet_accums(facet_accums)
-    }
+    let facet_accums: Vec[Shared[FacetAccum]] = Vec.new()
+    let all_doc_ids_sv: Vec[Int] = Vec.new()
+    defer free_facet_accums(facet_accums)
 
     arena {
         let cur = txn.cursor(idx.db_documents)
@@ -2773,7 +2690,7 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
 // True O(K) Incremental LMDB Delta Updater (no full N-doc rebuild on upserts/deletes!)
 // ============================================================================
 
-fn svec_to_sorted_unique(sv: SharedVec[Int]) -> List[Int] {
+fn svec_to_sorted_unique(sv: Vec[Int]) -> List[Int] {
     let n = sv.len()
     if n == 0 { return List.new() }
     if n == 1 {
@@ -2861,8 +2778,8 @@ struct DeltaOp {
 
 fn apply_delta_table(txn: lmdb.Txn, dbi: Int, old_dt: DeltaTable, new_dt: DeltaTable,
                      is_facet_group: Bool, track_keys: Bool,
-                     added_keys: SharedVec[String], deleted_keys: SharedVec[String],
-                     track_touched: Bool, touched_keys: SharedVec[String]) -> Unit ! Err {
+                     added_keys: Vec[String], deleted_keys: Vec[String],
+                     track_touched: Bool, touched_keys: Vec[String]) -> Unit ! Err {
     let n_old = old_dt.keys.len()
     let n_new = new_dt.keys.len()
     if n_old == 0 && n_new == 0 { return ok(()) }
@@ -2938,7 +2855,7 @@ fn extract_text_into_delta(s: String, doc_id: Int, fid: Int, exact_attr: Bool, m
                            dt_word: DeltaTable, dt_wfid: DeltaTable, dt_wpos: DeltaTable,
                            dt_exact_word: DeltaTable, dt_exact_pdoc: DeltaTable,
                            dt_pdoc: DeltaTable, dt_pfid: DeltaTable, dt_ppos: DeltaTable,
-                           doc_vocab_map: SharedMap[String, Int], doc_vocab_words: SharedVec[String],
+                           doc_vocab_map: HeapMap[String, Int], doc_vocab_words: Vec[String],
                            inout doc_prox: List[Int],
                            inout pos_in_field: Int, inout word_count: Int) {
     let words = text.tokenize_for_indexing(s)
@@ -3021,14 +2938,14 @@ fn extract_text_into_delta(s: String, doc_id: Int, fid: Int, exact_attr: Bool, m
     }
 }
 
-fn record_orig_variant(orig_keys: SharedVec[String], orig_map: SharedMap[String, Int],
-                       orig_lists: SharedVec[SharedVec[String]], norm_key: String, raw_val: String) {
+fn record_orig_variant(orig_keys: Vec[String], orig_map: HeapMap[String, Int],
+                       orig_lists: Vec[Vec[String]], norm_key: String, raw_val: String) {
     let mut slot = orig_map.get_or(norm_key, -1)
     if slot < 0 {
         slot = orig_keys.len()
         orig_keys.push(norm_key)
         orig_map.set(norm_key, slot)
-        let v: SharedVec[String] = SharedVec.new()
+        let v: Vec[String] = Vec.new()
         v.push(raw_val)
         orig_lists.push(v)
         return
@@ -3041,7 +2958,7 @@ fn record_orig_variant(orig_keys: SharedVec[String], orig_map: SharedMap[String,
 }
 
 fn extract_doc_into_delta(doc_id: Int, fields: List[docjson.ParsedField],
-                          name_to_id: SharedMap[String, Int], field_delta_counts: SharedVec[Int],
+                          name_to_id: HeapMap[String, Int], field_delta_counts: Vec[Int],
                           count_sign: Int, meta: IndexMeta, pref_fst: String,
                           dt_word: DeltaTable, dt_wfid: DeltaTable, dt_wpos: DeltaTable,
                           dt_prox: DeltaTable, dt_fwc: DeltaTable,
@@ -3049,16 +2966,12 @@ fn extract_doc_into_delta(doc_id: Int, fields: List[docjson.ParsedField],
                           dt_pdoc: DeltaTable, dt_pfid: DeltaTable, dt_ppos: DeltaTable,
                           dt_fex: DeltaTable, dt_fnull: DeltaTable, dt_fempty: DeltaTable,
                           dt_fstr: DeltaTable, dt_ff64: DeltaTable,
-                          fstr_orig_keys: SharedVec[String], fstr_orig_map: SharedMap[String, Int],
-                          fstr_orig_lists: SharedVec[SharedVec[String]],
-                          dirty_str_fids: SharedVec[Int], dirty_f64_fids: SharedVec[Int],
+                          fstr_orig_keys: Vec[String], fstr_orig_map: HeapMap[String, Int],
+                          fstr_orig_lists: Vec[Vec[String]],
+                          dirty_str_fids: Vec[Int], dirty_f64_fids: Vec[Int],
                           write_fid_doc: Bool, txn: lmdb.Txn, idx: Shared[Index]) -> Unit ! Err {
-    let doc_vocab_map: SharedMap[String, Int] = SharedMap.new()
-    let doc_vocab_words: SharedVec[String] = SharedVec.new()
-    defer {
-        doc_vocab_map.free()
-        doc_vocab_words.free()
-    }
+    let doc_vocab_map: HeapMap[String, Int] = HeapMap.new()
+    let doc_vocab_words: Vec[String] = Vec.new()
     let mut doc_prox: List[Int] = List.new()
     let exp_fields = docjson.expand_nested_fields(fields)
     let nf = exp_fields.len()
@@ -3749,10 +3662,6 @@ fn materialize_single_prefix(txn: lmdb.Txn, idx: Shared[Index], p: String) -> Un
     // 2. word-prefix-field-id-docids
     let fid_dt = new_delta_table()
     let pos_dt = new_delta_table()
-    defer {
-        free_delta_table(fid_dt)
-        free_delta_table(pos_dt)
-    }
     let cf = txn.cursor(idx.db_word_fid)
     if cf.set_range(p) {
         let mut ok_c = true
@@ -3799,10 +3708,10 @@ fn materialize_single_prefix(txn: lmdb.Txn, idx: Shared[Index], p: String) -> Un
 }
 
 fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
-                                  id_to_name: SharedVec[String], name_to_id: SharedMap[String, Int],
+                                  id_to_name: Vec[String], name_to_id: HeapMap[String, Int],
                                   pk: String,
-                                  old_dids: SharedVec[Int], old_obkvs: SharedVec[String],
-                                  new_dids: SharedVec[Int], new_obkvs: SharedVec[String]) -> Unit ! Err {
+                                  old_dids: Vec[Int], old_obkvs: Vec[String],
+                                  new_dids: Vec[Int], new_obkvs: Vec[String]) -> Unit ! Err {
     let prof = os.env_get_or("MEILI_PROFILE", "") == "1"
     let t0 = if prof { os.clock_mono_ns() } else { 0 }
     let meta = load_meta(idx, txn)
@@ -3827,36 +3736,12 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
     let old_fempty = new_delta_table(); let new_fempty = new_delta_table()
     let old_fstr = new_delta_table(); let new_fstr = new_delta_table()
     let old_ff64 = new_delta_table(); let new_ff64 = new_delta_table()
-    let fstr_orig_keys: SharedVec[String] = SharedVec.new()
-    let fstr_orig_map: SharedMap[String, Int] = SharedMap.new()
-    let fstr_orig_lists: SharedVec[SharedVec[String]] = SharedVec.new()
-    let field_delta_counts: SharedVec[Int] = SharedVec.filled(id_to_name.len(), 0)
-    let dirty_str_fids: SharedVec[Int] = SharedVec.filled(id_to_name.len(), 0)
-    let dirty_f64_fids: SharedVec[Int] = SharedVec.filled(id_to_name.len(), 0)
-    defer {
-        free_delta_table(old_word); free_delta_table(new_word)
-        free_delta_table(old_wfid); free_delta_table(new_wfid)
-        free_delta_table(old_wpos); free_delta_table(new_wpos)
-        free_delta_table(old_prox); free_delta_table(new_prox)
-        free_delta_table(old_fwc);  free_delta_table(new_fwc)
-        free_delta_table(old_eword); free_delta_table(new_eword)
-        free_delta_table(old_epdoc); free_delta_table(new_epdoc)
-        free_delta_table(old_pdoc); free_delta_table(new_pdoc)
-        free_delta_table(old_pfid); free_delta_table(new_pfid)
-        free_delta_table(old_ppos); free_delta_table(new_ppos)
-        free_delta_table(old_fex);  free_delta_table(new_fex)
-        free_delta_table(old_fnull); free_delta_table(new_fnull)
-        free_delta_table(old_fempty); free_delta_table(new_fempty)
-        free_delta_table(old_fstr); free_delta_table(new_fstr)
-        free_delta_table(old_ff64); free_delta_table(new_ff64)
-        for i in 0..fstr_orig_lists.len() { fstr_orig_lists[i].free() }
-        fstr_orig_lists.free()
-        fstr_orig_keys.free()
-        fstr_orig_map.free()
-        field_delta_counts.free()
-        dirty_str_fids.free()
-        dirty_f64_fids.free()
-    }
+    let fstr_orig_keys: Vec[String] = Vec.new()
+    let fstr_orig_map: HeapMap[String, Int] = HeapMap.new()
+    let fstr_orig_lists: Vec[Vec[String]] = Vec.new()
+    let field_delta_counts: Vec[Int] = Vec.filled(id_to_name.len(), 0)
+    let dirty_str_fids: Vec[Int] = Vec.filled(id_to_name.len(), 0)
+    let dirty_f64_fids: Vec[Int] = Vec.filled(id_to_name.len(), 0)
 
     // Collect list of faceted fids so we can delete old db_fid_doc_str / db_fid_doc_f64 cleanly
     let mut faceted_fids: List[Int] = List.new()
@@ -3927,22 +3812,13 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
     let t1 = if prof { os.clock_mono_ns() } else { 0 }
 
     // 3. Apply posting deltas across all inverted & facet tables!
-    let added_words: SharedVec[String] = SharedVec.new()
-    let deleted_words: SharedVec[String] = SharedVec.new()
-    let added_fstr: SharedVec[String] = SharedVec.new()
-    let deleted_fstr: SharedVec[String] = SharedVec.new()
-    let touched_fstr: SharedVec[String] = SharedVec.new()
-    let touched_ff64: SharedVec[String] = SharedVec.new()
-    let dummy_s: SharedVec[String] = SharedVec.new()
-    defer {
-        added_words.free()
-        deleted_words.free()
-        added_fstr.free()
-        deleted_fstr.free()
-        touched_fstr.free()
-        touched_ff64.free()
-        dummy_s.free()
-    }
+    let added_words: Vec[String] = Vec.new()
+    let deleted_words: Vec[String] = Vec.new()
+    let added_fstr: Vec[String] = Vec.new()
+    let deleted_fstr: Vec[String] = Vec.new()
+    let touched_fstr: Vec[String] = Vec.new()
+    let touched_ff64: Vec[String] = Vec.new()
+    let dummy_s: Vec[String] = Vec.new()
     apply_delta_table(txn, idx.db_word_docids, old_word, new_word, false, true, added_words, deleted_words, false, dummy_s)?
     let t2a = if prof { os.clock_mono_ns() } else { 0 }
     apply_delta_table(txn, idx.db_word_fid, old_wfid, new_wfid, false, false, dummy_s, dummy_s, false, dummy_s)?
@@ -3976,8 +3852,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
     apply_delta_table(txn, idx.db_facet_f64, old_ff64, new_ff64, true, false, dummy_s, dummy_s, true, touched_ff64)?
 
     // Maintain db_facet_norm_str for added/deleted/updated string facet values (preserving original casing!)
-    let fstr_fst_dirty: SharedVec[Int] = SharedVec.filled(names_list.len() + 1, 0)
-    defer fstr_fst_dirty.free()
+    let fstr_fst_dirty: Vec[Int] = Vec.filled(names_list.len() + 1, 0)
     let mut norm_err = 0
     arena {
         for i in 0..deleted_fstr.len() {
@@ -4136,8 +4011,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
                 let old_prefs = if pref_fst.len() >= 36 { fst.fst_all_words(pref_fst) } else { List.new() }
                 let mut prefs_changed = false
                 // Check demoted prefixes (in old_prefs, not in chosen)
-                let new_pmap: SharedSet[String] = SharedSet.new()
-                defer new_pmap.free()
+                let new_pmap: HeapSet[String] = HeapSet.new()
                 for p in chosen { new_pmap.insert(p) }
                 for op in old_prefs {
                     if !new_pmap.has(op) {
@@ -4309,7 +4183,7 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     let existing_count = if existing_dids_raw.len() >= 8 { roaring.roaring_cardinality(existing_dids_raw) } else { 0 }
     let was_empty = (existing_count == 0)
 
-    let pk_box: SharedVec[String] = SharedVec.new()
+    let pk_box: Vec[String] = Vec.new()
     if meta.primary_key.len() > 0 {
         pk_box.push(meta.primary_key)
     } else if pk_param.len() > 0 {
@@ -4326,10 +4200,10 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
         cur.close()
     }
 
-    // Load field map into SharedVec/SharedMap so new fields can be registered dynamically
-    let id_to_name: SharedVec[String] = SharedVec.new()
-    let name_to_id: SharedMap[String, Int] = SharedMap.new()
-    let field_counts: SharedVec[Int] = SharedVec.new()
+    // Load field map into Vec/HeapMap so new fields can be registered dynamically
+    let id_to_name: Vec[String] = Vec.new()
+    let name_to_id: HeapMap[String, Int] = HeapMap.new()
+    let field_counts: Vec[Int] = Vec.new()
     for i in 0..meta.id_to_name.len() {
         let nm = meta.id_to_name.get(i)
         id_to_name.push(nm)
@@ -4338,60 +4212,31 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     }
 
     // If initial bulk load (was_empty), index directly in a single pass with ZERO re-reading!
-    let vocab_map: SharedMap[String, Int] = SharedMap.new()
-    let vocab_words: SharedVec[String] = SharedVec.new()
-    let word_docs: SharedVec[SharedVec[Int]] = SharedVec.new()
-    let mut wfid_tuples: SharedVec[Int] = SharedVec.new()
-    let mut wpos_tuples: SharedVec[Int] = SharedVec.new()
-    let mut prox_tuples: SharedVec[Int] = SharedVec.new()
-    let mut fwc_tuples: SharedVec[Int] = SharedVec.new()
+    let vocab_map: HeapMap[String, Int] = HeapMap.new()
+    let vocab_words: Vec[String] = Vec.new()
+    let word_docs: Vec[Vec[Int]] = Vec.new()
+    let mut wfid_tuples: Vec[Int] = Vec.new()
+    let mut wpos_tuples: Vec[Int] = Vec.new()
+    let mut prox_tuples: Vec[Int] = Vec.new()
+    let mut fwc_tuples: Vec[Int] = Vec.new()
     let ovf_wfid = new_delta_table()
     let ovf_wpos = new_delta_table()
     let ovf_prox = new_delta_table()
     let ovf_fwc  = new_delta_table()
     let exact_word_dt = new_delta_table()
     let mut sp = new_spill_state(idx)
-    let facet_accums: SharedVec[Shared[FacetAccum]] = SharedVec.new()
-    let bulk_doc_ids: SharedVec[Int] = SharedVec.new()
+    let facet_accums: Vec[Shared[FacetAccum]] = Vec.new()
+    let bulk_doc_ids: Vec[Int] = Vec.new()
     // Incremental delta tracking (used when !was_empty!)
-    let delta_old_dids: SharedVec[Int] = SharedVec.new()
-    let delta_old_obkvs: SharedVec[String] = SharedVec.new()
-    let delta_new_dids: SharedVec[Int] = SharedVec.new()
-    let delta_new_obkvs: SharedVec[String] = SharedVec.new()
-    let delta_old_seen: SharedSet[Int] = SharedSet.new()
-    let batch_created_dids: SharedSet[Int] = SharedSet.new()
-    let delta_new_idx: SharedMap[Int, Int] = SharedMap.new()
-    let err_box: SharedVec[String] = SharedVec.new()
-    defer {
-        err_box.free()
-        pk_box.free()
-        free_spill_state(sp)
-        free_delta_table(ovf_wfid)
-        free_delta_table(ovf_wpos)
-        free_delta_table(ovf_prox)
-        free_delta_table(ovf_fwc)
-        free_delta_table(exact_word_dt)
-        id_to_name.free()
-        name_to_id.free()
-        field_counts.free()
-        vocab_map.free()
-        vocab_words.free()
-        for i in 0..word_docs.len() { word_docs[i].free() }
-        word_docs.free()
-        wfid_tuples.free()
-        wpos_tuples.free()
-        prox_tuples.free()
-        fwc_tuples.free()
-        free_facet_accums(facet_accums)
-        bulk_doc_ids.free()
-        delta_old_dids.free()
-        delta_old_obkvs.free()
-        delta_new_dids.free()
-        delta_new_obkvs.free()
-        delta_old_seen.free()
-        batch_created_dids.free()
-        delta_new_idx.free()
-    }
+    let delta_old_dids: Vec[Int] = Vec.new()
+    let delta_old_obkvs: Vec[String] = Vec.new()
+    let delta_new_dids: Vec[Int] = Vec.new()
+    let delta_new_obkvs: Vec[String] = Vec.new()
+    let delta_old_seen: HeapSet[Int] = HeapSet.new()
+    let batch_created_dids: HeapSet[Int] = HeapSet.new()
+    let delta_new_idx: HeapMap[Int, Int] = HeapMap.new()
+    let err_box: Vec[String] = Vec.new()
+    defer free_facet_accums(facet_accums)
 
     let mut received = 0
     let mut had_overwrite = false
@@ -4619,17 +4464,12 @@ pub fn delete_one_document(idx: Shared[Index], ext_id: String) -> Int ! Err {
         rebuild_from_documents_in_txn(idx, txn)?
     } else {
         let meta = load_meta(idx, txn)
-        let id_to_name: SharedVec[String] = SharedVec.new()
-        let name_to_id: SharedMap[String, Int] = SharedMap.new()
-        let old_dids: SharedVec[Int] = SharedVec.new()
-        let old_obkvs: SharedVec[String] = SharedVec.new()
-        let empty_dids: SharedVec[Int] = SharedVec.new()
-        let empty_obkvs: SharedVec[String] = SharedVec.new()
-        defer {
-            id_to_name.free(); name_to_id.free()
-            old_dids.free(); old_obkvs.free()
-            empty_dids.free(); empty_obkvs.free()
-        }
+        let id_to_name: Vec[String] = Vec.new()
+        let name_to_id: HeapMap[String, Int] = HeapMap.new()
+        let old_dids: Vec[Int] = Vec.new()
+        let old_obkvs: Vec[String] = Vec.new()
+        let empty_dids: Vec[Int] = Vec.new()
+        let empty_obkvs: Vec[String] = Vec.new()
         for i in 0..meta.id_to_name.len() {
             let nm = meta.id_to_name.get(i)
             id_to_name.push(nm)
@@ -4657,14 +4497,10 @@ pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int 
     os.arena_set_limit(0)
     defer idx.write_mu.unlock()
     let mut txn = idx.env.begin_rw()?
-    let old_dids: SharedVec[Int] = SharedVec.new()
-    let old_obkvs: SharedVec[String] = SharedVec.new()
-    let empty_dids: SharedVec[Int] = SharedVec.new()
-    let empty_obkvs: SharedVec[String] = SharedVec.new()
-    defer {
-        old_dids.free(); old_obkvs.free()
-        empty_dids.free(); empty_obkvs.free()
-    }
+    let old_dids: Vec[Int] = Vec.new()
+    let old_obkvs: Vec[String] = Vec.new()
+    let empty_dids: Vec[Int] = Vec.new()
+    let empty_obkvs: Vec[String] = Vec.new()
     let mut deleted = 0
     let mut del_err = 0
     for ext_id in ext_ids {
@@ -4692,9 +4528,8 @@ pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int 
         let rem_docs = txn.stat_entries(idx.db_documents)
         if rem_docs > 0 && deleted <= 2048 && old_dids.len() == deleted && (deleted <= 256 || deleted * 4 < rem_docs + deleted) {
             let meta = load_meta(idx, txn)
-            let id_to_name: SharedVec[String] = SharedVec.new()
-            let name_to_id: SharedMap[String, Int] = SharedMap.new()
-            defer { id_to_name.free(); name_to_id.free() }
+            let id_to_name: Vec[String] = Vec.new()
+            let name_to_id: HeapMap[String, Int] = HeapMap.new()
             for i in 0..meta.id_to_name.len() {
                 let nm = meta.id_to_name.get(i)
                 id_to_name.push(nm)
