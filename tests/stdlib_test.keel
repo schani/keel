@@ -176,14 +176,10 @@ test "std.http request parsing, url_decode, with_header, and internal error reda
     assert(!resp.body.contains("secret_db"))
 }
 
-test "std.time deterministic Clock capability override" {
+test "std.time wall clock and monotonic clock" {
     let real_ms = time.now_ms()
     assert(real_ms > 1700000000000)
-
-    let fake_ms = with (time.Clock = 1234567890000) {
-        time.now_ms()
-    }
-    assert_eq(fake_ms, 1234567890000)
+    assert(time.mono_ns() > 0)
 }
 
 test "std.utf8 encode, decode_at, is_char_boundary, and char_count" {

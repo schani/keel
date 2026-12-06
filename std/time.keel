@@ -2,16 +2,7 @@ module std.time
 
 import std.os
 
-pub capability Clock: Int
-
-// Capability-aware wall clock: respects `with (time.Clock = fake_ms) { ... }` in deterministic tests!
 pub fn now_ms() -> Int {
-    if Clock.has() {
-        let v = Clock.get()
-        if v > 0 {
-            return v
-        }
-    }
     os.clock_wall_ms()
 }
 

@@ -26,13 +26,7 @@ fn json_esc(s: String) -> String {
     b.finish()
 }
 
-pub capability Log: Int
-
 pub fn emit(level: String, event: String, fields_json: String) {
-    if Log.has() && Log.get() == 0 {
-        // Silent NullLog capability mode for clean deterministic tests
-        return
-    }
     let ts = time.now_ms()
     let mut b = Buf.new()
     b.push("{\"ts\":")

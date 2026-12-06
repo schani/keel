@@ -62,8 +62,6 @@ struct KeelTask {
     const char *trap_msg;
     int64_t deadline_ns;
     _Atomic bool cancelled;
-    KeelCapSlot caps[KEEL_MAX_CAPS];
-    int32_t cap_count;
     KeelHeldLock held_locks[KEEL_MAX_HELD_LOCKS];
     int32_t held_lock_count;
     KeelClosure trap_cleanup;
@@ -286,68 +284,8 @@ int64_t keel_mod_i64(int64_t a, int64_t b) {
 }
 
 /* =========================================================================
- * Lexical Capabilities & Deadlines
+ * Deadlines
  * ========================================================================= */
-
-int64_t keel_cap_get(int32_t cap_id) {
-    KeelTask *t = cur_task();
-    for (int32_t i = 0; i < t->cap_count; i++) {
-        if (t->caps[i].id == cap_id) return t->caps[i].value;
-    }
-    return 0;
-}
-
-int64_t keel_cap_get_checked(int32_t cap_id, const char *name) {
-    KeelTask *t = cur_task();
-    for (int32_t i = 0; i < t->cap_count; i++) {
-        if (t->caps[i].id == cap_id) return t->caps[i].value;
-    }
-    char buf[160];
-    snprintf(buf, sizeof(buf), "capability '%s' not bound in current scope (use `with (%s = ...) { ... }`)",
-             name ? name : "?", name ? name : "?");
-    keel_trap_str(keel_str_from_cstr(buf));
-}
-
-bool keel_cap_has(int32_t cap_id) {
-    KeelTask *t = cur_task();
-    for (int32_t i = 0; i < t->cap_count; i++) {
-        if (t->caps[i].id == cap_id) return true;
-    }
-    return false;
-}
-
-int64_t keel_cap_swap(int32_t cap_id, int64_t new_val) {
-    KeelTask *t = cur_task();
-    for (int32_t i = 0; i < t->cap_count; i++) {
-        if (t->caps[i].id == cap_id) {
-            int64_t old = t->caps[i].value;
-            t->caps[i].value = new_val;
-            return old;
-        }
-    }
-    if (t->cap_count >= KEEL_MAX_CAPS) {
-        keel_trap("maximum active capabilities exceeded");
-    }
-    t->caps[t->cap_count].id = cap_id;
-    t->caps[t->cap_count].value = new_val;
-    t->cap_count++;
-    return 0;
-}
-
-void keel_cap_restore(int32_t cap_id, bool had_prev, int64_t prev_val) {
-    KeelTask *t = cur_task();
-    for (int32_t i = 0; i < t->cap_count; i++) {
-        if (t->caps[i].id == cap_id) {
-            if (had_prev) {
-                t->caps[i].value = prev_val;
-            } else {
-                t->cap_count--;
-                t->caps[i] = t->caps[t->cap_count];
-            }
-            return;
-        }
-    }
-}
 
 int64_t keel_deadline_get(void) {
     return cur_task()->deadline_ns;
@@ -522,7 +460,6 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
     f->task.trap_msg = NULL;
     f->task.deadline_ns = 0;
     atomic_store_explicit(&f->task.cancelled, false, memory_order_relaxed);
-    f->task.cap_count = 0;
     f->task.held_lock_count = 0;
     f->task.trap_cleanup.fn = NULL;
     f->task.trap_cleanup.env = NULL;
@@ -777,8 +714,6 @@ typedef struct {
     KeelConnHandler handler;
     void *user_ctx;
     int worker_id;
-    KeelCapSlot caps[KEEL_MAX_CAPS];
-    int32_t cap_count;
 } WorkerArgs;
 
 typedef struct {
@@ -850,8 +785,6 @@ typedef struct {
     int notify_r;
     KeelConnHandler handler;
     void *user_ctx;
-    KeelCapSlot caps[KEEL_MAX_CAPS];
-    int32_t cap_count;
 } DispatchFiberArg;
 
 static void dispatch_fiber_entry(void *arg) {
@@ -873,10 +806,6 @@ static void dispatch_fiber_entry(void *arg) {
         for (int i = 0; i < count; i++) {
             int cfd = fds[i];
             KeelFiber *cf = fiber_acquire(s);
-            cf->task.cap_count = da->cap_count;
-            if (da->cap_count > 0) {
-                memcpy(cf->task.caps, da->caps, sizeof(cf->task.caps));
-            }
             ConnFiberArg *ca = (ConnFiberArg *)arena_alloc(&cf->task.arena, sizeof(ConnFiberArg));
             ca->fd = cfd;
             ca->handler = da->handler;
@@ -941,10 +870,6 @@ static void *worker_thread_main(void *arg) {
     da->notify_r = wa->notify_r;
     da->handler = wa->handler;
     da->user_ctx = wa->user_ctx;
-    da->cap_count = wa->cap_count;
-    if (wa->cap_count > 0) {
-        memcpy(da->caps, wa->caps, sizeof(da->caps));
-    }
     fiber_init_ctx(df, dispatch_fiber_entry, da);
     sched.active_fibers = 1;
     sched_push_ready(&sched, df);
@@ -989,7 +914,6 @@ int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
         return -1;
     }
 
-    KeelTask *parent = cur_task();
     pthread_t *threads = (pthread_t *)calloc((size_t)workers, sizeof(pthread_t));
     WorkerArgs *args = (WorkerArgs *)calloc((size_t)workers, sizeof(WorkerArgs));
 
@@ -1007,10 +931,6 @@ int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
         args[i].handler = handler;
         args[i].user_ctx = user_ctx;
         args[i].worker_id = (int)i;
-        args[i].cap_count = parent->cap_count;
-        if (parent->cap_count > 0) {
-            memcpy(args[i].caps, parent->caps, sizeof(args[i].caps));
-        }
         pthread_create(&threads[i], NULL, worker_thread_main, &args[i]);
     }
 

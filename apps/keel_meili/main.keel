@@ -553,11 +553,8 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     meili_err_resp(404, "not_found", "route not found", "invalid_request")
 }
 
-capability Engine: Shared[engine.Engine]
-
 // Per-connection HTTP/1.1 keep-alive fiber with O(1) arena reset after every request.
-fn handle_conn(fd: Int) {
-    let eng = Engine.get()
+fn handle_conn(eng: Shared[engine.Engine], fd: Int) {
     while true {
         let mut raised_limit = false
         let req_opt = http.read_frame(fd, inout raised_limit)
@@ -599,9 +596,7 @@ fn main() {
                 " (workers=" + workers.to_string() + ", db=" + db_path + ", rss=" + rss_kb.to_string() + " KB)")
     }
 
-    with (Engine = eng) {
-        let _ = http.serve(host, port, workers, handle_conn)
-    }
+    let _ = http.serve(host, port, workers, |fd: Int| { handle_conn(eng, fd) })
 }
 
 // ============================================================================

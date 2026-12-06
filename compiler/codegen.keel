@@ -16,12 +16,6 @@ struct StructInfo {
     fields: List[FieldInfo],
 }
 
-struct CapInfo {
-    id: Int,
-    name: String,
-    ty: String,
-}
-
 struct VariantInfo {
     name: String,
     tag: Int,
@@ -91,19 +85,13 @@ struct Codegen {
     struct_order: List[String],
     enums: Map[String, EnumInfo],
     enum_order: List[String],
-    newtypes: Map[String, String], // c_name -> base ty
     fns: Map[String, FnSig],
-    generic_fns: Map[String, Int],     // base c_name -> item_id
-    generic_fn_mods: Map[String, Int], // base c_name -> mod_idx
-    monomorphized: Map[String, Bool],  // spec c_name -> true
     methods: Map[String, FnSig], // key: "<type_c_name>::<method>"
-    caps: Map[String, CapInfo],  // key: "<c_prefix><name>"
 
     // Per-module name resolution
     // key: "<mod_idx>:<name>"
-    type_lookup: Map[String, String],     // -> "S:<c_name>", "E:<c_name>", or "N:<c_name>"
+    type_lookup: Map[String, String],     // -> "S:<c_name>" or "E:<c_name>"
     fn_lookup: Map[String, String],       // -> c_name
-    cap_lookup: Map[String, String],      // -> "<c_prefix><name>"
     mod_alias_lookup: Map[String, Int],   // -> target mod_idx
     const_c_lookup: Map[String, String],  // -> c_name
     const_ty_lookup: Map[String, String], // -> ty
@@ -114,7 +102,7 @@ struct Codegen {
     res_inner: Map[String, String],
     tup_types: Map[String, String],       // "KeelTup_..." -> "Tup(...)"
 
-    // Lifted top-level C defs (closures, fn wrappers, generic instantiations, sort helpers)
+    // Lifted top-level C defs (closures, fn wrappers, sort helpers)
     fn_wrappers: Map[String, String],     // fn_c_name -> __fnwrap_...
     sort_helpers: Map[String, Bool],      // mangled elem ct -> true
     lifted_decls: Buf,
@@ -124,7 +112,6 @@ struct Codegen {
     cur_mod: Int,
     cur_fn_ret: String,
     cur_fn_fallible: Bool,
-    type_env: Map[String, String],
     scopes: List[ScopeFrame],
     cleanups: List[CleanupFrame],
     tmp_counter: Int,
@@ -138,16 +125,10 @@ pub fn generate_c(prog: LoadedProgram, test_mode: Bool) -> String ! String {
         struct_order: List.new(),
         enums: Map.new(),
         enum_order: List.new(),
-        newtypes: Map.new(),
         fns: Map.new(),
-        generic_fns: Map.new(),
-        generic_fn_mods: Map.new(),
-        monomorphized: Map.new(),
         methods: Map.new(),
-        caps: Map.new(),
         type_lookup: Map.new(),
         fn_lookup: Map.new(),
-        cap_lookup: Map.new(),
         mod_alias_lookup: Map.new(),
         const_c_lookup: Map.new(),
         const_ty_lookup: Map.new(),
@@ -162,7 +143,6 @@ pub fn generate_c(prog: LoadedProgram, test_mode: Bool) -> String ! String {
         cur_mod: 0,
         cur_fn_ret: "Unit",
         cur_fn_fallible: false,
-        type_env: Map.new(),
         scopes: List.new(),
         cleanups: List.new(),
         tmp_counter: 0,
@@ -184,21 +164,6 @@ impl Codegen {
         mod_idx.to_string() + ":" + name
     }
 
-    fn unwrap_newtype(self, ty: String) -> String {
-        let mut cur = ty
-        let mut depth = 0
-        while ty_is_newtype(cur) && depth < 16 {
-            let cn = cur.slice(8, cur.len())
-            if self.newtypes.has(cn) {
-                cur = self.newtypes.get(cn).unwrap()
-            } else {
-                return "Int"
-            }
-            depth += 1
-        }
-        cur
-    }
-
     fn check_nominal_compat(self, expected: String, actual: String, line: Int) -> Unit ! String {
         if expected == "" || actual == "" || expected == "Unknown" || actual == "Unknown" || expected == actual {
             return
@@ -212,11 +177,6 @@ impl Codegen {
         }
         if (expected == "Bytes" && actual == "String") || (expected == "String" && actual == "Bytes") {
             return Err("line " + line.to_string() + ": type mismatch: expected " + expected + ", got " + actual + " (use .as_bytes() or .as_str())")
-        }
-        if ty_is_newtype(expected) || ty_is_newtype(actual) {
-            if expected != actual {
-                return Err("line " + line.to_string() + ": nominal type mismatch: expected " + expected + ", got " + actual)
-            }
         }
         if ty_is_list(expected) && ty_is_list(actual) {
             return self.check_nominal_compat(ty_inner(expected), ty_inner(actual), line)
@@ -263,9 +223,6 @@ impl Codegen {
             return ty_make_fn(ps, rt)
         }
         let nm = tn.name
-        if tn.args.len() == 0 && self.type_env.has(nm) {
-            return self.type_env.get(nm).unwrap()
-        }
         if nm == "Int" || nm == "Int64" || nm == "Int32" { return "Int" }
         if nm == "Float" || nm == "Float64" { return "Float" }
         if nm == "Bool" { return "Bool" }
@@ -319,7 +276,6 @@ impl Codegen {
                 if self.type_lookup.has(tkey) {
                     let v = self.type_lookup.get(tkey).unwrap()
                     if v.starts_with("E:") { return "Enum:" + v.slice(2, v.len()) }
-                    if v.starts_with("N:") { return "Newtype:" + v.slice(2, v.len()) }
                     return "Struct:" + v.slice(2, v.len())
                 }
             }
@@ -328,7 +284,6 @@ impl Codegen {
         if self.type_lookup.has(k) {
             let v = self.type_lookup.get(k).unwrap()
             if v.starts_with("E:") { return "Enum:" + v.slice(2, v.len()) }
-            if v.starts_with("N:") { return "Newtype:" + v.slice(2, v.len()) }
             return "Struct:" + v.slice(2, v.len())
         }
         "Int"
@@ -337,20 +292,19 @@ impl Codegen {
     fn single_int_field(self, scn: String) -> String {
         if !self.structs.has(scn) { return "" }
         let si = self.structs.get(scn).unwrap()
-        if si.fields.len() == 1 && self.unwrap_newtype(si.fields.get(0).ty) == "Int" {
+        if si.fields.len() == 1 && si.fields.get(0).ty == "Int" {
             return si.fields.get(0).name
         }
         ""
     }
 
     fn pack_shared_i64(self, expr_c: String, ty: String) -> String {
-        let base = self.unwrap_newtype(ty)
-        if base == "Int" || ty_is_shared_vec(base) || ty_is_shared_map(base) { return expr_c }
-        if base == "Bool" || base == "Byte" { return "((int64_t)(" + expr_c + "))" }
-        if base == "Float" { return "keel_float_to_bits(" + expr_c + ")" }
-        if ty_is_shared(base) || ty_is_box(base) { return "((int64_t)(intptr_t)(" + expr_c + "))" }
-        if ty_is_struct(base) {
-            let scn = base.slice(7, base.len())
+        if ty == "Int" || ty_is_shared_vec(ty) || ty_is_shared_map(ty) { return expr_c }
+        if ty == "Bool" || ty == "Byte" { return "((int64_t)(" + expr_c + "))" }
+        if ty == "Float" { return "keel_float_to_bits(" + expr_c + ")" }
+        if ty_is_shared(ty) || ty_is_box(ty) { return "((int64_t)(intptr_t)(" + expr_c + "))" }
+        if ty_is_struct(ty) {
+            let scn = ty.slice(7, ty.len())
             let fnm = self.single_int_field(scn)
             if fnm.len() > 0 {
                 return "(" + expr_c + ")." + sanitize_ident(fnm)
@@ -360,17 +314,16 @@ impl Codegen {
     }
 
     fn unpack_shared_i64(mut self, expr_c: String, ty: String) -> String {
-        let base = self.unwrap_newtype(ty)
-        if base == "Int" || ty_is_shared_vec(base) || ty_is_shared_map(base) { return expr_c }
-        if base == "Bool" { return "((" + expr_c + ") != 0)" }
-        if base == "Byte" { return "((uint8_t)(" + expr_c + "))" }
-        if base == "Float" { return "keel_bits_to_float(" + expr_c + ")" }
-        if ty_is_shared(base) || ty_is_box(base) {
-            let ict = self.c_type(ty_inner(base))
+        if ty == "Int" || ty_is_shared_vec(ty) || ty_is_shared_map(ty) { return expr_c }
+        if ty == "Bool" { return "((" + expr_c + ") != 0)" }
+        if ty == "Byte" { return "((uint8_t)(" + expr_c + "))" }
+        if ty == "Float" { return "keel_bits_to_float(" + expr_c + ")" }
+        if ty_is_shared(ty) || ty_is_box(ty) {
+            let ict = self.c_type(ty_inner(ty))
             return "((" + ict + " *)(intptr_t)(" + expr_c + "))"
         }
-        if ty_is_struct(base) {
-            let scn = base.slice(7, base.len())
+        if ty_is_struct(ty) {
+            let scn = ty.slice(7, ty.len())
             let fnm = self.single_int_field(scn)
             if fnm.len() > 0 {
                 return "((" + scn + "){ ." + sanitize_ident(fnm) + " = (" + expr_c + ") })"
@@ -381,32 +334,30 @@ impl Codegen {
 
     fn emit_shared_owned_cleanup(self, fv: String, inner: String) -> String {
         let mut out = Buf.new(128)
-        let base = self.unwrap_newtype(inner)
-        if base == "String" || base == "Bytes" {
+        if inner == "String" || inner == "Bytes" {
             out.push("    keel_str_free_persist(*" + fv + ");\n")
-        } else if ty_is_struct(base) {
-            let cn = base.slice(7, base.len())
+        } else if ty_is_struct(inner) {
+            let cn = inner.slice(7, inner.len())
             if self.structs.has(cn) {
                 let si = self.structs.get(cn).unwrap()
                 for fi in si.fields {
                     let sfn = sanitize_ident(fi.name)
-                    let fbase = self.unwrap_newtype(fi.ty)
-                    if fbase == "String" || fbase == "Bytes" {
+                    if fi.ty == "String" || fi.ty == "Bytes" {
                         out.push("    keel_str_free_persist(" + fv + "->" + sfn + ");\n")
-                    } else if ty_is_shared_vec(fbase) {
-                        let sbi = self.unwrap_newtype(ty_inner(fbase))
+                    } else if ty_is_shared_vec(fi.ty) {
+                        let sbi = ty_inner(fi.ty)
                         if sbi == "String" || sbi == "Bytes" {
                             out.push("    keel_strvec_free(" + fv + "->" + sfn + ");\n")
                         } else {
                             out.push("    keel_intvec_free(" + fv + "->" + sfn + ");\n")
                         }
-                    } else if ty_is_shared_map(fbase) {
+                    } else if ty_is_shared_map(fi.ty) {
                         out.push("    keel_strmap_free(" + fv + "->" + sfn + ");\n")
-                    } else if fbase == "Struct:m_std_sync__IntVec" {
+                    } else if fi.ty == "Struct:m_std_sync__IntVec" {
                         out.push("    keel_intvec_free(" + fv + "->" + sfn + ".handle);\n")
-                    } else if fbase == "Struct:m_std_sync__StrMap" {
+                    } else if fi.ty == "Struct:m_std_sync__StrMap" {
                         out.push("    keel_strmap_free(" + fv + "->" + sfn + ".handle);\n")
-                    } else if fbase == "Struct:m_std_sync__AtomicInt" {
+                    } else if fi.ty == "Struct:m_std_sync__AtomicInt" {
                         out.push("    keel_atomic_free(" + fv + "->" + sfn + ".handle);\n")
                     }
                 }
@@ -417,7 +368,6 @@ impl Codegen {
 
     fn ty_mentions_user_type(self, ty: String) -> Bool {
         if ty_is_struct(ty) || ty_is_enum(ty) { return true }
-        if ty_is_newtype(ty) { return self.ty_mentions_user_type(self.unwrap_newtype(ty)) }
         if ty_is_opt(ty) || ty_is_res(ty) {
             return self.ty_mentions_user_type(ty_inner(ty))
         }
@@ -439,7 +389,6 @@ impl Codegen {
         if ty == "Buf" { return "KeelBuf *" }
         if ty == "Err" { return "KeelErr" }
         if ty == "FnPtr" || ty_is_fn(ty) { return "KeelClosure" }
-        if ty_is_newtype(ty) { return self.c_type(self.unwrap_newtype(ty)) }
         if ty_is_list(ty) { return "KeelList" }
         if ty_is_map(ty) { return "KeelMap" }
         if ty_is_shared_vec(ty) || ty_is_shared_map(ty) { return "int64_t" }
@@ -525,13 +474,12 @@ impl Codegen {
     }
 
     fn val_to_str(self, expr_c: String, ty: String) -> String {
-        let base = self.unwrap_newtype(ty)
-        if base == "String" || base == "Bytes" { return expr_c }
-        if base == "Int" { return "keel_str_from_int(" + expr_c + ")" }
-        if base == "Byte" { return "keel_str_from_int((int64_t)(" + expr_c + "))" }
-        if base == "Float" { return "keel_str_from_float(" + expr_c + ")" }
-        if base == "Bool" { return "keel_str_from_bool(" + expr_c + ")" }
-        if base == "Err" { return "(" + expr_c + ").public_msg" }
+        if ty == "String" || ty == "Bytes" { return expr_c }
+        if ty == "Int" { return "keel_str_from_int(" + expr_c + ")" }
+        if ty == "Byte" { return "keel_str_from_int((int64_t)(" + expr_c + "))" }
+        if ty == "Float" { return "keel_str_from_float(" + expr_c + ")" }
+        if ty == "Bool" { return "keel_str_from_bool(" + expr_c + ")" }
+        if ty == "Err" { return "(" + expr_c + ").public_msg" }
         "KEEL_STR(\"<value>\")"
     }
 
@@ -657,7 +605,7 @@ impl Codegen {
                 }
             }
 
-            // Own types, functions, constants, capabilities
+            // Own types, functions, constants
             for iid in mn.items {
                 let it = self.prog.pool.items.get(iid)
                 if it.kind == ITEM_STRUCT {
@@ -666,29 +614,20 @@ impl Codegen {
                 } else if it.kind == ITEM_ENUM {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
                     self.type_lookup.set(self.mk_key(mi, it.name), "E:" + cn)
-                } else if it.kind == ITEM_TYPE_ALIAS {
-                    let cn = lm.c_prefix + sanitize_ident(it.name)
-                    self.type_lookup.set(self.mk_key(mi, it.name), "N:" + cn)
                 } else if it.kind == ITEM_FN {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
                     self.fn_lookup.set(self.mk_key(mi, it.name), cn)
-                    if it.type_params.len() > 0 {
-                        self.generic_fns.set(cn, iid)
-                        self.generic_fn_mods.set(cn, mi)
-                    }
                 } else if it.kind == ITEM_EXTERN_FN {
                     self.fn_lookup.set(self.mk_key(mi, it.name), it.c_symbol)
                 } else if it.kind == ITEM_CONST {
                     let cn = lm.c_prefix + "CONST_" + sanitize_ident(it.name)
                     self.const_c_lookup.set(self.mk_key(mi, it.name), cn)
-                } else if it.kind == ITEM_CAP {
-                    self.cap_lookup.set(self.mk_key(mi, it.name), lm.c_prefix + it.name)
                 }
             }
             mi += 1
         }
 
-        // Pass 1b: import pub types/fns/consts/caps from imported modules into importing module's unqualified namespace
+        // Pass 1b: import pub types/fns/consts from imported modules into importing module's unqualified namespace
         mi = 0
         while mi < nmods {
             let lm = self.prog.mods.get(mi)
@@ -709,16 +648,12 @@ impl Codegen {
                                 self.type_lookup.set(lk, "S:" + tm.c_prefix + sanitize_ident(it.name))
                             } else if it.kind == ITEM_ENUM && !self.type_lookup.has(lk) {
                                 self.type_lookup.set(lk, "E:" + tm.c_prefix + sanitize_ident(it.name))
-                            } else if it.kind == ITEM_TYPE_ALIAS && !self.type_lookup.has(lk) {
-                                self.type_lookup.set(lk, "N:" + tm.c_prefix + sanitize_ident(it.name))
                             } else if it.kind == ITEM_FN && !self.fn_lookup.has(lk) {
                                 self.fn_lookup.set(lk, tm.c_prefix + sanitize_ident(it.name))
                             } else if it.kind == ITEM_EXTERN_FN && !self.fn_lookup.has(lk) {
                                 self.fn_lookup.set(lk, it.c_symbol)
                             } else if it.kind == ITEM_CONST && !self.const_c_lookup.has(lk) {
                                 self.const_c_lookup.set(lk, tm.c_prefix + "CONST_" + sanitize_ident(it.name))
-                            } else if it.kind == ITEM_CAP && !self.cap_lookup.has(lk) {
-                                self.cap_lookup.set(lk, tm.c_prefix + it.name)
                             }
                         }
                         break
@@ -729,23 +664,7 @@ impl Codegen {
             mi += 1
         }
 
-        // Pass 2a: resolve nominal type aliases before structs/enums/fns
-        mi = 0
-        while mi < nmods {
-            let lm = self.prog.mods.get(mi)
-            let mn = self.prog.pool.modules.get(lm.mod_id)
-            for iid in mn.items {
-                let it = self.prog.pool.items.get(iid)
-                if it.kind == ITEM_TYPE_ALIAS {
-                    let cn = lm.c_prefix + sanitize_ident(it.name)
-                    let base_ty = self.resolve_type(mi, it.ret_ty)
-                    self.newtypes.set(cn, base_ty)
-                }
-            }
-            mi += 1
-        }
-
-        // Pass 2b: resolve struct fields, enum variants, function & impl method signatures, const types, capabilities
+        // Pass 2: resolve struct fields, enum variants, function & impl method signatures, const types
         mi = 0
         while mi < nmods {
             let lm = self.prog.mods.get(mi)
@@ -795,7 +714,7 @@ impl Codegen {
                     }
                     self.enums.set(cn, EnumInfo { c_name: cn, keel_name: it.name, variants: vlist })
                     self.enum_order.push(cn)
-                } else if (it.kind == ITEM_FN && it.type_params.len() == 0) || it.kind == ITEM_EXTERN_FN {
+                } else if it.kind == ITEM_FN || it.kind == ITEM_EXTERN_FN {
                     let cn = if it.kind == ITEM_EXTERN_FN { it.c_symbol } else { lm.c_prefix + sanitize_ident(it.name) }
                     let mut plist: List[ParamInfo] = List.new()
                     for pid in it.params {
@@ -813,7 +732,7 @@ impl Codegen {
                     if self.type_lookup.has(tk) {
                         let tv = self.type_lookup.get(tk).unwrap()
                         let target_cn = tv.slice(2, tv.len())
-                        let self_ty = if tv.starts_with("E:") { "Enum:" + target_cn } else if tv.starts_with("N:") { "Newtype:" + target_cn } else { "Struct:" + target_cn }
+                        let self_ty = if tv.starts_with("E:") { "Enum:" + target_cn } else { "Struct:" + target_cn }
                         for mid_id in it.methods {
                             let mit = self.prog.pool.items.get(mid_id)
                             let m_cn = target_cn + "__" + sanitize_ident(mit.name)
@@ -834,12 +753,6 @@ impl Codegen {
                 } else if it.kind == ITEM_CONST {
                     let cty = if it.ret_ty >= 0 { self.resolve_type(mi, it.ret_ty) } else { "Int" }
                     self.const_ty_lookup.set(self.mk_key(mi, it.name), cty)
-                } else if it.kind == ITEM_CAP {
-                    let ckey = lm.c_prefix + it.name
-                    let cid = self.prog.cap_ids.get(ckey) ?? 1
-                    let cty = self.resolve_type(mi, it.ret_ty)
-                    let _ = self.c_type(cty)
-                    self.caps.set(ckey, CapInfo { id: cid, name: it.name, ty: cty })
                 }
             }
             mi += 1
@@ -895,7 +808,7 @@ impl Codegen {
                     let er = self.emit_expr(it.expr_id, cty)?
                     let ct = self.c_type(cty)
                     const_defs.push("static const " + ct + " " + cn + " = " + er.code + ";\n")
-                } else if it.kind == ITEM_FN && it.type_params.len() == 0 {
+                } else if it.kind == ITEM_FN {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
                     let sig = self.fns.get(cn).unwrap()
                     let fb = self.emit_fn(sig, it.block_id)?
@@ -1202,9 +1115,6 @@ impl Codegen {
     }
 
     fn ty_uses_arena_rec(self, ty: String, inout visited: Map[String, Bool]) -> Bool {
-        if ty_is_newtype(ty) {
-            return self.ty_uses_arena_rec(self.unwrap_newtype(ty), inout visited)
-        }
         if ty == "String" || ty == "Bytes" || ty == "Buf" || ty_is_list(ty) || ty_is_map(ty) || ty_is_box(ty) {
             return true
         }
@@ -1410,8 +1320,7 @@ impl Codegen {
                 }
                 let vc = if fty.len() > 0 { self.coerce(ev.code, ev.ty, fty) } else { ev.code }
                 let fnm = sanitize_ident(tgt_node.s1)
-                let fbase = self.unwrap_newtype(fty)
-                if is_shared_obj && (fbase == "String" || fbase == "Bytes") {
+                if is_shared_obj && (fty == "String" || fty == "Bytes") {
                     let shv = "__shs_" + self.next_tmp().to_string()
                     let ct = self.c_type(eo.ty)
                     if st.op == 2 {
@@ -1420,7 +1329,7 @@ impl Codegen {
                     return eo.pre + ev.pre + ct + " " + shv + " = " + eo.code + ";\nkeel_str_replace_persist(&(" + shv + "->" + fnm + "), " + vc + ");\n"
                 }
                 let acc = if is_ptr_obj { "(" + eo.code + ")->" + fnm } else { "(" + eo.code + ")." + fnm }
-                if (fbase == "String" || fbase == "Bytes") && st.op == 2 {
+                if (fty == "String" || fty == "Bytes") && st.op == 2 {
                     return eo.pre + ev.pre + acc + " = keel_str_concat(" + acc + ", " + vc + ");\n"
                 }
                 let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
@@ -1442,8 +1351,7 @@ impl Codegen {
                     let iv = "__li_" + self.next_tmp().to_string()
                     let cur = "(*(" + ect + " *)keel_list_get_ptr_sized(" + eo.code + ", " + iv + ", (int32_t)sizeof(" + ect + ")))"
                     let mut rhs_expr = ""
-                    let ebase = self.unwrap_newtype(elem_ty)
-                    if (ebase == "String" || ebase == "Bytes") && st.op == 2 {
+                    if (elem_ty == "String" || elem_ty == "Bytes") && st.op == 2 {
                         rhs_expr = "keel_str_concat(" + cur + ", " + vc + ")"
                     } else {
                         let bop = if st.op == 2 { "+" } else if st.op == 3 { "-" } else if st.op == 4 { "*" } else { "/" }
@@ -1456,8 +1364,7 @@ impl Codegen {
                     let ev = self.emit_expr(st.expr_id, elem_ty)?
                     self.check_nominal_compat(elem_ty, ev.ty, st.line)?
                     let vc = self.coerce(ev.code, ev.ty, elem_ty)
-                    let ebase = self.unwrap_newtype(elem_ty)
-                    if ebase == "String" || ebase == "Bytes" {
+                    if elem_ty == "String" || elem_ty == "Bytes" {
                         if st.op == 1 {
                             return eo.pre + ei.pre + ev.pre + "keel_strvec_set(" + eo.code + ", " + ei.code + ", " + vc + ");\n"
                         }
@@ -1508,8 +1415,7 @@ impl Codegen {
                     }
                 }
             }
-            let tbase = self.unwrap_newtype(et.ty)
-            if (tbase == "String" || tbase == "Bytes") && st.op == 2 {
+            if (et.ty == "String" || et.ty == "Bytes") && st.op == 2 {
                 return et.pre + ev.pre + et.code + " = keel_str_concat(" + et.code + ", " + vc + ");\n"
             }
             let ops = if st.op == 1 { "=" } else if st.op == 2 { "+=" } else if st.op == 3 { "-=" } else if st.op == 4 { "*=" } else { "/=" }
@@ -1560,20 +1466,6 @@ impl Codegen {
             }
             return "for (;;) {\n" + ec.pre + "if (!(" + ec.code + ")) break;\n" + body_c + "}\n"
         }
-        if st.kind == STMT_WHILE_LET {
-            let es = self.emit_expr(st.expr_id, "")?
-            let sct = self.c_type(es.ty)
-            let sv = "__wls_" + self.next_tmp().to_string()
-            self.push_scope()
-            let pm = self.emit_pat_match(sv, es.ty, st.ty_id)
-            let br = self.emit_block_ex(st.block_id, "", true, List.new())?
-            self.pop_scope()
-            let mut body_c = br.code
-            if br.has_tail && br.tail_code.len() > 0 && br.tail_code != "0" {
-                body_c = body_c + "(void)(" + br.tail_code + ");\n"
-            }
-            return "for (;;) {\n" + es.pre + sct + " " + sv + " = " + es.code + ";\nif (!(" + pm.code + ")) break;\n" + pm.pre + body_c + "}\n"
-        }
         if st.kind == STMT_FOR_RANGE {
             let es = self.emit_expr(st.expr_id, "Int")?
             let ee = self.emit_expr(st.expr2_id, "Int")?
@@ -1592,48 +1484,25 @@ impl Codegen {
         }
         if st.kind == STMT_FOR_IN {
             let ei = self.emit_expr(st.expr_id, "")?
-            let iter_base = self.unwrap_newtype(ei.ty)
-            let elem_ty = if ty_is_list(ei.ty) || ty_is_shared_vec(ei.ty) { ty_inner(ei.ty) } else if iter_base == "String" || iter_base == "Bytes" { "Byte" } else { "Int" }
+            let elem_ty = if ty_is_list(ei.ty) || ty_is_shared_vec(ei.ty) { ty_inner(ei.ty) } else if ei.ty == "String" || ei.ty == "Bytes" { "Byte" } else { "Int" }
             let ect = self.c_type(elem_ty)
             let lv = "__lst_" + self.next_tmp().to_string()
             let idxv = "__idx_" + self.next_tmp().to_string()
-            let iv = if st.names.len() > 0 {
-                "__titem_" + self.next_tmp().to_string()
-            } else {
-                "v_" + sanitize_ident(st.name) + "_" + self.next_tmp().to_string()
-            }
+            let iv = "v_" + sanitize_ident(st.name) + "_" + self.next_tmp().to_string()
             self.push_scope()
-            let mut tup_decls = Buf.new(64)
-            if st.names.len() > 0 {
-                let etys = if ty_is_tuple(elem_ty) { ty_tuple_elems(elem_ty) } else { List.new() }
-                let mut ti = 0
-                while ti < st.names.len() {
-                    let tnm = st.names.get(ti)
-                    if tnm != "_" {
-                        let tty = if ti < etys.len() { etys.get(ti) } else { "Int" }
-                        let tct = self.c_type(tty)
-                        let tv = "v_" + sanitize_ident(tnm) + "_" + self.next_tmp().to_string()
-                        tup_decls.push(tct + " " + tv + " = " + iv + ".f" + ti.to_string() + ";\n")
-                        self.define_var(LocalVar { name: tnm, c_name: tv, ty: tty, is_mut: false, is_ptr: false, drop_skip: "" })
-                    }
-                    ti += 1
-                }
-            } else {
-                self.define_var(LocalVar { name: st.name, c_name: iv, ty: elem_ty, is_mut: false, is_ptr: false, drop_skip: "" })
-            }
+            self.define_var(LocalVar { name: st.name, c_name: iv, ty: elem_ty, is_mut: false, is_ptr: false, drop_skip: "" })
             let br = self.emit_block_ex(st.block_id, "", true, List.new())?
             self.pop_scope()
-            let mut body_c = tup_decls.finish() + br.code
+            let mut body_c = br.code
             if br.has_tail && br.tail_code.len() > 0 && br.tail_code != "0" {
                 body_c = body_c + "(void)(" + br.tail_code + ");\n"
             }
-            if iter_base == "String" || iter_base == "Bytes" {
+            if ei.ty == "String" || ei.ty == "Bytes" {
                 return ei.pre + "KeelStr " + lv + " = " + ei.code + ";\nfor (int64_t " + idxv + " = 0; " + idxv + " < " + lv + ".len; " + idxv + "++) {\nuint8_t " + iv + " = (uint8_t)" + lv + ".ptr[" + idxv + "];\n" + body_c + "}\n"
             }
             if ty_is_shared_vec(ei.ty) {
                 let lenv = "__len_" + self.next_tmp().to_string()
-                let ebase = self.unwrap_newtype(elem_ty)
-                if ebase == "String" || ebase == "Bytes" {
+                if elem_ty == "String" || elem_ty == "Bytes" {
                     return ei.pre + "int64_t " + lv + " = " + ei.code + ";\nint64_t " + lenv + " = keel_strvec_len(" + lv + ");\nfor (int64_t " + idxv + " = 0; " + idxv + " < " + lenv + "; " + idxv + "++) {\nKeelStr " + iv + " = keel_strvec_get(" + lv + ", " + idxv + ");\n" + body_c + "}\n"
                 }
                 let raw = "keel_intvec_get(" + lv + ", " + idxv + ")"
@@ -1665,8 +1534,7 @@ impl Codegen {
     }
 
     fn pack_map_val(mut self, vc: String, vt: String) -> ExprRes {
-        let base = self.unwrap_newtype(vt)
-        if base == "Int" || base == "Bool" || base == "Byte" || base == "Unit" {
+        if vt == "Int" || vt == "Bool" || vt == "Byte" || vt == "Unit" {
             return ExprRes { pre: "", code: "(int64_t)(" + vc + ")", ty: "Int" }
         }
         let ct = self.c_type(vt)
@@ -1676,68 +1544,11 @@ impl Codegen {
     }
 
     fn unpack_map_val(mut self, raw_var: String, vt: String) -> String {
-        let base = self.unwrap_newtype(vt)
-        if base == "Int" || base == "Unit" { return raw_var }
-        if base == "Bool" { return "(" + raw_var + " != 0)" }
-        if base == "Byte" { return "((uint8_t)" + raw_var + ")" }
+        if vt == "Int" || vt == "Unit" { return raw_var }
+        if vt == "Bool" { return "(" + raw_var + " != 0)" }
+        if vt == "Byte" { return "((uint8_t)" + raw_var + ")" }
         let ct = self.c_type(vt)
         "(*(" + ct + " *)(intptr_t)" + raw_var + ")"
-    }
-
-    fn resolve_cap(self, raw: String, line: Int) -> CapInfo ! String {
-        let dot = raw.index_of(".", 0)
-        if dot > 0 {
-            let m = raw.slice(0, dot)
-            let cname = raw.slice(dot + 1, raw.len())
-            let mk = self.mk_key(self.cur_mod, m)
-            if self.mod_alias_lookup.has(mk) {
-                let tm = self.mod_alias_lookup.get(mk).unwrap()
-                let ck = self.mk_key(tm, cname)
-                if self.cap_lookup.has(ck) {
-                    let ckey = self.cap_lookup.get(ck).unwrap()
-                    if self.caps.has(ckey) {
-                        return self.caps.get(ckey).unwrap()
-                    }
-                }
-            }
-            return Err("line " + line.to_string() + ": unknown capability '" + raw + "'")
-        }
-        let ck = self.mk_key(self.cur_mod, raw)
-        if self.cap_lookup.has(ck) {
-            let ckey = self.cap_lookup.get(ck).unwrap()
-            if self.caps.has(ckey) {
-                return self.caps.get(ckey).unwrap()
-            }
-        }
-        Err("line " + line.to_string() + ": unknown capability '" + raw + "'")
-    }
-
-    fn emit_cap_call(mut self, ci: CapInfo, method: String, line: Int) -> ExprRes ! String {
-        if method == "has" {
-            return ExprRes { pre: "", code: "keel_cap_has(" + ci.id.to_string() + ")", ty: "Bool" }
-        }
-        if method == "get" {
-            let raw = "keel_cap_get_checked(" + ci.id.to_string() + ", \"" + escape_c_str(ci.name) + "\")"
-            if ci.ty == "Int" || ci.ty == "Unit" || ty_is_shared_vec(ci.ty) || ty_is_shared_map(ci.ty) {
-                return ExprRes { pre: "", code: raw, ty: ci.ty }
-            }
-            if ci.ty == "Bool" {
-                return ExprRes { pre: "", code: "(" + raw + " != 0)", ty: "Bool" }
-            }
-            if ci.ty == "Byte" {
-                return ExprRes { pre: "", code: "((uint8_t)" + raw + ")", ty: "Byte" }
-            }
-            if ci.ty == "Float" {
-                return ExprRes { pre: "", code: "keel_bits_to_float(" + raw + ")", ty: "Float" }
-            }
-            if ty_is_shared(ci.ty) || ty_is_box(ci.ty) || ci.ty == "Buf" {
-                let ct = self.c_type(ci.ty)
-                return ExprRes { pre: "", code: "((" + ct + ")(intptr_t)" + raw + ")", ty: ci.ty }
-            }
-            let ct = self.c_type(ci.ty)
-            return ExprRes { pre: "", code: "(*(" + ct + " *)(intptr_t)" + raw + ")", ty: ci.ty }
-        }
-        Err("line " + line.to_string() + ": unknown capability method '" + ci.name + "." + method + "' (expected 'get' or 'has')")
     }
 
     fn fn_sig_to_ty(self, sig: FnSig) -> String {
@@ -1843,8 +1654,7 @@ impl Codegen {
                 self.check_nominal_compat(el.ty, er.ty, e.line)?
             }
             let pre = el.pre + er.pre
-            let lbase = self.unwrap_newtype(el.ty)
-            if lbase == "String" || lbase == "Bytes" {
+            if el.ty == "String" || el.ty == "Bytes" {
                 if op == BOP_ADD {
                     return ExprRes { pre: pre, code: "keel_str_concat(" + el.code + ", " + self.val_to_str(er.code, er.ty) + ")", ty: el.ty }
                 }
@@ -2074,16 +1884,14 @@ impl Codegen {
             if ty_is_shared_vec(eo.ty) {
                 let ei = self.emit_expr(e.b, "Int")?
                 let elem_ty = ty_inner(eo.ty)
-                let ebase = self.unwrap_newtype(elem_ty)
-                if ebase == "String" || ebase == "Bytes" {
+                if elem_ty == "String" || elem_ty == "Bytes" {
                     return ExprRes { pre: eo.pre + ei.pre, code: "keel_strvec_get(" + eo.code + ", " + ei.code + ")", ty: elem_ty }
                 }
                 let raw = "keel_intvec_get(" + eo.code + ", " + ei.code + ")"
                 let unpacked = self.unpack_shared_i64(raw, elem_ty)
                 return ExprRes { pre: eo.pre + ei.pre, code: unpacked, ty: elem_ty }
             }
-            let obase = self.unwrap_newtype(eo.ty)
-            if obase == "String" || obase == "Bytes" {
+            if eo.ty == "String" || eo.ty == "Bytes" {
                 let ei = self.emit_expr(e.b, "Int")?
                 return ExprRes { pre: eo.pre + ei.pre, code: "keel_str_byte_at(" + eo.code + ", " + ei.code + ")", ty: "Byte" }
             }
@@ -2144,68 +1952,6 @@ impl Codegen {
             pre = pre + "if (" + ov + ".is_some) { " + resv + " = " + ov + ".val; } else {\n" + er.pre + resv + " = " + self.coerce(er.code, er.ty, inner_ty) + ";\n}\n"
             return ExprRes { pre: pre, code: resv, ty: inner_ty }
         }
-        if e.kind == EXPR_CATCH {
-            let el = self.emit_expr(e.a, "")?
-            let ok_ty = if ty_is_res(el.ty) { ty_inner(el.ty) } else { el.ty }
-            let rct = self.c_type(el.ty)
-            let rv = "__cr_" + self.next_tmp().to_string()
-            let outv = "__co_" + self.next_tmp().to_string()
-            let ok_ct = self.c_type(ok_ty)
-            let ev = "v_" + sanitize_ident(e.s1) + "_" + self.next_tmp().to_string()
-            self.push_scope()
-            self.define_var(LocalVar { name: e.s1, c_name: ev, ty: "Err", is_mut: false, is_ptr: false, drop_skip: "" })
-            let br = self.emit_block(e.b, ok_ty)?
-            self.pop_scope()
-            let mut pre = el.pre
-            pre = pre + rct + " " + rv + " = " + el.code + ";\n"
-            pre = pre + ok_ct + " " + outv + ";\n"
-            pre = pre + "if (" + rv + ".is_ok) { " + outv + " = " + rv + ".ok; } else {\nKeelErr " + ev + " = " + rv + ".err;\n" + br.code
-            if br.has_tail {
-                pre = pre + outv + " = " + self.coerce(br.tail_code, br.tail_ty, ok_ty) + ";\n"
-            }
-            pre = pre + "}\n"
-            return ExprRes { pre: pre, code: outv, ty: ok_ty }
-        }
-        if e.kind == EXPR_WITH {
-            let mut pre = Buf.new(256)
-            let mut restores: List[String] = List.new()
-            let mut i = 0
-            while i < e.strs.len() {
-                let cname = e.strs.get(i)
-                let ci = self.resolve_cap(cname, e.line)?
-                let ev = self.emit_expr(e.kids.get(i), ci.ty)?
-                if ev.ty != ci.ty && !(ty_is_opt(ci.ty) && ev.ty == ty_inner(ci.ty)) && !(ty_is_res(ci.ty) && ev.ty == ty_inner(ci.ty)) {
-                    return Err("line " + e.line.to_string() + ": capability '" + cname + "' expects type " + ci.ty + ", got " + ev.ty)
-                }
-                let vc = self.coerce(ev.code, ev.ty, ci.ty)
-                pre.push(ev.pre)
-                let mut packed_c = ""
-                if ci.ty == "Int" || ci.ty == "Unit" || ci.ty == "Bool" || ci.ty == "Byte" || ty_is_shared_vec(ci.ty) || ty_is_shared_map(ci.ty) {
-                    packed_c = "((int64_t)(" + vc + "))"
-                } else if ci.ty == "Float" {
-                    packed_c = "keel_float_to_bits(" + vc + ")"
-                } else if ty_is_shared(ci.ty) || ty_is_box(ci.ty) || ci.ty == "Buf" {
-                    packed_c = "((int64_t)(intptr_t)(" + vc + "))"
-                } else {
-                    let ct = self.c_type(ci.ty)
-                    let sv = "__capv_" + self.next_tmp().to_string()
-                    pre.push(ct + " " + sv + " = " + vc + ";\n")
-                    packed_c = "((int64_t)(intptr_t)&" + sv + ")"
-                }
-                let hv = "__cap_had_" + self.next_tmp().to_string()
-                let pv = "__cap_prev_" + self.next_tmp().to_string()
-                pre.push("bool " + hv + " = keel_cap_has(" + ci.id.to_string() + ");\n")
-                pre.push("int64_t " + pv + " = keel_cap_swap(" + ci.id.to_string() + ", " + packed_c + ");\n")
-                restores.push("keel_cap_restore(" + ci.id.to_string() + ", " + hv + ", " + pv + ");\n")
-                i += 1
-            }
-            let br = self.emit_block_ex(e.a, expected, false, restores)?
-            pre.push(br.code)
-            if br.has_tail {
-                return ExprRes { pre: pre.finish(), code: br.tail_code, ty: br.tail_ty }
-            }
-            return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
-        }
         if e.kind == EXPR_LAMBDA {
             return self.emit_lambda(e, expected)
         }
@@ -2262,12 +2008,6 @@ impl Codegen {
         } else if st.kind == STMT_WHILE {
             self.collect_free_expr(st.expr_id, bound, inout out, inout seen)
             self.collect_free_block(st.block_id, bound, inout out, inout seen)
-        } else if st.kind == STMT_WHILE_LET {
-            self.collect_free_expr(st.expr_id, bound, inout out, inout seen)
-            let mut nb: Map[String, Bool] = Map.new()
-            for k in bound.keys() { nb.set(k, true) }
-            self.collect_free_arm_binds(st.ty_id, inout nb)
-            self.collect_free_block(st.block_id, nb, inout out, inout seen)
         } else if st.kind == STMT_FOR_RANGE {
             self.collect_free_expr(st.expr_id, bound, inout out, inout seen)
             self.collect_free_expr(st.expr2_id, bound, inout out, inout seen)
@@ -2279,11 +2019,7 @@ impl Codegen {
             self.collect_free_expr(st.expr_id, bound, inout out, inout seen)
             let mut nb: Map[String, Bool] = Map.new()
             for k in bound.keys() { nb.set(k, true) }
-            if st.names.len() > 0 {
-                for nm in st.names { if nm != "_" { nb.set(nm, true) } }
-            } else {
-                nb.set(st.name, true)
-            }
+            nb.set(st.name, true)
             self.collect_free_block(st.block_id, nb, inout out, inout seen)
         }
     }
@@ -2328,15 +2064,6 @@ impl Codegen {
                 self.collect_free_arm_binds(aid, inout nb)
                 self.collect_free_expr(arm.body_expr, nb, inout out, inout seen)
             }
-        } else if e.kind == EXPR_CATCH {
-            self.collect_free_expr(e.a, bound, inout out, inout seen)
-            let mut nb: Map[String, Bool] = Map.new()
-            for k in bound.keys() { nb.set(k, true) }
-            nb.set(e.s1, true)
-            self.collect_free_block(e.b, nb, inout out, inout seen)
-        } else if e.kind == EXPR_WITH {
-            for k in e.kids { self.collect_free_expr(k, bound, inout out, inout seen) }
-            self.collect_free_block(e.a, bound, inout out, inout seen)
         } else if e.kind == EXPR_LAMBDA {
             let mut nb: Map[String, Bool] = Map.new()
             for k in bound.keys() { nb.set(k, true) }
@@ -2750,277 +2477,6 @@ impl Codegen {
         ExprRes { pre: pre.finish(), code: call_expr, ty: ret_ty }
     }
 
-    fn has_type_param(self, type_params: List[String], name: String) -> Bool {
-        for tp in type_params {
-            if tp == name { return true }
-        }
-        false
-    }
-
-    fn unify_type_node(self, ty_id: Int, actual: String, type_params: List[String], inout bindings: Map[String, String]) {
-        if ty_id < 0 || actual == "" || actual == "Unknown" { return }
-        let tn = self.prog.pool.types.get(ty_id)
-        if tn.kind == TY_UNIT { return }
-        if tn.kind == TY_TUPLE {
-            if ty_is_tuple(actual) {
-                let elems = ty_tuple_elems(actual)
-                let mut i = 0
-                while i < tn.args.len() && i < elems.len() {
-                    self.unify_type_node(tn.args.get(i), elems.get(i), type_params, inout bindings)
-                    i += 1
-                }
-            }
-            return
-        }
-        if tn.kind == TY_FN {
-            if ty_is_fn(actual) {
-                let aps = ty_fn_params(actual)
-                let mut i = 0
-                while i < tn.args.len() && i < aps.len() {
-                    self.unify_type_node(tn.args.get(i), aps.get(i), type_params, inout bindings)
-                    i += 1
-                }
-                if tn.ret >= 0 {
-                    self.unify_type_node(tn.ret, ty_fn_ret(actual), type_params, inout bindings)
-                }
-            }
-            return
-        }
-        let nm = tn.name
-        if tn.args.len() == 0 && self.has_type_param(type_params, nm) {
-            if !bindings.has(nm) {
-                bindings.set(nm, actual)
-            }
-            return
-        }
-        if nm == "List" && ty_is_list(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "Map" && ty_is_map(actual) {
-            if tn.args.len() >= 2 {
-                self.unify_type_node(tn.args.get(1), ty_inner(actual), type_params, inout bindings)
-            } else if tn.args.len() == 1 {
-                self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-            }
-        } else if nm == "Option" && ty_is_opt(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "Result" && ty_is_res(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "Box" && ty_is_box(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "Shared" && ty_is_shared(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "SharedVec" && ty_is_shared_vec(actual) && tn.args.len() > 0 {
-            self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-        } else if nm == "SharedMap" && ty_is_shared_map(actual) {
-            if tn.args.len() >= 2 {
-                self.unify_type_node(tn.args.get(1), ty_inner(actual), type_params, inout bindings)
-            } else if tn.args.len() == 1 {
-                self.unify_type_node(tn.args.get(0), ty_inner(actual), type_params, inout bindings)
-            }
-        }
-    }
-
-    fn resolve_type_partial(self, mod_idx: Int, ty_id: Int, type_params: List[String], bindings: Map[String, String]) -> String {
-        if ty_id < 0 { return "Unit" }
-        let tn = self.prog.pool.types.get(ty_id)
-        if tn.kind == TY_UNIT { return "Unit" }
-        if tn.kind == TY_TUPLE {
-            let mut elems: List[String] = List.new()
-            for a in tn.args {
-                elems.push(self.resolve_type_partial(mod_idx, a, type_params, bindings))
-            }
-            return ty_make_tuple(elems)
-        }
-        if tn.kind == TY_FN {
-            let mut ps: List[String] = List.new()
-            for a in tn.args {
-                ps.push(self.resolve_type_partial(mod_idx, a, type_params, bindings))
-            }
-            let rt = if tn.ret >= 0 { self.resolve_type_partial(mod_idx, tn.ret, type_params, bindings) } else { "Unit" }
-            return ty_make_fn(ps, rt)
-        }
-        let nm = tn.name
-        if tn.args.len() == 0 && self.has_type_param(type_params, nm) {
-            if bindings.has(nm) { return bindings.get(nm).unwrap() }
-            return "Unknown"
-        }
-        if nm == "List" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "List:" + inner
-        }
-        if nm == "Map" {
-            let inner = if tn.args.len() > 1 { self.resolve_type_partial(mod_idx, tn.args.get(1), type_params, bindings) } else if tn.args.len() == 1 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "Map:" + inner
-        }
-        if nm == "Option" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "Option:" + inner
-        }
-        if nm == "Result" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "Result:" + inner
-        }
-        if nm == "Box" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "Box:" + inner
-        }
-        if nm == "Shared" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "Shared:" + inner
-        }
-        if nm == "SharedVec" {
-            let inner = if tn.args.len() > 0 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "SharedVec:" + inner
-        }
-        if nm == "SharedMap" {
-            let inner = if tn.args.len() > 1 { self.resolve_type_partial(mod_idx, tn.args.get(1), type_params, bindings) } else if tn.args.len() == 1 { self.resolve_type_partial(mod_idx, tn.args.get(0), type_params, bindings) } else { "Unknown" }
-            return "SharedMap:" + inner
-        }
-        self.resolve_type(mod_idx, ty_id)
-    }
-
-    fn emit_generic_call(mut self, base_cn: String, gen_mod: Int, item_id: Int, arg_ids: List[Int], expected: String, line: Int) -> ExprRes ! String {
-        let it = self.prog.pool.items.get(item_id)
-        let mut bindings: Map[String, String] = Map.new()
-        if expected.len() > 0 {
-            if it.is_fallible {
-                if ty_is_res(expected) {
-                    self.unify_type_node(it.ret_ty, ty_inner(expected), it.type_params, inout bindings)
-                }
-            } else {
-                self.unify_type_node(it.ret_ty, expected, it.type_params, inout bindings)
-            }
-        }
-
-        let mut emitted_pre: List[String] = List.filled(arg_ids.len(), "")
-        let mut emitted_code: List[String] = List.filled(arg_ids.len(), "")
-        let mut emitted_ty: List[String] = List.filled(arg_ids.len(), "")
-        let mut emitted_done: List[Bool] = List.filled(arg_ids.len(), false)
-
-        // Pass A: emit all non-lambda arguments and unify with parameter types
-        let mut i = 0
-        while i < arg_ids.len() {
-            let a_node = self.prog.pool.exprs.get(arg_ids.get(i))
-            if a_node.kind != EXPR_LAMBDA {
-                let mut hint = ""
-                if i < it.params.len() {
-                    let pn = self.prog.pool.params.get(it.params.get(i))
-                    let ph = self.resolve_type_partial(gen_mod, pn.ty_id, it.type_params, bindings)
-                    if ph != "Unknown" { hint = ph }
-                }
-                let ea = self.emit_expr(arg_ids.get(i), hint)?
-                if i < it.params.len() {
-                    let pn = self.prog.pool.params.get(it.params.get(i))
-                    self.unify_type_node(pn.ty_id, ea.ty, it.type_params, inout bindings)
-                }
-                emitted_pre.set(i, ea.pre)
-                emitted_code.set(i, ea.code)
-                emitted_ty.set(i, ea.ty)
-                emitted_done.set(i, true)
-            }
-            i += 1
-        }
-        // Pass B: emit lambda arguments using bound type parameters
-        i = 0
-        while i < arg_ids.len() {
-            if !emitted_done.get(i) {
-                let mut hint = ""
-                if i < it.params.len() {
-                    let pn = self.prog.pool.params.get(it.params.get(i))
-                    let ph = self.resolve_type_partial(gen_mod, pn.ty_id, it.type_params, bindings)
-                    if ph != "Unknown" { hint = ph }
-                }
-                let ea = self.emit_expr(arg_ids.get(i), hint)?
-                if i < it.params.len() {
-                    let pn = self.prog.pool.params.get(it.params.get(i))
-                    self.unify_type_node(pn.ty_id, ea.ty, it.type_params, inout bindings)
-                }
-                emitted_pre.set(i, ea.pre)
-                emitted_code.set(i, ea.code)
-                emitted_ty.set(i, ea.ty)
-                emitted_done.set(i, true)
-            }
-            i += 1
-        }
-
-        // Fill any remaining unbound type params with Int
-        for tp in it.type_params {
-            if !bindings.has(tp) { bindings.set(tp, "Int") }
-        }
-
-        // Build mangled specialized C name
-        let mut suffix: List[String] = List.new()
-        for tp in it.type_params {
-            suffix.push(ty_mangle(bindings.get(tp).unwrap()))
-        }
-        let spec_cn = base_cn + "__G_" + suffix.join("__")
-
-        // Resolve specialized signature under (gen_mod, bindings)
-        let saved_env = self.type_env
-        let saved_mod = self.cur_mod
-        self.type_env = bindings
-        self.cur_mod = gen_mod
-
-        let mut params: List[ParamInfo] = List.new()
-        for pid in it.params {
-            let pn = self.prog.pool.params.get(pid)
-            let pty = self.resolve_type(gen_mod, pn.ty_id)
-            params.push(ParamInfo { name: pn.name, ty: pty, is_mut: pn.is_mut, is_inout: pn.is_inout })
-        }
-        let mut ret = if it.ret_ty >= 0 { self.resolve_type(gen_mod, it.ret_ty) } else { "Unit" }
-        if it.is_fallible { ret = "Result:" + ret }
-        let spec_sig = FnSig {
-            c_name: spec_cn,
-            params: params,
-            ret: ret,
-            is_fallible: it.is_fallible,
-            is_extern: false,
-        }
-
-        // Monomorphize once per concrete type instantiation
-        if !self.monomorphized.has(spec_cn) {
-            self.monomorphized.set(spec_cn, true)
-            let saved_scopes = self.scopes
-            let saved_cleanups = self.cleanups
-            let saved_ret = self.cur_fn_ret
-            let saved_fall = self.cur_fn_fallible
-
-            let fn_res = self.emit_fn(spec_sig, it.block_id)
-
-            self.scopes = saved_scopes
-            self.cleanups = saved_cleanups
-            self.cur_fn_ret = saved_ret
-            self.cur_fn_fallible = saved_fall
-            self.type_env = saved_env
-            self.cur_mod = saved_mod
-
-            let fr = fn_res?
-            self.lifted_decls.push(fr.pre)
-            self.lifted_defs.push(fr.code)
-        } else {
-            self.type_env = saved_env
-            self.cur_mod = saved_mod
-        }
-
-        let mut pre = Buf.new(256)
-        let mut c_args: List[String] = List.new()
-        i = 0
-        while i < arg_ids.len() {
-            pre.push(emitted_pre.get(i))
-            let ac = emitted_code.get(i)
-            let at = emitted_ty.get(i)
-            if i < spec_sig.params.len() {
-                let pty = spec_sig.params.get(i).ty
-                self.check_nominal_compat(pty, at, line)?
-                c_args.push(self.coerce(ac, at, pty))
-            } else {
-                c_args.push(ac)
-            }
-            i += 1
-        }
-        ExprRes { pre: pre.finish(), code: spec_cn + "(" + c_args.join(", ") + ")", ty: spec_sig.ret }
-    }
-
     fn emit_list_sort_by(mut self, elem_ty: String) -> String {
         let ect = self.c_type(elem_ty)
         let m = ty_mangle(elem_ty)
@@ -3117,8 +2573,7 @@ impl Codegen {
                 let eb = self.emit_expr(e.kids.get(1), ea.ty)?
                 self.check_nominal_compat(ea.ty, eb.ty, e.line)?
                 let mut pre = ea.pre + eb.pre
-                let eff_t = self.unwrap_newtype(ea.ty)
-                let eq_c = if eff_t == "String" || eff_t == "Bytes" { "keel_str_eq(" + ea.code + ", " + eb.code + ")" } else { "((" + ea.code + ") == (" + eb.code + "))" }
+                let eq_c = if ea.ty == "String" || ea.ty == "Bytes" { "keel_str_eq(" + ea.code + ", " + eb.code + ")" } else { "((" + ea.code + ") == (" + eb.code + "))" }
                 pre = pre + "if (!" + eq_c + ") keel_trap(\"assert_eq failed\");\n"
                 return ExprRes { pre: pre, code: "0", ty: "Unit" }
             }
@@ -3202,28 +2657,10 @@ impl Codegen {
                     return self.emit_closure_call("", callee_c, lv.ty, e.kids, e.line)
                 }
             }
-            // Nominal newtype constructor: DocId(expr)
-            let ntk = self.mk_key(self.cur_mod, name)
-            if self.type_lookup.has(ntk) {
-                let tv = self.type_lookup.get(ntk).unwrap()
-                if tv.starts_with("N:") {
-                    let cn = tv.slice(2, tv.len())
-                    let base_ty = if self.newtypes.has(cn) { self.newtypes.get(cn).unwrap() } else { "Int" }
-                    let ev = self.emit_expr(e.kids.get(0), base_ty)?
-                    self.check_nominal_compat(base_ty, ev.ty, e.line)?
-                    let cv = self.coerce(ev.code, ev.ty, base_ty)
-                    return ExprRes { pre: ev.pre, code: cv, ty: "Newtype:" + cn }
-                }
-            }
-            // User function in current or imported module (generic or direct)
+            // User function in current or imported module
             let fk = self.mk_key(self.cur_mod, name)
             if self.fn_lookup.has(fk) {
                 let cn = self.fn_lookup.get(fk).unwrap()
-                if self.generic_fns.has(cn) {
-                    let gid = self.generic_fns.get(cn).unwrap()
-                    let gmod = self.generic_fn_mods.get(cn).unwrap()
-                    return self.emit_generic_call(cn, gmod, gid, e.kids, expected, e.line)
-                }
                 if self.fns.has(cn) {
                     return self.emit_direct_call(self.fns.get(cn).unwrap(), e.kids, e.line)
                 }
@@ -3308,16 +2745,14 @@ impl Codegen {
                     pre.push(ev.pre)
                     pre.push(ict + " *" + sv + " = (" + ict + " *)keel_shared_alloc(sizeof(" + ict + "));\n*" + sv + " = " + ev.code + ";\n")
                     pre.push(moved_c)
-                    let ebase = self.unwrap_newtype(ev.ty)
-                    if ebase == "String" || ebase == "Bytes" {
+                    if ev.ty == "String" || ev.ty == "Bytes" {
                         pre.push("*" + sv + " = keel_str_persist(*" + sv + ");\n")
                     } else if ty_is_struct(ev.ty) {
                         let cn = ev.ty.slice(7, ev.ty.len())
                         if self.structs.has(cn) {
                             let si = self.structs.get(cn).unwrap()
                             for fi in si.fields {
-                                let fbase = self.unwrap_newtype(fi.ty)
-                                if fbase == "String" || fbase == "Bytes" {
+                                if fi.ty == "String" || fi.ty == "Bytes" {
                                     let fnm = sanitize_ident(fi.name)
                                     pre.push(sv + "->" + fnm + " = keel_str_persist(" + sv + "->" + fnm + ");\n")
                                 }
@@ -3339,15 +2774,13 @@ impl Codegen {
                 }
                 if base == "SharedVec" && field == "new" {
                     let inner = if ty_is_shared_vec(expected) && ty_inner(expected) != "Unknown" { ty_inner(expected) } else { "Int" }
-                    let ibase = self.unwrap_newtype(inner)
-                    let ctor = if ibase == "String" || ibase == "Bytes" { "keel_strvec_new()" } else { "keel_intvec_new()" }
+                    let ctor = if inner == "String" || inner == "Bytes" { "keel_strvec_new()" } else { "keel_intvec_new()" }
                     return ExprRes { pre: "", code: ctor, ty: "SharedVec:" + inner }
                 }
                 if base == "SharedVec" && field == "with_cap" {
                     let inner = if ty_is_shared_vec(expected) && ty_inner(expected) != "Unknown" { ty_inner(expected) } else { "Int" }
-                    let ibase = self.unwrap_newtype(inner)
                     let ea = self.emit_expr(e.kids.get(0), "Int")?
-                    let ctor = if ibase == "String" || ibase == "Bytes" { "keel_strvec_new_cap(" + ea.code + ")" } else { "keel_intvec_new_cap(" + ea.code + ")" }
+                    let ctor = if inner == "String" || inner == "Bytes" { "keel_strvec_new_cap(" + ea.code + ")" } else { "keel_intvec_new_cap(" + ea.code + ")" }
                     return ExprRes { pre: ea.pre, code: ctor, ty: "SharedVec:" + inner }
                 }
                 if base == "SharedVec" && field == "filled" {
@@ -3355,9 +2788,8 @@ impl Codegen {
                     let e1 = self.emit_expr(e.kids.get(0), "Int")?
                     let e2 = self.emit_expr(e.kids.get(1), val_hint)?
                     let inner = if val_hint.len() > 0 { val_hint } else { e2.ty }
-                    let ibase = self.unwrap_newtype(inner)
                     let pre = e1.pre + e2.pre
-                    if ibase == "String" || ibase == "Bytes" {
+                    if inner == "String" || inner == "Bytes" {
                         return ExprRes { pre: pre, code: "keel_strvec_filled(" + e1.code + ", " + e2.code + ")", ty: "SharedVec:" + inner }
                     }
                     let packed = self.pack_shared_i64(e2.code, inner)
@@ -3376,39 +2808,13 @@ impl Codegen {
                     return ExprRes { pre: "", code: "0LL", ty: "SharedMap:" + inner }
                 }
 
-                // Unqualified typed capability call: Cap.get() / Cap.has()
-                let cap_k = self.mk_key(self.cur_mod, base)
-                if self.cap_lookup.has(cap_k) {
-                    let ckey = self.cap_lookup.get(cap_k).unwrap()
-                    if self.caps.has(ckey) {
-                        return self.emit_cap_call(self.caps.get(ckey).unwrap(), field, e.line)
-                    }
-                }
-
-                // Module-qualified newtype ctor or function call: mod.DocId(...) / mod.fn(...)
+                // Module-qualified function call: mod.fn(...)
                 let mk = self.mk_key(self.cur_mod, base)
                 if self.mod_alias_lookup.has(mk) {
                     let tm = self.mod_alias_lookup.get(mk).unwrap()
-                    let mtk = self.mk_key(tm, field)
-                    if self.type_lookup.has(mtk) {
-                        let tv = self.type_lookup.get(mtk).unwrap()
-                        if tv.starts_with("N:") {
-                            let cn = tv.slice(2, tv.len())
-                            let base_ty = if self.newtypes.has(cn) { self.newtypes.get(cn).unwrap() } else { "Int" }
-                            let ev = self.emit_expr(e.kids.get(0), base_ty)?
-                            self.check_nominal_compat(base_ty, ev.ty, e.line)?
-                            let cv = self.coerce(ev.code, ev.ty, base_ty)
-                            return ExprRes { pre: ev.pre, code: cv, ty: "Newtype:" + cn }
-                        }
-                    }
                     let fk = self.mk_key(tm, field)
                     if self.fn_lookup.has(fk) {
                         let cn = self.fn_lookup.get(fk).unwrap()
-                        if self.generic_fns.has(cn) {
-                            let gid = self.generic_fns.get(cn).unwrap()
-                            let gmod = self.generic_fn_mods.get(cn).unwrap()
-                            return self.emit_generic_call(cn, gmod, gid, e.kids, expected, e.line)
-                        }
                         if self.fns.has(cn) {
                             return self.emit_direct_call(self.fns.get(cn).unwrap(), e.kids, e.line)
                         }
@@ -3431,20 +2837,13 @@ impl Codegen {
                 }
             }
 
-            // Qualified module.Cap.get()/has() or module.Type.method(...)
+            // Qualified module.Type.method(...)
             if obj_node.kind == EXPR_FIELD {
                 let inner_base = self.prog.pool.exprs.get(obj_node.a)
                 if inner_base.kind == EXPR_IDENT {
                     let mk = self.mk_key(self.cur_mod, inner_base.s1)
                     if self.mod_alias_lookup.has(mk) {
                         let tm = self.mod_alias_lookup.get(mk).unwrap()
-                        let cap_k = self.mk_key(tm, obj_node.s1)
-                        if self.cap_lookup.has(cap_k) {
-                            let ckey = self.cap_lookup.get(cap_k).unwrap()
-                            if self.caps.has(ckey) {
-                                return self.emit_cap_call(self.caps.get(ckey).unwrap(), field, e.line)
-                            }
-                        }
                         let tk = self.mk_key(tm, obj_node.s1)
                         if self.type_lookup.has(tk) {
                             let tv = self.type_lookup.get(tk).unwrap()
@@ -3582,9 +2981,9 @@ impl Codegen {
         let mut pre = Buf.new(256)
         pre.push(pre_in)
 
-        // User impl methods (struct, enum, or nominal newtype)
-        if ty_is_struct(ot) || ty_is_enum(ot) || ty_is_newtype(ot) {
-            let cn = if ty_is_struct(ot) { ot.slice(7, ot.len()) } else if ty_is_enum(ot) { ot.slice(5, ot.len()) } else { ot.slice(8, ot.len()) }
+        // User impl methods (struct or enum)
+        if ty_is_struct(ot) || ty_is_enum(ot) {
+            let cn = if ty_is_struct(ot) { ot.slice(7, ot.len()) } else { ot.slice(5, ot.len()) }
             let mkey = cn + "::" + method
             if self.methods.has(mkey) {
                 let sig = self.methods.get(mkey).unwrap()
@@ -3606,19 +3005,6 @@ impl Codegen {
                 }
                 return ExprRes { pre: pre.finish(), code: sig.c_name + "(" + cargs.join(", ") + ")", ty: sig.ret }
             }
-        }
-
-        // Nominal newtype built-ins
-        if ty_is_newtype(ot) {
-            let cn = ot.slice(8, ot.len())
-            if method == "raw" {
-                let base_ty = if self.newtypes.has(cn) { self.newtypes.get(cn).unwrap() } else { "Int" }
-                return ExprRes { pre: pre.finish(), code: oc, ty: base_ty }
-            }
-            if method == "to_string" {
-                return ExprRes { pre: pre.finish(), code: self.val_to_str(oc, ot), ty: "String" }
-            }
-            return Err("unknown method '" + method + "' on newtype " + cn)
         }
 
         // String built-ins
@@ -3934,8 +3320,8 @@ impl Codegen {
                 pre.push("    keel_shared_free_raw(" + fv + ");\n}\n")
                 return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
             }
-            if ty_is_struct(inner) || ty_is_enum(inner) || ty_is_newtype(inner) {
-                let cn = if ty_is_struct(inner) { inner.slice(7, inner.len()) } else if ty_is_enum(inner) { inner.slice(5, inner.len()) } else { inner.slice(8, inner.len()) }
+            if ty_is_struct(inner) || ty_is_enum(inner) {
+                let cn = if ty_is_struct(inner) { inner.slice(7, inner.len()) } else { inner.slice(5, inner.len()) }
                 let mkey = cn + "::" + method
                 if self.methods.has(mkey) {
                     let sig = self.methods.get(mkey).unwrap()
@@ -3961,8 +3347,7 @@ impl Codegen {
         }
         if ty_is_shared_vec(ot) {
             let inner = ty_inner(ot)
-            let ebase = self.unwrap_newtype(inner)
-            let is_str = ebase == "String" || ebase == "Bytes"
+            let is_str = inner == "String" || inner == "Bytes"
             if method == "is_null" { return ExprRes { pre: pre.finish(), code: "((" + oc + ") == 0)", ty: "Bool" } }
             if method == "is_empty" {
                 let f = if is_str { "keel_strvec_len" } else { "keel_intvec_len" }

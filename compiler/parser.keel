@@ -102,7 +102,7 @@ impl Parser {
             return t.text
         }
         // Allow contextual keywords as field/method/import names
-        if t.kind == TK_IN || t.kind == TK_AS || t.kind == TK_TEST || t.kind == TK_WITH || t.kind == TK_MODULE || t.kind == TK_CAPABILITY {
+        if t.kind == TK_IN || t.kind == TK_AS || t.kind == TK_TEST || t.kind == TK_MODULE {
             self.bump()
             return t.text
         }
@@ -206,45 +206,13 @@ impl Parser {
         if t.kind == TK_IMPL {
             return self.parse_impl()
         }
-        if t.kind == TK_CAPABILITY {
-            return self.parse_capability(is_pub)
-        }
         if t.kind == TK_CONST {
             return self.parse_const(is_pub)
         }
         if t.kind == TK_TEST {
             return self.parse_test()
         }
-        if t.kind == TK_IDENT && t.text == "type" {
-            return self.parse_type_alias(is_pub)
-        }
         Err("line " + t.line.to_string() + ": unexpected top-level token '" + t.text + "'")
-    }
-
-    fn parse_type_alias(mut self, is_pub: Bool) -> Int ! String {
-        let line = self.peek().line
-        self.bump() // 'type'
-        let name = self.expect_ident()?
-        self.expect(TK_EQ, "'='")?
-        let base_ty = self.parse_type()?
-        self.pool.add_item(ItemNode {
-            kind: ITEM_TYPE_ALIAS,
-            line: line,
-            name: name,
-            is_pub: is_pub,
-            c_symbol: "",
-            attrs: List.new(),
-            type_params: List.new(),
-            params: List.new(),
-            ret_ty: base_ty,
-            is_fallible: false,
-            err_types: List.new(),
-            block_id: -1,
-            fields: List.new(),
-            variants: List.new(),
-            methods: List.new(),
-            expr_id: -1,
-        })
     }
 
     fn parse_const(mut self, is_pub: Bool) -> Int ! String {
@@ -317,14 +285,6 @@ impl Parser {
         let line = self.peek().line
         self.expect(TK_FN, "'fn'")?
         let name = self.expect_ident()?
-        let mut type_params: List[String] = List.new()
-        if self.eat(TK_LBRACKET) {
-            while !self.check(TK_RBRACKET) && !self.check(TK_EOF) {
-                type_params.push(self.expect_ident()?)
-                if !self.eat(TK_COMMA) { break }
-            }
-            self.expect(TK_RBRACKET, "']'")?
-        }
         let params = self.parse_params()?
         let mut ret_ty = -1
         if self.eat(TK_ARROW) {
@@ -347,7 +307,6 @@ impl Parser {
             is_pub: is_pub,
             c_symbol: "",
             attrs: attrs,
-            type_params: type_params,
             params: params,
             ret_ty: ret_ty,
             is_fallible: is_fallible,
@@ -538,31 +497,6 @@ impl Parser {
             fields: List.new(),
             variants: List.new(),
             methods: methods,
-            expr_id: -1,
-        })
-    }
-
-    fn parse_capability(mut self, is_pub: Bool) -> Int ! String {
-        let line = self.peek().line
-        self.expect(TK_CAPABILITY, "'capability'")?
-        let name = self.expect_ident()?
-        self.expect(TK_COLON, "':'")?
-        let ty_id = self.parse_type()?
-        self.pool.add_item(ItemNode {
-            kind: ITEM_CAP,
-            line: line,
-            name: name,
-            is_pub: is_pub,
-            c_symbol: "",
-            attrs: List.new(),
-            params: List.new(),
-            ret_ty: ty_id,
-            is_fallible: false,
-            err_types: List.new(),
-            block_id: -1,
-            fields: List.new(),
-            variants: List.new(),
-            methods: List.new(),
             expr_id: -1,
         })
     }
@@ -777,20 +711,6 @@ impl Parser {
 
         if t.kind == TK_WHILE {
             self.bump()
-            if self.eat(TK_LET) {
-                let arm = self.parse_pattern()?
-                let arm_id = self.pool.add_arm(arm)
-                self.expect(TK_EQ, "'='")?
-                let prev = self.allow_struct_lit
-                self.allow_struct_lit = false
-                let scrut = self.parse_expr()?
-                self.allow_struct_lit = prev
-                let blk = self.parse_block()?
-                return self.pool.add_stmt(StmtNode {
-                    kind: STMT_WHILE_LET, line: line, name: "", is_mut: false, op: 0,
-                    ty_id: arm_id, target_id: -1, expr_id: scrut, expr2_id: -1, block_id: blk,
-                })
-            }
             let prev = self.allow_struct_lit
             self.allow_struct_lit = false
             let cond = self.parse_expr()?
@@ -804,22 +724,12 @@ impl Parser {
 
         if t.kind == TK_FOR {
             self.bump()
-            let mut vname = ""
-            let mut tnames: List[String] = List.new()
-            if self.eat(TK_LPAREN) {
-                while !self.check(TK_RPAREN) && !self.check(TK_EOF) {
-                    tnames.push(self.expect_ident()?)
-                    if !self.eat(TK_COMMA) { break }
-                }
-                self.expect(TK_RPAREN, "')'")?
-            } else {
-                vname = self.expect_ident()?
-            }
+            let vname = self.expect_ident()?
             self.expect(TK_IN, "'in'")?
             let prev = self.allow_struct_lit
             self.allow_struct_lit = false
             let first = self.parse_expr()?
-            if tnames.len() == 0 && self.eat(TK_DOTDOT) {
+            if self.eat(TK_DOTDOT) {
                 let end_e = self.parse_expr()?
                 self.allow_struct_lit = prev
                 let blk = self.parse_block()?
@@ -828,7 +738,7 @@ impl Parser {
                     ty_id: -1, target_id: -1, expr_id: first, expr2_id: end_e, block_id: blk,
                 })
             }
-            if tnames.len() == 0 && self.eat(TK_DOTDOTEQ) {
+            if self.eat(TK_DOTDOTEQ) {
                 let end_e = self.parse_expr()?
                 self.allow_struct_lit = prev
                 let blk = self.parse_block()?
@@ -840,7 +750,7 @@ impl Parser {
             self.allow_struct_lit = prev
             let blk = self.parse_block()?
             return self.pool.add_stmt(StmtNode {
-                kind: STMT_FOR_IN, line: line, name: vname, names: tnames, is_mut: false, op: 0,
+                kind: STMT_FOR_IN, line: line, name: vname, is_mut: false, op: 0,
                 ty_id: -1, target_id: -1, expr_id: first, expr2_id: -1, block_id: blk,
             })
         }
@@ -878,37 +788,18 @@ impl Parser {
     }
 
     fn parse_expr(mut self) -> Int ! String {
-        self.parse_catch_coalesce()
+        self.parse_coalesce()
     }
 
-    fn parse_catch_coalesce(mut self) -> Int ! String {
+    fn parse_coalesce(mut self) -> Int ! String {
         let mut lhs = self.parse_or()?
-        while true {
-            if self.eat(TK_QQ) {
-                let line = self.peek().line
-                let rhs = self.parse_or()?
-                let mut n = empty_expr(EXPR_COALESCE, line)
-                n.a = lhs
-                n.b = rhs
-                lhs = self.pool.add_expr(n)
-            } else if self.eat(TK_CATCH) {
-                let line = self.peek().line
-                self.expect(TK_LBRACE, "'{'")?
-                let mut err_var = "err"
-                if self.peek().kind == TK_IDENT && self.peek_at(1).kind == TK_FATARROW {
-                    err_var = self.expect_ident()?
-                    self.bump() // =>
-                }
-                let blk = self.parse_block_inner()?
-                self.expect(TK_RBRACE, "'}'")?
-                let mut n = empty_expr(EXPR_CATCH, line)
-                n.a = lhs
-                n.s1 = err_var
-                n.b = blk
-                lhs = self.pool.add_expr(n)
-            } else {
-                break
-            }
+        while self.eat(TK_QQ) {
+            let line = self.peek().line
+            let rhs = self.parse_or()?
+            let mut n = empty_expr(EXPR_COALESCE, line)
+            n.a = lhs
+            n.b = rhs
+            lhs = self.pool.add_expr(n)
         }
         lhs
     }
@@ -1346,7 +1237,6 @@ impl Parser {
         }
         if t.kind == TK_IF { return self.parse_if() }
         if t.kind == TK_MATCH { return self.parse_match() }
-        if t.kind == TK_WITH { return self.parse_with() }
         if t.kind == TK_ARENA {
             self.bump()
             let blk = self.parse_block()?
@@ -1525,29 +1415,5 @@ impl Parser {
             return ArmNode { pat_kind: PAT_IDENT, enum_name: "", variant: "", s_val: s, i_val: 0, b_val: false, bindings: List.new(), body_expr: -1 }
         }
         Err("line " + t.line.to_string() + ": unexpected pattern '" + t.text + "'")
-    }
-
-    fn parse_with(mut self) -> Int ! String {
-        let line = self.peek().line
-        self.expect(TK_WITH, "'with'")?
-        self.expect(TK_LPAREN, "'('")?
-        let mut caps: List[String] = List.new()
-        let mut vals: List[Int] = List.new()
-        while !self.check(TK_RPAREN) && !self.check(TK_EOF) {
-            let mut cap = self.expect_ident()?
-            while self.eat(TK_DOT) {
-                cap = cap + "." + self.expect_ident()?
-            }
-            self.expect(TK_EQ, "'='")?
-            let val = self.parse_expr()?
-            caps.push(cap)
-            vals.push(val)
-            if !self.eat(TK_COMMA) { break }
-        }
-        self.expect(TK_RPAREN, "')'")?
-        let blk = self.parse_block()?
-        let mut n = empty_expr(EXPR_WITH, line)
-        n.strs = caps; n.kids = vals; n.a = blk
-        self.pool.add_expr(n)
     }
 }

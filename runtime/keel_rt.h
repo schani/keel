@@ -84,15 +84,8 @@ void  keel_arena_destroy(KeelArena *a);
 size_t keel_task_heap_used(void);
 
 /* =========================================================================
- * Traps & Lexical Capabilities
+ * Traps & Deadlines
  * ========================================================================= */
-
-typedef struct {
-    int32_t id;
-    int64_t value;
-} KeelCapSlot;
-
-#define KEEL_MAX_CAPS 16
 
 typedef struct KeelTask KeelTask;
 
@@ -108,13 +101,6 @@ static inline void keel_bounds_check(int64_t idx, int64_t len) {
 
 int64_t keel_div_i64(int64_t a, int64_t b);
 int64_t keel_mod_i64(int64_t a, int64_t b);
-
-/* Lexical capabilities (capability / with) */
-int64_t keel_cap_get(int32_t cap_id);
-int64_t keel_cap_get_checked(int32_t cap_id, const char *name);
-int64_t keel_cap_swap(int32_t cap_id, int64_t new_val);
-void    keel_cap_restore(int32_t cap_id, bool had_prev, int64_t prev_val);
-bool    keel_cap_has(int32_t cap_id);
 
 /* Deadlines & Cancellation */
 int64_t keel_deadline_get(void);

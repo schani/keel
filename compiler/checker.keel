@@ -16,7 +16,6 @@ pub struct LoadedProgram {
     pub pool: AstPool,
     pub mods: List[LoadedMod],
     pub entry_idx: Int,
-    pub cap_ids: Map[String, Int],
 }
 
 pub fn dirname(p: String) -> String {
@@ -156,28 +155,9 @@ pub fn load_and_check(entry_path: String, keel_home: String) -> LoadedProgram ! 
     loader.load_file(norm_entry, "")?
     let entry_idx = loader.mods.len() - 1
 
-    // Register declared typed capability IDs (keyed by module c_prefix + name)
-    let mut cap_ids: Map[String, Int] = Map.new()
-    let mut next_cap = 1
-
-    for m in loader.mods {
-        let mn = loader.pool.modules.get(m.mod_id)
-        for iid in mn.items {
-            let it = loader.pool.items.get(iid)
-            if it.kind == ITEM_CAP {
-                let key = m.c_prefix + it.name
-                if !cap_ids.has(key) {
-                    cap_ids.set(key, next_cap)
-                    next_cap += 1
-                }
-            }
-        }
-    }
-
     LoadedProgram {
         pool: loader.pool,
         mods: loader.mods,
         entry_idx: entry_idx,
-        cap_ids: cap_ids,
     }
 }

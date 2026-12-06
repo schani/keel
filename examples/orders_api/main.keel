@@ -12,8 +12,6 @@ import std.http
 const JWT_SECRET: String = "keel-prod-signing-secret-2026"
 const TAX_BPS: Int = 800 // 8.00% in basis points
 
-capability Db: sql.Db
-
 struct AuthReq {
     email: String
     password: String
@@ -215,7 +213,7 @@ fn get_order(db: sql.Db, order_id: String) -> OrderResp ! Err {
     }
 }
 
-fn dispatch_request(req: http.Request) -> http.Response {
+fn dispatch_request(db: sql.Db, req: http.Request) -> http.Response {
     if req.method == "GET" && req.path == "/health" {
         return http.ok_json("{\"status\":\"ok\"}")
     }
@@ -248,7 +246,7 @@ fn dispatch_request(req: http.Request) -> http.Response {
         if body_r.is_err() {
             return http.err_resp(body_r.error())
         }
-        let res = create_order(Db.get(), user_r.unwrap(), body_r.unwrap())
+        let res = create_order(db, user_r.unwrap(), body_r.unwrap())
         if res.is_err() {
             return http.err_resp(res.error())
         }
@@ -258,7 +256,7 @@ fn dispatch_request(req: http.Request) -> http.Response {
     if req.method == "GET" && req.path.starts_with("/orders/") {
         let oid_opt = http.extract_param("/orders/:id", req.path, "id")
         if oid_opt.is_some() {
-            let res = get_order(Db.get(), oid_opt.unwrap())
+            let res = get_order(db, oid_opt.unwrap())
             if res.is_err() {
                 return http.err_resp(res.error())
             }
@@ -270,13 +268,13 @@ fn dispatch_request(req: http.Request) -> http.Response {
     http.not_found()
 }
 
-fn handle_conn(fd: Int) {
+fn handle_conn(db: sql.Db, fd: Int) {
     while true {
         os.arena_reset_current()
         let req_opt = http.read_request(fd)
         if req_opt.is_none() { break }
         let req = req_opt.unwrap()
-        let resp = dispatch_request(req)
+        let resp = dispatch_request(db, req)
         let ok_w = http.write_response(fd, resp, req.keep_alive)
         if !ok_w || !req.keep_alive { break }
     }
@@ -288,7 +286,6 @@ fn main() {
     let workers = (os.env_get_or("WORKERS", "0")).to_int() ?? 0
     let db_path = os.env_get_or("DB_PATH", "/tmp/keel_orders_api.db")
     let mig_dir = os.env_get_or("MIGRATIONS_DIR", "examples/orders_api/migrations")
-    let quiet = (os.env_get_or("QUIET_LOGS", "0")).to_int() ?? 0
 
     let db_r = sql.open(db_path)
     if db_r.is_err() {
@@ -307,12 +304,9 @@ fn main() {
     }
 
     let actual_workers = if workers > 0 { workers } else { os.cpu_count() }
-    let log_cap = if quiet == 1 { 0 } else { 1 }
     println("Keel Orders API listening on http://" + host + ":" + port.to_string() + " (workers=" + actual_workers.to_string() + ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
 
-    with (Db = db, log.Log = log_cap) {
-        let _ = http.serve(host, port, actual_workers, handle_conn)
-    }
+    let _ = http.serve(host, port, actual_workers, |fd: Int| { handle_conn(db, fd) })
 }
 
 // ============================================================================
@@ -320,39 +314,35 @@ fn main() {
 // ============================================================================
 
 test "auth token issuance and JWT verification" {
-    with (time.Clock = 1700000000000, log.Log = 0) {
-        let req = parse_auth_req("{\"email\":\"alice@keel.dev\",\"password\":\"supersecret\"}").unwrap()
-        let resp = issue_token(req).unwrap()
-        assert(resp.token.len() > 20)
+    let req = parse_auth_req("{\"email\":\"alice@keel.dev\",\"password\":\"supersecret\"}").unwrap()
+    let resp = issue_token(req).unwrap()
+    assert(resp.token.len() > 20)
 
-        let raw_http = "POST /orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + resp.token + "\r\n\r\n"
-        let hreq = http.parse_request(raw_http).unwrap()
-        let sub = verify_bearer(hreq).unwrap()
-        assert_eq(sub, "alice@keel.dev")
-    }
+    let raw_http = "POST /orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + resp.token + "\r\n\r\n"
+    let hreq = http.parse_request(raw_http).unwrap()
+    let sub = verify_bearer(hreq).unwrap()
+    assert_eq(sub, "alice@keel.dev")
 }
 
 test "end-to-end order creation with integer cents math and SQLite persistence" {
-    with (time.Clock = 1700000000000, log.Log = 0) {
-        let db = sql.open(":memory:").unwrap()
-        defer db.close()
-        let _ = db.run_migrations("examples/orders_api/migrations").unwrap()
+    let db = sql.open(":memory:").unwrap()
+    defer db.close()
+    let _ = db.run_migrations("examples/orders_api/migrations").unwrap()
 
-        // 3 * $19.99 = 5997 cents; + 8% tax (479.76 -> 480 cents) = 6477 cents
-        let body = parse_create_order_req("{\"sku\":\"WIDGET-99\",\"qty\":3,\"unit_price\":19.99,\"payment_token\":\"tok_live_secret\"}").unwrap()
-        assert_eq(body.unit_price_cents, 1999)
+    // 3 * $19.99 = 5997 cents; + 8% tax (479.76 -> 480 cents) = 6477 cents
+    let body = parse_create_order_req("{\"sku\":\"WIDGET-99\",\"qty\":3,\"unit_price\":19.99,\"payment_token\":\"tok_live_secret\"}").unwrap()
+    assert_eq(body.unit_price_cents, 1999)
 
-        let created = create_order(db, "alice@keel.dev", body).unwrap()
-        assert_eq(created.sku, "WIDGET-99")
-        assert_eq(created.qty, 3)
-        assert_eq(created.total_cents, 6477)
-        assert_eq(created.created_at_ms, 1700000000000)
+    let created = create_order(db, "alice@keel.dev", body).unwrap()
+    assert_eq(created.sku, "WIDGET-99")
+    assert_eq(created.qty, 3)
+    assert_eq(created.total_cents, 6477)
+    assert(created.created_at_ms > 0)
 
-        let fetched = get_order(db, created.id).unwrap()
-        assert_eq(fetched.id, created.id)
-        assert_eq(fetched.total_cents, 6477)
-        assert_eq(fetched.user_email, "alice@keel.dev")
-    }
+    let fetched = get_order(db, created.id).unwrap()
+    assert_eq(fetched.id, created.id)
+    assert_eq(fetched.total_cents, 6477)
+    assert_eq(fetched.user_email, "alice@keel.dev")
 }
 
 test "request validation rejects invalid email and out-of-range qty" {

@@ -63,7 +63,6 @@ pub fn mangle_c(ct: String) -> String {
 
 pub fn ty_is_struct(t: String) -> Bool { t.starts_with("Struct:") }
 pub fn ty_is_enum(t: String) -> Bool { t.starts_with("Enum:") }
-pub fn ty_is_newtype(t: String) -> Bool { t.starts_with("Newtype:") }
 pub fn ty_is_tuple(t: String) -> Bool { t.starts_with("Tup(") }
 pub fn ty_is_fn(t: String) -> Bool { t.starts_with("Fn(") }
 pub fn ty_is_list(t: String) -> Bool { t.starts_with("List:") }
@@ -165,7 +164,6 @@ pub fn ty_mangle(t: String) -> String {
     if ty_is_shared_map(t) { return "SM_" + ty_mangle(ty_inner(t)) }
     if ty_is_struct(t) { return t.slice(7, t.len()) }
     if ty_is_enum(t) { return t.slice(5, t.len()) }
-    if ty_is_newtype(t) { return "NT_" + t.slice(8, t.len()) }
     if ty_is_tuple(t) {
         let es = ty_tuple_elems(t)
         let mut parts: List[String] = List.new()

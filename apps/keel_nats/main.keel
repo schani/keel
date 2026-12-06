@@ -389,17 +389,9 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
     CmdStatus.Continue
 }
 
-capability Broker: Shared[broker.Broker]
-
-fn cleanup_trapped_client(cid: Int) {
-    let b = Broker.get()
-    broker.remove_client_by_cid(b, cid)
-}
-
-fn handle_conn(fd: Int) {
-    let b = Broker.get()
+fn handle_conn(b: Shared[broker.Broker], cleanup_fn: fn(Int) -> Unit, fd: Int) {
     let cli = broker.register_client(b, fd, DEFAULT_MAX_PENDING)
-    os.task_set_trap_cleanup(cleanup_trapped_client, cli.cid)
+    os.task_set_trap_cleanup(cleanup_fn, cli.cid)
     defer {
         os.task_clear_trap_cleanup()
         broker.remove_client(b, cli)
@@ -697,12 +689,11 @@ fn main() {
                 ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
     }
 
-    with (Broker = b) {
-        let rc = net.serve(host, port, workers, handle_conn)
-        if rc != 0 {
-            eprintln("fatal: keel-nats failed to bind " + host + ":" + port.to_string())
-            os.exit_code(1)
-        }
+    let cleanup_fn = |cid: Int| { broker.remove_client_by_cid(b, cid) }
+    let rc = net.serve(host, port, workers, |fd: Int| { handle_conn(b, cleanup_fn, fd) })
+    if rc != 0 {
+        eprintln("fatal: keel-nats failed to bind " + host + ":" + port.to_string())
+        os.exit_code(1)
     }
 }
 

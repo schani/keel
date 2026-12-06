@@ -22,21 +22,7 @@ static void *server_thread(void *arg) {
 int main(int argc, char **argv) {
     keel_rt_init(argc, argv);
 
-    /* 1. Lexical capability swap & clean restore */
-    assert(!keel_cap_has(1));
-    bool had1 = keel_cap_has(1);
-    int64_t prev1 = keel_cap_swap(1, 77);
-    assert(keel_cap_has(1));
-    assert(keel_cap_get_checked(1, "TestCap") == 77);
-    bool had2 = keel_cap_has(1);
-    int64_t prev2 = keel_cap_swap(1, 99);
-    assert(keel_cap_get_checked(1, "TestCap") == 99);
-    keel_cap_restore(1, had2, prev2);
-    assert(keel_cap_has(1) && keel_cap_get_checked(1, "TestCap") == 77);
-    keel_cap_restore(1, had1, prev1);
-    assert(!keel_cap_has(1));
-
-    /* 2. CoW List (inlined unique-owner fast path + keel_list_filled) + Map */
+    /* 1. CoW List (inlined unique-owner fast path + keel_list_filled) + Map */
     KeelList l1 = keel_list_new(sizeof(int64_t), 4);
     int64_t v1 = 42, v2 = 99, v3 = 123;
     keel_list_push(&l1, &v1);
