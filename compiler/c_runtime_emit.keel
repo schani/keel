@@ -91,6 +91,8 @@ pub fn ty_inner(t: String) -> String {
     t.slice(idx + 1, t.len())
 }
 
+pub fn ty_is_opt_shared(t: String) -> Bool { ty_is_opt(t) && ty_is_shared(ty_inner(t)) }
+
 pub fn ty_split_top_commas(s: String) -> List[String] {
     let mut out: List[String] = List.new()
     if s.len() == 0 { return out }

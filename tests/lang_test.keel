@@ -229,9 +229,9 @@ test "SharedVec and SharedMap typed collections and retain/release" {
 
     assert_eq(bag.items.len(), 2)
     assert_eq(bag.items[0].label, "alpha")
-    assert_eq(bag.index.get("b").label, "beta")
+    assert_eq(bag.index.get("b").unwrap().label, "beta")
     let missing = bag.index.get("missing")
-    assert(missing.is_null())
+    assert(missing.is_none())
 
     let mut total = 0
     for item in bag.items {
@@ -774,6 +774,67 @@ test "RAII heap collections (Vec, HeapMap, HeapSet) auto-drop and survive arena 
         }
         assert_eq(tmp[3][7], i + 3)
     }
+}
+
+struct OptSharedHolder {
+    slot: Option[Shared[SharedNode]]
+}
+
+fn find_opt_node(m: SharedMap[String, Shared[SharedNode]], key: String) -> Option[Shared[SharedNode]] {
+    m.get(key)
+}
+
+test "null-niche Option[Shared[T]] zero-overhead nullable pointer" {
+    let n1 = Shared.new(SharedNode { label: "one", count: 10 })
+    let n2 = Shared.new(SharedNode { label: "two", count: 20 })
+    defer {
+        n1.free()
+        n2.free()
+    }
+
+    let mut h = OptSharedHolder { slot: None }
+    assert(h.slot.is_none())
+    assert(!h.slot.is_some())
+    assert_eq((h.slot ?? n1).label, "one")
+    assert_eq(h.slot.unwrap_or(n2).count, 20)
+
+    h.slot = Some(n2)
+    assert(h.slot.is_some())
+    assert_eq(h.slot.unwrap().label, "two")
+    assert_eq((h.slot ?? n1).count, 20)
+
+    let mut matched = ""
+    if let Some(p) = h.slot {
+        matched = p.label
+    }
+    assert_eq(matched, "two")
+
+    let tag = match h.slot {
+        Some(p) => p.count,
+        None => -1,
+    }
+    assert_eq(tag, 20)
+
+    let m: SharedMap[String, Shared[SharedNode]] = SharedMap.new()
+    defer m.free()
+    m.set("k1", n1)
+    assert(find_opt_node(m, "missing").is_none())
+    if let Some(found) = find_opt_node(m, "k1") {
+        assert_eq(found.count, 10)
+    } else {
+        assert(false)
+    }
+
+    let mut am: Map[String, Shared[SharedNode]] = Map.new()
+    am.set("a", n2)
+    assert(am.get("z").is_none())
+    assert_eq(am.get("a").unwrap().count, 20)
+
+    let slots: Vec[Option[Shared[SharedNode]]] = Vec.filled(3, None)
+    assert(slots[0].is_none())
+    slots[1] = Some(n1)
+    assert(slots[1].is_some())
+    assert_eq(slots[1].unwrap().label, "one")
 }
 
 

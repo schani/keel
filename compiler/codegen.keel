@@ -358,7 +358,7 @@ impl Codegen {
         if ty == "Int" || ty_is_vec_like(ty) || ty_is_hmap_like(ty) || ty_is_hset_like(ty) { return expr_c }
         if ty == "Bool" || ty == "Byte" { return "((int64_t)(" + expr_c + "))" }
         if ty == "Float" { return "keel_float_to_bits(" + expr_c + ")" }
-        if ty_is_shared(ty) || ty_is_box(ty) { return "((int64_t)(intptr_t)(" + expr_c + "))" }
+        if ty_is_shared(ty) || ty_is_box(ty) || ty_is_opt_shared(ty) { return "((int64_t)(intptr_t)(" + expr_c + "))" }
         if ty_is_struct(ty) {
             let scn = ty.slice(7, ty.len())
             let fnm = self.single_int_field(scn)
@@ -374,6 +374,10 @@ impl Codegen {
         if ty == "Bool" { return "((" + expr_c + ") != 0)" }
         if ty == "Byte" { return "((uint8_t)(" + expr_c + "))" }
         if ty == "Float" { return "keel_bits_to_float(" + expr_c + ")" }
+        if ty_is_opt_shared(ty) {
+            let ct = self.c_type(ty)
+            return "((" + ct + ")(intptr_t)(" + expr_c + "))"
+        }
         if ty_is_shared(ty) || ty_is_box(ty) {
             let ict = self.c_type(ty_inner(ty))
             return "((" + ict + " *)(intptr_t)(" + expr_c + "))"
@@ -583,6 +587,9 @@ impl Codegen {
         }
         if ty_is_opt(ty) {
             let inner = ty_inner(ty)
+            if ty_is_shared(inner) {
+                return self.c_type(inner)
+            }
             let ict = self.c_type(inner)
             let wname = "KeelOpt_" + mangle_c(ict)
             if !self.opt_inner.has(wname) {
@@ -663,6 +670,7 @@ impl Codegen {
             return "((" + rc + "){ .is_ok = true, .ok = (" + expr_c + ") })"
         }
         if ty_is_opt(to) && !ty_is_opt(from) {
+            if ty_is_opt_shared(to) { return expr_c }
             let oc = self.c_type(to)
             return "((" + oc + "){ .is_some = true, .val = (" + expr_c + ") })"
         }
@@ -1763,6 +1771,9 @@ impl Codegen {
                 if ty_is_opt(expected) && ty_inner(expected) != "Unknown" { oty = expected }
                 else if ty_is_res(expected) && ty_is_opt(ty_inner(expected)) && ty_inner(ty_inner(expected)) != "Unknown" { oty = ty_inner(expected) }
                 let oc = self.c_type(oty)
+                if ty_is_opt_shared(oty) {
+                    return ExprRes { pre: "", code: "((" + oc + ")NULL)", ty: oty }
+                }
                 return ExprRes { pre: "", code: "((" + oc + "){ .is_some = false })", ty: oty }
             }
             let lv_opt = self.lookup_var(name)
@@ -2113,7 +2124,11 @@ impl Codegen {
             let mut pre = el.pre
             pre = pre + oct + " " + ov + " = " + el.code + ";\n"
             pre = pre + ict + " " + resv + ";\n"
-            pre = pre + "if (" + ov + ".is_some) { " + resv + " = " + ov + ".val; } else {\n" + er.pre + resv + " = " + self.coerce(er.code, er.ty, inner_ty) + ";\n}\n"
+            if ty_is_opt_shared(el.ty) {
+                pre = pre + "if (" + ov + " != NULL) { " + resv + " = " + ov + "; } else {\n" + er.pre + resv + " = " + self.coerce(er.code, er.ty, inner_ty) + ";\n}\n"
+            } else {
+                pre = pre + "if (" + ov + ".is_some) { " + resv + " = " + ov + ".val; } else {\n" + er.pre + resv + " = " + self.coerce(er.code, er.ty, inner_ty) + ";\n}\n"
+            }
             return ExprRes { pre: pre, code: resv, ty: inner_ty }
         }
         if e.kind == EXPR_LAMBDA {
@@ -2467,14 +2482,15 @@ impl Codegen {
         } else if arm.pat_kind == PAT_STR {
             cond = "keel_str_eq(" + sv + ", KEEL_STR(\"" + escape_c_str(arm.s_val) + "\"))"
         } else if arm.pat_kind == PAT_NONE {
-            cond = "(!" + sv + ".is_some)"
+            cond = if ty_is_opt_shared(sty) { "(" + sv + " == NULL)" } else { "(!" + sv + ".is_some)" }
         } else if arm.pat_kind == PAT_SOME {
-            cond = "(" + sv + ".is_some)"
+            cond = if ty_is_opt_shared(sty) { "(" + sv + " != NULL)" } else { "(" + sv + ".is_some)" }
             let it = if ty_is_opt(sty) { ty_inner(sty) } else { "Int" }
             if arm.s_val != "_" {
                 let ict = self.c_type(it)
                 let cv = "v_" + sanitize_ident(arm.s_val) + "_" + self.next_tmp().to_string()
-                bind.push(ict + " " + cv + " = " + sv + ".val;\n")
+                let val_c = if ty_is_opt_shared(sty) { sv } else { sv + ".val" }
+                bind.push(ict + " " + cv + " = " + val_c + ";\n")
                 self.define_var(LocalVar { name: arm.s_val, c_name: cv, ty: it, is_mut: false, is_ptr: false, drop_skip: "" })
             }
         } else if arm.pat_kind == PAT_OK {
@@ -2781,6 +2797,9 @@ impl Codegen {
                 let oty = if ty_is_opt(opt_exp) { opt_exp } else { "Option:" + ev.ty }
                 let oct = self.c_type(oty)
                 let cv = self.coerce(ev.code, ev.ty, ty_inner(oty))
+                if ty_is_opt_shared(oty) {
+                    return ExprRes { pre: ev.pre, code: cv, ty: oty }
+                }
                 return ExprRes { pre: ev.pre, code: "((" + oct + "){ .is_some = true, .val = " + cv + " })", ty: oty }
             }
             if name == "str" {
@@ -3484,7 +3503,11 @@ impl Codegen {
                 let fv = "__mf_" + self.next_tmp().to_string()
                 let outv = "__mo_" + self.next_tmp().to_string()
                 let unp = self.unpack_map_val(rawv, val_ty)
-                pre.push("int64_t " + rawv + " = 0;\nbool " + fv + " = " + pfx + "get(" + oc + ", " + e1.code + ", &" + rawv + ");\n" + oct + " " + outv + ";\nif (" + fv + ") { " + outv + ".is_some = true; " + outv + ".val = " + unp + "; } else { " + outv + ".is_some = false; }\n")
+                if ty_is_opt_shared(opt_ty) {
+                    pre.push("int64_t " + rawv + " = 0;\nbool " + fv + " = " + pfx + "get(" + oc + ", " + e1.code + ", &" + rawv + ");\n" + oct + " " + outv + " = " + fv + " ? (" + unp + ") : NULL;\n")
+                } else {
+                    pre.push("int64_t " + rawv + " = 0;\nbool " + fv + " = " + pfx + "get(" + oc + ", " + e1.code + ", &" + rawv + ");\n" + oct + " " + outv + ";\nif (" + fv + ") { " + outv + ".is_some = true; " + outv + ".val = " + unp + "; } else { " + outv + ".is_some = false; }\n")
+                }
                 return ExprRes { pre: pre.finish(), code: outv, ty: opt_ty }
             }
             if method == "remove" {
@@ -3526,11 +3549,22 @@ impl Codegen {
         // Option built-ins
         if ty_is_opt(ot) {
             let inner = ty_inner(ot)
-            if method == "is_some" { return ExprRes { pre: pre.finish(), code: "(" + oc + ").is_some", ty: "Bool" } }
-            if method == "is_none" { return ExprRes { pre: pre.finish(), code: "(!(" + oc + ").is_some)", ty: "Bool" } }
+            let is_null_niche = ty_is_opt_shared(ot)
+            if method == "is_some" {
+                let c = if is_null_niche { "((" + oc + ") != NULL)" } else { "(" + oc + ").is_some" }
+                return ExprRes { pre: pre.finish(), code: c, ty: "Bool" }
+            }
+            if method == "is_none" {
+                let c = if is_null_niche { "((" + oc + ") == NULL)" } else { "(!(" + oc + ").is_some)" }
+                return ExprRes { pre: pre.finish(), code: c, ty: "Bool" }
+            }
             if method == "unwrap" {
                 let ov = "__ou_" + self.next_tmp().to_string()
                 let oct = self.c_type(ot)
+                if is_null_niche {
+                    pre.push(oct + " " + ov + " = " + oc + ";\nif (" + ov + " == NULL) keel_trap(\"unwrap on None\");\n")
+                    return ExprRes { pre: pre.finish(), code: ov, ty: inner }
+                }
                 pre.push(oct + " " + ov + " = " + oc + ";\nif (!" + ov + ".is_some) keel_trap(\"unwrap on None\");\n")
                 return ExprRes { pre: pre.finish(), code: ov + ".val", ty: inner }
             }
@@ -3540,6 +3574,9 @@ impl Codegen {
                 let ov = "__ouo_" + self.next_tmp().to_string()
                 let oct = self.c_type(ot)
                 pre.push(oct + " " + ov + " = " + oc + ";\n")
+                if is_null_niche {
+                    return ExprRes { pre: pre.finish(), code: "(" + ov + " != NULL ? " + ov + " : (" + e1.code + "))", ty: inner }
+                }
                 return ExprRes { pre: pre.finish(), code: "(" + ov + ".is_some ? " + ov + ".val : (" + e1.code + "))", ty: inner }
             }
         }
@@ -3739,6 +3776,9 @@ impl Codegen {
                 pre.push(e1.pre)
                 let raw = pfx + "get(" + oc + ", " + e1.code + ", 0LL)"
                 let unpacked = self.unpack_shared_i64(raw, inner)
+                if ty_is_shared(inner) {
+                    return ExprRes { pre: pre.finish(), code: unpacked, ty: "Option:" + inner }
+                }
                 return ExprRes { pre: pre.finish(), code: unpacked, ty: inner }
             }
             if method == "get_or" {

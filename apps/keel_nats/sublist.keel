@@ -15,7 +15,7 @@ pub struct ExactBucket {
 
 pub struct TrieNode {
     children: SharedMap[String, Shared[TrieNode]]
-    star: Shared[TrieNode]
+    star: Option[Shared[TrieNode]]
     pwc_subs: SharedVec[Shared[types.Sub]]
     subs: SharedVec[Shared[types.Sub]]
 }
@@ -29,7 +29,7 @@ pub struct Sublist {
 fn new_trie_node() -> Shared[TrieNode] {
     Shared.new(TrieNode {
         children: SharedMap.null(),
-        star: Shared.null(),
+        star: None,
         pwc_subs: SharedVec.null(),
         subs: SharedVec.null()
     })
@@ -48,7 +48,7 @@ impl Sublist {
         self.wild_count > 0
     }
 
-    pub fn exact_bucket(mut self, subject: String) -> Shared[ExactBucket] {
+    pub fn exact_bucket(mut self, subject: String) -> Option[Shared[ExactBucket]] {
         self.exact_map.get(subject)
     }
 
@@ -56,14 +56,16 @@ impl Sublist {
         let subject = sub.subject
         let queue = sub.queue
         if !protocol.has_wildcard(subject) {
-            let mut bkt = self.exact_map.get(subject)
-            if bkt.is_null() {
-                bkt = Shared.new(ExactBucket {
+            let bkt = if let Some(b) = self.exact_map.get(subject) {
+                b
+            } else {
+                let nb = Shared.new(ExactBucket {
                     normal: SharedVec.new(),
                     qmap: SharedMap.new(),
                     qvecs: SharedVec.new()
                 })
-                self.exact_map.set(subject, bkt)
+                self.exact_map.set(subject, nb)
+                nb
             }
             if queue.len() == 0 {
                 bkt.normal.push(sub)
@@ -90,20 +92,24 @@ impl Sublist {
                 self.wild_count += 1
                 return
             } else if tok == "*" {
-                if node.star.is_null() {
-                    node.star = new_trie_node()
+                node = if let Some(st) = node.star {
+                    st
+                } else {
+                    let nt = new_trie_node()
+                    node.star = Some(nt)
+                    nt
                 }
-                node = node.star
             } else {
                 if node.children.is_null() {
                     node.children = SharedMap.new()
                 }
-                let mut next = node.children.get(tok)
-                if next.is_null() {
-                    next = new_trie_node()
-                    node.children.set(tok, next)
+                node = if let Some(ch) = node.children.get(tok) {
+                    ch
+                } else {
+                    let nt = new_trie_node()
+                    node.children.set(tok, nt)
+                    nt
                 }
-                node = next
             }
         }
         if node.subs.is_null() {
@@ -117,24 +123,24 @@ impl Sublist {
         let subject = sub.subject
         let queue = sub.queue
         if !protocol.has_wildcard(subject) {
-            let bkt = self.exact_map.get(subject)
-            if bkt.is_null() { return }
-            if queue.len() == 0 {
-                let _ = bkt.normal.remove_val(sub)
-            } else {
-                let qv = bkt.qmap.get(queue)
-                if !qv.is_null() {
-                    let _ = qv.remove_val(sub)
-                    if qv.is_empty() {
-                        bkt.qmap.del(queue)
-                        let _ = bkt.qvecs.remove_val(qv)
-                        qv.free()
+            if let Some(bkt) = self.exact_map.get(subject) {
+                if queue.len() == 0 {
+                    let _ = bkt.normal.remove_val(sub)
+                } else {
+                    let qv = bkt.qmap.get(queue)
+                    if !qv.is_null() {
+                        let _ = qv.remove_val(sub)
+                        if qv.is_empty() {
+                            bkt.qmap.del(queue)
+                            let _ = bkt.qvecs.remove_val(qv)
+                            qv.free()
+                        }
                     }
                 }
-            }
-            if bkt.normal.is_empty() && bkt.qvecs.is_empty() {
-                self.exact_map.del(subject)
-                bkt.free()
+                if bkt.normal.is_empty() && bkt.qvecs.is_empty() {
+                    self.exact_map.del(subject)
+                    bkt.free()
+                }
             }
             return
         }
@@ -147,7 +153,7 @@ impl Sublist {
 }
 
 fn trie_node_is_empty(node: Shared[TrieNode]) -> Bool {
-    if !node.star.is_null() { return false }
+    if node.star.is_some() { return false }
     if !node.subs.is_null() && !node.subs.is_empty() { return false }
     if !node.pwc_subs.is_null() && !node.pwc_subs.is_empty() { return false }
     if !node.children.is_null() && node.children.len() > 0 { return false }
@@ -175,20 +181,22 @@ fn remove_trie_iter(root: Shared[TrieNode], tokens: List[String], sub: Shared[ty
             }
             break
         }
-        let mut next: Shared[TrieNode] = Shared.null()
-        if tok == "*" {
-            next = node.star
+        let next_opt: Option[Shared[TrieNode]] = if tok == "*" {
+            node.star
         } else if !node.children.is_null() {
-            next = node.children.get(tok)
+            node.children.get(tok)
+        } else {
+            None
         }
-        if next.is_null() {
+        if let Some(next) = next_opt {
+            parents.push(node)
+            edge_toks.push(tok)
+            children.push(next)
+            node = next
+            i += 1
+        } else {
             return false
         }
-        parents.push(node)
-        edge_toks.push(tok)
-        children.push(next)
-        node = next
-        i += 1
     }
     if i == n {
         if !node.subs.is_null() {
@@ -211,7 +219,7 @@ fn remove_trie_iter(root: Shared[TrieNode], tokens: List[String], sub: Shared[ty
         let mut parent = parents.get(k)
         let tok = edge_toks.get(k)
         if tok == "*" {
-            parent.star = Shared.null()
+            parent.star = None
             child.free()
         } else {
             parent.children.del(tok)
@@ -250,14 +258,13 @@ fn match_trie_iter(root: Shared[TrieNode], tokens: List[String],
             out.push(sub)
         }
         if !node.children.is_null() {
-            let next = node.children.get(tokens.get(idx))
-            if !next.is_null() {
+            if let Some(next) = node.children.get(tokens.get(idx)) {
                 stack_nodes.push(next)
                 stack_idx.push(idx + 1)
             }
         }
-        if !node.star.is_null() {
-            stack_nodes.push(node.star)
+        if let Some(st) = node.star {
+            stack_nodes.push(st)
             stack_idx.push(idx + 1)
         }
     }
@@ -265,8 +272,7 @@ fn match_trie_iter(root: Shared[TrieNode], tokens: List[String],
 
 pub fn match_all(sl: Shared[Sublist], subject: String) -> List[Shared[types.Sub]] {
     let mut out: List[Shared[types.Sub]] = List.new()
-    let bkt = sl.exact_bucket(subject)
-    if !bkt.is_null() {
+    if let Some(bkt) = sl.exact_bucket(subject) {
         for sub in bkt.normal {
             out.push(sub)
         }

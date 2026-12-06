@@ -1072,7 +1072,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                                ovf_wfid: DeltaTable, ovf_wpos: DeltaTable,
                                ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                                exact_word_dt: DeltaTable,
-                               facet_accums: Vec[Shared[FacetAccum]],
+                               facet_accums: Vec[Option[Shared[FacetAccum]]],
                                txn: lmdb.Txn, idx: Shared[Index]) -> Unit ! Err {
     let fields = docjson.expand_nested_fields(raw_fields)
     let nf = fields.len()
@@ -1123,12 +1123,15 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
         // Filterable / sortable / distinct facet indexing
         if is_field_faceted(meta, f.name) {
             while facet_accums.len() <= fid {
-                facet_accums.push(Shared.null())
+                facet_accums.push(None)
             }
-            let mut fa = facet_accums[fid]
-            if fa.is_null() {
-                fa = new_facet_accum(fid)
-                facet_accums.set(fid, fa)
+            let fa = match facet_accums[fid] {
+                Some(existing) => existing
+                None => {
+                    let created = new_facet_accum(fid)
+                    facet_accums.set(fid, Some(created))
+                    created
+                }
             }
             push_unique_svec(fa.exists_docs, doc_id)
             if f.kind == docjson.KIND_NULL {
@@ -1976,7 +1979,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                        ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                        exact_word_dt: DeltaTable,
                        inout sp: SpillState,
-                       facet_accums: Vec[Shared[FacetAccum]]) -> Unit ! Err {
+                       facet_accums: Vec[Option[Shared[FacetAccum]]]) -> Unit ! Err {
     let prof = os.env_get_or("MEILI_PROFILE", "") == "1"
     let t0 = if prof { os.clock_mono_ns() } else { 0 }
     let nv = vocab_words.len()
@@ -2434,8 +2437,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     // 9. Write multi-level FacetGroup trees + facet FSTs + exists/null/empty!
     for fk_fid in 0..facet_accums.len() {
         arena {
-            let fa = facet_accums[fk_fid]
-            if !fa.is_null() {
+            if let Some(fa) = facet_accums[fk_fid] {
                 if fa.exists_docs.len() > 0 {
                     check_lmdb(txn.put(idx.db_facet_exists, obkv.key_u16_be(fk_fid),
                         roaring.encode_cbo(svec_to_sorted_list(fa.exists_docs))), "put facet_exists")?
@@ -2595,10 +2597,9 @@ fn infer_primary_key(fields: List[docjson.ParsedField]) -> String {
     ""
 }
 
-fn free_facet_accums(facet_accums: Vec[Shared[FacetAccum]]) {
+fn free_facet_accums(facet_accums: Vec[Option[Shared[FacetAccum]]]) {
     for i in 0..facet_accums.len() {
-        let fa = facet_accums[i]
-        if !fa.is_null() { fa.free() }
+        if let Some(fa) = facet_accums[i] { fa.free() }
     }
 }
 
@@ -2630,7 +2631,7 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
     let ovf_fwc = new_delta_table()
     let exact_word_dt = new_delta_table()
     let mut sp = new_spill_state(idx)
-    let facet_accums: Vec[Shared[FacetAccum]] = Vec.new()
+    let facet_accums: Vec[Option[Shared[FacetAccum]]] = Vec.new()
     let all_doc_ids_sv: Vec[Int] = Vec.new()
     defer free_facet_accums(facet_accums)
 
@@ -4225,7 +4226,7 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     let ovf_fwc  = new_delta_table()
     let exact_word_dt = new_delta_table()
     let mut sp = new_spill_state(idx)
-    let facet_accums: Vec[Shared[FacetAccum]] = Vec.new()
+    let facet_accums: Vec[Option[Shared[FacetAccum]]] = Vec.new()
     let bulk_doc_ids: Vec[Int] = Vec.new()
     // Incremental delta tracking (used when !was_empty!)
     let delta_old_dids: Vec[Int] = Vec.new()

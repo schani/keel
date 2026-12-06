@@ -423,8 +423,7 @@ fn recover_pending_update_files(eng: Shared[Engine]) {
         let mut already_done = false
         let mut orig_enq = os.iso8601_now()
         eng.rw.rlock()
-        let existing = eng.tasks_by_uid.get(tid)
-        if !existing.is_null() {
+        if let Some(existing) = eng.tasks_by_uid.get(tid) {
             has_task = true
             orig_enq = existing.enqueued_at
             if existing.status == "succeeded" || existing.status == "failed" {
@@ -759,7 +758,7 @@ fn format_enqueued_resp(tid: Int, index_uid: String, task_type: String, enqueued
     ob.finish()
 }
 
-pub fn get_task_by_uid(eng: Shared[Engine], tid: Int) -> Shared[TaskRecord] {
+pub fn get_task_by_uid(eng: Shared[Engine], tid: Int) -> Option[Shared[TaskRecord]] {
     eng.rw.rlock()
     let rec = eng.tasks_by_uid.get(tid)
     eng.rw.runlock()
@@ -787,7 +786,7 @@ pub fn task_to_json(t: Shared[TaskRecord]) -> String {
     ob.finish()
 }
 
-pub fn get_index(eng: Shared[Engine], uid: String) -> Shared[lmdb_write.Index] {
+pub fn get_index(eng: Shared[Engine], uid: String) -> Option[Shared[lmdb_write.Index]] {
     eng.rw.rlock()
     let idx = eng.indexes.get(uid)
     eng.rw.runlock()
@@ -822,8 +821,7 @@ fn update_tasks_index_stats(eng: Shared[Engine], idx: Shared[lmdb_write.Index]) 
 
 pub fn ensure_index_internal(eng: Shared[Engine], uid: String, primary_key: String) -> Shared[lmdb_write.Index] {
     eng.rw.wlock()
-    let existing = eng.indexes.get(uid)
-    if !existing.is_null() {
+    if let Some(existing) = eng.indexes.get(uid) {
         eng.rw.wunlock()
         return existing
     }
@@ -868,9 +866,10 @@ pub fn total_db_size_bytes(eng: Shared[Engine]) -> Int {
     eng.rw.rlock()
     let keys = eng.indexes.keys()
     for k in keys {
-        let idx = eng.indexes.get(k)
-        let sz = os.fs_size(idx.dir + "/data.mdb")
-        if sz > 0 { tot += sz }
+        if let Some(idx) = eng.indexes.get(k) {
+            let sz = os.fs_size(idx.dir + "/data.mdb")
+            if sz > 0 { tot += sz }
+        }
     }
     eng.rw.runlock()
     tot
@@ -943,8 +942,7 @@ pub fn create_index(eng: Shared[Engine], uid: String, primary_key: String) -> St
     }
 
     let started = os.iso8601_now()
-    let existing = get_index(eng, uid)
-    if !existing.is_null() {
+    if get_index(eng, uid).is_some() {
         let err_j = meili_err_json("index_already_exists",
             "Index `" + uid + "` already exists.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "indexCreation", "failed", det, err_j, enq, started,
@@ -979,13 +977,14 @@ pub fn update_index_pk(eng: Shared[Engine], uid: String, primary_key: String) ->
     }
 
     let started = os.iso8601_now()
-    let idx = get_index(eng, uid)
-    if idx.is_null() {
+    let idx_opt = get_index(eng, uid)
+    if idx_opt.is_none() {
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "indexUpdate", "failed", "{}", err_j, enq, started,
             os.clock_mono_ns() - t0, "", primary_key, false, 0, 0, "", empty_ids)
         return format_enqueued_resp(tid, uid, "indexUpdate", enq)
     }
+    let idx = idx_opt.unwrap()
     let ur = lmdb_write.update_primary_key(idx, primary_key)
     match ur {
         Err(e) => {
@@ -1029,14 +1028,15 @@ pub fn delete_index(eng: Shared[Engine], uid: String) -> String {
 
     let started = os.iso8601_now()
     eng.rw.wlock()
-    let idx = eng.indexes.get(uid)
-    if idx.is_null() {
+    let idx_opt = eng.indexes.get(uid)
+    if idx_opt.is_none() {
         eng.rw.wunlock()
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "indexDeletion", "failed", "{\"deletedDocuments\":0}", err_j, enq, started,
             os.clock_mono_ns() - t0, "", "", false, 0, 0, "", empty_ids)
         return format_enqueued_resp(tid, uid, "indexDeletion", enq)
     }
+    let idx = idx_opt.unwrap()
     let uuid_bytes = idx.uuid_bytes
     let idx_dir = idx.dir
     eng.indexes.del(uid)
@@ -1200,14 +1200,15 @@ pub fn delete_one_document(eng: Shared[Engine], uid: String, doc_id: String) -> 
     }
 
     let started = os.iso8601_now()
-    let idx = get_index(eng, uid)
-    if idx.is_null() {
+    let idx_opt = get_index(eng, uid)
+    if idx_opt.is_none() {
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "documentDeletion", "failed",
             "{\"providedIds\":1,\"deletedDocuments\":0}", err_j, enq, started, os.clock_mono_ns() - t0,
             "", "", false, 1, 0, "", ids)
         return format_enqueued_resp(tid, uid, "documentDeletion", enq)
     }
+    let idx = idx_opt.unwrap()
     let dr = lmdb_write.delete_one_document(idx, doc_id)
     match dr {
         Err(e) => {
@@ -1246,14 +1247,15 @@ pub fn delete_batch_documents(eng: Shared[Engine], uid: String, ids: List[String
     }
 
     let started = os.iso8601_now()
-    let idx = get_index(eng, uid)
-    if idx.is_null() {
+    let idx_opt = get_index(eng, uid)
+    if idx_opt.is_none() {
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "documentDeletion", "failed",
             "{\"providedIds\":" + ids.len().to_string() + ",\"deletedDocuments\":0}",
             err_j, enq, started, os.clock_mono_ns() - t0, "", "", false, ids.len(), 0, "", ids)
         return format_enqueued_resp(tid, uid, "documentDeletion", enq)
     }
+    let idx = idx_opt.unwrap()
     let dr = lmdb_write.delete_batch_documents(idx, ids)
     match dr {
         Err(e) => {
@@ -1291,13 +1293,14 @@ pub fn delete_all_docs(eng: Shared[Engine], uid: String) -> String {
     }
 
     let started = os.iso8601_now()
-    let idx = get_index(eng, uid)
-    if idx.is_null() {
+    let idx_opt = get_index(eng, uid)
+    if idx_opt.is_none() {
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "documentDeletion", "failed", "{\"deletedDocuments\":0}", err_j,
             enq, started, os.clock_mono_ns() - t0, "", "", false, 0, 0, "", empty_ids)
         return format_enqueued_resp(tid, uid, "documentDeletion", enq)
     }
+    let idx = idx_opt.unwrap()
     let dr = lmdb_write.delete_all_documents(idx)
     match dr {
         Err(e) => {

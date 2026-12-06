@@ -206,10 +206,11 @@ fn handle_sub_setting(eng: Shared[engine.Engine], uid: String, method: String,
     }
 
     if method == "GET" {
-        let idx = engine.get_index(eng, uid)
-        if idx.is_null() {
+        let idx_opt = engine.get_index(eng, uid)
+        if idx_opt.is_none() {
             return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         }
+        let idx = idx_opt.unwrap()
         let all_j = engine.settings_to_json(idx)
         let parsed = json.parse(all_j)
         if parsed.is_ok() {
@@ -247,10 +248,11 @@ fn handle_multi_search(eng: Shared[engine.Engine], body: String) -> http.Respons
     for qv in queries {
         let uid_opt = json.obj_get(qv, "indexUid")
         let uid = if uid_opt.is_some() { json.as_str(uid_opt.unwrap()) ?? "" } else { "" }
-        let idx = engine.get_index(eng, uid)
-        if idx.is_null() {
+        let idx_opt = engine.get_index(eng, uid)
+        if idx_opt.is_none() {
             return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         }
+        let idx = idx_opt.unwrap()
         let sp = parse_search_params_json(qv, body)
         let sr = index.search_json(idx, sp)
         if sr.is_err() {
@@ -357,11 +359,10 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
         if tid < 0 {
             return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
         }
-        let rec = engine.get_task_by_uid(eng, tid)
-        if rec.is_null() {
-            return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
+        if let Some(rec) = engine.get_task_by_uid(eng, tid) {
+            return http.ok_json(engine.task_to_json(rec))
         }
-        return http.ok_json(engine.task_to_json(rec))
+        return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
     }
 
     // Indexes collection: GET /indexes, POST /indexes
@@ -408,10 +409,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
         // /indexes/:uid
         if sub.len() == 0 {
             if method == "GET" {
-                let idx = engine.get_index(eng, uid)
-                if idx.is_null() {
+                let idx_opt = engine.get_index(eng, uid)
+                if idx_opt.is_none() {
                     return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
                 }
+                let idx = idx_opt.unwrap()
                 return http.ok_json(engine.index_meta_json(idx))
             }
             if method == "PATCH" {
@@ -430,10 +432,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
 
         // /indexes/:uid/search (HOTTEST ENDPOINT!)
         if sub == "/search" {
-            let idx = engine.get_index(eng, uid)
-            if idx.is_null() {
+            let idx_opt = engine.get_index(eng, uid)
+            if idx_opt.is_none() {
                 return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
             }
+            let idx = idx_opt.unwrap()
             let mut sp = index.default_search_params()
             if method == "POST" {
                 if req.body.trim().len() > 0 {
@@ -458,10 +461,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
 
         // /indexes/:uid/stats
         if sub == "/stats" && method == "GET" {
-            let idx = engine.get_index(eng, uid)
-            if idx.is_null() {
+            let idx_opt = engine.get_index(eng, uid)
+            if idx_opt.is_none() {
                 return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
             }
+            let idx = idx_opt.unwrap()
             return http.ok_json(engine.index_stats_json(idx))
         }
 
@@ -476,10 +480,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
                 return http.json_resp(202, engine.delete_all_docs(eng, uid))
             }
             if method == "GET" {
-                let idx = engine.get_index(eng, uid)
-                if idx.is_null() {
+                let idx_opt = engine.get_index(eng, uid)
+                if idx_opt.is_none() {
                     return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
                 }
+                let idx = idx_opt.unwrap()
                 let off = (req.query_param("offset") ?? "0").to_int() ?? 0
                 let lim = (req.query_param("limit") ?? "20").to_int() ?? 20
                 return http.ok_json(index.list_documents_json(idx, off, lim))
@@ -511,10 +516,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
         if sub.starts_with("/documents/") {
             let doc_id = http.url_decode(sub.slice(11, sub.len()))
             if method == "GET" {
-                let idx = engine.get_index(eng, uid)
-                if idx.is_null() {
+                let idx_opt = engine.get_index(eng, uid)
+                if idx_opt.is_none() {
                     return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
                 }
+                let idx = idx_opt.unwrap()
                 let doc_opt = index.get_document_json(idx, doc_id)
                 if doc_opt.is_none() {
                     return meili_err_resp(404, "document_not_found", "Document `" + doc_id + "` not found.", "invalid_request")
@@ -529,10 +535,11 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
         // /indexes/:uid/settings
         if sub == "/settings" {
             if method == "GET" {
-                let idx = engine.get_index(eng, uid)
-                if idx.is_null() {
+                let idx_opt = engine.get_index(eng, uid)
+                if idx_opt.is_none() {
                     return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
                 }
+                let idx = idx_opt.unwrap()
                 return http.ok_json(engine.settings_to_json(idx))
             }
             if method == "PATCH" {
@@ -654,7 +661,7 @@ test "end-to-end indexing, typo search, prefix, filter, sort, and facets" {
     let docs = "[{\"id\":1,\"title\":\"The Matrix\",\"overview\":\"A computer hacker learns about simulated reality\",\"genres\":[\"Action\",\"Sci-Fi\"],\"release_date\":922838400},{\"id\":2,\"title\":\"Interstellar\",\"overview\":\"Explorers travel through a wormhole in space\",\"genres\":[\"Adventure\",\"Sci-Fi\"],\"release_date\":1415145600},{\"id\":3,\"title\":\"The Godfather\",\"overview\":\"Aging patriarch transfers control of his crime empire\",\"genres\":[\"Crime\",\"Drama\"],\"release_date\":69552000}]"
     let _ = engine.add_or_update_documents(eng, "movies", docs, "id", false)
 
-    let idx = engine.get_index(eng, "movies")
+    let idx = engine.get_index(eng, "movies").unwrap()
     // 1. Typo search: "matrx" -> The Matrix
     let mut p1 = index.default_search_params()
     p1.q = "matrx"
@@ -684,7 +691,7 @@ test "QueryGraph: phrases, word splitting, concatenation, attributesToSearchOn, 
     let _ = engine.create_index(eng, "films", "id")
     let docs = "[{\"id\":1,\"title\":\"The Dark Knight\",\"overview\":\"Batman fights the Joker in Gotham\"},{\"id\":2,\"title\":\"Knight of the Dark Realm\",\"overview\":\"A fantasy tale\"},{\"id\":3,\"title\":\"Star Wars\",\"overview\":\"A long time ago in a galaxy far away\"},{\"id\":4,\"title\":\"Spiderman\",\"overview\":\"Web slinging hero in New York\"},{\"id\":5,\"title\":\"Amélie\",\"overview\":\"Whimsical Parisian life\"},{\"id\":6,\"title\":\"東京物語\",\"overview\":\"Classic Japanese cinema\"}]"
     let _ = engine.add_or_update_documents(eng, "films", docs, "id", false)
-    let idx = engine.get_index(eng, "films")
+    let idx = engine.get_index(eng, "films").unwrap()
 
     // 1. Quoted exact phrase: "dark knight" matches id 1, NOT id 2!
     let mut pq = index.default_search_params()
@@ -768,7 +775,7 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
     let _ = engine.add_or_update_documents(eng1, "books", batch.finish(), "id", false)
 
     // Verify spill runs ACTUALLY fired and were cleaned up, and search works identically!
-    let idx1 = engine.get_index(eng1, "books")
+    let idx1 = engine.get_index(eng1, "books").unwrap()
     assert(idx1.last_spill_runs > 0)
     let leftovers = os.fs_list_dir(dir + "/update_files")
     for lf in leftovers {
@@ -802,15 +809,16 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
     let eng2 = engine.new_engine(dir, "", 0)
     // Task history reloaded with true max_uid tracking (next_task_uid == 11)!
     assert_eq(eng2.next_task_uid, 11)
-    let t10_rec = engine.get_task_by_uid(eng2, 10)
-    assert(!t10_rec.is_null())
+    let t10_rec_opt = engine.get_task_by_uid(eng2, 10)
+    assert(t10_rec_opt.is_some())
+    let t10_rec = t10_rec_opt.unwrap()
     assert_eq(t10_rec.status, "succeeded")
     // All pending files cleaned up!
     assert(!os.fs_exists(dir + "/update_files/orphan_9999.pending"))
     assert(!os.fs_exists(dir + "/update_files/task_2.pending"))
     assert(!os.fs_exists(dir + "/update_files/task_10.pending"))
 
-    let idx2 = engine.get_index(eng2, "books")
+    let idx2 = engine.get_index(eng2, "books").unwrap()
     let mut sp2 = index.default_search_params()
     sp2.q = "phoenix"
     let sr2 = index.search_json(idx2, sp2).unwrap()
@@ -837,7 +845,7 @@ test "incremental delta updates, matchingStrategy last pagination, exactness fie
         "{\"id\":4,\"title\":\"Dark far away unrelated words Knight\",\"overview\":\"Distant\",\"genres\":[\"Action\"],\"year\":2006}," +
         "{\"id\":5,\"title\":\"Dark Knight\",\"overview\":\"Exact forward\",\"genres\":[\"Action\"],\"year\":2008}]"
     let _ = engine.add_or_update_documents(eng, "movies", init_docs, "id", false)
-    let idx = engine.get_index(eng, "movies")
+    let idx = engine.get_index(eng, "movies").unwrap()
 
     // 1. Exactness field check: "Love" (title wc=1, exact match in title) must beat "Love Is the Devil" (genres wc=1, title wc=4)!
     let mut sp_love = index.default_search_params()
@@ -906,7 +914,7 @@ test "Round 2: repeated batch ID, long facet >511B, empty retrieve/display, and 
     // 1. Repeated brand-new external ID inside one incremental batch (CRITICAL-1)
     let dup_batch = "[{\"id\":100,\"title\":\"Duplicate First\"},{\"id\":100,\"title\":\"Duplicate Final\"}]"
     let _ = engine.add_or_update_documents(eng, "items", dup_batch, "id", false)
-    let idx = engine.get_index(eng, "items")
+    let idx = engine.get_index(eng, "items").unwrap()
     assert(engine.index_stats_json(idx).contains("\"numberOfDocuments\":3"))
     let mut sp_dup = index.default_search_params()
     sp_dup.q = "duplicate"
@@ -955,7 +963,7 @@ test "Round 2: phrase outer-pair, matchingStrategy frequency, multivalue DESC so
         "{\"id\":4,\"title\":\"missing score doc\"}" +
         "]"
     let _ = engine.add_or_update_documents(eng, "items", init_docs, "id", false)
-    let idx = engine.get_index(eng, "items")
+    let idx = engine.get_index(eng, "items").unwrap()
 
     // Multi-word phrase outer-pair enforcement (HIGH-5)
     let mut sp_phr = index.default_search_params()
@@ -998,7 +1006,7 @@ test "Round 2: nested dot-paths, numeric arrays, booleans, typoTolerance disable
         "{\"id\":3,\"title\":\"automobile sedan\",\"code\":\"other\",\"author\":{\"name\":\"Grace Hopper\"},\"ratings\":[7],\"active\":true}" +
         "]"
     let _ = engine.add_or_update_documents(eng, "items", init_docs, "id", false)
-    let idx = engine.get_index(eng, "items")
+    let idx = engine.get_index(eng, "items").unwrap()
 
     // Nested object dot-path filter/search + numeric array filter + boolean filter (HIGH-7)
     let mut sp_nest = index.default_search_params()
@@ -1019,7 +1027,7 @@ test "Round 2: nested dot-paths, numeric arrays, booleans, typoTolerance disable
 
     // Synonyms persisted in bincode survive engine restart (HIGH-7)
     let eng_re = engine.new_engine(dir, "", 0)
-    let idx_re = engine.get_index(eng_re, "items")
+    let idx_re = engine.get_index(eng_re, "items").unwrap()
     let mut sp_syn = index.default_search_params()
     sp_syn.q = "car"
     assert(index.search_json(idx_re, sp_syn).unwrap().contains("\"id\":3"))
@@ -1038,7 +1046,7 @@ test "Round 2: nested dot-paths, numeric arrays, booleans, typoTolerance disable
     }
     fdocs.push("]")
     let _ = engine.add_or_update_documents(eng_re, "fsttest", fdocs.finish(), "id", false)
-    let idx_fst = engine.get_index(eng_re, "fsttest")
+    let idx_fst = engine.get_index(eng_re, "fsttest").unwrap()
     let mut sp_fst = index.default_search_params()
     sp_fst.q = "matriz"
     let r_fst = index.search_json(idx_fst, sp_fst).unwrap()

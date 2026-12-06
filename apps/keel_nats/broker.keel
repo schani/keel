@@ -47,8 +47,7 @@ pub struct PubStage {
     bufs: List[Buf]
     chunk_hint: Int
     last_subj: String
-    last_bkt: Shared[sublist.ExactBucket]
-    has_last_bkt: Bool
+    last_bkt: Option[Shared[sublist.ExactBucket]]
 }
 
 pub fn new_stage() -> PubStage {
@@ -57,8 +56,7 @@ pub fn new_stage() -> PubStage {
         bufs: List.new(),
         chunk_hint: 0,
         last_subj: "",
-        last_bkt: Shared.null(),
-        has_last_bkt: false
+        last_bkt: None
     }
 }
 
@@ -68,15 +66,13 @@ pub fn new_stage_hint(chunk_bytes: Int) -> PubStage {
         bufs: List.new(),
         chunk_hint: chunk_bytes,
         last_subj: "",
-        last_bkt: Shared.null(),
-        has_last_bkt: false
+        last_bkt: None
     }
 }
 
 pub fn invalidate_cache(inout st: PubStage) {
     st.last_subj = ""
-    st.last_bkt = Shared.null()
-    st.has_last_bkt = false
+    st.last_bkt = None
 }
 
 pub fn push_touched_unique(touched: Vec[net.OutBuf], ob: net.OutBuf) {
@@ -428,8 +424,7 @@ pub fn subscribe(b: Shared[Broker], cli: Shared[types.Client], subject: String, 
 
 pub fn unsubscribe(b: Shared[Broker], cli: Shared[types.Client], sid: String, max_msgs: Int) {
     b.rw.wlock()
-    let sub = cli.by_sid.get(sid)
-    if !sub.is_null() {
+    if let Some(sub) = cli.by_sid.get(sid) {
         if max_msgs <= 0 {
             remove_sub_locked(b, sub)
         } else {
@@ -461,26 +456,25 @@ pub fn remove_client(b: Shared[Broker], cli: Shared[types.Client]) {
 
 pub fn remove_client_by_cid(b: Shared[Broker], cid: Int) {
     b.rw.wlock()
-    let cli = b.clients_by_cid.get(cid)
-    if cli.is_null() {
-        b.rw.wunlock()
-        return
-    }
-    b.clients_by_cid.del(cid)
-    for sub in cli.subs {
-        if sub.active {
-            sub.active = false
-            b.sl.remove(sub)
-            let _ = b.active_subs.add_relaxed(-1)
-            sub.release()
+    if let Some(cli) = b.clients_by_cid.get(cid) {
+        b.clients_by_cid.del(cid)
+        for sub in cli.subs {
+            if sub.active {
+                sub.active = false
+                b.sl.remove(sub)
+                let _ = b.active_subs.add_relaxed(-1)
+                sub.release()
+            }
         }
-    }
-    let ob = cli.out
-    cli.free()
-    b.rw.wunlock()
+        let ob = cli.out
+        cli.free()
+        b.rw.wunlock()
 
-    ob.close()
-    let _ = b.active_conns.add_relaxed(-1)
+        ob.close()
+        let _ = b.active_conns.add_relaxed(-1)
+    } else {
+        b.rw.wunlock()
+    }
 }
 
 // Fast publish path called while caller holds b.rw.rlock() across batched PUBs.
@@ -493,13 +487,12 @@ pub fn publish_rlocked(b: Shared[Broker], pub_cli: Shared[types.Client], pub_fla
 
     if !b.sl.has_wildcards() {
         let mut bkt = st.last_bkt
-        if !st.has_last_bkt || st.last_subj != subject {
+        if st.last_subj != subject {
             bkt = b.sl.exact_bucket(subject)
             st.last_subj = subject
             st.last_bkt = bkt
-            st.has_last_bkt = true
         }
-        if !bkt.is_null() {
+        if let Some(bkt) = bkt {
             for sub in bkt.normal {
                 if deliver_sub_rlocked(sub, pub_cli, pub_flags, subject, reply,
                                        hdr_len, fast_tail, payload_and_crlf, payload_bytes,
