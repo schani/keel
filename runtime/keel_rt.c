@@ -390,6 +390,7 @@ typedef enum {
     FIBER_WAITING_IO,
     FIBER_WAITING_TIMER,
     FIBER_WAITING_IO_TIMER,
+    FIBER_WAITING_PACE,
     FIBER_DONE
 } FiberState;
 
@@ -413,8 +414,13 @@ struct KeelFiber {
     int reg_read_fd;
     int consec_reads;
     bool timed_out;
+    bool pace_waiting;
+    bool pace_claimed_by_timer;
+    KeelSched *pace_sched;
+    KeelFiber *next_pace;
     KeelFiber *next_ready;
     KeelFiber *next_timer;
+    KeelFiber *next_wake;
     KeelFiber *next_free;
     bool reusable;
 };
@@ -427,12 +433,17 @@ struct KeelSched {
     KeelFiber *ready_tail;
     KeelFiber *timers_head;
     KeelFiber *free_fibers;
+    pthread_mutex_t wake_mu;
+    KeelFiber *wake_head;
+    KeelFiber *wake_tail;
+    _Atomic bool wake_pending;
     int free_fiber_count;
     int active_fibers;
     bool running;
 };
 
 static _Thread_local KeelSched *tls_sched = NULL;
+static void outbuf_detach_sched(KeelSched *s);
 
 static void sched_push_ready(KeelSched *s, KeelFiber *f) {
     f->state = FIBER_READY;
@@ -522,11 +533,16 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
     f->reg_read_fd = -1;
     f->consec_reads = 0;
     f->timed_out = false;
+    f->pace_waiting = false;
+    f->pace_claimed_by_timer = false;
+    f->pace_sched = NULL;
+    f->next_pace = NULL;
     f->has_trap = false;
     f->trap_msg = NULL;
     f->result = 0;
     f->next_ready = NULL;
     f->next_timer = NULL;
+    f->next_wake = NULL;
     f->reusable = true;
     return f;
 }
@@ -642,10 +658,32 @@ static int sched_wait_fd_timeout(int fd, int16_t filter, int64_t timeout_ms) {
     return f->timed_out ? 0 : 1;
 }
 
+static inline void sched_drain_wakes(KeelSched *s) {
+    if (!atomic_load_explicit(&s->wake_pending, memory_order_acquire)) return;
+    pthread_mutex_lock(&s->wake_mu);
+    KeelFiber *wf = s->wake_head;
+    s->wake_head = NULL;
+    s->wake_tail = NULL;
+    atomic_store_explicit(&s->wake_pending, false, memory_order_release);
+    pthread_mutex_unlock(&s->wake_mu);
+    while (wf) {
+        KeelFiber *next = wf->next_wake;
+        wf->next_wake = NULL;
+        if (wf->state == FIBER_WAITING_PACE) {
+            sched_remove_timer(s, wf);
+            sched_push_ready(s, wf);
+        }
+        wf = next;
+    }
+}
+
 static void sched_run(KeelSched *s) {
     struct kevent events[128];
     s->running = true;
     while (s->running && s->active_fibers > 0 && !atomic_load(&g_server_stop)) {
+        /* 0. Drain any cross-thread event-driven fiber wakeups */
+        sched_drain_wakes(s);
+
         /* 1. Wake expired timers */
         int64_t now = keel_clock_mono_ns();
         while (s->timers_head && s->timers_head->wake_ns <= now) {
@@ -655,6 +693,15 @@ static void sched_run(KeelSched *s) {
             if (tf->state == FIBER_WAITING_IO_TIMER) {
                 tf->timed_out = true;
                 sched_push_ready(s, tf);
+            } else if (tf->state == FIBER_WAITING_PACE) {
+                pthread_mutex_lock(&s->wake_mu);
+                bool claimed = tf->pace_waiting;
+                if (claimed) tf->pace_waiting = false;
+                pthread_mutex_unlock(&s->wake_mu);
+                if (claimed) {
+                    tf->pace_claimed_by_timer = true;
+                    sched_push_ready(s, tf);
+                }
             } else if (tf->state == FIBER_WAITING_TIMER) {
                 sched_push_ready(s, tf);
             }
@@ -683,6 +730,9 @@ static void sched_run(KeelSched *s) {
 
         if (s->active_fibers <= 0 || atomic_load(&g_server_stop)) break;
 
+        /* Drain wakes that arrived during the fiber pass before sleeping in kevent */
+        sched_drain_wakes(s);
+
         /* 3. Poll kqueue (non-blocking if fibers remain ready, else until IO or timer) */
         struct timespec ts;
         if (s->ready_head) {
@@ -702,6 +752,7 @@ static void sched_run(KeelSched *s) {
         int n = kevent(s->kq, NULL, 0, events, 128, &ts);
         if (n > 0) {
             for (int i = 0; i < n; i++) {
+                if (events[i].filter == EVFILT_USER) continue;
                 KeelFiber *wf = (KeelFiber *)events[i].udata;
                 if (wf && (wf->state == FIBER_WAITING_IO || wf->state == FIBER_WAITING_IO_TIMER)) {
                     if (wf->state == FIBER_WAITING_IO_TIMER) {
@@ -711,6 +762,7 @@ static void sched_run(KeelSched *s) {
                     sched_push_ready(s, wf);
                 }
             }
+            sched_drain_wakes(s);
         }
     }
 }
@@ -875,6 +927,13 @@ static void *worker_thread_main(void *arg) {
     KeelSched sched;
     memset(&sched, 0, sizeof(sched));
     sched.kq = kqueue();
+    pthread_mutex_init(&sched.wake_mu, NULL);
+    atomic_store_explicit(&sched.wake_pending, false, memory_order_relaxed);
+    if (sched.kq >= 0) {
+        struct kevent uev;
+        EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        kevent(sched.kq, &uev, 1, NULL, 0, NULL);
+    }
     tls_sched = &sched;
 
     KeelFiber *df = fiber_acquire(&sched);
@@ -892,6 +951,8 @@ static void *worker_thread_main(void *arg) {
 
     sched_run(&sched);
 
+    outbuf_detach_sched(&sched);
+
     /* Cleanup pooled fibers */
     KeelFiber *ff = sched.free_fibers;
     while (ff) {
@@ -901,6 +962,7 @@ static void *worker_thread_main(void *arg) {
         free(ff);
         ff = next;
     }
+    pthread_mutex_destroy(&sched.wake_mu);
     close(sched.kq);
     tls_sched = NULL;
     return NULL;
@@ -2826,9 +2888,10 @@ void keel_strmap_free(int64_t h) {
 #define KEEL_OUTBUF_SMALL_CAP        8192u
 #define KEEL_OUTBUF_MED_CAP          65536u
 #define KEEL_OUTBUF_MMAP_CHUNK       (128u * 1024u)
+#define KEEL_OUTBUF_POOL_MAX         32
 #define KEEL_OUTBUF_PACE_HIGH        (1024u * 1024u)
-#define KEEL_OUTBUF_ACTIVE_WINDOW_NS (5LL * 1000000LL)
-#define KEEL_OUTBUF_PACE_WAIT_NS     (50000LL)
+#define KEEL_OUTBUF_ACTIVE_WINDOW_NS (25LL * 1000000LL)
+#define KEEL_OUTBUF_PACE_WAIT_NS     (500000LL)
 
 typedef struct KeelOutChunk {
     struct KeelOutChunk *next;
@@ -2843,6 +2906,7 @@ typedef struct KeelOutChunk {
 typedef struct {
     _Atomic bool mu_init;
     pthread_mutex_t mu;
+    pthread_cond_t close_cv;
     uint32_t gen;
     _Atomic uint32_t gen_atomic;
     _Atomic size_t len_atomic;
@@ -2853,10 +2917,14 @@ typedef struct {
     KeelOutChunk *q_head;
     KeelOutChunk *q_tail;
     KeelOutChunk *spare;
+    KeelFiber *pace_head;
+    KeelFiber *pace_tail;
     size_t len;
     size_t max_pending;
     uint64_t total_sent;
     int64_t stall_since_ns;
+    int close_waiters;
+    bool draining;
     bool closed;
 } KeelOutBuf;
 
@@ -2867,6 +2935,114 @@ static _Atomic uint32_t g_outbuf_hi_water = 0;
 static pthread_once_t g_drain_once = PTHREAD_ONCE_INIT;
 static int g_drain_kqs[KEEL_DRAIN_SHARDS] = { -1, -1, -1, -1 };
 static bool g_drain_ready = false;
+
+static pthread_mutex_t g_chunk_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static KeelOutChunk *g_chunk_pool_head = NULL;
+static int g_chunk_pool_count = 0;
+
+static inline size_t outbuf_std_mmap_alloc_sz(void) {
+    size_t raw_sz = sizeof(KeelOutChunk) + KEEL_OUTBUF_MMAP_CHUNK;
+    return (raw_sz + (size_t)KEEL_PAGE_SIZE - 1u) & ~((size_t)KEEL_PAGE_SIZE - 1u);
+}
+
+static inline size_t outbuf_pace_high(const KeelOutBuf *ob) {
+    size_t ph = (ob->max_pending * 3u) / 4u;
+    if (ph > KEEL_OUTBUF_PACE_HIGH) ph = KEEL_OUTBUF_PACE_HIGH;
+    return ph;
+}
+
+typedef struct {
+    int kqs[64];
+    int count;
+} KeelWakeList;
+
+static inline void wake_list_add(KeelWakeList *wl, int kq) {
+    if (kq < 0) return;
+    for (int i = 0; i < wl->count; i++) {
+        if (wl->kqs[i] == kq) return;
+    }
+    if (wl->count < 64) {
+        wl->kqs[wl->count++] = kq;
+    }
+}
+
+static inline void outbuf_trigger_wake_list(const KeelWakeList *wl) {
+    for (int i = 0; i < wl->count; i++) {
+        struct kevent uev;
+        EV_SET(&uev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+        kevent(wl->kqs[i], &uev, 1, NULL, 0, NULL);
+    }
+}
+
+/* Lock order: ALWAYS ob->mu -> ws->wake_mu. Populates wl to trigger AFTER unlocking ob->mu. */
+static void outbuf_wake_pacers_locked(KeelOutBuf *ob, KeelWakeList *wl) {
+    KeelFiber *wf = ob->pace_head;
+    if (!wf) return;
+    ob->pace_head = NULL;
+    ob->pace_tail = NULL;
+    while (wf) {
+        KeelFiber *next = wf->next_pace;
+        wf->next_pace = NULL;
+        KeelSched *ws = wf->pace_sched;
+        if (ws) {
+            pthread_mutex_lock(&ws->wake_mu);
+            if (wf->pace_waiting) {
+                wf->pace_waiting = false;
+                wf->next_wake = NULL;
+                if (!ws->wake_tail) {
+                    ws->wake_head = ws->wake_tail = wf;
+                } else {
+                    ws->wake_tail->next_wake = wf;
+                    ws->wake_tail = wf;
+                }
+                atomic_store_explicit(&ws->wake_pending, true, memory_order_release);
+                wake_list_add(wl, ws->kq);
+            }
+            pthread_mutex_unlock(&ws->wake_mu);
+        }
+        wf = next;
+    }
+}
+
+static void outbuf_unlink_pacer_locked(KeelOutBuf *ob, KeelFiber *f) {
+    KeelFiber *prev = NULL;
+    KeelFiber *cur = ob->pace_head;
+    while (cur) {
+        if (cur == f) {
+            if (prev) prev->next_pace = cur->next_pace;
+            else ob->pace_head = cur->next_pace;
+            if (ob->pace_tail == cur) ob->pace_tail = prev;
+            cur->next_pace = NULL;
+            return;
+        }
+        prev = cur;
+        cur = cur->next_pace;
+    }
+}
+
+static void outbuf_detach_sched(KeelSched *s) {
+    uint32_t hi = atomic_load_explicit(&g_outbuf_hi_water, memory_order_acquire);
+    for (uint32_t idx = 0; idx < hi; idx++) {
+        KeelOutBuf *ob = &g_outbufs[idx];
+        if (!atomic_load_explicit(&ob->mu_init, memory_order_acquire)) continue;
+        pthread_mutex_lock(&ob->mu);
+        KeelFiber *prev = NULL;
+        KeelFiber *cur = ob->pace_head;
+        while (cur) {
+            KeelFiber *next = cur->next_pace;
+            if (cur->pace_sched == s) {
+                if (prev) prev->next_pace = next;
+                else ob->pace_head = next;
+                if (ob->pace_tail == cur) ob->pace_tail = prev;
+                cur->next_pace = NULL;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        pthread_mutex_unlock(&ob->mu);
+    }
+}
 
 static inline int outbuf_kq_for_fd(int fd) {
     if (fd < 0) return -1;
@@ -2939,8 +3115,23 @@ static KeelOutChunk *outbuf_chunk_alloc(KeelOutBuf *ob, size_t min_bytes) {
         c->is_mmap = false;
         return c;
     }
-    /* Overflow chunks use mmap so drained pages return immediately to the OS with zero MALLOC_LARGE retention. */
+    /* Overflow chunks reuse a bounded 128KB pool (zero mmap/munmap & page-fault churn);
+       bursts above pool capacity use mmap/munmap so excess pages return immediately to the OS. */
     size_t want = min_bytes > KEEL_OUTBUF_MMAP_CHUNK ? min_bytes : KEEL_OUTBUF_MMAP_CHUNK;
+    if (want == KEEL_OUTBUF_MMAP_CHUNK) {
+        pthread_mutex_lock(&g_chunk_pool_mu);
+        KeelOutChunk *c = g_chunk_pool_head;
+        if (c) {
+            g_chunk_pool_head = c->next;
+            g_chunk_pool_count--;
+            pthread_mutex_unlock(&g_chunk_pool_mu);
+            c->next = NULL;
+            c->head = 0;
+            c->tail = 0;
+            return c;
+        }
+        pthread_mutex_unlock(&g_chunk_pool_mu);
+    }
     size_t raw_sz = sizeof(KeelOutChunk) + want;
     size_t alloc_sz = (raw_sz + (size_t)KEEL_PAGE_SIZE - 1u) & ~((size_t)KEEL_PAGE_SIZE - 1u);
     void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2955,20 +3146,36 @@ static KeelOutChunk *outbuf_chunk_alloc(KeelOutBuf *ob, size_t min_bytes) {
     return c;
 }
 
-static void outbuf_chunk_free(KeelOutBuf *ob, KeelOutChunk *c, bool allow_spare) {
+static void outbuf_chunk_free_unlocked(KeelOutChunk *c) {
     if (!c) return;
     if (c->is_mmap) {
+        if (c->alloc_sz == outbuf_std_mmap_alloc_sz()) {
+            pthread_mutex_lock(&g_chunk_pool_mu);
+            if (g_chunk_pool_count < KEEL_OUTBUF_POOL_MAX) {
+                c->next = g_chunk_pool_head;
+                g_chunk_pool_head = c;
+                g_chunk_pool_count++;
+                pthread_mutex_unlock(&g_chunk_pool_mu);
+                return;
+            }
+            pthread_mutex_unlock(&g_chunk_pool_mu);
+        }
         munmap(c, c->alloc_sz);
         return;
     }
-    if (allow_spare && !ob->spare && c->cap <= KEEL_OUTBUF_MED_CAP) {
+    free(c);
+}
+
+static void outbuf_chunk_free(KeelOutBuf *ob, KeelOutChunk *c, bool allow_spare) {
+    if (!c) return;
+    if (!c->is_mmap && allow_spare && !ob->spare && c->cap <= KEEL_OUTBUF_MED_CAP) {
         c->next = NULL;
         c->head = 0;
         c->tail = 0;
         ob->spare = c;
         return;
     }
-    free(c);
+    outbuf_chunk_free_unlocked(c);
 }
 
 static void outbuf_clear_queue_locked(KeelOutBuf *ob, bool allow_spare) {
@@ -2980,8 +3187,10 @@ static void outbuf_clear_queue_locked(KeelOutBuf *ob, bool allow_spare) {
     }
     ob->q_head = NULL;
     ob->q_tail = NULL;
-    ob->len = 0;
-    atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
+    if (!ob->draining) {
+        ob->len = 0;
+        atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
+    }
 }
 
 static bool outbuf_queue_append_locked(KeelOutBuf *ob, const char *p, size_t n) {
@@ -3030,6 +3239,7 @@ static void outbuf_consume_locked(KeelOutBuf *ob, size_t sent) {
 }
 
 static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
+    if (ob->draining) return;
     while (ob->len > 0 && !ob->closed && ob->q_head) {
         ssize_t n;
         if (!ob->q_head->next) {
@@ -3083,18 +3293,190 @@ static void outbuf_sweep_deadlines(int shard_id) {
             atomic_load_explicit(&ob->len_atomic, memory_order_relaxed) == 0) {
             continue;
         }
+        KeelWakeList wl = { .count = 0 };
         pthread_mutex_lock(&ob->mu);
         if (atomic_load_explicit(&ob->in_use, memory_order_relaxed) && !ob->closed && ob->len > 0) {
             if (ob->stall_since_ns == 0) {
                 ob->stall_since_ns = now;
             } else if ((now - ob->stall_since_ns) >= KEEL_OUTBUF_WRITE_DEADLINE_NS) {
                 outbuf_mark_closed_locked(ob);
-            } else if (!atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
+                outbuf_wake_pacers_locked(ob, &wl);
+            } else if (!ob->draining && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
                 int64_t h = (((int64_t)ob->gen) << 16) | (int64_t)idx;
                 outbuf_drain_locked(ob, h);
+                if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+                    outbuf_wake_pacers_locked(ob, &wl);
+                }
             }
         }
         pthread_mutex_unlock(&ob->mu);
+        outbuf_trigger_wake_list(&wl);
+    }
+}
+
+static void outbuf_drain_handle_lockfree(int64_t h, bool is_eof) {
+    for (int round = 0; round < 8; round++) {
+        KeelOutBuf *ob = outbuf_lock(h);
+        if (!ob) return;
+        if (round == 0) {
+            atomic_store_explicit(&ob->armed, false, memory_order_release);
+            if (is_eof && ob->len == 0) {
+                KeelWakeList wl = { .count = 0 };
+                outbuf_mark_closed_locked(ob);
+                outbuf_wake_pacers_locked(ob, &wl);
+                pthread_mutex_unlock(&ob->mu);
+                outbuf_trigger_wake_list(&wl);
+                return;
+            }
+        }
+        if (ob->closed || ob->draining || !ob->q_head) {
+            KeelWakeList wl = { .count = 0 };
+            if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+                outbuf_wake_pacers_locked(ob, &wl);
+            }
+            pthread_mutex_unlock(&ob->mu);
+            outbuf_trigger_wake_list(&wl);
+            return;
+        }
+        /* Detach pending chain and perform non-blocking send/sendmsg WITHOUT holding ob->mu
+           so publishers can append the next batch concurrently in parallel! */
+        KeelOutChunk *head = ob->q_head;
+        KeelOutChunk *tail = ob->q_tail;
+        ob->q_head = NULL;
+        ob->q_tail = NULL;
+        ob->draining = true;
+        int fd = ob->fd;
+        pthread_mutex_unlock(&ob->mu);
+
+        size_t total_written = 0;
+        bool hit_eagain = false;
+        bool fatal_err = false;
+        KeelOutChunk *freed_head = NULL;
+        KeelOutChunk *freed_tail = NULL;
+
+        while (head) {
+            ssize_t n;
+            if (!head->next) {
+                n = send(fd, head->data + head->head, head->tail - head->head, MSG_DONTWAIT);
+            } else {
+                struct iovec iov[16];
+                int iovcnt = 0;
+                for (KeelOutChunk *c = head; c && iovcnt < 16; c = c->next) {
+                    size_t clen = c->tail - c->head;
+                    if (clen > 0) {
+                        iov[iovcnt].iov_base = c->data + c->head;
+                        iov[iovcnt].iov_len = clen;
+                        iovcnt++;
+                    }
+                }
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_iov = iov;
+                msg.msg_iovlen = iovcnt;
+                n = sendmsg(fd, &msg, MSG_DONTWAIT);
+            }
+            if (n > 0) {
+                size_t sent = (size_t)n;
+                total_written += sent;
+                while (sent > 0 && head) {
+                    size_t avail = head->tail - head->head;
+                    if (sent >= avail) {
+                        sent -= avail;
+                        KeelOutChunk *done = head;
+                        head = head->next;
+                        if (!head) tail = NULL;
+                        done->next = NULL;
+                        if (!freed_tail) {
+                            freed_head = freed_tail = done;
+                        } else {
+                            freed_tail->next = done;
+                            freed_tail = done;
+                        }
+                    } else {
+                        head->head += sent;
+                        sent = 0;
+                    }
+                }
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                hit_eagain = true;
+                break;
+            } else {
+                fatal_err = true;
+                break;
+            }
+        }
+
+        /* Re-acquire ob->mu to commit sent bytes, prepend unsent remainder in FIFO order, and wake pacers */
+        ob = outbuf_lock(h);
+        if (!ob) {
+            while (head) { KeelOutChunk *nx = head->next; outbuf_chunk_free_unlocked(head); head = nx; }
+            while (freed_head) { KeelOutChunk *nx = freed_head->next; outbuf_chunk_free_unlocked(freed_head); freed_head = nx; }
+            return;
+        }
+        ob->draining = false;
+        if (total_written > 0) {
+            ob->total_sent += (uint64_t)total_written;
+            if (ob->len >= total_written) ob->len -= total_written; else ob->len = 0;
+            atomic_store_explicit(&ob->len_atomic, ob->len, memory_order_relaxed);
+            ob->stall_since_ns = 0;
+        }
+        /* Reclaim at most one medium malloc chunk into ob->spare while holding ob->mu */
+        KeelOutChunk *to_free = NULL;
+        while (freed_head) {
+            KeelOutChunk *c = freed_head;
+            freed_head = c->next;
+            if (!c->is_mmap && !ob->closed && !ob->spare && c->cap <= KEEL_OUTBUF_MED_CAP) {
+                c->next = NULL;
+                c->head = 0;
+                c->tail = 0;
+                ob->spare = c;
+            } else {
+                c->next = to_free;
+                to_free = c;
+            }
+        }
+        if (head) {
+            if (ob->closed || fatal_err) {
+                tail->next = to_free;
+                to_free = head;
+                ob->len = 0;
+                atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
+            } else {
+                tail->next = ob->q_head;
+                ob->q_head = head;
+                if (!ob->q_tail) ob->q_tail = tail;
+            }
+        }
+        if (fatal_err) {
+            outbuf_mark_closed_locked(ob);
+        } else if (ob->closed) {
+            outbuf_clear_queue_locked(ob, false);
+        } else if (hit_eagain) {
+            if (ob->stall_since_ns == 0) ob->stall_since_ns = keel_clock_mono_ns();
+            outbuf_arm_locked(ob, h);
+        }
+        bool keep_going = (!ob->closed && !hit_eagain && ob->q_head != NULL && round < 7);
+        if (!keep_going && !ob->closed && ob->q_head != NULL && !hit_eagain) {
+            outbuf_arm_locked(ob, h);
+        }
+        KeelWakeList wl = { .count = 0 };
+        if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+            outbuf_wake_pacers_locked(ob, &wl);
+        }
+        if (ob->close_waiters > 0) {
+            pthread_cond_broadcast(&ob->close_cv);
+        }
+        pthread_mutex_unlock(&ob->mu);
+
+        outbuf_trigger_wake_list(&wl);
+        while (to_free) {
+            KeelOutChunk *nx = to_free->next;
+            outbuf_chunk_free_unlocked(to_free);
+            to_free = nx;
+        }
+        if (!keep_going) break;
     }
 }
 
@@ -3109,15 +3491,7 @@ static void *outbuf_drain_thread(void *arg) {
         if (n > 0) {
             for (int i = 0; i < n; i++) {
                 int64_t h = (int64_t)(intptr_t)evs[i].udata;
-                KeelOutBuf *ob = outbuf_lock(h);
-                if (!ob) continue;
-                atomic_store_explicit(&ob->armed, false, memory_order_release);
-                if ((evs[i].flags & EV_EOF) && ob->len == 0) {
-                    outbuf_mark_closed_locked(ob);
-                } else {
-                    outbuf_drain_locked(ob, h);
-                }
-                pthread_mutex_unlock(&ob->mu);
+                outbuf_drain_handle_lockfree(h, (evs[i].flags & EV_EOF) != 0);
             }
         } else if (n < 0 && errno != EINTR) {
             struct timespec sl = { .tv_sec = 0, .tv_nsec = 1000000 };
@@ -3164,6 +3538,7 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
         KeelOutBuf *ob = &g_outbufs[idx];
         if (!atomic_load_explicit(&ob->mu_init, memory_order_relaxed)) {
             pthread_mutex_init(&ob->mu, NULL);
+            pthread_cond_init(&ob->close_cv, NULL);
             atomic_store_explicit(&ob->mu_init, true, memory_order_release);
         }
         pthread_mutex_lock(&ob->mu);
@@ -3178,10 +3553,14 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
             ob->fd = (int)fd;
             ob->q_head = NULL;
             ob->q_tail = NULL;
+            ob->pace_head = NULL;
+            ob->pace_tail = NULL;
             ob->len = 0;
             ob->max_pending = max_pending > 0 ? (size_t)max_pending : (64u * 1024u * 1024u);
             ob->total_sent = 0;
             ob->stall_since_ns = 0;
+            ob->close_waiters = 0;
+            ob->draining = false;
             ob->closed = false;
             atomic_store_explicit(&ob->armed, false, memory_order_relaxed);
             atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
@@ -3214,16 +3593,23 @@ static bool outbuf_append_parts(int64_t h,
     size_t s3 = n3 > 0 ? (size_t)n3 : 0;
     size_t total = s1 + s2 + s3;
     if (total == 0) {
-        if (flush_now && ob->len > 0) outbuf_drain_locked(ob, h);
+        KeelWakeList wl = { .count = 0 };
+        if (flush_now && !ob->draining && ob->len > 0) {
+            outbuf_drain_locked(ob, h);
+            if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+                outbuf_wake_pacers_locked(ob, &wl);
+            }
+        }
         bool ok = !ob->closed;
         pthread_mutex_unlock(&ob->mu);
+        outbuf_trigger_wake_list(&wl);
         return ok;
     }
 
     /* Zero-copy direct send / scatter-gather sendmsg for batched writes (>= 16KB) or immediate flush */
     bool tried_send = false;
     bool hit_eagain = false;
-    if (!atomic_load_explicit(&ob->armed, memory_order_relaxed) && (flush_now || total >= 16384u)) {
+    if (!ob->draining && !atomic_load_explicit(&ob->armed, memory_order_relaxed) && (flush_now || total >= 16384u)) {
         struct iovec iov[16];
         int iovcnt = 0;
         bool queue_fits = true;
@@ -3268,7 +3654,10 @@ static bool outbuf_append_parts(int64_t h,
                 if (sent >= s3) { s3 = 0; } else { p3 += sent; s3 -= sent; }
                 total = s1 + s2 + s3;
                 if (total == 0 && ob->len == 0) {
+                    KeelWakeList wl = { .count = 0 };
+                    outbuf_wake_pacers_locked(ob, &wl);
                     pthread_mutex_unlock(&ob->mu);
+                    outbuf_trigger_wake_list(&wl);
                     return true;
                 }
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -3278,20 +3667,26 @@ static bool outbuf_append_parts(int64_t h,
                 }
                 outbuf_arm_locked(ob, h);
             } else if (n < 0 && errno != EINTR) {
+                KeelWakeList wl = { .count = 0 };
                 outbuf_mark_closed_locked(ob);
+                outbuf_wake_pacers_locked(ob, &wl);
                 pthread_mutex_unlock(&ob->mu);
+                outbuf_trigger_wake_list(&wl);
                 return false;
             }
         }
     }
 
     if (ob->len + total > ob->max_pending) {
-        if (!hit_eagain && ob->len > 0) {
+        if (!ob->draining && !hit_eagain && ob->len > 0) {
             outbuf_drain_locked(ob, h);
         }
         if (ob->closed || ob->len + total > ob->max_pending) {
+            KeelWakeList wl = { .count = 0 };
             outbuf_mark_closed_locked(ob);
+            outbuf_wake_pacers_locked(ob, &wl);
             pthread_mutex_unlock(&ob->mu);
+            outbuf_trigger_wake_list(&wl);
             return false;
         }
     }
@@ -3299,14 +3694,21 @@ static bool outbuf_append_parts(int64_t h,
         if ((s1 > 0 && !outbuf_queue_append_locked(ob, p1, s1)) ||
             (s2 > 0 && !outbuf_queue_append_locked(ob, p2, s2)) ||
             (s3 > 0 && !outbuf_queue_append_locked(ob, p3, s3))) {
+            KeelWakeList wl = { .count = 0 };
             outbuf_mark_closed_locked(ob);
+            outbuf_wake_pacers_locked(ob, &wl);
             pthread_mutex_unlock(&ob->mu);
+            outbuf_trigger_wake_list(&wl);
             return false;
         }
     }
-    if (ob->len > 0 && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
+    KeelWakeList wl = { .count = 0 };
+    if (!ob->draining && ob->len > 0 && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
         if (!hit_eagain && (flush_now || (!tried_send && ob->len >= 65536u))) {
             outbuf_drain_locked(ob, h);
+            if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+                outbuf_wake_pacers_locked(ob, &wl);
+            }
         } else if (hit_eagain || flush_now || tried_send) {
             /* Partial direct send or EAGAIN: ensure write deadline clock starts before arming */
             if (ob->stall_since_ns == 0) {
@@ -3317,6 +3719,7 @@ static bool outbuf_append_parts(int64_t h,
     }
     bool ok = !ob->closed;
     pthread_mutex_unlock(&ob->mu);
+    outbuf_trigger_wake_list(&wl);
     return ok;
 }
 
@@ -3337,37 +3740,71 @@ bool keel_net_outbuf_write_now(int64_t h, KeelStr data) {
 }
 
 bool keel_net_outbuf_flush(int64_t h) {
-    KeelOutBuf *ob = outbuf_lock(h);
-    if (!ob) return false;
-    if (!ob->closed && ob->len > 0 && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
-        outbuf_drain_locked(ob, h);
-    }
-    /* Fiber-cooperative soft backpressure: never blocks the worker pthread.
-       Yields only the publishing fiber (at most once per 500us across all subscribers)
-       so other connections on the same worker keep full low-latency service. */
-    bool should_pace = false;
-    size_t pace_high = (ob->max_pending * 3u) / 4u;
-    if (pace_high > KEEL_OUTBUF_PACE_HIGH) {
-        pace_high = KEEL_OUTBUF_PACE_HIGH;
-    }
-    if (!ob->closed && pace_high > 0 && ob->len >= pace_high &&
-        atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
-        int64_t now = keel_clock_mono_ns();
-        if (ob->stall_since_ns == 0 || (now - ob->stall_since_ns) < KEEL_OUTBUF_ACTIVE_WINDOW_NS) {
-            KeelTask *t = cur_task();
-            if (tls_sched && (now - t->last_pace_ns) >= KEEL_OUTBUF_PACE_WAIT_NS) {
-                t->last_pace_ns = now;
-                should_pace = true;
+    KeelSched *s = tls_sched;
+    KeelFiber *f = s ? s->current : NULL;
+    for (int iter = 0; iter < 4; iter++) {
+        KeelOutBuf *ob = outbuf_lock(h);
+        if (!ob) return false;
+        KeelWakeList wl = { .count = 0 };
+        if (!ob->closed && !ob->draining && ob->len > 0 &&
+            !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
+            outbuf_drain_locked(ob, h);
+            if (ob->closed || ob->len <= outbuf_pace_high(ob) / 2u) {
+                outbuf_wake_pacers_locked(ob, &wl);
             }
         }
+        /* Event-driven fiber-cooperative soft backpressure:
+           Never blocks the worker pthread; yields only the publishing fiber until
+           outbuf_drain_thread drains below pace_high/2 and triggers EVFILT_USER (~3us wakeup),
+           bounded by a 500us safety timer. Skips stalled/dead slow consumers after ACTIVE_WINDOW_NS. */
+        bool should_wait = false;
+        int64_t pace_deadline = 0;
+        size_t pace_high = outbuf_pace_high(ob);
+        size_t thresh = (iter == 0) ? pace_high : (pace_high * 2u);
+        if (!ob->closed && pace_high > 0 && ob->len >= thresh &&
+            (ob->draining || atomic_load_explicit(&ob->armed, memory_order_relaxed))) {
+            int64_t now = keel_clock_mono_ns();
+            if (ob->stall_since_ns == 0 || (now - ob->stall_since_ns) < KEEL_OUTBUF_ACTIVE_WINDOW_NS) {
+                if (f && !atomic_load_explicit(&g_server_stop, memory_order_relaxed)) {
+                    f->next_pace = NULL;
+                    f->pace_sched = s;
+                    if (!ob->pace_tail) {
+                        ob->pace_head = ob->pace_tail = f;
+                    } else {
+                        ob->pace_tail->next_pace = f;
+                        ob->pace_tail = f;
+                    }
+                    pthread_mutex_lock(&s->wake_mu);
+                    f->pace_waiting = true;
+                    pthread_mutex_unlock(&s->wake_mu);
+                    pace_deadline = now + KEEL_OUTBUF_PACE_WAIT_NS;
+                    should_wait = true;
+                }
+            }
+        }
+        bool ok = !ob->closed;
+        pthread_mutex_unlock(&ob->mu);
+        outbuf_trigger_wake_list(&wl);
+        if (!should_wait) return ok;
+
+        f->consec_reads = 0;
+        f->pace_claimed_by_timer = false;
+        sched_add_timer(s, f, pace_deadline);
+        f->state = FIBER_WAITING_PACE;
+        sched_yield_current();
+        if (f->pace_claimed_by_timer) {
+            KeelOutBuf *ob2 = outbuf_lock(h);
+            if (ob2) {
+                outbuf_unlink_pacer_locked(ob2, f);
+                bool retry = (!ob2->closed && ob2->len >= outbuf_pace_high(ob2) * 2u &&
+                              (ob2->draining || atomic_load_explicit(&ob2->armed, memory_order_relaxed)));
+                pthread_mutex_unlock(&ob2->mu);
+                if (retry) continue;
+            }
+        }
+        return !keel_net_outbuf_is_closed(h);
     }
-    bool ok = !ob->closed;
-    pthread_mutex_unlock(&ob->mu);
-    if (should_pace) {
-        sched_sleep_ns(KEEL_OUTBUF_PACE_WAIT_NS);
-        ok = !keel_net_outbuf_is_closed(h);
-    }
-    return ok;
+    return !keel_net_outbuf_is_closed(h);
 }
 
 int64_t keel_net_outbuf_pending(int64_t h) {
@@ -3400,6 +3837,15 @@ void keel_net_outbuf_close(int64_t h) {
     }
     ob->closed = true;
     atomic_store_explicit(&ob->closed_atomic, true, memory_order_relaxed);
+    if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
+    KeelWakeList wl = { .count = 0 };
+    outbuf_wake_pacers_locked(ob, &wl);
+    /* Wait briefly if drain thread is mid-nonblocking-sendmsg on this fd so fd is never closed under it */
+    while (ob->draining) {
+        ob->close_waiters++;
+        pthread_cond_wait(&ob->close_cv, &ob->mu);
+        ob->close_waiters--;
+    }
     atomic_store_explicit(&ob->in_use, false, memory_order_release);
     ob->fd = -1;
     ob->stall_since_ns = 0;
@@ -3412,6 +3858,7 @@ void keel_net_outbuf_close(int64_t h) {
     if (ob->gen == 0) ob->gen = 1;
     atomic_store_explicit(&ob->gen_atomic, ob->gen, memory_order_release);
     pthread_mutex_unlock(&ob->mu);
+    outbuf_trigger_wake_list(&wl);
 }
 
 void keel_net_shutdown_read(int64_t fd) {

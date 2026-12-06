@@ -13,6 +13,7 @@ import sublist
 // fiber arenas can reset on every recv() chunk with zero memory growth.
 
 const STAGE_FLUSH_BYTES: Int = 65536
+const STAGE_DIRECT_BYTES: Int = 1024
 const STAGE_BUF_INIT: Int = 73728
 const STAGE_MAX_SLOTS: Int = 64
 
@@ -122,7 +123,7 @@ fn stage_append2(inout st: PubStage, ob: net.OutBuf, max_pending: Int, force_dir
             }
         }
         if idx < 0 {
-            if force_direct || n >= STAGE_MAX_SLOTS {
+            if force_direct || b.len() >= STAGE_DIRECT_BYTES || n >= STAGE_MAX_SLOTS {
                 let ok = ob.append2(a, b)
                 if ok { push_touched_unique(touched, ob) }
                 return ok
@@ -141,7 +142,7 @@ fn stage_append2(inout st: PubStage, ob: net.OutBuf, max_pending: Int, force_dir
     let add_bytes = a.len() + b.len()
     let cur_pending = ob.pending()
     let near_or_over_pending = max_pending > 0 && (cur_pending >= max_pending / 2 || cur_pending + sb.len() + add_bytes > max_pending)
-    if force_direct || b.len() >= STAGE_FLUSH_BYTES || near_or_over_pending {
+    if force_direct || b.len() >= STAGE_DIRECT_BYTES || near_or_over_pending {
         if sb.len() > 0 {
             let ok_prev = ob.append(sb.finish())
             sb.clear()
