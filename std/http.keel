@@ -27,6 +27,7 @@ pub fn status_text(code: Int) -> String {
     match code {
         200 => "OK"
         201 => "Created"
+        202 => "Accepted"
         204 => "No Content"
         400 => "Bad Request"
         401 => "Unauthorized"
@@ -195,14 +196,14 @@ pub fn parse_request(raw: String) -> Option[Request] {
 }
 
 pub fn read_request(fd: Int) -> Option[Request] {
-    let first = os.net_read(fd, 4096)
+    let first = os.net_read(fd, 8192)
     if first.len() == 0 {
         return None
     }
     let mut raw = first
     let mut header_end = raw.index_of("\r\n\r\n", 0)
     while header_end < 0 {
-        let more = os.net_read(fd, 4096)
+        let more = os.net_read(fd, 8192)
         if more.len() == 0 { return None }
         raw = raw + more
         header_end = raw.index_of("\r\n\r\n", 0)
@@ -211,14 +212,81 @@ pub fn read_request(fd: Int) -> Option[Request] {
     match req_opt {
         None => None
         Some(req) => {
+            let te = req.header("transfer-encoding").to_lower()
+            if te.contains("chunked") {
+                let mut stream = req.body
+                let mut out = Buf.new(4096)
+                let mut pos = 0
+                while true {
+                    let mut nl = stream.index_of("\r\n", pos)
+                    while nl < 0 {
+                        let chunk = os.net_read(fd, 65536)
+                        if chunk.len() == 0 { break }
+                        stream = stream.slice(pos, stream.len()) + chunk
+                        pos = 0
+                        nl = stream.index_of("\r\n", 0)
+                    }
+                    if nl < 0 { break }
+                    let size_line = stream.slice(pos, nl).trim()
+                    let mut csize = 0
+                    for i in 0..size_line.len() {
+                        let ch = size_line[i]
+                        if ch >= b'0' && ch <= b'9' {
+                            csize = csize * 16 + (ch - b'0')
+                        } else if ch >= b'a' && ch <= b'f' {
+                            csize = csize * 16 + 10 + (ch - b'a')
+                        } else if ch >= b'A' && ch <= b'F' {
+                            csize = csize * 16 + 10 + (ch - b'A')
+                        } else {
+                            break
+                        }
+                    }
+                    pos = nl + 2
+                    if csize == 0 { break }
+                    while stream.len() - pos < csize + 2 {
+                        let need = csize + 2 - (stream.len() - pos)
+                        let rsz = if need < 65536 { 65536 } else { need }
+                        let more = os.net_read(fd, rsz)
+                        if more.len() == 0 { break }
+                        stream = stream.slice(pos, stream.len()) + more
+                        pos = 0
+                    }
+                    let take = if pos + csize <= stream.len() { csize } else { stream.len() - pos }
+                    out.push(stream.slice(pos, pos + take))
+                    pos = pos + take + 2
+                    if pos > 65536 && pos <= stream.len() {
+                        stream = stream.slice(pos, stream.len())
+                        pos = 0
+                    }
+                }
+                return Some(Request {
+                    method: req.method,
+                    path: req.path,
+                    raw_query: req.raw_query,
+                    headers: req.headers,
+                    params: req.params,
+                    body: out.finish(),
+                    keep_alive: req.keep_alive,
+                })
+            }
             let cl_str = req.header("content-length")
             if cl_str.len() > 0 {
                 let want = cl_str.to_int() ?? 0
+                if want > 4 * 1024 * 1024 {
+                    os.arena_set_limit(want * 24 + 128 * 1024 * 1024)
+                }
                 let mut body = req.body
-                while body.len() < want {
-                    let chunk = os.net_read(fd, want - body.len())
-                    if chunk.len() == 0 { break }
-                    body = body + chunk
+                if body.len() < want {
+                    let mut b = Buf.new(want)
+                    b.push(body)
+                    while b.len() < want {
+                        let rem = want - b.len()
+                        let rsz = if rem > 262144 { 262144 } else { rem }
+                        let chunk = os.net_read(fd, rsz)
+                        if chunk.len() == 0 { break }
+                        b.push(chunk)
+                    }
+                    body = b.finish()
                 }
                 if body.len() > want {
                     body = body.slice(0, want)

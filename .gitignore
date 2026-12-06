@@ -8,3 +8,7 @@
 *.db
 *.db-wal
 *.db-shm
+benchmarks/meilisearch/movies.json
+benchmarks/meilisearch/meilibench
+__pycache__/
+*.pyc

@@ -1,13 +1,8 @@
 module lang_test
 
 import std.os
-
-schema UserReq {
-    email: String @format(email) @max_len(100)
-    age: Int @range(13..=120)
-    password: Secret[String] @min_len(8)
-    role: String = "member"
-}
+import std.time
+import std.sort
 
 enum Status {
     Pending
@@ -33,39 +28,19 @@ fn composed_math(x: Int) -> Int ! AppErr {
     ok(v + 5)
 }
 
-test "schema validation, json roundtrip, and Secret redaction" {
-    let raw = "{\"email\":\"ada@keel.dev\",\"age\":32,\"password\":\"supersecret123\"}"
-    let res = UserReq.from_json(raw)
-    assert(res.is_ok())
-    let u = res.unwrap()
-    assert_eq(u.email, "ada@keel.dev")
-    assert_eq(u.age, 32)
-    assert_eq(u.role, "member")
-    assert_eq(u.password.expose(), "supersecret123")
-    assert_eq(u.password.to_string(), "[REDACTED]")
-
-    let encoded = u.to_json()
-    assert(encoded.contains("[REDACTED]"))
-    assert(!encoded.contains("supersecret123"))
-
-    // Invalid email must fail validation with HTTP 422
-    let bad = UserReq.from_json("{\"email\":\"not-an-email\",\"age\":32,\"password\":\"supersecret123\"}")
-    assert(bad.is_err())
-    assert_eq(bad.error().http_status, 422)
-
-    // Out of range age must fail validation
-    let young = UserReq.from_json("{\"email\":\"kid@keel.dev\",\"age\":9,\"password\":\"supersecret123\"}")
-    assert(young.is_err())
-    assert_eq(young.error().http_status, 422)
+struct CapConfig {
+    env: String
+    max_retries: Int
 }
 
-test "exact Decimal arithmetic" {
-    let price = 19.99d
-    let qty = Decimal.from_int(3)
-    let total = price * qty
-    assert_eq(total.to_string(), "59.97")
-    let discounted = total - 0.97d
-    assert_eq(discounted.to_string(), "59.0")
+capability IntCap: Int
+capability FloatCap: Float
+capability CfgCap: CapConfig
+capability NodeCap: Shared[SharedNode]
+
+fn read_cap_config() -> String {
+    let cfg = CfgCap.get()
+    cfg.env + ":" + cfg.max_retries.to_string()
 }
 
 test "enums and exhaustive match" {
@@ -101,39 +76,75 @@ test "Option and coalescing ??" {
     assert_eq(m.get("missing") ?? 7, 7)
 }
 
-test "structured concurrency scope fan-out" {
-    let total = scope { s ->
-        let h1 = s.spawn(|| 10 + 5)
-        let h2 = s.spawn(|| 20 + 7)
-        h1.await() + h2.await()
-    }
-    assert_eq(total, 42)
-}
+test "statically-typed lexical capabilities (Int, Float, Struct, Shared, nesting)" {
+    assert(!IntCap.has())
+    assert(!FloatCap.has())
+    assert(!CfgCap.has())
 
-test "fault isolation try_task catches panic and per-task OOM" {
-    let panicked = try_task(4) {
-        panic("simulated request crash")
-        0
-    }
-    assert(panicked.is_err())
-    assert_eq(panicked.error().http_status, 500)
+    let outer = with (IntCap = 42, FloatCap = 3.5, CfgCap = CapConfig { env: "prod", max_retries: 3 }) {
+        assert(IntCap.has())
+        assert(FloatCap.has())
+        assert(CfgCap.has())
+        assert_eq(IntCap.get(), 42)
+        assert(FloatCap.get() > 3.4 && FloatCap.get() < 3.6)
+        assert_eq(read_cap_config(), "prod:3")
 
-    let oomed = try_task(1) {
-        let mut big = Buf.new()
-        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        for i in 0..50000 {
-            big.push(chunk)
+        // Nested shadowing must cleanly restore outer bindings on scope exit
+        let inner = with (IntCap = 99, CfgCap = CapConfig { env: "staging", max_retries: 7 }) {
+            assert_eq(IntCap.get(), 99)
+            assert_eq(read_cap_config(), "staging:7")
+            IntCap.get()
         }
-        0
+        assert_eq(inner, 99)
+        assert_eq(IntCap.get(), 42)
+        assert_eq(read_cap_config(), "prod:3")
+        IntCap.get()
     }
-    assert(oomed.is_err())
+    assert_eq(outer, 42)
+    assert(!IntCap.has())
+    assert(!FloatCap.has())
+    assert(!CfgCap.has())
+
+    // Shared[T] capability + module-qualified time.Clock
+    let node = Shared.new(SharedNode { label: "cap-node", count: 7, next: Shared.null() })
+    let combined = with (NodeCap = node, time.Clock = 1700000000000) {
+        assert(NodeCap.has())
+        assert(time.Clock.has())
+        assert_eq(NodeCap.get().label, "cap-node")
+        assert_eq(NodeCap.get().bump(3), 10)
+        assert_eq(time.now_ms(), 1700000000000)
+        NodeCap.get().count
+    }
+    assert_eq(combined, 10)
+    assert(!NodeCap.has())
+    assert(!time.Clock.has())
+    node.free()
 }
 
-test "lexical capabilities with block" {
-    let res = with (Clock = 1700000000) {
-        Cap.get_int("Clock")
+test "List.with_cap, List.filled, and compound index assignment" {
+    let mut xs: List[Int] = List.with_cap(16)
+    assert_eq(xs.len(), 0)
+    for i in 0..8 {
+        xs.push(i * 10)
     }
-    assert_eq(res, 1700000000)
+    assert_eq(xs.len(), 8)
+    assert_eq(xs[3], 30)
+
+    let mut hist = List.filled(10, 0)
+    assert_eq(hist.len(), 10)
+    hist[0] += 5
+    hist[0] += 7
+    hist[3] = 20
+    hist[3] -= 4
+    hist[3] *= 2
+    assert_eq(hist[0], 12)
+    assert_eq(hist[1], 0)
+    assert_eq(hist[3], 32)
+    assert_eq(hist[9], 0)
+
+    let labels: List[String] = List.filled(3, "ok")
+    assert_eq(labels.len(), 3)
+    assert_eq(labels[2], "ok")
 }
 
 struct SharedNode {
@@ -249,6 +260,24 @@ test "inout reference parameters and forwarding" {
     assert_eq(c.tag, "fwd")
 }
 
+test "SharedVec[String] zero-copy borrowed get and explicit get_copy snapshot" {
+    let sv: SharedVec[String] = SharedVec.new()
+    sv.push("alpha")
+    sv.push("beta-payload")
+    assert_eq(sv.len(), 2)
+
+    // Zero-copy borrowed read
+    assert_eq(sv.get(0), "alpha")
+    assert_eq(sv.get(1), "beta-payload")
+
+    // Explicit arena copy survives mutation and free
+    let snap = sv.get_copy(1)
+    sv.set(1, "overwritten")
+    assert_eq(sv.get(1), "overwritten")
+    sv.free()
+    assert_eq(snap, "beta-payload")
+}
+
 test "SharedVec and SharedMap typed collections and retain/release" {
     let n1 = Shared.new(SharedNode { label: "alpha", count: 1, next: Shared.null() })
     let n2 = Shared.new(SharedNode { label: "beta", count: 2, next: Shared.null() })
@@ -295,6 +324,472 @@ test "SharedVec and SharedMap typed collections and retain/release" {
     n2.release()
     n2.release()
     bag.release()
+}
+
+// --- Milestone 1 tests: lexical defer, fn drop RAII, arena, if let, while let, SharedVec ---
+
+struct DropGuard {
+    id: Int,
+    log: SharedVec[Int],
+}
+
+impl DropGuard {
+    fn new(id: Int, log: SharedVec[Int]) -> DropGuard {
+        DropGuard { id: id, log: log }
+    }
+
+    fn disarm(mut self) {
+        self.id = -1
+    }
+
+    fn drop(mut self) {
+        if self.id >= 0 {
+            self.log.push(self.id)
+            self.id = -1
+        }
+    }
+}
+
+fn make_guard_ok(id: Int, log: SharedVec[Int]) -> DropGuard ! String {
+    let g = DropGuard.new(id, log)
+    ok(g)
+}
+
+fn make_guard_opt(id: Int, log: SharedVec[Int]) -> Option[DropGuard] {
+    let g = DropGuard.new(id, log)
+    Some(g)
+}
+
+fn make_guard_cond(flag: Bool, log: SharedVec[Int]) -> DropGuard {
+    let a = DropGuard.new(10, log)
+    let b = DropGuard.new(20, log)
+    if flag { a } else { b }
+}
+
+fn fail_with_guard(log: SharedVec[Int], should_fail: Bool) -> Int ! String {
+    let g1 = DropGuard.new(1, log)
+    defer log.push(99)
+    let g2 = DropGuard.new(2, log)
+    if should_fail {
+        let _x = Err("boom")?
+    }
+    g1.id + g2.id
+}
+
+test "lexical defer LIFO, local mutation visibility, early return, and loop exits" {
+    let log: SharedVec[Int] = SharedVec.new()
+    defer log.free()
+
+    {
+        let mut x = 10
+        defer log.push(x)
+        defer log.push(1)
+        x = 42
+    }
+    // LIFO: 1 runs first, then x (which is now 42!)
+    assert_eq(log.len(), 2)
+    assert_eq(log[0], 1)
+    assert_eq(log[1], 42)
+
+    // Loop break & continue run loop-body defers per iteration
+    let mut i = 0
+    while i < 5 {
+        let cur = i
+        defer log.push(100 + cur)
+        if i == 1 {
+            i += 1
+            continue
+        }
+        if i == 3 {
+            break
+        }
+        i += 1
+    }
+    // i=0 (100), i=1 continue (101), i=2 (102), i=3 break (103)
+    assert_eq(log.len(), 6)
+    assert_eq(log[2], 100)
+    assert_eq(log[3], 101)
+    assert_eq(log[4], 102)
+    assert_eq(log[5], 103)
+}
+
+test "opt-in fn drop RAII, early ? exit, reassignment, and move-out skip" {
+    let log: SharedVec[Int] = SharedVec.new()
+    defer log.free()
+
+    // Normal scope LIFO + defer interleaving + ? early exit
+    let r = fail_with_guard(log, true)
+    assert(r.is_err())
+    // g2 (2), then defer (99), then g1 (1)
+    assert_eq(log.len(), 3)
+    assert_eq(log[0], 2)
+    assert_eq(log[1], 99)
+    assert_eq(log[2], 1)
+
+    // Move-out via ok(g), Some(g), let g2 = g, Shared.new(g), and conditional return
+    {
+        let g_ok = make_guard_ok(30, log).unwrap()
+        let g_opt = make_guard_opt(40, log).unwrap()
+        let g_cond = make_guard_cond(true, log)
+        // Only b (20) should have been dropped inside make_guard_cond; 30, 40, 10 are alive
+        assert_eq(log.len(), 4)
+        assert_eq(log[3], 20)
+
+        let g_moved = g_ok
+        // Move into Shared[T] skips drop on the stack variable
+        let log2: SharedVec[Int] = SharedVec.new()
+        let g_for_sh = DropGuard.new(60, log2)
+        let g_shared = Shared.new(g_for_sh)
+        assert_eq(log2.len(), 0)
+        g_shared.free()
+
+        // Reassignment drops old value before overwriting
+        let mut g_re = DropGuard.new(50, log)
+        g_re = DropGuard.new(51, log)
+        assert_eq(log.len(), 5)
+        assert_eq(log[4], 50)
+        // Disarm g_opt so it won't push
+        let mut g_opt_m = g_opt
+        g_opt_m.disarm()
+        assert_eq(g_moved.id, 30)
+        assert_eq(g_cond.id, 10)
+        assert_eq(g_re.id, 51)
+    }
+    // On scope exit: g_re (51), g_moved (30), g_cond (10); g_ok was moved to g_moved; g_opt disarmed
+    assert_eq(log.len(), 8)
+    assert_eq(log[5], 51)
+    assert_eq(log[6], 30)
+    assert_eq(log[7], 10)
+}
+
+test "lexical arena blocks reclaim memory and run inner cleanups first" {
+    let before = os.arena_used()
+    let log: SharedVec[Int] = SharedVec.new()
+    defer log.free()
+
+    let total = arena {
+        let mut acc = 0
+        let g = DropGuard.new(7, log)
+        for i in 0..200 {
+            let s = "hello-arena-allocation-" + i.to_string()
+            acc += s.len()
+        }
+        assert(os.arena_used() > before)
+        acc + g.id
+    }
+    assert(total > 0)
+    assert_eq(log.len(), 1)
+    assert_eq(log[0], 7)
+    // Arena memory reclaimed back to pre-block baseline
+    assert_eq(os.arena_used(), before)
+
+    // Arena block inside a loop with break also restores arena
+    for i in 0..10 {
+        arena {
+            let s = "tmp-" + i.to_string() + "-padding-padding-padding"
+            if i == 3 {
+                assert(s.len() > 0)
+                break
+            }
+        }
+    }
+    assert_eq(os.arena_used(), before)
+}
+
+fn next_countdown(inout n: Int) -> Option[Int] {
+    if n <= 0 { return None }
+    let v = n
+    n -= 1
+    Some(v)
+}
+
+test "if let and while let pattern control flow" {
+    let o1: Option[Int] = Some(42)
+    let o2: Option[Int] = None
+
+    let v1 = if let Some(x) = o1 { x * 2 } else { -1 }
+    let v2 = if let Some(x) = o2 { x * 2 } else { -1 }
+    assert_eq(v1, 84)
+    assert_eq(v2, -1)
+
+    // Chained else if let
+    let r = fallible_div(10, 0)
+    let msg = if let Ok(n) = r {
+        "ok:" + n.to_string()
+    } else if let Err(e) = r {
+        "err:" + e.code
+    } else {
+        "other"
+    }
+    assert_eq(msg, "err:NotFound")
+
+    // while let loop
+    let mut n = 5
+    let mut sum = 0
+    while let Some(v) = next_countdown(inout n) {
+        sum += v
+    }
+    assert_eq(sum, 15)
+    assert_eq(n, 0)
+}
+
+test "SharedVec.with_cap, SharedVec.filled, and index assignment" {
+    let iv: SharedVec[Int] = SharedVec.filled(5, 10)
+    defer iv.free()
+    assert_eq(iv.len(), 5)
+    assert_eq(iv[0], 10)
+    assert_eq(iv[4], 10)
+
+    iv[2] = 99
+    iv[2] += 1
+    iv[3] -= 4
+    assert_eq(iv[2], 100)
+    assert_eq(iv[3], 6)
+
+    let fv: SharedVec[Float] = SharedVec.filled(3, 1.5)
+    defer fv.free()
+    fv[1] = 2.5
+    fv[1] += 0.5
+    assert_eq(fv[0], 1.5)
+    assert_eq(fv[1], 3.0)
+
+    let sv: SharedVec[String] = SharedVec.filled(3, "init")
+    defer sv.free()
+    assert_eq(sv.len(), 3)
+    assert_eq(sv[0], "init")
+    sv[1] = "updated"
+    assert_eq(sv[1], "updated")
+    assert_eq(sv[2], "init")
+
+    let capv: SharedVec[Int] = SharedVec.with_cap(64)
+    defer capv.free()
+    assert_eq(capv.len(), 0)
+    capv.push(7)
+    capv.push(8)
+    assert_eq(capv[0], 7)
+    assert_eq(capv[1], 8)
+}
+
+type DocId = Int
+type FieldId = Int
+type TagKey = String
+
+impl DocId {
+    fn next(self) -> DocId {
+        DocId(self.raw() + 1)
+    }
+
+    fn is_valid(self) -> Bool {
+        self.raw() > 0
+    }
+}
+
+fn make_pair(a: Int, b: String) -> (Int, String) {
+    (a, b)
+}
+
+fn cmp_int_desc(a: Int, b: Int) -> Int {
+    b - a
+}
+
+fn first_or[T](xs: List[T], fallback: T) -> T {
+    if xs.len() == 0 { return fallback }
+    xs[0]
+}
+
+fn swap_pair[A, B](p: (A, B)) -> (B, A) {
+    (p.1, p.0)
+}
+
+fn fold_list[T, U](xs: List[T], init: U, f: fn(U, T) -> U) -> U {
+    let mut acc = init
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
+
+test "Bytes type and built-in endian read/write" {
+    let b = Buf.new()
+    b.put_u16_be(0x1234)
+    b.put_u16_le(0x5678)
+    b.put_u32_be(0x01020304)
+    b.put_u32_le(0x11223344)
+    b.put_u64_be(0x0102030405060708)
+    b.put_u64_le(0x1122334455667788)
+    b.push_bytes("ok".as_bytes())
+    let raw: Bytes = b.finish_bytes()
+
+    assert_eq(raw.len(), 30)
+    assert_eq(raw.u16_be(0), 0x1234)
+    assert_eq(raw.u16_le(2), 0x5678)
+    assert_eq(raw.u32_be(4), 0x01020304)
+    assert_eq(raw.u32_le(8), 0x11223344)
+    assert_eq(raw.u64_be(12), 0x0102030405060708)
+    assert_eq(raw.u64_le(20), 0x1122334455667788)
+    assert_eq(raw.slice(28, 30).as_str(), "ok")
+    assert(raw.ends_with("ok".as_bytes()))
+    assert_eq(raw[28], b'o')
+    assert_eq(raw[29], b'k')
+
+    let mut byte_sum = 0
+    for ch in "AB".as_bytes() {
+        byte_sum += ch as Int
+    }
+    assert_eq(byte_sum, 65 + 66)
+
+    let b1 = "abc".as_bytes()
+    let b2 = "abd".as_bytes()
+    assert(b1 < b2)
+    assert(b1 + "d".as_bytes() == "abcd".as_bytes())
+}
+
+test "nominal type newtypes, impl methods, and collections" {
+    let d1 = DocId(10)
+    let d2 = d1.next()
+    let f1 = FieldId(10)
+    assert(d1.is_valid())
+    assert_eq(d1.raw(), 10)
+    assert_eq(d2.raw(), 11)
+    assert_eq(d2 as Int, 11)
+    assert(d1 < d2)
+    assert(d1 + DocId(1) == d2)
+    assert_eq(f1.raw(), 10)
+
+    let k1 = TagKey("alpha")
+    let k2 = TagKey("beta")
+    assert(k1 < k2)
+    assert_eq(k1.raw(), "alpha")
+
+    let mut docs: List[DocId] = [DocId(3), DocId(1), DocId(2)]
+    docs.sort_by(|a, b| a.raw() - b.raw())
+    assert_eq(docs[0].raw(), 1)
+    assert_eq(docs[1].raw(), 2)
+    assert_eq(docs[2].raw(), 3)
+
+    let sv: SharedVec[DocId] = SharedVec.filled(2, DocId(5))
+    defer sv.free()
+    sv[1] = DocId(9)
+    assert_eq(sv[0].raw(), 5)
+    assert_eq(sv[1].raw(), 9)
+}
+
+test "anonymous tuples, destructuring, nested tuples, and Option[Tuple]" {
+    let p = make_pair(7, "seven")
+    assert_eq(p.0, 7)
+    assert_eq(p.1, "seven")
+
+    let (num, word) = p
+    assert_eq(num, 7)
+    assert_eq(word, "seven")
+
+    let (only_num, _) = make_pair(99, "ignored")
+    assert_eq(only_num, 99)
+
+    let nested: ((Int, Int), String) = ((1, 2), "xy")
+    assert_eq(nested.0.0, 1)
+    assert_eq(nested.0.1, 2)
+    assert_eq(nested.1, "xy")
+
+    let maybe_pair: Option[(Int, String)] = Some((42, "ans"))
+    let extracted = if let Some(tp) = maybe_pair { tp.0 } else { 0 }
+    assert_eq(extracted, 42)
+
+    let pairs: List[(String, Int)] = [("c", 30), ("a", 10), ("b", 20)]
+    let mut total = 0
+    let mut keys = ""
+    for (k, v) in pairs {
+        keys += k
+        total += v
+    }
+    assert_eq(keys, "cab")
+    assert_eq(total, 60)
+}
+
+test "stack-env closures with immutable, mutable, and function captures" {
+    // 0-capture closure
+    let add_one: fn(Int) -> Int = |x| x + 1
+    assert_eq(add_one(41), 42)
+
+    // Immutable capture
+    let factor = 10
+    let scale: fn(Int) -> Int = |x| x * factor
+    assert_eq(scale(6), 60)
+
+    // Mutable capture mutates outer local directly
+    let mut running = 0
+    let mut calls = 0
+    let accum: fn(Int) -> Int = |v| {
+        running += v
+        calls += 1
+        running
+    }
+    assert_eq(accum(5), 5)
+    assert_eq(accum(7), 12)
+    assert_eq(running, 12)
+    assert_eq(calls, 2)
+
+    // Top-level function coerced to closure
+    let cmp_fn: fn(Int, Int) -> Int = cmp_int_desc
+    let mut xs: List[Int] = [3, 1, 4, 1, 5, 9, 2, 6]
+    xs.sort_by(cmp_fn)
+    assert_eq(xs[0], 9)
+    assert_eq(xs[7], 1)
+
+    // Closure capturing sort direction flag
+    let desc = false
+    let mut items: List[(String, Int)] = [("c", 3), ("a", 1), ("d", 4), ("b", 2)]
+    items.sort_by(|a, b| {
+        let diff = a.1 - b.1
+        if desc { 0 - diff } else { diff }
+    })
+    assert_eq(items[0].0, "a")
+    assert_eq(items[1].0, "b")
+    assert_eq(items[2].0, "c")
+    assert_eq(items[3].0, "d")
+}
+
+test "monomorphized generic functions and std.sort" {
+    assert_eq(first_or([10, 20, 30], -1), 10)
+    let empty_ints: List[Int] = List.new()
+    assert_eq(first_or(empty_ints, -1), -1)
+    assert_eq(first_or(["hi", "bye"], "none"), "hi")
+    assert_eq(first_or([DocId(77)], DocId(0)).raw(), 77)
+
+    let sw = swap_pair((123, "abc"))
+    assert_eq(sw.0, "abc")
+    assert_eq(sw.1, 123)
+
+    let sum = fold_list([1, 2, 3, 4, 5], 0, |acc, x| acc + x)
+    assert_eq(sum, 15)
+    let joined = fold_list(["a", "b", "c"], "", |acc, s| acc + s)
+    assert_eq(joined, "abc")
+
+    // std.sort generic utilities on large list (triggers quicksort + insertion sort)
+    let mut nums: List[Int] = List.with_cap(64)
+    let mut k = 50
+    while k > 0 {
+        nums.push((k * 17) % 50)
+        k -= 1
+    }
+    assert(!sort.is_sorted(nums, |a, b| a - b))
+    sort.by(inout nums, |a, b| a - b)
+    assert(sort.is_sorted(nums, |a, b| a - b))
+    assert_eq(nums[0], 0)
+    assert_eq(nums[49], 49)
+    assert_eq(sort.lower_bound(nums, 25, |a, b| a - b), 25)
+
+    if let Some(m) = sort.min_by(nums, |a, b| a - b) {
+        assert_eq(m, 0)
+    } else {
+        panic("expected Some")
+    }
+
+    // 2-type-param generic map_list inferring U from lambda return type
+    let doubled = sort.map_list([1, 2, 3], |x| (x, x * 2))
+    assert_eq(doubled.len(), 3)
+    assert_eq(doubled[2].0, 3)
+    assert_eq(doubled[2].1, 6)
 }
 
 

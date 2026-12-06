@@ -1,0 +1,261 @@
+module obkv
+
+import std.os
+
+// Binary codecs matching Meilisearch 1.59.0 (milli) on-disk LMDB format:
+// - Big-endian / little-endian integer encoding
+// - OBKV (KvWriterU16 / KvReaderU16) with unsigned LEB128 varint lengths
+// - OrderedF64Codec (16-byte globally-ordered + raw IEEE-754 BE f64)
+// - Bincode Vec<String>
+// - 16-byte raw UUID <-> canonical hyphenated string
+
+pub fn push_u16_be(inout b: Buf, v: Int) { b.put_u16_be(v) }
+pub fn push_u32_be(inout b: Buf, v: Int) { b.put_u32_be(v) }
+pub fn push_u64_be(inout b: Buf, v: Int) { b.put_u64_be(v) }
+pub fn push_u16_le(inout b: Buf, v: Int) { b.put_u16_le(v) }
+pub fn push_u32_le(inout b: Buf, v: Int) { b.put_u32_le(v) }
+pub fn push_u64_le(inout b: Buf, v: Int) { b.put_u64_le(v) }
+
+pub fn read_u16_be(s: String, off: Int) -> Int { s.as_bytes().u16_be(off) }
+pub fn read_u32_be(s: String, off: Int) -> Int { s.as_bytes().u32_be(off) }
+pub fn read_u64_be(s: String, off: Int) -> Int { s.as_bytes().u64_be(off) }
+pub fn read_u16_le(s: String, off: Int) -> Int { s.as_bytes().u16_le(off) }
+pub fn read_u32_le(s: String, off: Int) -> Int { s.as_bytes().u32_le(off) }
+pub fn read_u64_le(s: String, off: Int) -> Int { s.as_bytes().u64_le(off) }
+
+pub fn key_u16_be(v: Int) -> String {
+    let mut b = Buf.new(2)
+    b.put_u16_be(v)
+    b.finish()
+}
+
+pub fn key_u32_be(v: Int) -> String {
+    let mut b = Buf.new(4)
+    b.put_u32_be(v)
+    b.finish()
+}
+
+pub fn key_str_u16_be(s: String, v: Int) -> String {
+    let mut b = Buf.new(s.len() + 3)
+    b.push(s)
+    b.push_byte(0)
+    b.put_u16_be(v)
+    b.finish()
+}
+
+pub fn key_u8_str_str(d: Int, w1: String, w2: String) -> String {
+    let mut b = Buf.new(w1.len() + w2.len() + 2)
+    b.push_byte(d & 255)
+    b.push(w1)
+    b.push_byte(0)
+    b.push(w2)
+    b.finish()
+}
+
+pub fn key_u16_be_u8(fid: Int, wc: Int) -> String {
+    let mut b = Buf.new(3)
+    b.put_u16_be(fid)
+    b.push_byte(wc & 255)
+    b.finish()
+}
+
+// ============================================================================
+// OBKV (KvWriterU16 / KvReaderU16)
+// ============================================================================
+
+pub struct ObkvEntry {
+    pub fid: Int
+    pub val: String
+}
+
+pub fn push_varint32(inout b: Buf, v: Int) {
+    if v < 128 {
+        b.push_byte(v)
+    } else if v < 16384 {
+        b.push_byte((v & 127) | 128)
+        b.push_byte(v >> 7)
+    } else if v < 2097152 {
+        b.push_byte((v & 127) | 128)
+        b.push_byte(((v >> 7) & 127) | 128)
+        b.push_byte(v >> 14)
+    } else if v < 268435456 {
+        b.push_byte((v & 127) | 128)
+        b.push_byte(((v >> 7) & 127) | 128)
+        b.push_byte(((v >> 14) & 127) | 128)
+        b.push_byte(v >> 21)
+    } else {
+        b.push_byte((v & 127) | 128)
+        b.push_byte(((v >> 7) & 127) | 128)
+        b.push_byte(((v >> 14) & 127) | 128)
+        b.push_byte(((v >> 21) & 127) | 128)
+        b.push_byte((v >> 28) & 15)
+    }
+}
+
+pub fn obkv_push(inout b: Buf, fid: Int, val_bytes: String) {
+    b.put_u16_be(fid)
+    push_varint32(inout b, val_bytes.len())
+    b.push(val_bytes)
+}
+
+pub fn obkv_decode(raw: String) -> List[ObkvEntry] {
+    let mut out: List[ObkvEntry] = List.new()
+    let bs = raw.as_bytes()
+    let n = bs.len()
+    let mut i = 0
+    while i + 2 < n {
+        let fid = bs.u16_be(i)
+        i += 2
+        let mut vlen = 0
+        let mut shift = 0
+        while i < n {
+            let bt = (bs[i] as Int) & 255
+            i += 1
+            vlen = vlen | ((bt & 127) << shift)
+            if (bt & 128) == 0 { break }
+            shift += 7
+        }
+        if i + vlen > n { break }
+        out.push(ObkvEntry { fid: fid, val: raw.slice(i, i + vlen) })
+        i += vlen
+    }
+    out
+}
+
+// ============================================================================
+// OrderedF64Codec (16 bytes: 8-byte globally-ordered BE + 8-byte raw BE f64)
+// ============================================================================
+
+pub fn push_ordered_f64(inout b: Buf, v: Float) {
+    let bits = if v == 0.0 { 0 } else { os.float_to_bits(v) }
+    // Flip sign bit for >= 0, flip all bits for < 0 (exact milli f64_into_bytes)
+    let sign_mask = 1 << 63
+    let ord = if (bits & sign_mask) != 0 { bits ^ -1 } else { bits ^ sign_mask }
+    b.put_u64_be(ord)
+    b.put_u64_be(bits)
+}
+
+pub fn decode_ordered_f64(raw: String, off: Int) -> Float {
+    os.bits_to_float(raw.as_bytes().u64_be(off + 8))
+}
+
+pub fn push_facet_f64_group_key(inout b: Buf, fid: Int, level: Int, v: Float) {
+    b.put_u16_be(fid)
+    b.push_byte(level & 255)
+    push_ordered_f64(inout b, v)
+}
+
+pub fn key_facet_f64_group(fid: Int, level: Int, v: Float) -> String {
+    let mut b = Buf.new(19)
+    push_facet_f64_group_key(inout b, fid, level, v)
+    b.finish()
+}
+
+pub fn key_facet_str_group(fid: Int, level: Int, norm_val: String) -> String {
+    let mut b = Buf.new(3 + norm_val.len())
+    b.put_u16_be(fid)
+    b.push_byte(level & 255)
+    b.push(norm_val)
+    b.finish()
+}
+
+// ============================================================================
+// Bincode Vec<String> (used for searchable-fields in milli main DB)
+// ============================================================================
+
+pub fn encode_bincode_str_vec(items: List[String]) -> String {
+    let mut cap = 8
+    for s in items { cap += 8 + s.len() }
+    let mut b = Buf.new(cap)
+    b.put_u64_le(items.len())
+    for s in items {
+        b.put_u64_le(s.len())
+        b.push(s)
+    }
+    b.finish()
+}
+
+pub fn decode_bincode_str_vec(raw: String) -> List[String] {
+    let mut out: List[String] = List.new()
+    let bs = raw.as_bytes()
+    if bs.len() < 8 { return out }
+    let count = bs.u64_le(0)
+    let mut pos = 8
+    for _ in 0..count {
+        if pos + 8 > bs.len() { break }
+        let slen = bs.u64_le(pos)
+        pos += 8
+        if pos + slen > bs.len() { break }
+        out.push(raw.slice(pos, pos + slen))
+        pos += slen
+    }
+    out
+}
+
+// ============================================================================
+// 16-byte raw UUID <-> canonical hyphenated string (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+// ============================================================================
+
+fn hex_char(n: Int) -> Int {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn hex_val(c: Byte) -> Int {
+    if c >= b'0' && c <= b'9' { return (c - b'0') as Int }
+    if c >= b'a' && c <= b'f' { return 10 + ((c - b'a') as Int) }
+    if c >= b'A' && c <= b'F' { return 10 + ((c - b'A') as Int) }
+    0
+}
+
+pub fn uuid_bytes_to_str(raw: String) -> String {
+    if raw.len() != 16 { return "" }
+    let mut b = Buf.new(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            b.push_byte(b'-' as Int)
+        }
+        let bt = (raw[i] as Int) & 255
+        b.push_byte(hex_char((bt >> 4) & 15))
+        b.push_byte(hex_char(bt & 15))
+    }
+    b.finish()
+}
+
+pub fn uuid_str_to_bytes(s: String) -> String {
+    let mut b = Buf.new(16)
+    let mut i = 0
+    let n = s.len()
+    while i + 1 < n && b.len() < 16 {
+        if s[i] == b'-' { i += 1; continue }
+        let hi = hex_val(s[i])
+        let lo = hex_val(s[i + 1])
+        b.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    b.finish()
+}
+
+pub fn new_uuid_v4_bytes() -> String {
+    let r1 = os.rand_u64()
+    let r2 = os.rand_u64()
+    let mut b = Buf.new(16)
+    for i in 0..8 {
+        let mut bt = (r1 >> (i * 8)) & 255
+        if i == 6 { bt = (bt & 15) | 64 }   // version 4
+        b.push_byte(bt)
+    }
+    for i in 0..8 {
+        let mut bt = (r2 >> (i * 8)) & 255
+        if i == 0 { bt = (bt & 63) | 128 }  // RFC 4122 variant
+        b.push_byte(bt)
+    }
+    b.finish()
+}
+
+pub fn encode_version_be(major: Int, minor: Int, patch: Int) -> String {
+    let mut b = Buf.new(12)
+    b.put_u32_be(major)
+    b.put_u32_be(minor)
+    b.put_u32_be(patch)
+    b.finish()
+}

@@ -1,0 +1,1027 @@
+module text
+
+// Charabia-class Unicode text tokenization, diacritic & case folding, script-aware
+// segmentation (Latin, Greek, Cyrillic, CJK, Kana, Hangul, Thai), Damerau-Levenshtein
+// typo distance, UTF-8-safe highlighting (_formatted), cropping, and match-position extraction.
+
+pub struct Token {
+    pub word: String
+    pub start: Int
+    pub len: Int
+    pub pos: Int
+}
+
+pub struct MatchSpan {
+    pub start: Int
+    pub len: Int
+}
+
+pub fn is_ascii_word_byte(b: Byte) -> Bool {
+    (b >= b'a' && b <= b'z') ||
+    (b >= b'A' && b <= b'Z') ||
+    (b >= b'0' && b <= b'9')
+}
+
+pub fn is_word_byte(b: Byte) -> Bool {
+    is_ascii_word_byte(b) || (b as Int) >= 128
+}
+
+pub fn ascii_lower_byte(b: Byte) -> Int {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b as Int }
+}
+
+pub fn to_lower_ascii_unchecked(s: String) -> String {
+    let n = s.len()
+    let mut b = Buf.new(n)
+    for i in 0..n {
+        b.push_byte(ascii_lower_byte(s[i]))
+    }
+    b.finish()
+}
+
+pub fn to_lower_ascii(s: String) -> String {
+    let n = s.len()
+    let mut needs = false
+    for i in 0..n {
+        let ch = s[i]
+        if ch >= b'A' && ch <= b'Z' {
+            needs = true
+            break
+        }
+    }
+    if !needs { return s }
+    to_lower_ascii_unchecked(s)
+}
+
+// ============================================================================
+// UTF-8 Decoding, Script Classification & Charabia-Class Normalization
+// ============================================================================
+
+struct Utf8Step {
+    cp: Int
+    blen: Int
+}
+
+fn utf8_next(s: String, pos: Int, n: Int) -> Utf8Step {
+    let b0 = (s[pos] as Int) & 255
+    if b0 < 128 {
+        return Utf8Step { cp: b0, blen: 1 }
+    }
+    if (b0 & 224) == 192 && pos + 1 < n {
+        let b1 = (s[pos + 1] as Int) & 255
+        if (b1 & 192) == 128 {
+            return Utf8Step { cp: ((b0 & 31) << 6) | (b1 & 63), blen: 2 }
+        }
+    } else if (b0 & 240) == 224 && pos + 2 < n {
+        let b1 = (s[pos + 1] as Int) & 255
+        let b2 = (s[pos + 2] as Int) & 255
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            return Utf8Step { cp: ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), blen: 3 }
+        }
+    } else if (b0 & 248) == 240 && pos + 3 < n {
+        let b1 = (s[pos + 1] as Int) & 255
+        let b2 = (s[pos + 2] as Int) & 255
+        let b3 = (s[pos + 3] as Int) & 255
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            return Utf8Step { cp: ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), blen: 4 }
+        }
+    }
+    Utf8Step { cp: b0, blen: 1 }
+}
+
+fn push_utf8_cp(inout b: Buf, cp: Int) {
+    if cp < 128 {
+        b.push_byte(cp)
+    } else if cp < 2048 {
+        b.push_byte(192 | (cp >> 6))
+        b.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        b.push_byte(224 | (cp >> 12))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    } else {
+        b.push_byte(240 | (cp >> 18))
+        b.push_byte(128 | ((cp >> 12) & 63))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    }
+}
+
+// Script / token categories for Charabia-class segmentation
+const CAT_SEP: Int = 0
+const CAT_COMBINING: Int = 1
+const CAT_LATIN: Int = 2      // ASCII alnum + Latin-1/Ext + fullwidth alnum
+const CAT_GREEK: Int = 3
+const CAT_CYRILLIC: Int = 4
+const CAT_CJK_UNI: Int = 5    // CJK Unified Ideographs (segmented per character)
+const CAT_HIRAGANA: Int = 6
+const CAT_KATAKANA: Int = 7
+const CAT_HANGUL: Int = 8
+const CAT_OTHER: Int = 9      // Hebrew, Arabic, Thai, Devanagari, etc.
+
+pub fn classify_cp(cp: Int) -> Int {
+    if cp < 128 {
+        if (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) || (cp >= 48 && cp <= 57) {
+            return CAT_LATIN
+        }
+        return CAT_SEP
+    }
+    // Latin-1 Supplement (0x00C0..0x00FF minus × 0xD7 and ÷ 0xF7)
+    if cp <= 255 {
+        if cp >= 192 && cp != 215 && cp != 247 { return CAT_LATIN }
+        return CAT_SEP
+    }
+    // Latin Extended-A/B (0x0100..0x024F)
+    if cp <= 591 { return CAT_LATIN }
+    // Combining Diacritical Marks (0x0300..0x036F)
+    if cp >= 768 && cp <= 879 { return CAT_COMBINING }
+    // Greek and Coptic (0x0370..0x03FF)
+    if cp >= 880 && cp <= 1023 {
+        if cp >= 902 && cp != 903 && cp != 907 && cp != 909 && cp != 930 { return CAT_GREEK }
+        return CAT_SEP
+    }
+    // Cyrillic (0x0400..0x04FF)
+    if cp >= 1024 && cp <= 1279 {
+        if cp < 1154 || cp >= 1162 { return CAT_CYRILLIC }
+        return CAT_SEP
+    }
+    // Hebrew, Arabic, Devanagari, Thai, etc. (0x0530..0x1DFF)
+    if cp >= 1328 && cp <= 7679 {
+        // Combining marks blocks
+        if (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) { return CAT_COMBINING }
+        return CAT_OTHER
+    }
+    // Latin Extended Additional (0x1E00..0x1EFF)
+    if cp >= 7680 && cp <= 7935 { return CAT_LATIN }
+    // Greek Extended (0x1F00..0x1FFF)
+    if cp >= 7936 && cp <= 8191 { return CAT_GREEK }
+    // General Punctuation, Currency, Symbols, Arrows, Dingbats (0x2000..0x2BFF) -> separators!
+    if cp >= 8192 && cp <= 11263 { return CAT_SEP }
+    // CJK Symbols & Punctuation (0x3000..0x303F) -> separators!
+    if cp >= 12288 && cp <= 12351 { return CAT_SEP }
+    // Hiragana (0x3040..0x309F)
+    if cp >= 12352 && cp <= 12447 { return CAT_HIRAGANA }
+    // Katakana (0x30A0..0x30FF)
+    if cp >= 12448 && cp <= 12543 {
+        if cp == 12539 { return CAT_SEP } // Katakana middle dot ・
+        return CAT_KATAKANA
+    }
+    // CJK Extension A (0x3400..0x4DBF) & CJK Unified Ideographs (0x4E00..0x9FFF)
+    if (cp >= 13312 && cp <= 19903) || (cp >= 19968 && cp <= 40959) { return CAT_CJK_UNI }
+    // Hangul Syllables (0xAC00..0xD7AF)
+    if cp >= 44032 && cp <= 55215 { return CAT_HANGUL }
+    // CJK Compatibility Ideographs (0xF900..0xFAFF)
+    if cp >= 63744 && cp <= 64255 { return CAT_CJK_UNI }
+    // Fullwidth digits/letters (0xFF10..0xFF19, 0xFF21..0xFF3A, 0xFF41..0xFF5A)
+    if (cp >= 65296 && cp <= 65305) || (cp >= 65313 && cp <= 65338) || (cp >= 65345 && cp <= 65370) {
+        return CAT_LATIN
+    }
+    // Fullwidth punctuation & halfwidth symbols (0xFF00..0xFF65)
+    if cp >= 65280 && cp <= 65381 { return CAT_SEP }
+    // Halfwidth Katakana (0xFF66..0xFF9F)
+    if cp >= 65382 && cp <= 65439 { return CAT_KATAKANA }
+    // Emojis & supplemental symbols (0x1F000..0x1FFFF) -> separators
+    if cp >= 126976 && cp <= 131071 { return CAT_SEP }
+    // CJK Extension B+ (0x20000..0x2FFFF)
+    if cp >= 131072 && cp <= 196607 { return CAT_CJK_UNI }
+    CAT_SEP
+}
+
+// Append normalized lowercase, diacritic-folded UTF-8 bytes for `cp` into `b`.
+fn push_norm_cp(inout b: Buf, cp: Int) {
+    // ASCII fast path
+    if cp < 128 {
+        if cp >= 65 && cp <= 90 { b.push_byte(cp + 32) } else { b.push_byte(cp) }
+        return
+    }
+    // Combining marks -> strip
+    if (cp >= 768 && cp <= 879) || (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) {
+        return
+    }
+    // Latin-1 Supplement (0x00C0..0x00FF)
+    if cp >= 192 && cp <= 255 {
+        if (cp >= 192 && cp <= 197) || (cp >= 224 && cp <= 229) { b.push_byte(97); return }   // a
+        if cp == 198 || cp == 230 { b.push_byte(97); b.push_byte(101); return }                // ae
+        if cp == 199 || cp == 231 { b.push_byte(99); return }                                  // c
+        if (cp >= 200 && cp <= 203) || (cp >= 232 && cp <= 235) { b.push_byte(101); return }   // e
+        if (cp >= 204 && cp <= 207) || (cp >= 236 && cp <= 239) { b.push_byte(105); return }   // i
+        if cp == 208 || cp == 240 { b.push_byte(100); return }                                 // d
+        if cp == 209 || cp == 241 { b.push_byte(110); return }                                 // n
+        if (cp >= 210 && cp <= 214) || cp == 216 || (cp >= 242 && cp <= 246) || cp == 248 {
+            b.push_byte(111); return                                                            // o
+        }
+        if (cp >= 217 && cp <= 220) || (cp >= 249 && cp <= 252) { b.push_byte(117); return }   // u
+        if cp == 221 || cp == 253 || cp == 255 { b.push_byte(121); return }                    // y
+        if cp == 222 || cp == 254 { b.push_byte(116); b.push_byte(104); return }               // th
+        if cp == 223 { b.push_byte(115); b.push_byte(115); return }                            // ss (ß)
+        return
+    }
+    // Latin Extended-A (0x0100..0x017F)
+    if cp >= 256 && cp <= 383 {
+        if cp <= 261 { b.push_byte(97); return }                                               // Ā..ą -> a
+        if cp <= 269 { b.push_byte(99); return }                                               // Ć..č -> c
+        if cp <= 273 { b.push_byte(100); return }                                              // Ď..đ -> d
+        if cp <= 283 { b.push_byte(101); return }                                              // Ē..ě -> e
+        if cp <= 291 { b.push_byte(103); return }                                              // Ĝ..ģ -> g
+        if cp <= 295 { b.push_byte(104); return }                                              // Ĥ..ħ -> h
+        if cp <= 305 { b.push_byte(105); return }                                              // Ĩ..ı -> i
+        if cp <= 307 { b.push_byte(105); b.push_byte(106); return }                            // Ĳĳ -> ij
+        if cp <= 309 { b.push_byte(106); return }                                              // Ĵĵ -> j
+        if cp <= 312 { b.push_byte(107); return }                                              // Ķ..ĸ -> k
+        if cp <= 322 { b.push_byte(108); return }                                              // Ĺ..ł -> l
+        if cp <= 331 { b.push_byte(110); return }                                              // Ń..ŋ -> n
+        if cp <= 337 { b.push_byte(111); return }                                              // Ō..ő -> o
+        if cp <= 339 { b.push_byte(111); b.push_byte(101); return }                            // Œœ -> oe
+        if cp <= 345 { b.push_byte(114); return }                                              // Ŕ..ř -> r
+        if cp <= 353 { b.push_byte(115); return }                                              // Ś..š -> s
+        if cp <= 359 { b.push_byte(116); return }                                              // Ţ..ŧ -> t
+        if cp <= 371 { b.push_byte(117); return }                                              // Ũ..ų -> u
+        if cp <= 373 { b.push_byte(119); return }                                              // Ŵŵ -> w
+        if cp <= 376 { b.push_byte(121); return }                                              // Ŷ..Ÿ -> y
+        if cp <= 382 { b.push_byte(122); return }                                              // Ź..ž -> z
+        b.push_byte(115); return                                                               // ſ -> s
+    }
+    // Latin Extended Additional common vowels/consonants (0x1E00..0x1EFF, Vietnamese/etc.)
+    if cp >= 7680 && cp <= 7935 {
+        if cp >= 7840 && cp <= 7863 { b.push_byte(97); return }                                // Ạ..ệ -> a
+        if cp >= 7864 && cp <= 7879 { b.push_byte(101); return }                               // Ẹ..ệ -> e
+        if cp >= 7880 && cp <= 7883 { b.push_byte(105); return }                               // Ỉ..ị -> i
+        if cp >= 7884 && cp <= 7907 { b.push_byte(111); return }                               // Ọ..ợ -> o
+        if cp >= 7908 && cp <= 7921 { b.push_byte(117); return }                               // Ụ..ự -> u
+        if cp >= 7922 && cp <= 7929 { b.push_byte(121); return }                               // Ỳ..ỹ -> y
+        if cp == 7838 { b.push_byte(115); b.push_byte(115); return }                           // ẞ -> ss
+    }
+    // Greek case & tonos folding (0x0386..0x03CE)
+    if cp >= 902 && cp <= 974 {
+        if cp == 902 || cp == 940 { push_utf8_cp(inout b, 945); return }                       // Ά/ά -> α
+        if cp == 904 || cp == 941 { push_utf8_cp(inout b, 949); return }                       // Έ/έ -> ε
+        if cp == 905 || cp == 942 { push_utf8_cp(inout b, 951); return }                       // Ή/ή -> η
+        if cp == 906 || cp == 943 || cp == 912 || cp == 938 || cp == 970 {
+            push_utf8_cp(inout b, 953); return                                                 // Ί/ί/ΐ/Ϊ/ϊ -> ι
+        }
+        if cp == 908 || cp == 972 { push_utf8_cp(inout b, 959); return }                       // Ό/ό -> ο
+        if cp == 910 || cp == 973 || cp == 944 || cp == 939 || cp == 971 {
+            push_utf8_cp(inout b, 965); return                                                 // Ύ/ύ/ΰ/Ϋ/ϋ -> υ
+        }
+        if cp == 911 || cp == 974 { push_utf8_cp(inout b, 969); return }                       // Ώ/ώ -> ω
+        if cp == 962 { push_utf8_cp(inout b, 963); return }                                    // ς -> σ
+        if cp >= 913 && cp <= 937 { push_utf8_cp(inout b, cp + 32); return }                   // Α..Ω -> α..ω
+        push_utf8_cp(inout b, cp)
+        return
+    }
+    // Cyrillic case & ё folding (0x0400..0x045F)
+    if cp >= 1024 && cp <= 1119 {
+        if cp == 1025 || cp == 1105 { push_utf8_cp(inout b, 1077); return }                    // Ё/ё -> е
+        if cp >= 1040 && cp <= 1071 { push_utf8_cp(inout b, cp + 32); return }                 // А..Я -> а..я
+        if cp >= 1024 && cp <= 1039 { push_utf8_cp(inout b, cp + 80); return }                 // Ѐ..Џ -> ѐ..џ
+        push_utf8_cp(inout b, cp)
+        return
+    }
+    // Fullwidth ASCII letters & digits
+    if cp >= 65296 && cp <= 65305 { b.push_byte(cp - 65248); return }                          // ０..９ -> 0..9
+    if cp >= 65313 && cp <= 65338 { b.push_byte(cp - 65216); return }                          // Ａ..Ｚ -> a..z
+    if cp >= 65345 && cp <= 65370 { b.push_byte(cp - 65248); return }                          // ａ..ｚ -> a..z
+
+    push_utf8_cp(inout b, cp)
+}
+
+// Check if string ends with a separator (for prefix search eligibility on last query token).
+pub fn ends_with_separator(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let last_b = (s[n - 1] as Int) & 255
+    if last_b < 128 {
+        return !is_ascii_word_byte(s[n - 1])
+    }
+    // Back up to UTF-8 lead byte
+    let mut p = n - 1
+    while p > 0 && (((s[p] as Int) & 192) == 128) { p -= 1 }
+    let st = utf8_next(s, p, n)
+    classify_cp(st.cp) == CAT_SEP
+}
+
+// Unicode-aware lowercase + diacritic folding for facet/filter string values (fast ASCII path!).
+pub fn normalize_str(s: String) -> String {
+    let n = s.len()
+    let mut needs = false
+    for i in 0..n {
+        let ch = (s[i] as Int) & 255
+        if (ch >= 65 && ch <= 90) || ch >= 128 {
+            needs = true
+            break
+        }
+    }
+    if !needs { return s }
+    let mut b = Buf.new(n)
+    let mut i = 0
+    while i < n {
+        let ch = (s[i] as Int) & 255
+        if ch < 128 {
+            if ch >= 65 && ch <= 90 { b.push_byte(ch + 32) } else { b.push_byte(ch) }
+            i += 1
+        } else {
+            let st = utf8_next(s, i, n)
+            push_norm_cp(inout b, st.cp)
+            i += st.blen
+        }
+    }
+    b.finish()
+}
+
+// Fast Charabia-class Unicode tokenizer returning normalized words with exact UTF-8 byte spans.
+// Uses a zero-overhead ASCII fast path whenever bytes < 128!
+pub fn tokenize(s: String) -> List[Token] {
+    let mut out: List[Token] = List.new()
+    let n = s.len()
+    let mut i = 0
+    let mut pos = 0
+    while i < n {
+        let b0 = (s[i] as Int) & 255
+        if b0 < 128 {
+            if !is_ascii_word_byte(s[i]) {
+                i += 1
+                continue
+            }
+            // Fast ASCII word scan; seamlessly falls back to Unicode if non-ASCII appears mid-word!
+            let start = i
+            let mut has_upper = false
+            let mut has_utf8 = false
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    if ch >= 65 && ch <= 90 { has_upper = true }
+                    i += 1
+                } else {
+                    has_utf8 = true
+                    break
+                }
+            }
+            if !has_utf8 {
+                let raw = s.slice(start, i)
+                let word = if has_upper { to_lower_ascii_unchecked(raw) } else { raw }
+                out.push(Token { word: word, start: start, len: i - start, pos: pos })
+                pos += 1
+                continue
+            }
+            // Mixed ASCII + Unicode word (e.g. "Amélie", "Pokémon", "Léon")
+            let mut wb = Buf.new(32)
+            for k in start..i {
+                wb.push_byte(ascii_lower_byte(s[k]))
+            }
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    wb.push_byte(ascii_lower_byte(s[i]))
+                    i += 1
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == CAT_LATIN || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 {
+                out.push(Token { word: word, start: start, len: i - start, pos: pos })
+                pos += 1
+            }
+        } else {
+            let st0 = utf8_next(s, i, n)
+            let cat0 = classify_cp(st0.cp)
+            if cat0 == CAT_SEP || cat0 == CAT_COMBINING {
+                i += st0.blen
+                continue
+            }
+            let start = i
+            if cat0 == CAT_CJK_UNI {
+                // CJK ideograph: emit individual character token (script segmentation)
+                let mut wb = Buf.new(4)
+                push_norm_cp(inout wb, st0.cp)
+                i += st0.blen
+                out.push(Token { word: wb.finish(), start: start, len: i - start, pos: pos })
+                pos += 1
+                continue
+            }
+            let mut wb = Buf.new(32)
+            push_norm_cp(inout wb, st0.cp)
+            i += st0.blen
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
+                        wb.push_byte(ascii_lower_byte(s[i]))
+                        i += 1
+                    } else {
+                        break
+                    }
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == cat0 || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 {
+                out.push(Token { word: word, start: start, len: i - start, pos: pos })
+                pos += 1
+            }
+        }
+    }
+    out
+}
+
+// Fast Unicode-aware tokenizer returning only normalized words (hot query & indexing path).
+pub fn tokenize_words(s: String) -> List[String] {
+    let mut out: List[String] = List.new()
+    let n = s.len()
+    let mut i = 0
+    while i < n {
+        let b0 = (s[i] as Int) & 255
+        if b0 < 128 {
+            if !is_ascii_word_byte(s[i]) {
+                i += 1
+                continue
+            }
+            let start = i
+            let mut has_upper = false
+            let mut has_utf8 = false
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    if ch >= 65 && ch <= 90 { has_upper = true }
+                    i += 1
+                } else {
+                    has_utf8 = true
+                    break
+                }
+            }
+            if !has_utf8 {
+                let raw = s.slice(start, i)
+                out.push(if has_upper { to_lower_ascii_unchecked(raw) } else { raw })
+                continue
+            }
+            let mut wb = Buf.new(32)
+            for k in start..i {
+                wb.push_byte(ascii_lower_byte(s[k]))
+            }
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    wb.push_byte(ascii_lower_byte(s[i]))
+                    i += 1
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == CAT_LATIN || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 { out.push(word) }
+        } else {
+            let st0 = utf8_next(s, i, n)
+            let cat0 = classify_cp(st0.cp)
+            if cat0 == CAT_SEP || cat0 == CAT_COMBINING {
+                i += st0.blen
+                continue
+            }
+            if cat0 == CAT_CJK_UNI {
+                let mut wb = Buf.new(4)
+                push_norm_cp(inout wb, st0.cp)
+                i += st0.blen
+                out.push(wb.finish())
+                continue
+            }
+            let mut wb = Buf.new(32)
+            push_norm_cp(inout wb, st0.cp)
+            i += st0.blen
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
+                        wb.push_byte(ascii_lower_byte(s[i]))
+                        i += 1
+                    } else {
+                        break
+                    }
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == cat0 || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 { out.push(word) }
+        }
+    }
+    out
+}
+
+fn is_hard_sep_byte(c: Byte) -> Bool {
+    c == b'.' || c == b'!' || c == b'?' || c == b';' || c == b'\n' || c == b'\r'
+}
+
+fn is_hard_sep_cp(cp: Int) -> Bool {
+    cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B || cp == 0x0964
+}
+
+// Indexing tokenizer: identical to `tokenize_words` but emits an empty-string `""`
+// marker on Charabia `SeparatorKind::Hard` boundaries (., !, ?, ;, \n, \r, 。, ！, ？)
+// so proximity pairs never bridge across sentence boundaries (matching Rust Meilisearch 1.59.0!).
+pub fn tokenize_for_indexing(s: String) -> List[String] {
+    let mut out: List[String] = List.new()
+    let n = s.len()
+    let mut i = 0
+    let mut saw_word = false
+    let mut pending_hard = false
+    while i < n {
+        let b0 = (s[i] as Int) & 255
+        if b0 < 128 {
+            if !is_ascii_word_byte(s[i]) {
+                if saw_word && is_hard_sep_byte(s[i]) { pending_hard = true }
+                i += 1
+                continue
+            }
+            if pending_hard {
+                out.push("")
+                pending_hard = false
+            }
+            let start = i
+            let mut has_upper = false
+            let mut has_utf8 = false
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    if ch >= 65 && ch <= 90 { has_upper = true }
+                    i += 1
+                } else {
+                    has_utf8 = true
+                    break
+                }
+            }
+            if !has_utf8 {
+                let raw = s.slice(start, i)
+                out.push(if has_upper { to_lower_ascii_unchecked(raw) } else { raw })
+                saw_word = true
+                continue
+            }
+            let mut wb = Buf.new(32)
+            for k in start..i { wb.push_byte(ascii_lower_byte(s[k])) }
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if !is_ascii_word_byte(s[i]) { break }
+                    wb.push_byte(ascii_lower_byte(s[i]))
+                    i += 1
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == CAT_LATIN || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 { out.push(word); saw_word = true }
+        } else {
+            let st0 = utf8_next(s, i, n)
+            let cat0 = classify_cp(st0.cp)
+            if cat0 == CAT_SEP || cat0 == CAT_COMBINING {
+                if saw_word && is_hard_sep_cp(st0.cp) { pending_hard = true }
+                i += st0.blen
+                continue
+            }
+            if pending_hard {
+                out.push("")
+                pending_hard = false
+            }
+            if cat0 == CAT_CJK_UNI {
+                let mut wb = Buf.new(4)
+                push_norm_cp(inout wb, st0.cp)
+                i += st0.blen
+                out.push(wb.finish())
+                saw_word = true
+                continue
+            }
+            let mut wb = Buf.new(32)
+            push_norm_cp(inout wb, st0.cp)
+            i += st0.blen
+            while i < n {
+                let ch = (s[i] as Int) & 255
+                if ch < 128 {
+                    if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
+                        wb.push_byte(ascii_lower_byte(s[i]))
+                        i += 1
+                    } else {
+                        break
+                    }
+                } else {
+                    let st = utf8_next(s, i, n)
+                    let cat = classify_cp(st.cp)
+                    if cat == cat0 || cat == CAT_COMBINING {
+                        push_norm_cp(inout wb, st.cp)
+                        i += st.blen
+                    } else {
+                        break
+                    }
+                }
+            }
+            let word = wb.finish()
+            if word.len() > 0 { out.push(word); saw_word = true }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Query Parser with Quoted Exact Phrase Support (`"dark knight"`)
+// ============================================================================
+
+pub struct ParsedQuery {
+    pub tokens: List[String]       // all query tokens in order
+    pub is_phrase_cont: List[Bool] // true if tokens[i] MUST follow tokens[i-1] at exact prox 1 (0 typos)
+    pub is_in_phrase: List[Bool]   // true if tokens[i] was inside double quotes (0 typos allowed)
+}
+
+pub fn parse_query_phrases(q: String) -> ParsedQuery {
+    let mut tokens: List[String] = List.new()
+    let mut is_phrase_cont: List[Bool] = List.new()
+    let mut is_in_phrase: List[Bool] = List.new()
+    let n = q.len()
+    let mut i = 0
+    while i < n {
+        // Check for quoted phrase "..."
+        if q[i] == b'"' {
+            let mut j = i + 1
+            while j < n && q[j] != b'"' { j += 1 }
+            if j < n {
+                let inner = tokenize_words(q.slice(i + 1, j))
+                for k in 0..inner.len() {
+                    tokens.push(inner.get(k))
+                    is_phrase_cont.push(k > 0)
+                    is_in_phrase.push(true)
+                }
+                i = j + 1
+                continue
+            }
+        }
+        // Unquoted segment up to next '"'
+        let st = i
+        while i < n && q[i] != b'"' { i += 1 }
+        if i == st { i += 1; continue }
+        let seg = tokenize_words(q.slice(st, i))
+        for w in seg {
+            tokens.push(w)
+            is_phrase_cont.push(false)
+            is_in_phrase.push(false)
+        }
+    }
+    ParsedQuery { tokens: tokens, is_phrase_cont: is_phrase_cont, is_in_phrase: is_in_phrase }
+}
+
+// 36-bit lowercase ASCII alphanumeric presence mask (a..z -> bits 0..25, 0..9 -> bits 26..35).
+pub const CHAR_MASK_BITS: Int = 68719476735  // (1 << 36) - 1
+
+pub fn word_char_mask(s: String) -> Int {
+    let n = s.len()
+    let mut m = 0
+    for i in 0..n {
+        let ch = s[i]
+        if ch >= b'a' && ch <= b'z' {
+            m = m | (1 << (ch - b'a'))
+        } else if ch >= b'0' && ch <= b'9' {
+            m = m | (1 << (26 + (ch - b'0')))
+        }
+    }
+    m
+}
+
+pub fn delete_char_at(s: String, idx: Int) -> String {
+    let n = s.len()
+    if idx == 0 { return s.slice(1, n) }
+    if idx == n - 1 { return s.slice(0, n - 1) }
+    let mut b = Buf.new(n - 1)
+    b.push(s.slice(0, idx))
+    b.push(s.slice(idx + 1, n))
+    b.finish()
+}
+
+// Zero-allocation exact OSA (Damerau-Levenshtein) distance <= 1 on slices a[ia..la] vs b[ib..lb].
+fn damerau_le1_slice(a: String, ia: Int, la: Int, b: String, ib: Int, lb: Int) -> Int {
+    let na = la - ia
+    let nb = lb - ib
+    let diff = if na > nb { na - nb } else { nb - na }
+    if diff > 1 { return 2 }
+    let min_l = if na < nb { na } else { nb }
+    let mut k = 0
+    while k < min_l && a[ia + k] == b[ib + k] { k += 1 }
+    if k == na && k == nb { return 0 }
+    if na == nb {
+        if k + 1 < na && a[ia + k] == b[ib + k + 1] && a[ia + k + 1] == b[ib + k] {
+            let mut m = k + 2
+            while m < na && a[ia + m] == b[ib + m] { m += 1 }
+            return if m == na { 1 } else { 2 }
+        }
+        let mut m = k + 1
+        while m < na && a[ia + m] == b[ib + m] { m += 1 }
+        return if m == na { 1 } else { 2 }
+    }
+    if na == nb + 1 {
+        let mut m = k
+        while m < nb && a[ia + m + 1] == b[ib + m] { m += 1 }
+        return if m == nb { 1 } else { 2 }
+    }
+    let mut m = k
+    while m < na && a[ia + m] == b[ib + m + 1] { m += 1 }
+    if m == na { 1 } else { 2 }
+}
+
+// Optimal String Alignment (Damerau-Levenshtein) distance with early exit at `max_dist`.
+pub fn damerau_dist(a: String, b: String, max_dist: Int) -> Int {
+    let la = a.len()
+    let lb = b.len()
+    let diff = if la > lb { la - lb } else { lb - la }
+    if diff > max_dist { return max_dist + 1 }
+    if la == 0 { return lb }
+    if lb == 0 { return la }
+
+    if max_dist == 1 {
+        return damerau_le1_slice(a, 0, la, b, 0, lb)
+    }
+
+    if max_dist == 2 {
+        let min_l = if la < lb { la } else { lb }
+        let mut k = 0
+        while k < min_l && a[k] == b[k] { k += 1 }
+        if k == la && k == lb { return 0 }
+        let mut best = 3
+        if k < la {
+            let r = 1 + damerau_le1_slice(a, k + 1, la, b, k, lb)
+            if r < best { best = r }
+            if best == 1 { return 1 }
+        }
+        if k < lb {
+            let r = 1 + damerau_le1_slice(a, k, la, b, k + 1, lb)
+            if r < best { best = r }
+            if best == 1 { return 1 }
+        }
+        if k < la && k < lb {
+            let r = 1 + damerau_le1_slice(a, k + 1, la, b, k + 1, lb)
+            if r < best { best = r }
+            if best == 1 { return 1 }
+        }
+        if k + 1 < la && k + 1 < lb && a[k] == b[k + 1] && a[k + 1] == b[k] {
+            let r = 1 + damerau_le1_slice(a, k + 2, la, b, k + 2, lb)
+            if r < best { best = r }
+            if best == 1 { return 1 }
+        }
+        return best
+    }
+
+    let cols = lb + 1
+    let mut prev2: List[Int] = List.new()
+    let mut prev: List[Int] = List.new()
+    let mut cur: List[Int] = List.new()
+    for j in 0..cols {
+        prev2.push(0)
+        prev.push(j)
+        cur.push(0)
+    }
+
+    for i in 1..(la + 1) {
+        cur.set(0, i)
+        let mut row_min = i
+        let ca = a[i - 1]
+        for j in 1..cols {
+            let cb = b[j - 1]
+            let cost = if ca == cb { 0 } else { 1 }
+            let del = prev.get(j) + 1
+            let ins = cur.get(j - 1) + 1
+            let sub = prev.get(j - 1) + cost
+            let mut best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            if i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb {
+                let trans = prev2.get(j - 2) + 1
+                if trans < best { best = trans }
+            }
+            cur.set(j, best)
+            if best < row_min { row_min = best }
+        }
+        if row_min > max_dist { return max_dist + 1 }
+        for j in 0..cols {
+            prev2.set(j, prev.get(j))
+            prev.set(j, cur.get(j))
+        }
+    }
+    let ans = prev.get(lb)
+    if ans > max_dist { max_dist + 1 } else { ans }
+}
+
+pub fn max_typos_for_word(word_len: Int, enabled: Bool, one_typo: Int, two_typos: Int) -> Int {
+    if !enabled { return 0 }
+    if word_len >= two_typos { return 2 }
+    if word_len >= one_typo { return 1 }
+    0
+}
+
+// Check if a document token matches any query term (exact, prefix on last term, or typo).
+// Returns matched normalized byte length (>0), or 0 if no match.
+pub fn token_match_len(tok_word: String, q_words: List[String],
+                       typo_enabled: Bool, one_typo: Int, two_typos: Int) -> Int {
+    let qn = q_words.len()
+    let tlen = tok_word.len()
+    for qi in 0..qn {
+        let qw = q_words.get(qi)
+        let qlen = qw.len()
+        if qlen == 0 { continue }
+        let is_last = (qi == qn - 1)
+        if tok_word == qw {
+            return tlen
+        }
+        if is_last && tlen > qlen && tok_word.starts_with(qw) {
+            return qlen
+        }
+        let max_t = max_typos_for_word(qlen, typo_enabled, one_typo, two_typos)
+        if max_t > 0 {
+            if damerau_dist(qw, tok_word, max_t) <= max_t {
+                return tlen
+            }
+            if is_last && tlen > qlen {
+                let pref = tok_word.slice(0, qlen)
+                if damerau_dist(qw, pref, max_t) <= max_t {
+                    return qlen
+                }
+            }
+        }
+    }
+    0
+}
+
+// Map a normalized match length inside a token back to an exact UTF-8 byte length in `raw`.
+fn map_norm_len_to_utf8(raw: String, start: Int, raw_len: Int, norm_len: Int, full_norm_len: Int) -> Int {
+    if norm_len >= full_norm_len { return raw_len }
+    if raw_len == full_norm_len {
+        // Pure 1:1 byte mapping; still make sure we don't land on a UTF-8 continuation byte
+        let mut p = start + norm_len
+        let end = start + raw_len
+        while p < end && (((raw[p] as Int) & 192) == 128) { p += 1 }
+        return p - start
+    }
+    // Walk codepoints in raw[start..start+raw_len] until accumulated normalized bytes >= norm_len
+    let end = start + raw_len
+    let mut p = start
+    let mut acc = 0
+    while p < end && acc < norm_len {
+        let st = utf8_next(raw, p, end)
+        let mut tb = Buf.new(4)
+        push_norm_cp(inout tb, st.cp)
+        acc += tb.len()
+        p += st.blen
+    }
+    // Include any trailing combining diacritics attached to the last matched base char
+    while p < end {
+        let st = utf8_next(raw, p, end)
+        if classify_cp(st.cp) == CAT_COMBINING {
+            p += st.blen
+        } else {
+            break
+        }
+    }
+    p - start
+}
+
+// Collect all match spans in `raw` for `_matchesPosition` and highlighting (UTF-8 safe!).
+pub fn find_matches(raw: String, q_words: List[String],
+                    typo_enabled: Bool, one_typo: Int, two_typos: Int) -> List[MatchSpan] {
+    let mut spans: List[MatchSpan] = List.new()
+    if q_words.len() == 0 || raw.len() == 0 { return spans }
+    let toks = tokenize(raw)
+    for t in toks {
+        let mlen = token_match_len(t.word, q_words, typo_enabled, one_typo, two_typos)
+        if mlen > 0 {
+            let utf8_len = map_norm_len_to_utf8(raw, t.start, t.len, mlen, t.word.len())
+            spans.push(MatchSpan { start: t.start, len: utf8_len })
+        }
+    }
+    spans
+}
+
+// Highlight `raw` using pre_tag / post_tag around matched spans, optionally cropping to `crop_len` words.
+pub fn highlight_and_crop(raw: String, q_words: List[String],
+                          do_highlight: Bool, pre_tag: String, post_tag: String,
+                          do_crop: Bool, crop_len: Int, crop_marker: String,
+                          typo_enabled: Bool, one_typo: Int, two_typos: Int) -> String {
+    if raw.len() == 0 { return raw }
+    let spans = if do_highlight || do_crop {
+        find_matches(raw, q_words, typo_enabled, one_typo, two_typos)
+    } else {
+        List.new()
+    }
+
+    let mut win_start = 0
+    let mut win_end = raw.len()
+    let mut cropped_left = false
+    let mut cropped_right = false
+
+    if do_crop && crop_len > 0 {
+        let toks = tokenize(raw)
+        let tn = toks.len()
+        if tn > crop_len {
+            let mut center_idx = 0
+            if spans.len() > 0 {
+                let first_start = spans.get(0).start
+                for ti in 0..tn {
+                    if toks.get(ti).start >= first_start {
+                        center_idx = ti
+                        break
+                    }
+                }
+            }
+            let half = crop_len / 2
+            let mut left_i = center_idx - half
+            if left_i < 0 { left_i = 0 }
+            let mut right_i = left_i + crop_len
+            if right_i > tn {
+                right_i = tn
+                left_i = right_i - crop_len
+                if left_i < 0 { left_i = 0 }
+            }
+            win_start = toks.get(left_i).start
+            let last_tok = toks.get(right_i - 1)
+            win_end = last_tok.start + last_tok.len
+            cropped_left = left_i > 0
+            cropped_right = right_i < tn
+        }
+    }
+
+    if !do_highlight || spans.len() == 0 {
+        if !cropped_left && !cropped_right { return raw }
+        let mut b = Buf.new(win_end - win_start + 16)
+        if cropped_left { b.push(crop_marker) }
+        b.push(raw.slice(win_start, win_end))
+        if cropped_right { b.push(crop_marker) }
+        return b.finish()
+    }
+
+    let mut b = Buf.new(win_end - win_start + spans.len() * (pre_tag.len() + post_tag.len()) + 16)
+    if cropped_left { b.push(crop_marker) }
+    let mut cursor = win_start
+    for sp in spans {
+        let s0 = sp.start
+        let s1 = sp.start + sp.len
+        if s1 <= win_start || s0 >= win_end { continue }
+        let c0 = if s0 < cursor { cursor } else { s0 }
+        let c1 = if s1 > win_end { win_end } else { s1 }
+        if c0 > cursor {
+            b.push(raw.slice(cursor, c0))
+        }
+        if c1 > c0 {
+            b.push(pre_tag)
+            b.push(raw.slice(c0, c1))
+            b.push(post_tag)
+            cursor = c1
+        }
+    }
+    if cursor < win_end {
+        b.push(raw.slice(cursor, win_end))
+    }
+    if cropped_right { b.push(crop_marker) }
+    b.finish()
+}
+
+// Exact Meilisearch milli::bucketed_position(relative: u16) -> u16
+pub fn bucketed_position(relative: Int) -> Int {
+    if relative < 16 { return relative }
+    if relative < 24 { return 24 }
+    let mut p = 32
+    while p < relative && p < 32768 {
+        p = p << 1
+    }
+    p
+}

@@ -1,0 +1,419 @@
+module filter
+
+import text
+import docjson
+
+// Recursive-descent parser & arena-allocated AST for Meilisearch filter expressions:
+//   AND, OR, NOT, (...), =, !=, >, >=, <, <=, TO, IN, NOT IN,
+//   EXISTS, NOT EXISTS, IS NULL, IS NOT NULL, IS EMPTY, IS NOT EMPTY
+
+pub const NODE_AND: Int = 1
+pub const NODE_OR: Int = 2
+pub const NODE_NOT: Int = 3
+pub const NODE_EQ: Int = 4
+pub const NODE_NE: Int = 5
+pub const NODE_GT: Int = 6
+pub const NODE_GE: Int = 7
+pub const NODE_LT: Int = 8
+pub const NODE_LE: Int = 9
+pub const NODE_TO: Int = 10
+pub const NODE_IN: Int = 11
+pub const NODE_NOT_IN: Int = 12
+pub const NODE_EXISTS: Int = 13
+pub const NODE_NOT_EXISTS: Int = 14
+pub const NODE_IS_NULL: Int = 15
+pub const NODE_IS_NOT_NULL: Int = 16
+pub const NODE_IS_EMPTY: Int = 17
+pub const NODE_IS_NOT_EMPTY: Int = 18
+
+pub struct FilterNode {
+    pub kind: Int
+    pub left: Int
+    pub right: Int
+    pub field: String
+    pub str_val: String      // lowercased value for case-insensitive Meilisearch string matching
+    pub num_val: Int         // scaled * NUM_SCALE
+    pub num_hi: Int          // upper bound for TO
+    pub has_num: Bool
+    pub str_list: List[String]
+    pub num_list: List[Int]
+}
+
+pub struct FilterPlan {
+    pub nodes: List[FilterNode]
+    pub root: Int
+    pub used_fields: List[String]
+}
+
+const TOK_EOF: Int = 0
+const TOK_IDENT: Int = 1
+const TOK_STR: Int = 2
+const TOK_LPAREN: Int = 3
+const TOK_RPAREN: Int = 4
+const TOK_LBRACK: Int = 5
+const TOK_RBRACK: Int = 6
+const TOK_COMMA: Int = 7
+const TOK_EQ: Int = 8
+const TOK_NE: Int = 9
+const TOK_GT: Int = 10
+const TOK_GE: Int = 11
+const TOK_LT: Int = 12
+const TOK_LE: Int = 13
+
+struct FTok {
+    kind: Int
+    val: String
+}
+
+fn lex_filter(src: String) -> List[FTok] ! Err {
+    let mut out: List[FTok] = List.new()
+    let n = src.len()
+    let mut i = 0
+    while i < n {
+        let ch = src[i]
+        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' {
+            i += 1
+            continue
+        }
+        if ch == b'(' { out.push(FTok { kind: TOK_LPAREN, val: "(" }); i += 1; continue }
+        if ch == b')' { out.push(FTok { kind: TOK_RPAREN, val: ")" }); i += 1; continue }
+        if ch == b'[' { out.push(FTok { kind: TOK_LBRACK, val: "[" }); i += 1; continue }
+        if ch == b']' { out.push(FTok { kind: TOK_RBRACK, val: "]" }); i += 1; continue }
+        if ch == b',' { out.push(FTok { kind: TOK_COMMA, val: "," }); i += 1; continue }
+        if ch == b'=' { out.push(FTok { kind: TOK_EQ, val: "=" }); i += 1; continue }
+        if ch == b'!' && i + 1 < n && src[i + 1] == b'=' {
+            out.push(FTok { kind: TOK_NE, val: "!=" })
+            i += 2
+            continue
+        }
+        if ch == b'>' {
+            if i + 1 < n && src[i + 1] == b'=' {
+                out.push(FTok { kind: TOK_GE, val: ">=" }); i += 2
+            } else {
+                out.push(FTok { kind: TOK_GT, val: ">" }); i += 1
+            }
+            continue
+        }
+        if ch == b'<' {
+            if i + 1 < n && src[i + 1] == b'=' {
+                out.push(FTok { kind: TOK_LE, val: "<=" }); i += 2
+            } else {
+                out.push(FTok { kind: TOK_LT, val: "<" }); i += 1
+            }
+            continue
+        }
+        if ch == b'"' || ch == b'\'' {
+            let quote = ch
+            i += 1
+            let mut b = Buf.new(32)
+            let mut closed = false
+            while i < n {
+                let c = src[i]
+                if c == quote {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == b'\\' && i + 1 < n {
+                    i += 1
+                    b.push_byte(src[i] as Int)
+                    i += 1
+                } else {
+                    b.push_byte(c as Int)
+                    i += 1
+                }
+            }
+            if !closed {
+                return err(http_err(400, "invalid_search_filter", "unterminated string in filter"))
+            }
+            out.push(FTok { kind: TOK_STR, val: b.finish() })
+            continue
+        }
+        // Unquoted word / number / identifier (allows '-', '.', '_', '/')
+        let start = i
+        while i < n {
+            let c = src[i]
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' ||
+               c == b'(' || c == b')' || c == b'[' || c == b']' || c == b',' ||
+               c == b'=' || c == b'!' || c == b'>' || c == b'<' || c == b'"' || c == b'\'' {
+                break
+            }
+            i += 1
+        }
+        if i == start {
+            return err(http_err(400, "invalid_search_filter", "unexpected character in filter"))
+        }
+        out.push(FTok { kind: TOK_IDENT, val: src.slice(start, i) })
+    }
+    out.push(FTok { kind: TOK_EOF, val: "" })
+    ok(out)
+}
+
+struct FParser {
+    toks: List[FTok]
+    pos: Int
+    nodes: List[FilterNode]
+    used_fields: List[String]
+}
+
+fn empty_node(kind: Int) -> FilterNode {
+    FilterNode {
+        kind: kind, left: -1, right: -1, field: "", str_val: "",
+        num_val: 0, num_hi: 0, has_num: false,
+        str_list: List.new(), num_list: List.new()
+    }
+}
+
+fn peek(p: FParser) -> FTok {
+    p.toks.get(p.pos)
+}
+
+fn peek_upper(p: FParser) -> String {
+    let t = p.toks.get(p.pos)
+    if t.kind != TOK_IDENT { return "" }
+    t.val.to_upper()
+}
+
+fn add_node(inout p: FParser, n: FilterNode) -> Int {
+    let idx = p.nodes.len()
+    p.nodes.push(n)
+    idx
+}
+
+fn record_field(inout p: FParser, f: String) {
+    for existing in p.used_fields {
+        if existing == f { return }
+    }
+    p.used_fields.push(f)
+}
+
+fn parse_or(inout p: FParser) -> Int ! Err {
+    let mut left = parse_and(inout p)?
+    while peek_upper(p) == "OR" {
+        p.pos += 1
+        let right = parse_and(inout p)?
+        let mut nd = empty_node(NODE_OR)
+        nd.left = left
+        nd.right = right
+        left = add_node(inout p, nd)
+    }
+    ok(left)
+}
+
+fn parse_and(inout p: FParser) -> Int ! Err {
+    let mut left = parse_not(inout p)?
+    while peek_upper(p) == "AND" {
+        p.pos += 1
+        let right = parse_not(inout p)?
+        let mut nd = empty_node(NODE_AND)
+        nd.left = left
+        nd.right = right
+        left = add_node(inout p, nd)
+    }
+    ok(left)
+}
+
+fn parse_not(inout p: FParser) -> Int ! Err {
+    if peek_upper(p) == "NOT" {
+        p.pos += 1
+        let inner = parse_not(inout p)?
+        let mut nd = empty_node(NODE_NOT)
+        nd.left = inner
+        return ok(add_node(inout p, nd))
+    }
+    parse_atom(inout p)
+}
+
+fn parse_atom(inout p: FParser) -> Int ! Err {
+    let t = peek(p)
+    if t.kind == TOK_LPAREN {
+        p.pos += 1
+        let inner = parse_or(inout p)?
+        if peek(p).kind != TOK_RPAREN {
+            return err(http_err(400, "invalid_search_filter", "expected ')' in filter"))
+        }
+        p.pos += 1
+        return ok(inner)
+    }
+    if t.kind != TOK_IDENT && t.kind != TOK_STR {
+        return err(http_err(400, "invalid_search_filter", "expected attribute name in filter"))
+    }
+    let field = t.val
+    record_field(inout p, field)
+    p.pos += 1
+
+    let op = peek(p)
+    // Check keyword operators: EXISTS, NOT EXISTS, NOT IN, IN, IS [NOT] NULL/EMPTY, <lo> TO <hi>
+    if op.kind == TOK_IDENT {
+        let up = op.val.to_upper()
+        if up == "EXISTS" {
+            p.pos += 1
+            let mut nd = empty_node(NODE_EXISTS)
+            nd.field = field
+            return ok(add_node(inout p, nd))
+        }
+        if up == "NOT" {
+            p.pos += 1
+            let kw = peek_upper(p)
+            if kw == "EXISTS" {
+                p.pos += 1
+                let mut nd = empty_node(NODE_NOT_EXISTS)
+                nd.field = field
+                return ok(add_node(inout p, nd))
+            }
+            if kw == "IN" {
+                p.pos += 1
+                return parse_in_list(inout p, field, NODE_NOT_IN)
+            }
+            return err(http_err(400, "invalid_search_filter", "expected EXISTS or IN after NOT"))
+        }
+        if up == "IN" {
+            p.pos += 1
+            return parse_in_list(inout p, field, NODE_IN)
+        }
+        if up == "IS" {
+            p.pos += 1
+            let mut neg = false
+            if peek_upper(p) == "NOT" {
+                neg = true
+                p.pos += 1
+            }
+            let kw = peek_upper(p)
+            if kw == "NULL" {
+                p.pos += 1
+                let mut nd = empty_node(if neg { NODE_IS_NOT_NULL } else { NODE_IS_NULL })
+                nd.field = field
+                return ok(add_node(inout p, nd))
+            }
+            if kw == "EMPTY" {
+                p.pos += 1
+                let mut nd = empty_node(if neg { NODE_IS_NOT_EMPTY } else { NODE_IS_EMPTY })
+                nd.field = field
+                return ok(add_node(inout p, nd))
+            }
+            return err(http_err(400, "invalid_search_filter", "expected NULL or EMPTY after IS"))
+        }
+        // Range syntax: `<field> <lo> TO <hi>`
+        let lo_sn = docjson.parse_scaled_num(op.val)
+        if lo_sn.ok {
+            p.pos += 1
+            if peek_upper(p) != "TO" {
+                return err(http_err(400, "invalid_search_filter", "expected TO in range filter"))
+            }
+            p.pos += 1
+            let hi_tok = peek(p)
+            let hi_sn = docjson.parse_scaled_num(hi_tok.val)
+            if !hi_sn.ok {
+                return err(http_err(400, "invalid_search_filter", "expected number after TO"))
+            }
+            p.pos += 1
+            let mut nd = empty_node(NODE_TO)
+            nd.field = field
+            nd.num_val = lo_sn.val
+            nd.num_hi = hi_sn.val
+            nd.has_num = true
+            return ok(add_node(inout p, nd))
+        }
+        return err(http_err(400, "invalid_search_filter", "unexpected operator in filter"))
+    }
+
+    let nkind = if op.kind == TOK_EQ { NODE_EQ }
+        else if op.kind == TOK_NE { NODE_NE }
+        else if op.kind == TOK_GT { NODE_GT }
+        else if op.kind == TOK_GE { NODE_GE }
+        else if op.kind == TOK_LT { NODE_LT }
+        else if op.kind == TOK_LE { NODE_LE }
+        else { -1 }
+    if nkind < 0 {
+        return err(http_err(400, "invalid_search_filter", "expected comparison operator in filter"))
+    }
+    p.pos += 1
+    let vt = peek(p)
+    if vt.kind != TOK_IDENT && vt.kind != TOK_STR {
+        return err(http_err(400, "invalid_search_filter", "expected value after comparison operator"))
+    }
+    p.pos += 1
+    let mut nd = empty_node(nkind)
+    nd.field = field
+    nd.str_val = text.normalize_str(vt.val)
+    if vt.kind == TOK_IDENT {
+        let sn = docjson.parse_scaled_num(vt.val)
+        if sn.ok {
+            nd.num_val = sn.val
+            nd.has_num = true
+        }
+    }
+    ok(add_node(inout p, nd))
+}
+
+fn parse_in_list(inout p: FParser, field: String, kind: Int) -> Int ! Err {
+    if peek(p).kind != TOK_LBRACK {
+        return err(http_err(400, "invalid_search_filter", "expected '[' after IN"))
+    }
+    p.pos += 1
+    let mut nd = empty_node(kind)
+    nd.field = field
+    if peek(p).kind == TOK_RBRACK {
+        p.pos += 1
+        return ok(add_node(inout p, nd))
+    }
+    while true {
+        let vt = peek(p)
+        if vt.kind != TOK_IDENT && vt.kind != TOK_STR {
+            return err(http_err(400, "invalid_search_filter", "expected value in IN list"))
+        }
+        p.pos += 1
+        nd.str_list.push(text.normalize_str(vt.val))
+        if vt.kind == TOK_IDENT {
+            let sn = docjson.parse_scaled_num(vt.val)
+            if sn.ok { nd.num_list.push(sn.val) }
+        }
+        let nxt = peek(p)
+        if nxt.kind == TOK_COMMA {
+            p.pos += 1
+        } else if nxt.kind == TOK_RBRACK {
+            p.pos += 1
+            break
+        } else {
+            return err(http_err(400, "invalid_search_filter", "expected ',' or ']' in IN list"))
+        }
+    }
+    ok(add_node(inout p, nd))
+}
+
+pub fn parse(expr: String) -> FilterPlan ! Err {
+    let toks = lex_filter(expr)?
+    let mut p = FParser {
+        toks: toks,
+        pos: 0,
+        nodes: List.new(),
+        used_fields: List.new()
+    }
+    let root = parse_or(inout p)?
+    if peek(p).kind != TOK_EOF {
+        return err(http_err(400, "invalid_search_filter", "unexpected trailing tokens in filter"))
+    }
+    ok(FilterPlan { nodes: p.nodes, root: root, used_fields: p.used_fields })
+}
+
+// Parse Meilisearch array-of-filters: outer = AND, inner = OR, e.g. [["a = 1", "a = 2"], "b = 3"]
+pub fn parse_groups(and_groups: List[List[String]]) -> FilterPlan ! Err {
+    let mut combined = Buf.new(128)
+    let mut gcount = 0
+    for grp in and_groups {
+        if grp.len() == 0 { continue }
+        if gcount > 0 { combined.push(" AND ") }
+        combined.push_byte(b'(' as Int)
+        let mut ic = 0
+        for expr in grp {
+            if ic > 0 { combined.push(" OR ") }
+            combined.push_byte(b'(' as Int)
+            combined.push(expr)
+            combined.push_byte(b')' as Int)
+            ic += 1
+        }
+        combined.push_byte(b')' as Int)
+        gcount += 1
+    }
+    parse(combined.finish())
+}

@@ -2,7 +2,82 @@ module std.sql
 
 import std.os
 
-// Typed SQL database & transaction layer written in Keel (backed by SQLite3 WAL substrate)
+// Parameterized SQL database & transaction layer written in pure Keel (backed by SQLite3 WAL substrate)
+
+pub enum Param {
+    Int(v: Int)
+    Float(v: Float)
+    Text(v: String)
+    Null
+}
+
+pub struct Query {
+    text: String
+    params: List[Param]
+}
+
+pub fn query(text: String) -> Query {
+    Query { text: text, params: List.new() }
+}
+
+impl Query {
+    pub fn bind_int(self, v: Int) -> Query {
+        let mut ps = self.params
+        ps.push(Param.Int(v))
+        Query { text: self.text, params: ps }
+    }
+
+    pub fn bind_float(self, v: Float) -> Query {
+        let mut ps = self.params
+        ps.push(Param.Float(v))
+        Query { text: self.text, params: ps }
+    }
+
+    pub fn bind_str(self, v: String) -> Query {
+        let mut ps = self.params
+        ps.push(Param.Text(v))
+        Query { text: self.text, params: ps }
+    }
+
+    pub fn bind_null(self) -> Query {
+        let mut ps = self.params
+        ps.push(Param.Null)
+        Query { text: self.text, params: ps }
+    }
+}
+
+fn bind_params(stmt: Int, params: List[Param]) {
+    let mut i = 0
+    while i < params.len() {
+        let p = params.get(i)
+        let idx = i + 1
+        match p {
+            Param.Int(v) => os.sql_bind_int(stmt, idx, v)
+            Param.Float(v) => os.sql_bind_float(stmt, idx, v)
+            Param.Text(s) => os.sql_bind_text(stmt, idx, s)
+            Param.Null => os.sql_bind_null(stmt, idx)
+        }
+        i += 1
+    }
+}
+
+fn prepare_bound(db: Int, q: Query) -> Int {
+    let stmt = os.sql_prepare(db, q.text)
+    if stmt == 0 {
+        return 0
+    }
+    bind_params(stmt, q.params)
+    stmt
+}
+
+fn prepare_bound_cached(db: Int, q: Query) -> Int {
+    let stmt = os.sql_prepare_cached(db, q.text)
+    if stmt == 0 {
+        return 0
+    }
+    bind_params(stmt, q.params)
+    stmt
+}
 
 pub struct Db {
     handle: Int
@@ -86,8 +161,8 @@ impl Db {
         ok(ran)
     }
 
-    pub fn exec(self, q: SqlQuery) -> Int ! Err {
-        let stmt = os.sql_prepare_query(self.handle, q)
+    pub fn exec(self, q: Query) -> Int ! Err {
+        let stmt = prepare_bound(self.handle, q)
         if stmt == 0 {
             let msg = os.sql_last_error(self.handle)
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
@@ -101,8 +176,8 @@ impl Db {
         ok(os.sql_changes(self.handle))
     }
 
-    pub fn exec_cached(self, q: SqlQuery) -> Int ! Err {
-        let stmt = os.sql_prepare_query_cached(self.handle, q)
+    pub fn exec_cached(self, q: Query) -> Int ! Err {
+        let stmt = prepare_bound_cached(self.handle, q)
         if stmt == 0 {
             let msg = os.sql_last_error(self.handle)
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
@@ -116,8 +191,8 @@ impl Db {
         ok(os.sql_changes(self.handle))
     }
 
-    pub fn query(self, q: SqlQuery) -> List[Row] ! Err {
-        let stmt = os.sql_prepare_query(self.handle, q)
+    pub fn query(self, q: Query) -> List[Row] ! Err {
+        let stmt = prepare_bound(self.handle, q)
         if stmt == 0 {
             let msg = os.sql_last_error(self.handle)
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
@@ -147,8 +222,8 @@ impl Db {
         ok(rows)
     }
 
-    pub fn query_cached(self, q: SqlQuery) -> List[Row] ! Err {
-        let stmt = os.sql_prepare_query_cached(self.handle, q)
+    pub fn query_cached(self, q: Query) -> List[Row] ! Err {
+        let stmt = prepare_bound_cached(self.handle, q)
         if stmt == 0 {
             let msg = os.sql_last_error(self.handle)
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
@@ -178,7 +253,7 @@ impl Db {
         ok(rows)
     }
 
-    pub fn query_one(self, q: SqlQuery) -> Option[Row] ! Err {
+    pub fn query_one(self, q: Query) -> Option[Row] ! Err {
         let rows = self.query(q)?
         if rows.len() == 0 {
             return ok(None)
@@ -186,8 +261,8 @@ impl Db {
         ok(Some(rows.get(0)))
     }
 
-    pub fn query_one_cached(self, q: SqlQuery) -> Option[Row] ! Err {
-        let stmt = os.sql_prepare_query_cached(self.handle, q)
+    pub fn query_one_cached(self, q: Query) -> Option[Row] ! Err {
+        let stmt = prepare_bound_cached(self.handle, q)
         if stmt == 0 {
             let msg = os.sql_last_error(self.handle)
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
@@ -223,22 +298,22 @@ impl Db {
 }
 
 impl Tx {
-    pub fn exec(self, q: SqlQuery) -> Int ! Err {
+    pub fn exec(self, q: Query) -> Int ! Err {
         let d = Db { handle: self.db }
         d.exec(q)
     }
 
-    pub fn exec_cached(self, q: SqlQuery) -> Int ! Err {
+    pub fn exec_cached(self, q: Query) -> Int ! Err {
         let d = Db { handle: self.db }
         d.exec_cached(q)
     }
 
-    pub fn query(self, q: SqlQuery) -> List[Row] ! Err {
+    pub fn query(self, q: Query) -> List[Row] ! Err {
         let d = Db { handle: self.db }
         d.query(q)
     }
 
-    pub fn query_cached(self, q: SqlQuery) -> List[Row] ! Err {
+    pub fn query_cached(self, q: Query) -> List[Row] ! Err {
         let d = Db { handle: self.db }
         d.query_cached(q)
     }

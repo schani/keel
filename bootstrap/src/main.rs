@@ -158,7 +158,7 @@ fn compile_target(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: keel0 <build|run|test|emit-c|fmt|codegen|version> [options] <file.keel>");
+        eprintln!("Usage: keel0 <build|run|test|emit-c|fmt|version> [options] <file.keel>");
         std::process::exit(1);
     }
 
@@ -280,41 +280,6 @@ fn main() {
                 eprintln!("failed to write {}: {}", entry.display(), e);
                 std::process::exit(1);
             });
-        }
-        "codegen" => {
-            let mut file: Option<PathBuf> = None;
-            let mut out_path: Option<PathBuf> = None;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--ts" => {}
-                    "-o" => {
-                        i += 1;
-                        if i < args.len() {
-                            out_path = Some(PathBuf::from(&args[i]));
-                        }
-                    }
-                    other => file = Some(PathBuf::from(other)),
-                }
-                i += 1;
-            }
-            let entry = file.unwrap_or_else(|| PathBuf::from("main.keel"));
-            let keel_home = find_keel_home();
-            match checker::load_and_check(&entry, &keel_home) {
-                Ok(prog) => {
-                    let ts = codegen::generate_ts_sdk(&prog);
-                    if let Some(op) = out_path {
-                        std::fs::write(&op, &ts).expect("write ts failed");
-                        eprintln!("keel0: wrote TypeScript SDK -> {}", op.display());
-                    } else {
-                        print!("{}", ts);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    std::process::exit(1);
-                }
-            }
         }
         other => {
             eprintln!("unknown subcommand '{}'", other);

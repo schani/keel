@@ -1,0 +1,650 @@
+module docjson
+
+import std.json
+import text
+
+// Streaming zero-AST JSON document scanner & fast hit serializer.
+// Scans a 15 MB movies.json array (31,944 docs) in a single pass with zero intermediate AST.
+
+pub const NUM_SCALE: Int = 10000
+pub const NO_NUM: Int = -9223372036854775807
+
+pub const KIND_NULL: Int = 0
+pub const KIND_BOOL: Int = 1
+pub const KIND_NUM: Int = 2
+pub const KIND_STR: Int = 3
+pub const KIND_ARR: Int = 4
+pub const KIND_OBJ: Int = 5
+
+pub struct ParsedField {
+    pub name: String
+    pub kind: Int
+    pub text: String
+    pub raw_val: String
+    pub num_val: Int
+    pub has_num: Bool
+    pub is_empty: Bool
+    pub arr_items: List[String]
+}
+
+pub struct ParsedDoc {
+    pub raw_json: String
+    pub fields: List[ParsedField]
+}
+
+pub struct ScaledNum {
+    pub ok: Bool
+    pub val: Int
+}
+
+pub struct StrScan {
+    pub ok: Bool
+    pub val: String
+    pub next_pos: Int
+}
+
+pub fn skip_ws(s: String, start: Int, n: Int) -> Int {
+    let mut p = start
+    while p < n {
+        let ch = s[p]
+        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+fn hex_val(ch: Byte) -> Int {
+    if ch >= b'0' && ch <= b'9' { return ch - b'0' }
+    if ch >= b'a' && ch <= b'f' { return 10 + (ch - b'a') }
+    if ch >= b'A' && ch <= b'F' { return 10 + (ch - b'A') }
+    -1
+}
+
+fn push_utf8(b: Buf, cp: Int) {
+    if cp < 128 {
+        b.push_byte(cp)
+    } else if cp < 2048 {
+        b.push_byte(192 | (cp >> 6))
+        b.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        b.push_byte(224 | (cp >> 12))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    } else {
+        b.push_byte(240 | (cp >> 18))
+        b.push_byte(128 | ((cp >> 12) & 63))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    }
+}
+
+// Fast JSON string scanner: zero-copy slice when string has no backslash escapes.
+pub fn scan_string(s: String, start: Int, n: Int) -> StrScan {
+    if start >= n || s[start] != b'"' {
+        return StrScan { ok: false, val: "", next_pos: start }
+    }
+    let mut p = start + 1
+    let mut has_esc = false
+    while p < n {
+        let ch = s[p]
+        if ch == b'"' {
+            if !has_esc {
+                return StrScan { ok: true, val: s.slice(start + 1, p), next_pos: p + 1 }
+            }
+            break
+        }
+        if ch == b'\\' {
+            has_esc = true
+            p += 2
+        } else {
+            p += 1
+        }
+    }
+    if p >= n {
+        return StrScan { ok: false, val: "", next_pos: n }
+    }
+
+    // Slow path: decode escapes into Buf
+    let mut b = Buf.new(p - start)
+    let mut i = start + 1
+    while i < n {
+        let ch = s[i]
+        if ch == b'"' {
+            return StrScan { ok: true, val: b.finish(), next_pos: i + 1 }
+        }
+        if ch == b'\\' && i + 1 < n {
+            i += 1
+            let esc = s[i]
+            if esc == b'n' { b.push_byte(10); i += 1 }
+            else if esc == b'r' { b.push_byte(13); i += 1 }
+            else if esc == b't' { b.push_byte(9); i += 1 }
+            else if esc == b'"' { b.push_byte(34); i += 1 }
+            else if esc == b'\\' { b.push_byte(92); i += 1 }
+            else if esc == b'/' { b.push_byte(47); i += 1 }
+            else if esc == b'b' { b.push_byte(8); i += 1 }
+            else if esc == b'f' { b.push_byte(12); i += 1 }
+            else if esc == b'u' && i + 4 < n {
+                let h0 = hex_val(s[i + 1])
+                let h1 = hex_val(s[i + 2])
+                let h2 = hex_val(s[i + 3])
+                let h3 = hex_val(s[i + 4])
+                if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+                    let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    push_utf8(b, cp)
+                    i += 5
+                } else {
+                    b.push_byte(esc as Int)
+                    i += 1
+                }
+            } else {
+                b.push_byte(esc as Int)
+                i += 1
+            }
+        } else {
+            b.push_byte(ch as Int)
+            i += 1
+        }
+    }
+    StrScan { ok: false, val: "", next_pos: n }
+}
+
+// Parse JSON number into fixed-point scaled Int (val * 10000).
+pub fn parse_scaled_num(s: String) -> ScaledNum {
+    let n = s.len()
+    if n == 0 { return ScaledNum { ok: false, val: 0 } }
+    let mut i = 0
+    let mut neg = false
+    if s[i] == b'-' {
+        neg = true
+        i += 1
+    } else if s[i] == b'+' {
+        i += 1
+    }
+    if i >= n { return ScaledNum { ok: false, val: 0 } }
+    let mut int_part = 0
+    let mut digits = 0
+    while i < n && s[i] >= b'0' && s[i] <= b'9' {
+        int_part = int_part * 10 + (s[i] - b'0')
+        digits += 1
+        i += 1
+    }
+    let mut frac_part = 0
+    let mut frac_digits = 0
+    if i < n && s[i] == b'.' {
+        i += 1
+        while i < n && s[i] >= b'0' && s[i] <= b'9' {
+            if frac_digits < 4 {
+                frac_part = frac_part * 10 + (s[i] - b'0')
+                frac_digits += 1
+            }
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return ScaledNum { ok: false, val: 0 } }
+    while frac_digits < 4 {
+        frac_part = frac_part * 10
+        frac_digits += 1
+    }
+    // Optional scientific notation exponent (e.g. 1.5e3)
+    let mut scaled = int_part * NUM_SCALE + frac_part
+    if i < n && (s[i] == b'e' || s[i] == b'E') {
+        i += 1
+        let mut eneg = false
+        if i < n && s[i] == b'-' { eneg = true; i += 1 }
+        else if i < n && s[i] == b'+' { i += 1 }
+        let mut exp_v = 0
+        while i < n && s[i] >= b'0' && s[i] <= b'9' {
+            exp_v = exp_v * 10 + (s[i] - b'0')
+            i += 1
+        }
+        if eneg {
+            for _ in 0..exp_v { scaled = scaled / 10 }
+        } else {
+            for _ in 0..exp_v { scaled = scaled * 10 }
+        }
+    }
+    if i != n { return ScaledNum { ok: false, val: 0 } }
+    if neg { scaled = 0 - scaled }
+    ScaledNum { ok: true, val: scaled }
+}
+
+// Skip over any valid JSON value starting at `start`; returns index just past value (or -1 on error).
+pub fn skip_value(s: String, start: Int, n: Int) -> Int {
+    let p = skip_ws(s, start, n)
+    if p >= n { return -1 }
+    let ch = s[p]
+    if ch == b'"' {
+        let mut i = p + 1
+        while i < n {
+            let c = s[i]
+            if c == b'"' { return i + 1 }
+            if c == b'\\' { i += 2 } else { i += 1 }
+        }
+        return -1
+    }
+    if ch == b'{' || ch == b'[' {
+        let mut depth = 0
+        let mut i = p
+        while i < n {
+            let c = s[i]
+            if c == b'"' {
+                i += 1
+                while i < n {
+                    let sc = s[i]
+                    if sc == b'"' { i += 1; break }
+                    if sc == b'\\' { i += 2 } else { i += 1 }
+                }
+            } else if c == b'{' || c == b'[' {
+                depth += 1
+                i += 1
+            } else if c == b'}' || c == b']' {
+                depth -= 1
+                i += 1
+                if depth == 0 { return i }
+            } else {
+                i += 1
+            }
+        }
+        return -1
+    }
+    // Literal (number, true, false, null)
+    let mut i = p
+    while i < n {
+        let c = s[i]
+        if c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            break
+        }
+        i += 1
+    }
+    if i == p { -1 } else { i }
+}
+
+// Parse a single JSON object starting at `pos` (must point to '{'), advancing `pos` past '}'.
+pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
+    pos = skip_ws(s, pos, n)
+    if pos >= n || s[pos] != b'{' {
+        return err(http_err(400, "malformed_payload", "expected JSON object"))
+    }
+    let obj_start = pos
+    pos = skip_ws(s, pos + 1, n)
+    let mut fields: List[ParsedField] = List.new()
+    let empty_arr: List[String] = List.new()
+
+    if pos < n && s[pos] == b'}' {
+        pos += 1
+        return ok(ParsedDoc { raw_json: s.slice(obj_start, pos), fields: fields })
+    }
+
+    while pos < n {
+        pos = skip_ws(s, pos, n)
+        let ks = scan_string(s, pos, n)
+        if !ks.ok {
+            return err(http_err(400, "malformed_payload", "expected string key in document object"))
+        }
+        let fname = ks.val
+        pos = skip_ws(s, ks.next_pos, n)
+        if pos >= n || s[pos] != b':' {
+            return err(http_err(400, "malformed_payload", "expected ':' after field key"))
+        }
+        pos = skip_ws(s, pos + 1, n)
+        if pos >= n {
+            return err(http_err(400, "malformed_payload", "unexpected end of document object"))
+        }
+
+        let vstart = pos
+        let vch = s[pos]
+        if vch == b'"' {
+            let vs = scan_string(s, pos, n)
+            if !vs.ok {
+                return err(http_err(400, "malformed_payload", "unterminated string value"))
+            }
+            pos = vs.next_pos
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_STR,
+                text: vs.val,
+                raw_val: s.slice(vstart, pos),
+                num_val: 0,
+                has_num: false,
+                is_empty: vs.val.len() == 0,
+                arr_items: empty_arr
+            })
+        } else if vch == b'[' {
+            let mut arr_items: List[String] = List.new()
+            let mut cur = skip_ws(s, pos + 1, n)
+            let mut is_emp = false
+            if cur < n && s[cur] == b']' {
+                is_emp = true
+                cur += 1
+            } else {
+                while cur < n {
+                    cur = skip_ws(s, cur, n)
+                    if cur >= n {
+                        return err(http_err(400, "malformed_payload", "unterminated array"))
+                    }
+                    let ec = s[cur]
+                    if ec == b'"' {
+                        let es = scan_string(s, cur, n)
+                        if !es.ok { return err(http_err(400, "malformed_payload", "unterminated string in array")) }
+                        arr_items.push(es.val)
+                        cur = es.next_pos
+                    } else {
+                        let vend = skip_value(s, cur, n)
+                        if vend < 0 { return err(http_err(400, "malformed_payload", "invalid element in array")) }
+                        let elem_raw = s.slice(cur, vend)
+                        if ec != b'{' && ec != b'[' && elem_raw != "null" {
+                            arr_items.push(elem_raw)
+                        }
+                        cur = vend
+                    }
+                    cur = skip_ws(s, cur, n)
+                    if cur < n && s[cur] == b',' {
+                        cur += 1
+                    } else if cur < n && s[cur] == b']' {
+                        cur += 1
+                        break
+                    } else {
+                        return err(http_err(400, "malformed_payload", "expected ',' or ']' in array"))
+                    }
+                }
+            }
+            pos = cur
+            let mut arr_text = ""
+            if arr_items.len() == 1 {
+                arr_text = arr_items.get(0)
+            } else if arr_items.len() > 1 {
+                let mut text_buf = Buf.new(48)
+                for ai in 0..arr_items.len() {
+                    if ai > 0 { text_buf.push_byte(b' ' as Int) }
+                    text_buf.push(arr_items.get(ai))
+                }
+                arr_text = text_buf.finish()
+            }
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_ARR,
+                text: arr_text,
+                raw_val: s.slice(vstart, pos),
+                num_val: 0,
+                has_num: false,
+                is_empty: is_emp,
+                arr_items: arr_items
+            })
+        } else if vch == b'{' {
+            let vend = skip_value(s, pos, n)
+            if vend < 0 { return err(http_err(400, "malformed_payload", "unterminated nested object")) }
+            let raw_v = s.slice(vstart, vend)
+            let inner_p = skip_ws(s, vstart + 1, vend)
+            let is_emp = inner_p < vend && s[inner_p] == b'}'
+            pos = vend
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_OBJ,
+                text: "",
+                raw_val: raw_v,
+                num_val: 0,
+                has_num: false,
+                is_empty: is_emp,
+                arr_items: empty_arr
+            })
+        } else {
+            let vend = skip_value(s, pos, n)
+            if vend < 0 { return err(http_err(400, "malformed_payload", "invalid field value")) }
+            let raw_v = s.slice(vstart, vend)
+            pos = vend
+            if raw_v == "null" {
+                fields.push(ParsedField {
+                    name: fname, kind: KIND_NULL, text: "", raw_val: raw_v,
+                    num_val: 0, has_num: false, is_empty: false, arr_items: empty_arr
+                })
+            } else if raw_v == "true" || raw_v == "false" {
+                fields.push(ParsedField {
+                    name: fname, kind: KIND_BOOL, text: raw_v, raw_val: raw_v,
+                    num_val: if raw_v == "true" { NUM_SCALE } else { 0 },
+                    has_num: false, is_empty: false, arr_items: empty_arr
+                })
+            } else {
+                let sn = parse_scaled_num(raw_v)
+                fields.push(ParsedField {
+                    name: fname, kind: KIND_NUM, text: raw_v, raw_val: raw_v,
+                    num_val: sn.val, has_num: sn.ok, is_empty: false, arr_items: empty_arr
+                })
+            }
+        }
+
+        pos = skip_ws(s, pos, n)
+        if pos < n && s[pos] == b',' {
+            pos += 1
+        } else if pos < n && s[pos] == b'}' {
+            pos += 1
+            return ok(ParsedDoc { raw_json: s.slice(obj_start, pos), fields: fields })
+        } else {
+            return err(http_err(400, "malformed_payload", "expected ',' or '}' in document object"))
+        }
+    }
+    err(http_err(400, "malformed_payload", "unterminated document object"))
+}
+
+// Parse either a JSON array of documents `[ {...}, ... ]` or a single document `{...}`.
+pub fn scan_documents(raw: String) -> List[ParsedDoc] ! Err {
+    let n = raw.len()
+    let mut pos = skip_ws(raw, 0, n)
+    let mut docs: List[ParsedDoc] = List.new()
+    if pos >= n { return ok(docs) }
+
+    if raw[pos] == b'{' {
+        let d = scan_object(raw, n, inout pos)?
+        docs.push(d)
+        return ok(docs)
+    }
+    if raw[pos] != b'[' {
+        return err(http_err(400, "malformed_payload", "expected JSON array or object of documents"))
+    }
+    pos = skip_ws(raw, pos + 1, n)
+    if pos < n && raw[pos] == b']' {
+        return ok(docs)
+    }
+    while pos < n {
+        let d = scan_object(raw, n, inout pos)?
+        docs.push(d)
+        pos = skip_ws(raw, pos, n)
+        if pos < n && raw[pos] == b',' {
+            pos += 1
+        } else if pos < n && raw[pos] == b']' {
+            return ok(docs)
+        } else {
+            return err(http_err(400, "malformed_payload", "expected ',' or ']' in document array"))
+        }
+    }
+    err(http_err(400, "malformed_payload", "unterminated document array"))
+}
+
+// Rebuild canonical JSON from a list of ParsedFields (used for PUT partial document merges).
+pub fn build_doc_json(fields: List[ParsedField]) -> String {
+    let mut b = Buf.new(256)
+    b.push_byte(b'{' as Int)
+    let n = fields.len()
+    for i in 0..n {
+        if i > 0 { b.push_byte(b',' as Int) }
+        let f = fields.get(i)
+        b.push(json.escape(f.name))
+        b.push_byte(b':' as Int)
+        b.push(f.raw_val)
+    }
+    b.push_byte(b'}' as Int)
+    b.finish()
+}
+
+// Extract field names/values from a single raw JSON doc (used only for subset/highlight/merge paths).
+pub fn parse_single_doc(raw: String) -> ParsedDoc ! Err {
+    let mut pos = 0
+    scan_object(raw, raw.len(), inout pos)
+}
+
+pub fn list_contains(xs: List[String], target: String) -> Bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+fn format_ranking_score(score: Float) -> String {
+    let mut s = score
+    if s < 0.0 { s = 0.0 }
+    if s > 1.0 { s = 1.0 }
+    let scaled = ((s * 1000000.0) + 0.5) as Int
+    if scaled >= 1000000 { return "1.0" }
+    if scaled <= 0 { return "0.0" }
+    let mut frac = scaled
+    let mut digits = 6
+    while digits > 1 && (frac % 10) == 0 {
+        frac = frac / 10
+        digits -= 1
+    }
+    let mut b = Buf.new(10)
+    b.push("0.")
+    let mut div = 1
+    for _ in 1..digits { div = div * 10 }
+    while div > 0 {
+        b.push_byte(48 + ((frac / div) % 10))
+        div = div / 10
+    }
+    b.finish()
+}
+
+// Append a formatted search hit JSON object to `out`.
+// Ultra-fast zero-parse path when retrieving all attributes with no highlighting/cropping/positions!
+pub fn append_hit_json(out: Buf, raw_json: String,
+                       retrieve_attrs: List[String], displayed_attrs: List[String],
+                       highlight_attrs: List[String], pre_tag: String, post_tag: String,
+                       crop_attrs: List[String], crop_len: Int, crop_marker: String,
+                       show_positions: Bool, q_words: List[String],
+                       typo_enabled: Bool, one_typo: Int, two_typos: Int,
+                       show_ranking_score: Bool, ranking_score: Float) {
+    let retrieve_all = retrieve_attrs.len() == 0 || list_contains(retrieve_attrs, "*")
+    let display_all = displayed_attrs.len() == 0 || list_contains(displayed_attrs, "*")
+    let want_hl = highlight_attrs.len() > 0
+    let want_crop = crop_attrs.len() > 0
+
+    if retrieve_all && display_all && !want_hl && !want_crop && !show_positions {
+        if !show_ranking_score {
+            out.push(raw_json)
+            return
+        }
+        let rlen = raw_json.len()
+        if rlen >= 2 && raw_json[rlen - 1] == b'}' {
+            out.push(raw_json.slice(0, rlen - 1))
+            if rlen > 2 { out.push_byte(b',' as Int) }
+            out.push("\"_rankingScore\":")
+            out.push(format_ranking_score(ranking_score))
+            out.push_byte(b'}' as Int)
+            return
+        }
+    }
+
+    let doc_r = parse_single_doc(raw_json)
+    if doc_r.is_err() {
+        out.push(raw_json)
+        return
+    }
+    let doc = doc_r.unwrap()
+    let hl_all = list_contains(highlight_attrs, "*")
+    let crop_all = list_contains(crop_attrs, "*")
+
+    out.push_byte(b'{' as Int)
+    let mut emitted = 0
+    for f in doc.fields {
+        let allow_disp = display_all || list_contains(displayed_attrs, f.name)
+        let allow_ret = retrieve_all || list_contains(retrieve_attrs, f.name)
+        if allow_disp && allow_ret {
+            if emitted > 0 { out.push_byte(b',' as Int) }
+            out.push(json.escape(f.name))
+            out.push_byte(b':' as Int)
+            out.push(f.raw_val)
+            emitted += 1
+        }
+    }
+
+    if want_hl || want_crop {
+        if emitted > 0 { out.push_byte(b',' as Int) }
+        out.push("\"_formatted\":{")
+        let mut fem = 0
+        for f in doc.fields {
+            let allow_disp = display_all || list_contains(displayed_attrs, f.name)
+            let allow_ret = retrieve_all || list_contains(retrieve_attrs, f.name)
+            if !allow_disp || !allow_ret { continue }
+            if fem > 0 { out.push_byte(b',' as Int) }
+            out.push(json.escape(f.name))
+            out.push_byte(b':' as Int)
+            let do_h = want_hl && (hl_all || list_contains(highlight_attrs, f.name))
+            let do_c = want_crop && (crop_all || list_contains(crop_attrs, f.name))
+            if f.kind == KIND_STR {
+                let s = text.highlight_and_crop(
+                    f.text, q_words, do_h, pre_tag, post_tag,
+                    do_c, crop_len, crop_marker, typo_enabled, one_typo, two_typos
+                )
+                out.push(json.escape(s))
+            } else if f.kind == KIND_ARR {
+                out.push_byte(b'[' as Int)
+                let an = f.arr_items.len()
+                for ai in 0..an {
+                    if ai > 0 { out.push_byte(b',' as Int) }
+                    let s = text.highlight_and_crop(
+                        f.arr_items.get(ai), q_words, do_h, pre_tag, post_tag,
+                        do_c, crop_len, crop_marker, typo_enabled, one_typo, two_typos
+                    )
+                    out.push(json.escape(s))
+                }
+                out.push_byte(b']' as Int)
+            } else if f.kind == KIND_NUM || f.kind == KIND_BOOL {
+                out.push(json.escape(f.text))
+            } else {
+                out.push(f.raw_val)
+            }
+            fem += 1
+        }
+        out.push_byte(b'}' as Int)
+        emitted += 1
+    }
+
+    if show_positions {
+        if emitted > 0 { out.push_byte(b',' as Int) }
+        out.push("\"_matchesPosition\":{")
+        let mut pem = 0
+        for f in doc.fields {
+            if f.kind == KIND_STR {
+                let spans = text.find_matches(f.text, q_words, typo_enabled, one_typo, two_typos)
+                if spans.len() > 0 {
+                    if pem > 0 { out.push_byte(b',' as Int) }
+                    out.push(json.escape(f.name))
+                    out.push(":[")
+                    for si in 0..spans.len() {
+                        if si > 0 { out.push_byte(b',' as Int) }
+                        let sp = spans.get(si)
+                        out.push("{\"start\":")
+                        out.push_int(sp.start)
+                        out.push(",\"length\":")
+                        out.push_int(sp.len)
+                        out.push_byte(b'}' as Int)
+                    }
+                    out.push_byte(b']' as Int)
+                    pem += 1
+                }
+            }
+        }
+        out.push_byte(b'}' as Int)
+        emitted += 1
+    }
+
+    if show_ranking_score {
+        if emitted > 0 { out.push_byte(b',' as Int) }
+        out.push("\"_rankingScore\":")
+        out.push(format_ranking_score(ranking_score))
+    }
+
+    out.push_byte(b'}' as Int)
+}

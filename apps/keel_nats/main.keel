@@ -334,8 +334,10 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
     CmdStatus.Continue
 }
 
+capability Broker: Shared[broker.Broker]
+
 fn handle_conn(fd: Int) {
-    let b: Shared[broker.Broker] = Shared.from_handle(Cap.get_int("Broker"))
+    let b = Broker.get()
     let cli = broker.register_client(b, fd, DEFAULT_MAX_PENDING)
     defer { broker.remove_client(b, cli) }
 
@@ -516,7 +518,7 @@ fn main() {
                 ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
     }
 
-    with (Broker = b.handle()) {
+    with (Broker = b) {
         let rc = net.serve(host, port, workers, handle_conn)
         if rc != 0 {
             eprintln("fatal: keel-nats failed to bind " + host + ":" + port.to_string())

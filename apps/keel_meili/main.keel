@@ -1,0 +1,1026 @@
+module keel_meili
+
+import std.os
+import std.http
+import std.json
+import std.crypto
+import text
+import docjson
+import filter
+import index
+import engine
+
+// Keel Meilisearch v1.x Search Server — pure Keel, multi-core kqueue fibers,
+// packed 64-bit inverted postings, SymSpell typo index, prefix binary search,
+// full filter/facet/sort/highlight engine, and durable WAL persistence.
+
+fn url_decode(s: String) -> String {
+    let n = s.len()
+    let mut needs = false
+    for i in 0..n {
+        let c = s[i]
+        if c == b'%' || c == b'+' { needs = true; break }
+    }
+    if !needs { return s }
+    let mut b = Buf.new(n)
+    let mut i = 0
+    while i < n {
+        let c = s[i]
+        if c == b'+' {
+            b.push_byte(b' ' as Int)
+            i += 1
+        } else if c == b'%' && i + 2 < n {
+            let h1 = hex_nibble(s[i + 1])
+            let h2 = hex_nibble(s[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                b.push_byte((h1 << 4) | h2)
+                i += 3
+            } else {
+                b.push_byte(c as Int)
+                i += 1
+            }
+        } else {
+            b.push_byte(c as Int)
+            i += 1
+        }
+    }
+    b.finish()
+}
+
+fn hex_nibble(ch: Byte) -> Int {
+    if ch >= b'0' && ch <= b'9' { return ch - b'0' }
+    if ch >= b'a' && ch <= b'f' { return 10 + (ch - b'a') }
+    if ch >= b'A' && ch <= b'F' { return 10 + (ch - b'A') }
+    -1
+}
+
+fn meili_err_resp(status: Int, code: String, msg: String, etype: String) -> http.Response {
+    http.json_resp(status, engine.meili_err_json(code, msg, etype))
+}
+
+fn json_str_arr(v: json.JsonVal) -> List[String] {
+    let mut out: List[String] = List.new()
+    let arr = json.as_arr(v)
+    if arr.is_none() { return out }
+    for item in arr.unwrap() {
+        let s = json.as_str(item)
+        if s.is_some() { out.push(s.unwrap()) }
+    }
+    out
+}
+
+fn extract_json_float(raw: String, key: String) -> Float {
+    let needle = "\"" + key + "\""
+    let pos = raw.index_of(needle, 0)
+    if pos < 0 { return 0.0 }
+    let n = raw.len()
+    let mut p = docjson.skip_ws(raw, pos + needle.len(), n)
+    if p >= n || raw[p] != b':' { return 0.0 }
+    p = docjson.skip_ws(raw, p + 1, n)
+    let end = docjson.skip_value(raw, p, n)
+    if end <= p { return 0.0 }
+    let sn = docjson.parse_scaled_num(raw.slice(p, end))
+    if !sn.ok { return 0.0 }
+    (sn.val as Float) / (docjson.NUM_SCALE as Float)
+}
+
+fn parse_search_params_json(jv: json.JsonVal, raw_body: String) -> index.SearchParams {
+    let mut p = index.default_search_params()
+
+    let vq = json.obj_get(jv, "q")
+    if vq.is_some() { p.q = json.as_str(vq.unwrap()) ?? "" }
+
+    let voff = json.obj_get(jv, "offset")
+    if voff.is_some() { p.offset = json.as_int(voff.unwrap()) ?? 0 }
+
+    let vlim = json.obj_get(jv, "limit")
+    if vlim.is_some() { p.limit = json.as_int(vlim.unwrap()) ?? 20 }
+
+    let vpage = json.obj_get(jv, "page")
+    if vpage.is_some() { p.page = json.as_int(vpage.unwrap()) ?? 0 }
+
+    let vhpp = json.obj_get(jv, "hitsPerPage")
+    if vhpp.is_some() { p.hits_per_page = json.as_int(vhpp.unwrap()) ?? 20 }
+
+    let vfilt = json.obj_get(jv, "filter")
+    if vfilt.is_some() {
+        match vfilt.unwrap() {
+            JsonVal.Str(fs) => { p.filter_str = fs }
+            JsonVal.Arr(items) => {
+                p.has_filter_groups = true
+                for item in items {
+                    match item {
+                        JsonVal.Str(s) => {
+                            let mut grp: List[String] = List.new()
+                            grp.push(s)
+                            p.filter_groups.push(grp)
+                        }
+                        JsonVal.Arr(inner) => {
+                            let mut grp: List[String] = List.new()
+                            for it in inner {
+                                let s = json.as_str(it)
+                                if s.is_some() { grp.push(s.unwrap()) }
+                            }
+                            if grp.len() > 0 { p.filter_groups.push(grp) }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let vsort = json.obj_get(jv, "sort")
+    if vsort.is_some() { p.sort_specs = json_str_arr(vsort.unwrap()) }
+
+    let vfac = json.obj_get(jv, "facets")
+    if vfac.is_some() { p.facets = json_str_arr(vfac.unwrap()) }
+
+    let vret = json.obj_get(jv, "attributesToRetrieve")
+    if vret.is_some() { p.retrieve_attrs = json_str_arr(vret.unwrap()) }
+
+    let vsa = json.obj_get(jv, "attributesToSearchOn")
+    if vsa.is_some() { p.search_attrs = json_str_arr(vsa.unwrap()) }
+
+    let vhl = json.obj_get(jv, "attributesToHighlight")
+    if vhl.is_some() { p.highlight_attrs = json_str_arr(vhl.unwrap()) }
+
+    let vpre = json.obj_get(jv, "highlightPreTag")
+    if vpre.is_some() { p.pre_tag = json.as_str(vpre.unwrap()) ?? "<em>" }
+
+    let vpost = json.obj_get(jv, "highlightPostTag")
+    if vpost.is_some() { p.post_tag = json.as_str(vpost.unwrap()) ?? "</em>" }
+
+    let vcrop = json.obj_get(jv, "attributesToCrop")
+    if vcrop.is_some() { p.crop_attrs = json_str_arr(vcrop.unwrap()) }
+
+    let vclen = json.obj_get(jv, "cropLength")
+    if vclen.is_some() { p.crop_len = json.as_int(vclen.unwrap()) ?? 10 }
+
+    let vcmrk = json.obj_get(jv, "cropMarker")
+    if vcmrk.is_some() { p.crop_marker = json.as_str(vcmrk.unwrap()) ?? "…" }
+
+    let vpos = json.obj_get(jv, "showMatchesPosition")
+    if vpos.is_some() { p.show_positions = json.as_bool(vpos.unwrap()) ?? false }
+
+    let vrs = json.obj_get(jv, "showRankingScore")
+    if vrs.is_some() { p.show_ranking_score = json.as_bool(vrs.unwrap()) ?? false }
+
+    if raw_body.len() > 0 && raw_body.contains("rankingScoreThreshold") {
+        p.ranking_score_threshold = extract_json_float(raw_body, "rankingScoreThreshold")
+    }
+
+    let vms = json.obj_get(jv, "matchingStrategy")
+    if vms.is_some() { p.matching_strategy = json.as_str(vms.unwrap()) ?? "last" }
+
+    let vdist = json.obj_get(jv, "distinct")
+    if vdist.is_some() { p.distinct = json.as_str(vdist.unwrap()) ?? "" }
+
+    p
+}
+
+fn parse_search_params_query(req: http.ParsedFrame) -> index.SearchParams {
+    let mut p = index.default_search_params()
+    let q = req.query_param("q")
+    if q.is_some() { p.q = url_decode(q.unwrap()) }
+    let off = req.query_param("offset")
+    if off.is_some() { p.offset = off.unwrap().to_int() ?? 0 }
+    let lim = req.query_param("limit")
+    if lim.is_some() { p.limit = lim.unwrap().to_int() ?? 20 }
+    let pg = req.query_param("page")
+    if pg.is_some() { p.page = pg.unwrap().to_int() ?? 0 }
+    let hpp = req.query_param("hitsPerPage")
+    if hpp.is_some() { p.hits_per_page = hpp.unwrap().to_int() ?? 20 }
+    let flt = req.query_param("filter")
+    if flt.is_some() { p.filter_str = url_decode(flt.unwrap()) }
+    let srt = req.query_param("sort")
+    if srt.is_some() {
+        for sp in url_decode(srt.unwrap()).split(",") {
+            let t = sp.trim()
+            if t.len() > 0 { p.sort_specs.push(t) }
+        }
+    }
+    let fac = req.query_param("facets")
+    if fac.is_some() {
+        for f in url_decode(fac.unwrap()).split(",") {
+            let t = f.trim()
+            if t.len() > 0 { p.facets.push(t) }
+        }
+    }
+    let sa = req.query_param("attributesToSearchOn")
+    if sa.is_some() {
+        for f in url_decode(sa.unwrap()).split(",") {
+            let t = f.trim()
+            if t.len() > 0 { p.search_attrs.push(t) }
+        }
+    }
+    let hl = req.query_param("attributesToHighlight")
+    if hl.is_some() {
+        for f in url_decode(hl.unwrap()).split(",") {
+            let t = f.trim()
+            if t.len() > 0 { p.highlight_attrs.push(t) }
+        }
+    }
+    let pos = req.query_param("showMatchesPosition")
+    if pos.is_some() { p.show_positions = pos.unwrap() == "true" }
+    let rs = req.query_param("showRankingScore")
+    if rs.is_some() { p.show_ranking_score = rs.unwrap() == "true" }
+    let rst = req.query_param("rankingScoreThreshold")
+    if rst.is_some() {
+        let sn = docjson.parse_scaled_num(url_decode(rst.unwrap()))
+        if sn.ok { p.ranking_score_threshold = (sn.val as Float) / (docjson.NUM_SCALE as Float) }
+    }
+    let ms = req.query_param("matchingStrategy")
+    if ms.is_some() { p.matching_strategy = ms.unwrap() }
+    p
+}
+
+fn handle_sub_setting(eng: Shared[engine.Engine], uid: String, method: String,
+                      sub_name: String, body: String) -> http.Response {
+    // Map kebab-case URL path to camelCase Meilisearch setting key + default reset value
+    let mut key = ""
+    let mut reset_val = "[]"
+    if sub_name == "filterable-attributes" { key = "filterableAttributes"; reset_val = "[]" }
+    else if sub_name == "sortable-attributes" { key = "sortableAttributes"; reset_val = "[]" }
+    else if sub_name == "searchable-attributes" { key = "searchableAttributes"; reset_val = "[\"*\"]" }
+    else if sub_name == "displayed-attributes" { key = "displayedAttributes"; reset_val = "[\"*\"]" }
+    else if sub_name == "ranking-rules" { key = "rankingRules"; reset_val = "[\"words\",\"typo\",\"proximity\",\"attribute\",\"sort\",\"exactness\"]" }
+    else if sub_name == "stop-words" { key = "stopWords"; reset_val = "[]" }
+    else if sub_name == "synonyms" { key = "synonyms"; reset_val = "{}" }
+    else if sub_name == "distinct-attribute" { key = "distinctAttribute"; reset_val = "null" }
+    else if sub_name == "typo-tolerance" { key = "typoTolerance"; reset_val = "{\"enabled\":true,\"minWordSizeForTypos\":{\"oneTypo\":5,\"twoTypos\":9}}" }
+    else {
+        return meili_err_resp(404, "not_found", "unknown setting route", "invalid_request")
+    }
+
+    if method == "GET" {
+        let idx = engine.get_index(eng, uid)
+        if idx.is_null() {
+            return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+        }
+        let all_j = engine.settings_to_json(idx)
+        let parsed = json.parse(all_j)
+        if parsed.is_ok() {
+            let v = json.obj_get(parsed.unwrap(), key)
+            if v.is_some() {
+                return http.ok_json(json.stringify(v.unwrap()))
+            }
+        }
+        return http.ok_json(reset_val)
+    }
+
+    let val_json = if method == "DELETE" { reset_val } else { body.trim() }
+    let wrapped = "{" + json.escape(key) + ":" + val_json + "}"
+    let task_info = engine.apply_settings_json(eng, uid, wrapped)
+    http.json_resp(202, task_info)
+}
+
+fn handle_multi_search(eng: Shared[engine.Engine], body: String) -> http.Response {
+    let pr = json.parse(body)
+    if pr.is_err() {
+        return meili_err_resp(400, "malformed_payload", "invalid multi-search JSON", "invalid_request")
+    }
+    let q_opt = json.obj_get(pr.unwrap(), "queries")
+    if q_opt.is_none() {
+        return meili_err_resp(400, "missing_payload", "missing queries array", "invalid_request")
+    }
+    let arr_opt = json.as_arr(q_opt.unwrap())
+    if arr_opt.is_none() {
+        return meili_err_resp(400, "invalid_multi_search_queries", "queries must be an array", "invalid_request")
+    }
+    let queries = arr_opt.unwrap()
+    let mut out = Buf.new(4096)
+    out.push("{\"results\":[")
+    let mut emitted = 0
+    for qv in queries {
+        let uid_opt = json.obj_get(qv, "indexUid")
+        let uid = if uid_opt.is_some() { json.as_str(uid_opt.unwrap()) ?? "" } else { "" }
+        let idx = engine.get_index(eng, uid)
+        if idx.is_null() {
+            return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+        }
+        let sp = parse_search_params_json(qv, body)
+        let sr = index.search_json(idx, sp)
+        if sr.is_err() {
+            let e = sr.error()
+            return meili_err_resp(400, e.code, e.public_msg, "invalid_request")
+        }
+        let res_s = sr.unwrap()
+        // Inject "indexUid":"<uid>" into each result object
+        if emitted > 0 { out.push_byte(b',' as Int) }
+        out.push("{\"indexUid\":")
+        out.push(json.escape(uid))
+        out.push_byte(b',' as Int)
+        out.push(res_s.slice(1, res_s.len()))
+        emitted += 1
+    }
+    out.push("]}")
+    http.ok_json(out.finish())
+}
+
+fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response {
+    if req.method == "OPTIONS" {
+        return http.Response { status: 204, content_type: "text/plain", body: "", extra_headers: "" }
+    }
+
+    // /health is always accessible without auth (matches official Meilisearch)
+    if req.method == "GET" && req.path == "/health" {
+        return http.ok_json("{\"status\":\"available\"}")
+    }
+
+    // Master key Bearer token check
+    if eng.master_key.len() > 0 {
+        let tok_opt = req.bearer_token()
+        if tok_opt.is_none() {
+            return meili_err_resp(401, "missing_authorization_header",
+                                  "The Authorization header is missing.", "auth")
+        }
+        if !crypto.constant_time_eq(tok_opt.unwrap(), eng.master_key) {
+            return meili_err_resp(403, "invalid_api_key",
+                                  "The provided API key is invalid.", "auth")
+        }
+    }
+
+    let method = req.method
+    let path = req.path
+
+    if method == "GET" && path == "/version" {
+        return http.ok_json("{\"commitSha\":\"keel\",\"commitDate\":\"2026-12-05\",\"pkgVersion\":\"1.59.0-keel\"}")
+    }
+
+    if method == "GET" && path == "/stats" {
+        eng.rw.rlock()
+        let keys = eng.indexes.keys()
+        let mut idx_buf = Buf.new(256)
+        idx_buf.push_byte(b'{' as Int)
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let idx = eng.indexes.get(k)
+            if i > 0 { idx_buf.push_byte(b',' as Int) }
+            idx_buf.push(json.escape(k))
+            idx_buf.push_byte(b':' as Int)
+            idx_buf.push(engine.index_stats_json(idx))
+        }
+        idx_buf.push_byte(b'}' as Int)
+        eng.rw.runlock()
+        let db_sz = engine.total_db_size_bytes(eng)
+        let mut ob = json.ObjBuilder.new()
+        ob.int_field("databaseSize", db_sz)
+        ob.raw_field("lastUpdate", "null")
+        ob.raw_field("indexes", idx_buf.finish())
+        return http.ok_json(ob.finish())
+    }
+
+    if method == "POST" && path == "/multi-search" {
+        return handle_multi_search(eng, req.body)
+    }
+
+    // Tasks API: GET /tasks and GET /tasks/:uid
+    if method == "GET" && path == "/tasks" {
+        eng.rw.rlock()
+        let total = eng.tasks.len()
+        let mut out = Buf.new(1024)
+        out.push("{\"results\":[")
+        let limit = (req.query_param("limit") ?? "20").to_int() ?? 20
+        let mut emitted = 0
+        let mut i = total - 1
+        while i >= 0 && emitted < limit {
+            if emitted > 0 { out.push_byte(b',' as Int) }
+            out.push(engine.task_to_json(eng.tasks[i]))
+            emitted += 1
+            i -= 1
+        }
+        eng.rw.runlock()
+        out.push("],\"total\":")
+        out.push_int(total)
+        out.push(",\"limit\":")
+        out.push_int(limit)
+        out.push(",\"next\":null}")
+        return http.ok_json(out.finish())
+    }
+
+    if method == "GET" && path.starts_with("/tasks/") {
+        let tid_str = path.slice(7, path.len())
+        let tid = tid_str.to_int() ?? -1
+        eng.rw.rlock()
+        if tid < 0 || tid >= eng.tasks.len() {
+            eng.rw.runlock()
+            return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
+        }
+        let body = engine.task_to_json(eng.tasks[tid])
+        eng.rw.runlock()
+        return http.ok_json(body)
+    }
+
+    // Indexes collection: GET /indexes, POST /indexes
+    if path == "/indexes" {
+        if method == "GET" {
+            eng.rw.rlock()
+            let keys = eng.indexes.keys()
+            let mut out = Buf.new(512)
+            out.push("{\"results\":[")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(b',' as Int) }
+                out.push(engine.index_meta_json(eng.indexes.get(keys.get(i))))
+            }
+            eng.rw.runlock()
+            out.push("],\"offset\":0,\"limit\":20,\"total\":")
+            out.push_int(keys.len())
+            out.push_byte(b'}' as Int)
+            return http.ok_json(out.finish())
+        }
+        if method == "POST" {
+            let pr = json.parse(req.body)
+            if pr.is_err() {
+                return meili_err_resp(400, "malformed_payload", "invalid index creation JSON", "invalid_request")
+            }
+            let jv = pr.unwrap()
+            let uid_opt = json.obj_get(jv, "uid")
+            if uid_opt.is_none() {
+                return meili_err_resp(400, "missing_index_uid", "missing uid field", "invalid_request")
+            }
+            let uid = json.as_str(uid_opt.unwrap()) ?? ""
+            let pk_opt = json.obj_get(jv, "primaryKey")
+            let pk = if pk_opt.is_some() { json.as_str(pk_opt.unwrap()) ?? "" } else { "" }
+            return http.json_resp(202, engine.create_index(eng, uid, pk))
+        }
+    }
+
+    // All /indexes/:uid/... routes
+    if path.starts_with("/indexes/") {
+        let rest = path.slice(9, path.len())
+        let slash = rest.index_of("/", 0)
+        let uid = if slash >= 0 { url_decode(rest.slice(0, slash)) } else { url_decode(rest) }
+        let sub = if slash >= 0 { rest.slice(slash, rest.len()) } else { "" }
+
+        // /indexes/:uid
+        if sub.len() == 0 {
+            if method == "GET" {
+                let idx = engine.get_index(eng, uid)
+                if idx.is_null() {
+                    return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+                }
+                return http.ok_json(engine.index_meta_json(idx))
+            }
+            if method == "PATCH" {
+                let pr = json.parse(req.body)
+                if pr.is_err() {
+                    return meili_err_resp(400, "malformed_payload", "invalid JSON", "invalid_request")
+                }
+                let pk_opt = json.obj_get(pr.unwrap(), "primaryKey")
+                let pk = if pk_opt.is_some() { json.as_str(pk_opt.unwrap()) ?? "" } else { "" }
+                return http.json_resp(202, engine.update_index_pk(eng, uid, pk))
+            }
+            if method == "DELETE" {
+                return http.json_resp(202, engine.delete_index(eng, uid))
+            }
+        }
+
+        // /indexes/:uid/search (HOTTEST ENDPOINT!)
+        if sub == "/search" {
+            let idx = engine.get_index(eng, uid)
+            if idx.is_null() {
+                return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+            }
+            let mut sp = index.default_search_params()
+            if method == "POST" {
+                if req.body.trim().len() > 0 {
+                    let pr = json.parse(req.body)
+                    if pr.is_err() {
+                        return meili_err_resp(400, "malformed_payload", "invalid search JSON", "invalid_request")
+                    }
+                    sp = parse_search_params_json(pr.unwrap(), req.body)
+                }
+            } else if method == "GET" {
+                sp = parse_search_params_query(req)
+            } else {
+                return meili_err_resp(405, "method_not_allowed", "method not allowed", "invalid_request")
+            }
+            let sr = index.search_json(idx, sp)
+            if sr.is_err() {
+                let e = sr.error()
+                return meili_err_resp(400, e.code, e.public_msg, "invalid_request")
+            }
+            return http.ok_json(sr.unwrap())
+        }
+
+        // /indexes/:uid/stats
+        if sub == "/stats" && method == "GET" {
+            let idx = engine.get_index(eng, uid)
+            if idx.is_null() {
+                return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+            }
+            return http.ok_json(engine.index_stats_json(idx))
+        }
+
+        // /indexes/:uid/documents
+        if sub == "/documents" {
+            if method == "POST" || method == "PUT" {
+                let pk = req.query_param("primaryKey") ?? ""
+                let is_partial = method == "PUT"
+                return http.json_resp(202, engine.add_or_update_documents(eng, uid, req.body, pk, is_partial))
+            }
+            if method == "DELETE" {
+                return http.json_resp(202, engine.delete_all_docs(eng, uid))
+            }
+            if method == "GET" {
+                let idx = engine.get_index(eng, uid)
+                if idx.is_null() {
+                    return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+                }
+                let off = (req.query_param("offset") ?? "0").to_int() ?? 0
+                let lim = (req.query_param("limit") ?? "20").to_int() ?? 20
+                return http.ok_json(index.list_documents_json(idx, off, lim))
+            }
+        }
+
+        // /indexes/:uid/documents/delete-batch
+        if sub == "/documents/delete-batch" && method == "POST" {
+            let pr = json.parse(req.body)
+            if pr.is_err() {
+                return meili_err_resp(400, "malformed_payload", "expected JSON array of document IDs", "invalid_request")
+            }
+            let arr_opt = json.as_arr(pr.unwrap())
+            if arr_opt.is_none() {
+                return meili_err_resp(400, "malformed_payload", "expected JSON array of document IDs", "invalid_request")
+            }
+            let mut ids: List[String] = List.new()
+            for item in arr_opt.unwrap() {
+                match item {
+                    JsonVal.Str(s) => ids.push(s)
+                    JsonVal.Int(n) => ids.push(n.to_string())
+                    _ => {}
+                }
+            }
+            return http.json_resp(202, engine.delete_batch_documents(eng, uid, ids))
+        }
+
+        // /indexes/:uid/documents/:doc_id
+        if sub.starts_with("/documents/") {
+            let doc_id = url_decode(sub.slice(11, sub.len()))
+            if method == "GET" {
+                let idx = engine.get_index(eng, uid)
+                if idx.is_null() {
+                    return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+                }
+                let doc_opt = index.get_document_json(idx, doc_id)
+                if doc_opt.is_none() {
+                    return meili_err_resp(404, "document_not_found", "Document `" + doc_id + "` not found.", "invalid_request")
+                }
+                return http.ok_json(doc_opt.unwrap())
+            }
+            if method == "DELETE" {
+                return http.json_resp(202, engine.delete_one_document(eng, uid, doc_id))
+            }
+        }
+
+        // /indexes/:uid/settings
+        if sub == "/settings" {
+            if method == "GET" {
+                let idx = engine.get_index(eng, uid)
+                if idx.is_null() {
+                    return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
+                }
+                return http.ok_json(engine.settings_to_json(idx))
+            }
+            if method == "PATCH" {
+                return http.json_resp(202, engine.apply_settings_json(eng, uid, req.body))
+            }
+            if method == "DELETE" {
+                return http.json_resp(202, engine.reset_settings(eng, uid))
+            }
+        }
+
+        // /indexes/:uid/settings/:setting_name
+        if sub.starts_with("/settings/") {
+            let sub_name = sub.slice(10, sub.len())
+            return handle_sub_setting(eng, uid, method, sub_name, req.body)
+        }
+    }
+
+    meili_err_resp(404, "not_found", "route not found", "invalid_request")
+}
+
+fn read_http_frame(fd: Int, inout raised_limit: Bool) -> Option[http.ParsedFrame] {
+    let first = os.net_read(fd, 8192)
+    if first.len() == 0 { return None }
+
+    // Ultra-fast zero-allocation path: complete HTTP/1.1 frame in a single read!
+    if first.index_of("hunked", 0) < 0 {
+        let fast = http.parse_next(first, 0)
+        if fast.is_some() {
+            return fast
+        }
+    }
+
+    // Slow path: multi-packet headers, chunked transfer-encoding, or large body (e.g. 15 MB batch upload)
+    let mut raw = first
+    let mut header_end = raw.index_of("\r\n\r\n", 0)
+    while header_end < 0 {
+        let more = os.net_read(fd, 8192)
+        if more.len() == 0 { return None }
+        raw = raw + more
+        header_end = raw.index_of("\r\n\r\n", 0)
+    }
+
+    let raw_head = raw.slice(0, header_end)
+    let line0_end = raw_head.index_of("\r\n", 0)
+    if line0_end <= 0 { return None }
+    let sp1 = raw_head.index_of(" ", 0)
+    if sp1 <= 0 || sp1 >= line0_end { return None }
+    let sp2 = raw_head.index_of(" ", sp1 + 1)
+    let target_end = if sp2 > sp1 && sp2 < line0_end { sp2 } else { line0_end }
+    let method = raw_head.slice(0, sp1)
+    let full_target = raw_head.slice(sp1 + 1, target_end)
+    let q_idx = full_target.index_of("?", 0)
+    let path = if q_idx >= 0 { full_target.slice(0, q_idx) } else { full_target }
+    let raw_query = if q_idx >= 0 { full_target.slice(q_idx + 1, full_target.len()) } else { "" }
+
+    let tmp_frame = http.ParsedFrame {
+        method: method, path: path, raw_query: raw_query,
+        raw_head: raw_head, body: "", keep_alive: true, next_pos: 0
+    }
+    let keep_alive = tmp_frame.header("connection").to_lower() != "close"
+    let te = tmp_frame.header("transfer-encoding").to_lower()
+
+    if te.contains("chunked") {
+        os.arena_set_limit(0)
+        raised_limit = true
+        let mut stream = raw.slice(header_end + 4, raw.len())
+        let mut out = Buf.new(4096)
+        let mut pos = 0
+        while true {
+            let mut nl = stream.index_of("\r\n", pos)
+            while nl < 0 {
+                let chunk = os.net_read(fd, 65536)
+                if chunk.len() == 0 { break }
+                stream = stream.slice(pos, stream.len()) + chunk
+                pos = 0
+                nl = stream.index_of("\r\n", 0)
+            }
+            if nl < 0 { break }
+            let size_line = stream.slice(pos, nl).trim()
+            let mut csize = 0
+            for i in 0..size_line.len() {
+                let ch = size_line[i]
+                if ch >= b'0' && ch <= b'9' { csize = csize * 16 + (ch - b'0') }
+                else if ch >= b'a' && ch <= b'f' { csize = csize * 16 + 10 + (ch - b'a') }
+                else if ch >= b'A' && ch <= b'F' { csize = csize * 16 + 10 + (ch - b'A') }
+                else { break }
+            }
+            pos = nl + 2
+            if csize == 0 { break }
+            while stream.len() - pos < csize + 2 {
+                let need = csize + 2 - (stream.len() - pos)
+                let rsz = if need < 65536 { 65536 } else { need }
+                let more = os.net_read(fd, rsz)
+                if more.len() == 0 { break }
+                stream = stream.slice(pos, stream.len()) + more
+                pos = 0
+            }
+            let take = if pos + csize <= stream.len() { csize } else { stream.len() - pos }
+            out.push(stream.slice(pos, pos + take))
+            pos = pos + take + 2
+            if pos > 65536 && pos <= stream.len() {
+                stream = stream.slice(pos, stream.len())
+                pos = 0
+            }
+        }
+        return Some(http.ParsedFrame {
+            method: method, path: path, raw_query: raw_query,
+            raw_head: raw_head, body: out.finish(), keep_alive: keep_alive, next_pos: 0
+        })
+    }
+
+    let cl_str = tmp_frame.header("content-length")
+    let want = if cl_str.len() > 0 { cl_str.to_int() ?? 0 } else { 0 }
+    if want > 4 * 1024 * 1024 {
+        os.arena_set_limit(0)
+        raised_limit = true
+    }
+    let mut body = raw.slice(header_end + 4, raw.len())
+    if body.len() < want {
+        let mut b = Buf.new(want)
+        b.push(body)
+        while b.len() < want {
+            let rem = want - b.len()
+            let rsz = if rem > 262144 { 262144 } else { rem }
+            let chunk = os.net_read(fd, rsz)
+            if chunk.len() == 0 { break }
+            b.push(chunk)
+        }
+        body = b.finish()
+    }
+    if want > 0 && body.len() > want {
+        body = body.slice(0, want)
+    }
+    Some(http.ParsedFrame {
+        method: method, path: path, raw_query: raw_query,
+        raw_head: raw_head, body: body, keep_alive: keep_alive, next_pos: 0
+    })
+}
+
+capability Engine: Shared[engine.Engine]
+
+// Per-connection HTTP/1.1 keep-alive fiber with O(1) arena reset after every request.
+fn handle_conn(fd: Int) {
+    let eng = Engine.get()
+    while true {
+        let mut raised_limit = false
+        let req_opt = read_http_frame(fd, inout raised_limit)
+        match req_opt {
+            None => { break }
+            Some(req) => {
+                let ka = req.keep_alive
+                let resp = dispatch(eng, req)
+                if !http.write_response(fd, resp, ka) {
+                    break
+                }
+                os.arena_reset_current()
+                if raised_limit {
+                    os.arena_set_limit(32 * 1024 * 1024)
+                }
+                if !ka { break }
+            }
+        }
+    }
+}
+
+fn parse_byte_size(raw: String) -> Int {
+    let s = raw.trim().to_lower()
+    let n = s.len()
+    if n == 0 { return 0 }
+    let mut i = 0
+    let mut val = 0
+    let mut digits = 0
+    while i < n && s[i] >= b'0' && s[i] <= b'9' {
+        val = val * 10 + (s[i] - b'0')
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return 0 }
+    let unit = s.slice(i, n).trim()
+    if unit.len() == 0 || unit == "b" { return val }
+    if unit == "k" || unit == "kb" || unit == "kib" { return val * 1024 }
+    if unit == "m" || unit == "mb" || unit == "mib" { return val * 1024 * 1024 }
+    if unit == "g" || unit == "gb" || unit == "gib" { return val * 1024 * 1024 * 1024 }
+    val
+}
+
+fn main() {
+    let mut host = "127.0.0.1"
+    let mut port = 7700
+    let mut db_path = "./data.ms"
+    let mut master_key = ""
+    let mut quiet = false
+    let mut max_indexing_memory = parse_byte_size(os.env_get_or("MEILI_MAX_INDEXING_MEMORY", ""))
+    let mut workers = os.cpu_count()
+    if workers < 1 { workers = 4 }
+
+    let argc = os.argc()
+    let mut i = 1
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--http-addr" && i + 1 < argc {
+            i += 1
+            let addr = os.argv(i)
+            let colon = addr.index_of(":", 0)
+            if colon >= 0 {
+                host = addr.slice(0, colon)
+                port = addr.slice(colon + 1, addr.len()).to_int() ?? 7700
+            }
+        } else if arg == "--db-path" && i + 1 < argc {
+            i += 1
+            db_path = os.argv(i)
+        } else if arg == "--master-key" && i + 1 < argc {
+            i += 1
+            master_key = os.argv(i)
+        } else if arg == "--max-indexing-memory" && i + 1 < argc {
+            i += 1
+            max_indexing_memory = parse_byte_size(os.argv(i))
+        } else if arg.starts_with("--max-indexing-memory=") {
+            max_indexing_memory = parse_byte_size(arg.slice(22, arg.len()))
+        } else if arg == "--workers" && i + 1 < argc {
+            i += 1
+            workers = os.argv(i).to_int() ?? workers
+        } else if (arg == "--log-level" || arg == "--env" || arg == "--dump-dir" || arg == "--max-indexing-threads") && i + 1 < argc {
+            i += 1
+        } else if arg == "-q" || arg == "--quiet" {
+            quiet = true
+        } else if arg == "--version" || arg == "-V" {
+            println("keel-meili 1.59.0-keel")
+            return
+        }
+        i += 1
+    }
+
+    let eng = engine.new_engine(db_path, master_key, max_indexing_memory)
+    if !quiet {
+        let rss_kb = os.rss_bytes() / 1024
+        println("keel-meili 1.59.0-keel listening on http://" + host + ":" + port.to_string() +
+                " (workers=" + workers.to_string() + ", db=" + db_path + ", rss=" + rss_kb.to_string() + " KB)")
+    }
+
+    with (Engine = eng) {
+        let _ = http.serve(host, port, workers, handle_conn)
+    }
+}
+
+// ============================================================================
+// Built-in Keel Unit Tests
+// ============================================================================
+
+test "text tokenization, Unicode diacritics, CJK, Damerau-Levenshtein, and UTF-8 highlighting" {
+    let words = text.tokenize_words("The Matrix: Reloaded (2003)!")
+    assert_eq(words.len(), 4)
+    assert_eq(words.get(0), "the")
+    assert_eq(words.get(1), "matrix")
+    assert_eq(words.get(3), "2003")
+
+    // Unicode diacritic/ligature folding & CJK segmentation
+    let uwords = text.tokenize_words("Amélie Pokémon Léon Straße Æther Cœur")
+    assert_eq(uwords.len(), 6)
+    assert_eq(uwords.get(0), "amelie")
+    assert_eq(uwords.get(1), "pokemon")
+    assert_eq(uwords.get(2), "leon")
+    assert_eq(uwords.get(3), "strasse")
+    assert_eq(uwords.get(4), "aether")
+    assert_eq(uwords.get(5), "coeur")
+
+    let cjk = text.tokenize_words("東京タワー 2026")
+    assert_eq(cjk.len(), 4) // 東, 京, タワー, 2026
+    assert_eq(cjk.get(0), "東")
+    assert_eq(cjk.get(1), "京")
+    assert_eq(cjk.get(2), "タワー")
+    assert_eq(cjk.get(3), "2026")
+
+    assert_eq(text.damerau_dist("matrix", "matrix", 2), 0)
+    assert_eq(text.damerau_dist("matrx", "matrix", 1), 1)
+    assert_eq(text.damerau_dist("matirx", "matrix", 1), 1)
+    assert_eq(text.damerau_dist("interstelar", "interstellar", 2), 1)
+    assert_eq(text.damerau_dist("intrstelar", "interstellar", 2), 2)
+
+    let mut qw: List[String] = List.new()
+    qw.push("matrx")
+    let hl = text.highlight_and_crop("The Matrix", qw, true, "<em>", "</em>", false, 10, "...", true, 5, 9)
+    assert_eq(hl, "The <em>Matrix</em>")
+
+    // UTF-8 safe highlighting with diacritics!
+    let mut uqw: List[String] = List.new()
+    uqw.push("amelie")
+    let uhl = text.highlight_and_crop("Le Fabuleux Destin d'Amélie Poulain", uqw, true, "<em>", "</em>", false, 10, "...", true, 5, 9)
+    assert_eq(uhl, "Le Fabuleux Destin d'<em>Amélie</em> Poulain")
+}
+
+test "end-to-end indexing, typo search, prefix, filter, sort, and facets" {
+    let eng = engine.new_engine(":memory:", "", 0)
+    let _ = engine.create_index(eng, "movies", "id")
+    let _ = engine.apply_settings_json(eng, "movies",
+        "{\"filterableAttributes\":[\"genres\",\"release_date\"],\"sortableAttributes\":[\"release_date\"]}")
+
+    let docs = "[{\"id\":1,\"title\":\"The Matrix\",\"overview\":\"A computer hacker learns about simulated reality\",\"genres\":[\"Action\",\"Sci-Fi\"],\"release_date\":922838400},{\"id\":2,\"title\":\"Interstellar\",\"overview\":\"Explorers travel through a wormhole in space\",\"genres\":[\"Adventure\",\"Sci-Fi\"],\"release_date\":1415145600},{\"id\":3,\"title\":\"The Godfather\",\"overview\":\"Aging patriarch transfers control of his crime empire\",\"genres\":[\"Crime\",\"Drama\"],\"release_date\":69552000}]"
+    let _ = engine.add_or_update_documents(eng, "movies", docs, "id", false)
+
+    let idx = engine.get_index(eng, "movies")
+    // 1. Typo search: "matrx" -> The Matrix
+    let mut p1 = index.default_search_params()
+    p1.q = "matrx"
+    let r1 = index.search_json(idx, p1).unwrap()
+    assert(r1.contains("The Matrix"))
+    assert(!r1.contains("Godfather"))
+
+    // 2. Prefix search: "interst" -> Interstellar
+    let mut p2 = index.default_search_params()
+    p2.q = "interst"
+    let r2 = index.search_json(idx, p2).unwrap()
+    assert(r2.contains("Interstellar"))
+
+    // 3. Filter + sort + facets
+    let mut p3 = index.default_search_params()
+    p3.filter_str = "genres = \"Sci-Fi\" AND release_date >= 1000000000"
+    p3.sort_specs.push("release_date:desc")
+    p3.facets.push("genres")
+    let r3 = index.search_json(idx, p3).unwrap()
+    assert(r3.contains("Interstellar"))
+    assert(!r3.contains("The Matrix"))
+    assert(r3.contains("\"facetDistribution\""))
+}
+
+test "QueryGraph: phrases, word splitting, concatenation, attributesToSearchOn, rankingScore" {
+    let eng = engine.new_engine(":memory:", "", 0)
+    let _ = engine.create_index(eng, "films", "id")
+    let docs = "[{\"id\":1,\"title\":\"The Dark Knight\",\"overview\":\"Batman fights the Joker in Gotham\"},{\"id\":2,\"title\":\"Knight of the Dark Realm\",\"overview\":\"A fantasy tale\"},{\"id\":3,\"title\":\"Star Wars\",\"overview\":\"A long time ago in a galaxy far away\"},{\"id\":4,\"title\":\"Spiderman\",\"overview\":\"Web slinging hero in New York\"},{\"id\":5,\"title\":\"Amélie\",\"overview\":\"Whimsical Parisian life\"},{\"id\":6,\"title\":\"東京物語\",\"overview\":\"Classic Japanese cinema\"}]"
+    let _ = engine.add_or_update_documents(eng, "films", docs, "id", false)
+    let idx = engine.get_index(eng, "films")
+
+    // 1. Quoted exact phrase: "dark knight" matches id 1, NOT id 2!
+    let mut pq = index.default_search_params()
+    pq.q = "\"dark knight\""
+    let rq = index.search_json(idx, pq).unwrap()
+    assert(rq.contains("The Dark Knight"))
+    assert(!rq.contains("Knight of the Dark Realm"))
+
+    // 2. Word splitting: darkknight -> The Dark Knight; starwars -> Star Wars
+    let mut ps1 = index.default_search_params()
+    ps1.q = "darkknight"
+    let rs1 = index.search_json(idx, ps1).unwrap()
+    assert(rs1.contains("The Dark Knight"))
+
+    let mut ps2 = index.default_search_params()
+    ps2.q = "starwars"
+    let rs2 = index.search_json(idx, ps2).unwrap()
+    assert(rs2.contains("Star Wars"))
+
+    // 3. 2-word concatenation: "spider man" -> Spiderman
+    let mut pc = index.default_search_params()
+    pc.q = "spider man"
+    let rc = index.search_json(idx, pc).unwrap()
+    assert(rc.contains("Spiderman"))
+
+    // 4. Unicode diacritic & CJK search
+    let mut pu = index.default_search_params()
+    pu.q = "amelie"
+    let ru = index.search_json(idx, pu).unwrap()
+    assert(ru.contains("Amélie"))
+
+    let mut pcjk = index.default_search_params()
+    pcjk.q = "東京"
+    let rcjk = index.search_json(idx, pcjk).unwrap()
+    assert(rcjk.contains("東京物語"))
+
+    // 5. attributesToSearchOn: "joker" only in overview, NOT in title
+    let mut pa1 = index.default_search_params()
+    pa1.q = "joker"
+    pa1.search_attrs.push("title")
+    let ra1 = index.search_json(idx, pa1).unwrap()
+    assert(!ra1.contains("The Dark Knight"))
+
+    let mut pa2 = index.default_search_params()
+    pa2.q = "joker"
+    pa2.search_attrs.push("overview")
+    let ra2 = index.search_json(idx, pa2).unwrap()
+    assert(ra2.contains("The Dark Knight"))
+
+    // 6. showRankingScore & rankingScoreThreshold
+    let mut prs = index.default_search_params()
+    prs.q = "dark"
+    prs.show_ranking_score = true
+    let rrs = index.search_json(idx, prs).unwrap()
+    assert(rrs.contains("\"_rankingScore\":"))
+
+    let mut prt = index.default_search_params()
+    prt.q = "dark"
+    prt.show_ranking_score = true
+    prt.ranking_score_threshold = 0.9999
+    let rrt = index.search_json(idx, prt).unwrap()
+    assert(rrt.contains("\"hits\":[]"))
+}
+
+test "out-of-core spill-to-disk external merge-sort and update_files crash recovery" {
+    let dir = "/tmp/keel_meili_test_spill_" + os.clock_unix_ns().to_string()
+    // Tiny 1024-byte memory cap forces multiple sorted spill runs on disk + external k-way merge!
+    let eng1 = engine.new_engine(dir, "", 1024)
+    let _ = engine.create_index(eng1, "books", "id")
+    let mut batch = Buf.new(4096)
+    batch.push("[")
+    for i in 0..40 {
+        if i > 0 { batch.push(",") }
+        batch.push("{\"id\":")
+        batch.push_int(i + 1)
+        batch.push(",\"title\":\"Chronicles of Adventure Volume ")
+        batch.push_int(i + 1)
+        batch.push("\",\"overview\":\"Explorers discover ancient ruins across distant galaxies and forgotten stars\"}")
+    }
+    batch.push("]")
+    let _ = engine.add_or_update_documents(eng1, "books", batch.finish(), "id", false)
+
+    // Verify spill runs were cleaned up and search works identically!
+    let leftovers = os.fs_list_dir(dir + "/update_files")
+    for lf in leftovers {
+        assert(!lf.starts_with("spill_"))
+    }
+    let idx1 = engine.get_index(eng1, "books")
+    let mut sp = index.default_search_params()
+    sp.q = "ancient ruins"
+    let sr = index.search_json(idx1, sp).unwrap()
+    assert(sr.contains("Chronicles of Adventure"))
+    assert(sr.contains("\"estimatedTotalHits\":40"))
+
+    // Plant an unfinished update_files/*.pending crash artifact and restart engine!
+    let crash_payload = "books\nid\n0\n[{\"id\":999,\"title\":\"Crash Recovered Phoenix\",\"overview\":\"Survived power loss\"}]"
+    assert(os.fs_write_sync(dir + "/update_files/crash_test.pending", crash_payload))
+
+    let eng2 = engine.new_engine(dir, "", 0)
+    // Task history reloaded from ACID tasks/ LMDB!
+    assert(eng2.tasks.len() >= 2)
+    // Pending file replayed and deleted!
+    assert(!os.fs_exists(dir + "/update_files/crash_test.pending"))
+    let idx2 = engine.get_index(eng2, "books")
+    let mut sp2 = index.default_search_params()
+    sp2.q = "phoenix"
+    let sr2 = index.search_json(idx2, sp2).unwrap()
+    assert(sr2.contains("Crash Recovered Phoenix"))
+
+    let _ = os.fs_remove_all(dir)
+}

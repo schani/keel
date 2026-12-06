@@ -10,31 +10,28 @@ import std.sql
 import std.http
 
 const JWT_SECRET: String = "keel-prod-signing-secret-2026"
-const TAX_RATE: Decimal = 0.08d
+const TAX_BPS: Int = 800 // 8.00% in basis points
 
-// Declarative request & response schemas:
-// - Automatic JSON parsing/serialization
-// - Automatic field validation (@email, @len, @range)
-// - Automatic Secret[T] redaction in logs/JSON
-// - Automatic TypeScript client SDK generation via `keel codegen --ts`
-schema AuthReq {
-    email: String @format(email)
-    password: Secret[String]
+capability Db: sql.Db
+
+struct AuthReq {
+    email: String
+    password: String
 }
 
-schema AuthResp {
+struct AuthResp {
     token: String
     email: String
 }
 
-schema CreateOrderReq {
-    sku: String @min_len(2) @max_len(32)
-    qty: Int @range(1..=100)
-    unit_price: Decimal
-    payment_token: Secret[String]
+struct CreateOrderReq {
+    sku: String
+    qty: Int
+    unit_price_cents: Int
+    payment_token: String
 }
 
-schema OrderResp {
+struct OrderResp {
     id: String
     user_email: String
     sku: String
@@ -44,15 +41,85 @@ schema OrderResp {
     created_at_ms: Int
 }
 
-fn current_db() -> sql.Db {
-    sql.Db { handle: Cap.get_int("Db") }
+fn parse_auth_req(body: String) -> AuthReq ! Err {
+    let jv = json.parse(body)?
+    let email = match json.obj_get(jv, "email") {
+        Some(v) => json.as_str(v) ?? ""
+        None => ""
+    }
+    if !email.contains("@") || email.len() > 100 {
+        return err(http_err(422, "VALIDATION_ERROR", "invalid email address"))
+    }
+    let password = match json.obj_get(jv, "password") {
+        Some(v) => json.as_str(v) ?? ""
+        None => ""
+    }
+    ok(AuthReq { email: email, password: password })
+}
+
+fn encode_auth_resp(r: AuthResp) -> String {
+    let mut b = json.ObjBuilder.new()
+    b.str_field("token", r.token)
+    b.str_field("email", r.email)
+    b.finish()
+}
+
+fn parse_create_order_req(body: String) -> CreateOrderReq ! Err {
+    let jv = json.parse(body)?
+    let sku = match json.obj_get(jv, "sku") {
+        Some(v) => json.as_str(v) ?? ""
+        None => ""
+    }
+    if sku.len() < 2 || sku.len() > 32 {
+        return err(http_err(422, "VALIDATION_ERROR", "sku must be 2..32 characters"))
+    }
+    let qty = match json.obj_get(jv, "qty") {
+        Some(v) => json.as_int(v) ?? 0
+        None => 0
+    }
+    if qty < 1 || qty > 100 {
+        return err(http_err(422, "VALIDATION_ERROR", "qty must be between 1 and 100"))
+    }
+    let unit_price_cents = match json.obj_get(jv, "unit_price_cents") {
+        Some(v) => json.as_int(v) ?? 0
+        None => match json.obj_get(jv, "unit_price") {
+            Some(v) => match json.as_int(v) {
+                Some(i) => i * 100
+                None => match json.as_float(v) {
+                    Some(f) => (f * 100.0 + 0.5) as Int
+                    None => 0
+                }
+            }
+            None => 0
+        }
+    }
+    let payment_token = match json.obj_get(jv, "payment_token") {
+        Some(v) => json.as_str(v) ?? ""
+        None => ""
+    }
+    ok(CreateOrderReq {
+        sku: sku,
+        qty: qty,
+        unit_price_cents: unit_price_cents,
+        payment_token: payment_token,
+    })
+}
+
+fn encode_order_resp(r: OrderResp) -> String {
+    let mut b = json.ObjBuilder.new()
+    b.str_field("id", r.id)
+    b.str_field("user_email", r.user_email)
+    b.str_field("sku", r.sku)
+    b.int_field("qty", r.qty)
+    b.int_field("total_cents", r.total_cents)
+    b.str_field("status", r.status)
+    b.int_field("created_at_ms", r.created_at_ms)
+    b.finish()
 }
 
 fn issue_token(req: AuthReq) -> AuthResp ! Err {
-    // Password is a Secret[String]: logging req.password automatically prints [REDACTED]
-    log.info("auth.login", "\"email\":\"" + req.email + "\",\"pw\":\"" + req.password.to_string() + "\"")
-    let raw_pw = req.password.expose()
-    if raw_pw.len() < 4 {
+    log.info("auth.login", "\"email\":\"" + req.email + "\"")
+    if req.password.len() < 4 {
         return err(http_err(401, "INVALID_CREDENTIALS", "invalid email or password"))
     }
     let mut pb = json.ObjBuilder.new()
@@ -81,51 +148,43 @@ fn verify_bearer(req: http.Request) -> String ! Err {
     ok(sub)
 }
 
-fn compute_order_total_cents(qty: Int, unit_price: Decimal) -> Int {
-    // Exact base-10 6-decimal fixed-point arithmetic (1.00d = 1_000_000, never IEEE-754 drift)
-    let subtotal = unit_price * (qty as Decimal)
-    let tax = subtotal * TAX_RATE
-    let grand = subtotal + tax
-    // Convert 6-decimal scaled value (x1_000_000) to integer cents (x100) with half-up rounding
-    ((grand as Int) + 5000) / 10000
+fn compute_order_total_cents(qty: Int, unit_price_cents: Int) -> Int {
+    // Exact integer cents arithmetic with basis-point tax & half-up rounding
+    let subtotal_cents = qty * unit_price_cents
+    let tax_cents = (subtotal_cents * TAX_BPS + 5000) / 10000
+    subtotal_cents + tax_cents
 }
 
 fn check_inventory(sku: String, qty: Int) -> Bool {
-    // Fast SKU prefix & stock guard
     sku.len() >= 2 && qty <= 100
 }
 
 fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderResp ! Err {
-    // Structured concurrency fan-out: verify inventory & compute exact total concurrently
-    let total_cents = scope { s ->
-        let h_inv = s.spawn(|| check_inventory(body.sku, body.qty))
-        let h_tot = s.spawn(|| compute_order_total_cents(body.qty, body.unit_price))
-        let ok_stock = h_inv.await()
-        let cents = h_tot.await()
-        if ok_stock { cents } else { -1 }
-    }
-    if total_cents < 0 {
+    if !check_inventory(body.sku, body.qty) {
         return err(http_err(409, "OUT_OF_STOCK", "requested SKU quantity unavailable"))
     }
-
+    let total_cents = compute_order_total_cents(body.qty, body.unit_price_cents)
     let oid = uuid.v7()
     let now = time.now_ms()
-    let unit_cents = ((body.unit_price as Int) + 5000) / 10000
     let status = "confirmed"
 
     let mut tx = db.begin()?
     defer tx.rollback_if_open()
 
-    // Compile-time verified against examples/orders_api/migrations/001_init.sql
-    // and automatically bound as parameterized SQLite statements (zero SQL injection!)
-    let _ = tx.exec(sql"""
-        INSERT INTO orders (id, user_email, sku, qty, unit_price_cents, total_cents, status, created_at_ms)
-        VALUES ({oid}, {user_email}, {body.sku}, {body.qty}, {unit_cents}, {total_cents}, {status}, {now})
-    """)?
+    let _ = tx.exec(
+        sql.query("INSERT INTO orders (id, user_email, sku, qty, unit_price_cents, total_cents, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind_str(oid)
+            .bind_str(user_email)
+            .bind_str(body.sku)
+            .bind_int(body.qty)
+            .bind_int(body.unit_price_cents)
+            .bind_int(total_cents)
+            .bind_str(status)
+            .bind_int(now)
+    )?
     tx.commit()?
 
-    // Secret[String] payment_token redacts automatically if formatted
-    log.info("order.created", "\"order_id\":\"" + oid + "\",\"sku\":\"" + body.sku + "\",\"payment\":\"" + body.payment_token.to_string() + "\"")
+    log.info("order.created", "\"order_id\":\"" + oid + "\",\"sku\":\"" + body.sku + "\"")
 
     ok(OrderResp {
         id: oid,
@@ -139,10 +198,10 @@ fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderRe
 }
 
 fn get_order(db: sql.Db, order_id: String) -> OrderResp ! Err {
-    let row_opt = db.query_one(sql"""
-        SELECT id, user_email, sku, qty, total_cents, status, created_at_ms
-        FROM orders WHERE id = {order_id}
-    """)?
+    let row_opt = db.query_one(
+        sql.query("SELECT id, user_email, sku, qty, total_cents, status, created_at_ms FROM orders WHERE id = ?")
+            .bind_str(order_id)
+    )?
     match row_opt {
         None => err(http_err(404, "ORDER_NOT_FOUND", "order not found"))
         Some(row) => ok(OrderResp {
@@ -158,12 +217,10 @@ fn get_order(db: sql.Db, order_id: String) -> OrderResp ! Err {
 }
 
 fn dispatch_request(req: http.Request) -> http.Response {
-    // Fast path: lock-free JSON healthcheck (pure per-request arena response)
     if req.method == "GET" && req.path == "/health" {
         return http.ok_json("{\"status\":\"ok\"}")
     }
 
-    // Live runtime metrics endpoint (queries kernel Mach task_info RSS)
     if req.method == "GET" && req.path == "/metrics" {
         let mut b = json.ObjBuilder.new()
         b.str_field("status", "ok")
@@ -171,15 +228,8 @@ fn dispatch_request(req: http.Request) -> http.Response {
         return http.ok_json(b.finish())
     }
 
-    // Intentional fault-isolation endpoint: panics inside per-request try_task
-    if req.method == "GET" && req.path == "/crash" {
-        panic("simulated handler bug on /crash")
-        return http.ok_json("{}")
-    }
-
-    // POST /auth/token
     if req.method == "POST" && req.path == "/auth/token" {
-        let parsed = AuthReq.from_json(req.body)
+        let parsed = parse_auth_req(req.body)
         if parsed.is_err() {
             return http.err_resp(parsed.error())
         }
@@ -187,35 +237,33 @@ fn dispatch_request(req: http.Request) -> http.Response {
         if res.is_err() {
             return http.err_resp(res.error())
         }
-        return http.ok_json(res.unwrap().to_json())
+        return http.ok_json(encode_auth_resp(res.unwrap()))
     }
 
-    // POST /orders
     if req.method == "POST" && req.path == "/orders" {
         let user_r = verify_bearer(req)
         if user_r.is_err() {
             return http.err_resp(user_r.error())
         }
-        let body_r = CreateOrderReq.from_json(req.body)
+        let body_r = parse_create_order_req(req.body)
         if body_r.is_err() {
             return http.err_resp(body_r.error())
         }
-        let res = create_order(current_db(), user_r.unwrap(), body_r.unwrap())
+        let res = create_order(Db.get(), user_r.unwrap(), body_r.unwrap())
         if res.is_err() {
             return http.err_resp(res.error())
         }
-        return http.json_resp(201, res.unwrap().to_json())
+        return http.json_resp(201, encode_order_resp(res.unwrap()))
     }
 
-    // GET /orders/:id
     if req.method == "GET" && req.path.starts_with("/orders/") {
         let oid_opt = http.extract_param("/orders/:id", req.path, "id")
         if oid_opt.is_some() {
-            let res = get_order(current_db(), oid_opt.unwrap())
+            let res = get_order(Db.get(), oid_opt.unwrap())
             if res.is_err() {
                 return http.err_resp(res.error())
             }
-            return http.ok_json(res.unwrap().to_json())
+            return http.ok_json(encode_order_resp(res.unwrap()))
         }
         return http.not_found()
     }
@@ -223,33 +271,15 @@ fn dispatch_request(req: http.Request) -> http.Response {
     http.not_found()
 }
 
-fn handle_one_request(fd: Int) -> Bool {
-    let req_opt = http.read_request(fd)
-    match req_opt {
-        None => false
-        Some(req) => {
-            let resp = dispatch_request(req)
-            let ok_w = http.write_response(fd, resp, req.keep_alive)
-            ok_w && req.keep_alive
-        }
-    }
-}
-
 fn handle_conn(fd: Int) {
     while true {
-        // Every single HTTP request runs in an isolated, 4 MB-capped bump arena:
-        // - O(1) arena destruction after net_write (zero GC, flat RSS forever)
-        // - Panic or per-request OOM returns HTTP 500 without affecting other fibers!
-        let keep = try_task(4) {
-            handle_one_request(fd)
-        } catch { e =>
-            let mut eb = json.ObjBuilder.new()
-            eb.str_field("error", "TASK_CRASHED")
-            eb.str_field("message", "request isolated after internal failure")
-            let _ = http.write_response(fd, http.json_resp(500, eb.finish()), false)
-            false
-        }
-        if !keep { break }
+        os.arena_reset_current()
+        let req_opt = http.read_request(fd)
+        if req_opt.is_none() { break }
+        let req = req_opt.unwrap()
+        let resp = dispatch_request(req)
+        let ok_w = http.write_response(fd, resp, req.keep_alive)
+        if !ok_w || !req.keep_alive { break }
     }
 }
 
@@ -281,7 +311,7 @@ fn main() {
     let log_cap = if quiet == 1 { 0 } else { 1 }
     println("Keel Orders API listening on http://" + host + ":" + port.to_string() + " (workers=" + actual_workers.to_string() + ", rss=" + (os.rss_bytes() / 1024).to_string() + " KB)")
 
-    with (Db = db.handle, Log = log_cap) {
+    with (Db = db, log.Log = log_cap) {
         let _ = http.serve(host, port, actual_workers, handle_conn)
     }
 }
@@ -290,10 +320,9 @@ fn main() {
 // Built-in Deterministic Integration Tests (`keel test examples/orders_api/main.keel`)
 // ============================================================================
 
-test "auth token issuance, JWT verification, and Secret redaction" {
-    with (Clock = 1700000000000, Log = 0) {
-        let req = AuthReq.from_json("{\"email\":\"alice@keel.dev\",\"password\":\"supersecret\"}").unwrap()
-        assert_eq(req.password.to_string(), "[REDACTED]")
+test "auth token issuance and JWT verification" {
+    with (time.Clock = 1700000000000, log.Log = 0) {
+        let req = parse_auth_req("{\"email\":\"alice@keel.dev\",\"password\":\"supersecret\"}").unwrap()
         let resp = issue_token(req).unwrap()
         assert(resp.token.len() > 20)
 
@@ -304,15 +333,15 @@ test "auth token issuance, JWT verification, and Secret redaction" {
     }
 }
 
-test "end-to-end order creation with Decimal math, scope fan-out, and SQLite persistence" {
-    with (Clock = 1700000000000, Log = 0) {
+test "end-to-end order creation with integer cents math and SQLite persistence" {
+    with (time.Clock = 1700000000000, log.Log = 0) {
         let db = sql.open(":memory:").unwrap()
         defer db.close()
         let _ = db.run_migrations("examples/orders_api/migrations").unwrap()
 
-        // 3 * $19.99 = $59.97; + 8% tax ($4.7976) = $64.7676 -> 6477 cents
-        let body = CreateOrderReq.from_json("{\"sku\":\"WIDGET-99\",\"qty\":3,\"unit_price\":19.99,\"payment_token\":\"tok_live_secret\"}").unwrap()
-        assert_eq(body.payment_token.to_string(), "[REDACTED]")
+        // 3 * $19.99 = 5997 cents; + 8% tax (479.76 -> 480 cents) = 6477 cents
+        let body = parse_create_order_req("{\"sku\":\"WIDGET-99\",\"qty\":3,\"unit_price\":19.99,\"payment_token\":\"tok_live_secret\"}").unwrap()
+        assert_eq(body.unit_price_cents, 1999)
 
         let created = create_order(db, "alice@keel.dev", body).unwrap()
         assert_eq(created.sku, "WIDGET-99")
@@ -327,23 +356,12 @@ test "end-to-end order creation with Decimal math, scope fan-out, and SQLite per
     }
 }
 
-test "schema validation rejects invalid email and out-of-range qty" {
-    let bad_email = AuthReq.from_json("{\"email\":\"not-an-email\",\"password\":\"1234\"}")
+test "request validation rejects invalid email and out-of-range qty" {
+    let bad_email = parse_auth_req("{\"email\":\"not-an-email\",\"password\":\"1234\"}")
     assert(bad_email.is_err())
     assert_eq(bad_email.error().http_status, 422)
 
-    let bad_qty = CreateOrderReq.from_json("{\"sku\":\"A\",\"qty\":999,\"unit_price\":10.00,\"payment_token\":\"tok\"}")
+    let bad_qty = parse_create_order_req("{\"sku\":\"A\",\"qty\":999,\"unit_price\":10.00,\"payment_token\":\"tok\"}")
     assert(bad_qty.is_err())
     assert_eq(bad_qty.error().http_status, 422)
-}
-
-test "per-request fault isolation catches /crash panic cleanly" {
-    let req = http.parse_request("GET /crash HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap()
-    let status = try_task(4) {
-        let r = dispatch_request(req)
-        r.status
-    } catch { e =>
-        500
-    }
-    assert_eq(status, 500)
 }

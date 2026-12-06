@@ -3,10 +3,8 @@ pub enum TokenKind {
     // Literals
     Int(i64),
     Float(f64),
-    Decimal(i64), // scaled by 1_000_000
     Str(String),
     InterpStr(Vec<InterpChunk>),
-    SqlLit(Vec<InterpChunk>),
     Ident(String),
 
     // Keywords
@@ -15,7 +13,6 @@ pub enum TokenKind {
     Pub,
     Fn,
     Struct,
-    Schema,
     Enum,
     Trait,
     Impl,
@@ -34,9 +31,7 @@ pub enum TokenKind {
     Break,
     Continue,
     Defer,
-    Uses,
     With,
-    Scope,
     Catch,
     Test,
     True,
@@ -45,7 +40,7 @@ pub enum TokenKind {
     Or,
     Not,
     As,
-    TryTask,
+    Arena,
 
     // Symbols
     LParen,
@@ -164,83 +159,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         let start_line = line;
         let start_col = col;
 
-        // sql"""...""" literal
-        if c == b's'
-            && i + 6 <= n
-            && &src[i..i + 6] == "sql\"\"\""
-        {
-            i += 6;
-            col += 6;
-            let mut chunks = Vec::new();
-            let mut cur = String::new();
-            let mut closed = false;
-            while i < n {
-                if i + 3 <= n && &src[i..i + 3] == "\"\"\"" {
-                    i += 3;
-                    col += 3;
-                    closed = true;
-                    break;
-                }
-                if bytes[i] == b'{' {
-                    if !cur.is_empty() {
-                        chunks.push(InterpChunk::Lit(std::mem::take(&mut cur)));
-                    }
-                    i += 1;
-                    col += 1;
-                    let mut expr_s = String::new();
-                    let mut brace_depth = 1;
-                    while i < n && brace_depth > 0 {
-                        if bytes[i] == b'{' {
-                            brace_depth += 1;
-                            expr_s.push('{');
-                        } else if bytes[i] == b'}' {
-                            brace_depth -= 1;
-                            if brace_depth > 0 {
-                                expr_s.push('}');
-                            }
-                        } else {
-                            if bytes[i] == b'\n' {
-                                line += 1;
-                                col = 0;
-                            }
-                            expr_s.push(bytes[i] as char);
-                        }
-                        i += 1;
-                        col += 1;
-                    }
-                    chunks.push(InterpChunk::Expr(expr_s));
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                        col = 0;
-                    }
-                    cur.push(bytes[i] as char);
-                    i += 1;
-                    col += 1;
-                }
-            }
-            if !closed {
-                return Err(format!("{}:{}: unterminated sql\"\"\" literal", start_line, start_col));
-            }
-            if !cur.is_empty() {
-                chunks.push(InterpChunk::Lit(cur));
-            }
-            out.push(Token {
-                kind: TokenKind::SqlLit(chunks),
-                line: start_line,
-                col: start_col,
-            });
-            continue;
-        }
-
         // Triple-quoted raw string """..."""
-        if c == b'"' && i + 3 <= n && &src[i..i + 3] == "\"\"\"" {
+        if c == b'"' && i + 3 <= n && &bytes[i..i + 3] == b"\"\"\"" {
             i += 3;
             col += 3;
             let mut s = String::new();
             let mut closed = false;
             while i < n {
-                if i + 3 <= n && &src[i..i + 3] == "\"\"\"" {
+                if i + 3 <= n && &bytes[i..i + 3] == b"\"\"\"" {
                     i += 3;
                     col += 3;
                     closed = true;
@@ -444,7 +370,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
                 col += 1;
             }
-            if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            let prev_is_dot = matches!(out.last().map(|t| &t.kind), Some(TokenKind::Dot));
+            if !prev_is_dot && i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                 is_float = true;
                 i += 1;
                 col += 1;
@@ -452,15 +379,6 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                     col += 1;
                 }
-            }
-            if i < n && bytes[i] == b'd' {
-                let raw: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
-                i += 1;
-                col += 1;
-                let scaled = parse_decimal_scaled(&raw)
-                    .ok_or_else(|| format!("{}:{}: invalid decimal literal '{}'", start_line, start_col, raw))?;
-                out.push(Token { kind: TokenKind::Decimal(scaled), line: start_line, col: start_col });
-                continue;
             }
             let raw: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
             if is_float {
@@ -489,7 +407,6 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 "pub" => TokenKind::Pub,
                 "fn" => TokenKind::Fn,
                 "struct" => TokenKind::Struct,
-                "schema" => TokenKind::Schema,
                 "enum" => TokenKind::Enum,
                 "trait" => TokenKind::Trait,
                 "impl" => TokenKind::Impl,
@@ -508,9 +425,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 "break" => TokenKind::Break,
                 "continue" => TokenKind::Continue,
                 "defer" => TokenKind::Defer,
-                "uses" => TokenKind::Uses,
                 "with" => TokenKind::With,
-                "scope" => TokenKind::Scope,
                 "catch" => TokenKind::Catch,
                 "test" => TokenKind::Test,
                 "true" => TokenKind::True,
@@ -519,7 +434,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 "or" => TokenKind::Or,
                 "not" => TokenKind::Not,
                 "as" => TokenKind::As,
-                "try_task" => TokenKind::TryTask,
+                "arena" => TokenKind::Arena,
                 _ => TokenKind::Ident(word.to_string()),
             };
             out.push(Token { kind, line: start_line, col: start_col });
@@ -585,23 +500,4 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
 
     out.push(Token { kind: TokenKind::Eof, line, col });
     Ok(out)
-}
-
-pub fn parse_decimal_scaled(raw: &str) -> Option<i64> {
-    let parts: Vec<&str> = raw.split('.').collect();
-    if parts.len() > 2 {
-        return None;
-    }
-    let whole: i64 = parts[0].parse().ok()?;
-    let frac: i64 = if parts.len() == 2 {
-        let mut f = parts[1].to_string();
-        while f.len() < 6 {
-            f.push('0');
-        }
-        f.truncate(6);
-        f.parse().ok()?
-    } else {
-        0
-    };
-    Some(whole * 1_000_000 + frac)
 }

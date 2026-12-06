@@ -4,7 +4,6 @@ import std.os
 import checker
 import codegen
 import fmt
-import tsgen
 
 const KEEL_VERSION: String = "0.1.0 (self-hosted)"
 
@@ -75,7 +74,6 @@ fn usage() {
     println("  keel test <file.keel>")
     println("  keel emit-c <file.keel> [-o <out.c>]")
     println("  keel fmt <file.keel>")
-    println("  keel codegen --ts <file.keel> [-o <out.ts>]")
     println("  keel version")
 }
 
@@ -229,38 +227,6 @@ fn main() {
         let formatted = fmt.format_source(src)
         let _ = os.fs_write(path, formatted)
         println("Formatted " + path)
-        return
-    }
-
-    if cmd == "codegen" {
-        let mut input = ""
-        let mut out_path = ""
-        let mut i = 2
-        while i < n {
-            let a = os.argv(i)
-            if a == "--ts" { }
-            else if a == "-o" && i + 1 < n { i += 1; out_path = os.argv(i) }
-            else { input = a }
-            i += 1
-        }
-        if input == "" {
-            eprintln("error: missing input .keel file")
-            os.exit_code(1)
-            return
-        }
-        let prog_r = checker.load_and_check(input, keel_home)
-        if prog_r.is_err() {
-            eprintln("keel codegen error: " + prog_r.error().internal_msg)
-            os.exit_code(1)
-            return
-        }
-        let ts = tsgen.generate_ts(prog_r.unwrap())
-        if out_path.len() > 0 {
-            let _ = os.fs_write(out_path, ts)
-            println("Generated TypeScript SDK -> " + out_path)
-        } else {
-            print(ts)
-        }
         return
     }
 

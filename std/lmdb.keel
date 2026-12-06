@@ -1,0 +1,176 @@
+module std.lmdb
+
+import std.os
+
+// General-purpose ACID memory-mapped B-tree KV store (LMDB 0.9.x format).
+// Read operations return zero-copy String slices directly into LMDB's mmap pages
+// valid for the lifetime of the active transaction.
+
+pub const CUR_FIRST: Int = 0
+pub const CUR_LAST: Int = 1
+pub const CUR_NEXT: Int = 2
+pub const CUR_PREV: Int = 3
+pub const CUR_SET_RANGE: Int = 4
+pub const CUR_SET: Int = 5
+
+pub struct Env {
+    pub handle: Int
+}
+
+pub struct Txn {
+    pub handle: Int
+}
+
+pub struct Cursor {
+    pub handle: Int
+}
+
+pub fn open(path: String, max_dbs: Int, map_size: Int) -> Env ! Err {
+    let h = os.lmdb_env_open(path, max_dbs, map_size)
+    if h == 0 {
+        return err(http_err(500, "LMDB_OPEN_FAILED", "failed to open lmdb env: " + path))
+    }
+    ok(Env { handle: h })
+}
+
+impl Env {
+    pub fn close(self) {
+        os.lmdb_env_close(self.handle)
+    }
+
+    pub fn set_mapsize(self, map_size: Int) -> Int {
+        os.lmdb_env_set_mapsize(self.handle, map_size)
+    }
+
+    pub fn begin_ro(self) -> Txn ! Err {
+        let h = os.lmdb_txn_begin(self.handle, true)
+        if h == 0 {
+            return err(http_err(500, "LMDB_TXN_FAILED", "failed to begin ro txn"))
+        }
+        ok(Txn { handle: h })
+    }
+
+    pub fn begin_rw(self) -> Txn ! Err {
+        let h = os.lmdb_txn_begin(self.handle, false)
+        if h == 0 {
+            return err(http_err(500, "LMDB_TXN_FAILED", "failed to begin rw txn"))
+        }
+        ok(Txn { handle: h })
+    }
+}
+
+impl Txn {
+    pub fn open_db(self, name: String, create: Bool) -> Int {
+        os.lmdb_dbi_open(self.handle, name, create)
+    }
+
+    pub fn get(self, dbi: Int, key: String) -> Option[String] {
+        let v = os.lmdb_get(self.handle, dbi, key)
+        if v.len() < 0 { return None }
+        Some(v)
+    }
+
+    // Fast zero-alloc raw lookup: returns String with len() < 0 when not found.
+    pub fn get_raw(self, dbi: Int, key: String) -> String {
+        os.lmdb_get(self.handle, dbi, key)
+    }
+
+    pub fn put(self, dbi: Int, key: String, val: String) -> Int {
+        os.lmdb_put(self.handle, dbi, key, val, false)
+    }
+
+    pub fn put_append(self, dbi: Int, key: String, val: String) -> Int {
+        os.lmdb_put(self.handle, dbi, key, val, true)
+    }
+
+    pub fn del(self, dbi: Int, key: String) -> Int {
+        os.lmdb_del(self.handle, dbi, key)
+    }
+
+    pub fn clear(self, dbi: Int) -> Int {
+        os.lmdb_drop(self.handle, dbi, false)
+    }
+
+    pub fn stat_entries(self, dbi: Int) -> Int {
+        os.lmdb_stat_entries(self.handle, dbi)
+    }
+
+    pub fn stat_bytes(self, dbi: Int) -> Int {
+        os.lmdb_stat_bytes(self.handle, dbi)
+    }
+
+    pub fn cursor(self, dbi: Int) -> Cursor {
+        Cursor { handle: os.lmdb_cursor_open(self.handle, dbi) }
+    }
+
+    pub fn commit(mut self) -> Int {
+        let h = self.handle
+        self.handle = 0
+        if h != 0 { os.lmdb_txn_commit(h) } else { 0 }
+    }
+
+    pub fn abort(mut self) {
+        let h = self.handle
+        self.handle = 0
+        if h != 0 { os.lmdb_txn_abort(h) }
+    }
+
+    pub fn drop(mut self) {
+        if self.handle != 0 {
+            os.lmdb_txn_abort(self.handle)
+            self.handle = 0
+        }
+    }
+}
+
+impl Cursor {
+    pub fn is_valid(self) -> Bool {
+        self.handle != 0
+    }
+
+    pub fn close(mut self) {
+        if self.handle != 0 {
+            os.lmdb_cursor_close(self.handle)
+            self.handle = 0
+        }
+    }
+
+    pub fn drop(mut self) {
+        if self.handle != 0 {
+            os.lmdb_cursor_close(self.handle)
+            self.handle = 0
+        }
+    }
+
+    pub fn first(self) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_FIRST, "")
+    }
+
+    pub fn last(self) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_LAST, "")
+    }
+
+    pub fn next(self) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_NEXT, "")
+    }
+
+    pub fn prev(self) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_PREV, "")
+    }
+
+    pub fn set_range(self, key: String) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_SET_RANGE, key)
+    }
+
+    pub fn set(self, key: String) -> Bool {
+        os.lmdb_cursor_op(self.handle, CUR_SET, key)
+    }
+
+    pub fn key(self) -> String {
+        os.lmdb_cursor_key(self.handle)
+    }
+
+    pub fn val(self) -> String {
+        os.lmdb_cursor_val(self.handle)
+    }
+}

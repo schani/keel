@@ -6,6 +6,7 @@ pub enum JsonVal {
     Null
     Bool(v: Bool)
     Int(v: Int)
+    Float(v: Float)
     Str(v: String)
     Arr(items: List[JsonVal])
     Obj(keys: List[String], vals: List[JsonVal])
@@ -40,6 +41,7 @@ pub fn stringify(v: JsonVal) -> String {
         JsonVal.Null => "null"
         JsonVal.Bool(b) => if b { "true" } else { "false" }
         JsonVal.Int(n) => str(n)
+        JsonVal.Float(f) => str(f)
         JsonVal.Str(s) => escape(s)
         JsonVal.Arr(items) => {
             let mut b = Buf.new()
@@ -97,6 +99,14 @@ pub fn as_int(v: JsonVal) -> Option[Int] {
     }
 }
 
+pub fn as_float(v: JsonVal) -> Option[Float] {
+    match v {
+        JsonVal.Float(f) => Some(f)
+        JsonVal.Int(n) => Some(n as Float)
+        _ => None
+    }
+}
+
 pub fn as_bool(v: JsonVal) -> Option[Bool] {
     match v {
         JsonVal.Bool(b) => Some(b)
@@ -135,10 +145,50 @@ struct ParseRes {
     next_pos: Int
 }
 
+fn hex_digit(ch: Int) -> Int {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 97 && ch <= 102 { return 10 + (ch - 97) }
+    if ch >= 65 && ch <= 70 { return 10 + (ch - 65) }
+    -1
+}
+
+fn push_utf8_cp(b: Buf, cp: Int) {
+    if cp < 128 {
+        b.push_byte(cp)
+    } else if cp < 2048 {
+        b.push_byte(192 | (cp >> 6))
+        b.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        b.push_byte(224 | (cp >> 12))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    } else {
+        b.push_byte(240 | (cp >> 18))
+        b.push_byte(128 | ((cp >> 12) & 63))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    }
+}
+
 fn parse_str_raw(s: String, start: Int) -> ParseRes ! Err {
     let mut p = start + 1
     let n = s.len()
+    // Fast path: scan for closing quote without escapes -> zero-copy slice.
+    while p < n {
+        let ch = s.byte_at(p) as Int
+        if ch == 34 {
+            return ok(ParseRes { val: JsonVal.Str(s.slice(start + 1, p)), next_pos: p + 1 })
+        }
+        if ch == 92 { break }
+        p += 1
+    }
+    if p >= n {
+        return err(http_err(400, "JSON_ERROR", "unterminated json string"))
+    }
     let mut b = Buf.new()
+    if p > start + 1 {
+        b.push(s.slice(start + 1, p))
+    }
     while p < n {
         let ch = s.byte_at(p) as Int
         if ch == 34 {
@@ -147,14 +197,45 @@ fn parse_str_raw(s: String, start: Int) -> ParseRes ! Err {
         if ch == 92 && p + 1 < n {
             p += 1
             let esc = s.byte_at(p) as Int
-            if esc == 110 { b.push_byte(10) }
-            else if esc == 114 { b.push_byte(13) }
-            else if esc == 116 { b.push_byte(9) }
-            else if esc == 34 { b.push_byte(34) }
-            else if esc == 92 { b.push_byte(92) }
-            else if esc == 47 { b.push_byte(47) }
-            else { b.push_byte(esc) }
-            p += 1
+            if esc == 110 { b.push_byte(10); p += 1 }
+            else if esc == 114 { b.push_byte(13); p += 1 }
+            else if esc == 116 { b.push_byte(9); p += 1 }
+            else if esc == 98 { b.push_byte(8); p += 1 }
+            else if esc == 102 { b.push_byte(12); p += 1 }
+            else if esc == 34 { b.push_byte(34); p += 1 }
+            else if esc == 92 { b.push_byte(92); p += 1 }
+            else if esc == 47 { b.push_byte(47); p += 1 }
+            else if esc == 117 && p + 4 < n {
+                let d0 = hex_digit(s.byte_at(p + 1) as Int)
+                let d1 = hex_digit(s.byte_at(p + 2) as Int)
+                let d2 = hex_digit(s.byte_at(p + 3) as Int)
+                let d3 = hex_digit(s.byte_at(p + 4) as Int)
+                if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 {
+                    let mut cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+                    p += 5
+                    if cp >= 55296 && cp <= 56319 && p + 5 < n &&
+                       (s.byte_at(p) as Int) == 92 && (s.byte_at(p + 1) as Int) == 117 {
+                        let e0 = hex_digit(s.byte_at(p + 2) as Int)
+                        let e1 = hex_digit(s.byte_at(p + 3) as Int)
+                        let e2 = hex_digit(s.byte_at(p + 4) as Int)
+                        let e3 = hex_digit(s.byte_at(p + 5) as Int)
+                        if e0 >= 0 && e1 >= 0 && e2 >= 0 && e3 >= 0 {
+                            let lo = (e0 << 12) | (e1 << 8) | (e2 << 4) | e3
+                            if lo >= 56320 && lo <= 57343 {
+                                cp = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                                p += 6
+                            }
+                        }
+                    }
+                    push_utf8_cp(b, cp)
+                } else {
+                    b.push_byte(esc)
+                    p += 1
+                }
+            } else {
+                b.push_byte(esc)
+                p += 1
+            }
         } else {
             b.push_byte(ch)
             p += 1
@@ -239,12 +320,16 @@ fn parse_value(s: String, start: Int) -> ParseRes ! Err {
     if s.slice(p, p + 4) == "null" {
         return ok(ParseRes { val: JsonVal.Null, next_pos: p + 4 })
     }
-    // Number (int)
+    // Number (int or float)
     let mut end = p
+    let mut is_float = false
     if end < n && (s.byte_at(end) as Int) == 45 { end += 1 }
     while end < n {
         let d = s.byte_at(end) as Int
-        if (d >= 48 && d <= 57) || d == 46 {
+        if d >= 48 && d <= 57 {
+            end += 1
+        } else if d == 46 || d == 101 || d == 69 || ((d == 43 || d == 45) && end > p && ((s.byte_at(end - 1) as Int) == 101 || (s.byte_at(end - 1) as Int) == 69)) {
+            is_float = true
             end += 1
         } else {
             break
@@ -254,6 +339,10 @@ fn parse_value(s: String, start: Int) -> ParseRes ! Err {
         return err(http_err(400, "JSON_ERROR", "unexpected token in json"))
     }
     let num_s = s.slice(p, end)
+    if is_float {
+        let fv = num_s.to_float() ?? 0.0
+        return ok(ParseRes { val: JsonVal.Float(fv), next_pos: end })
+    }
     let iv = num_s.to_int() ?? 0
     ok(ParseRes { val: JsonVal.Int(iv), next_pos: end })
 }

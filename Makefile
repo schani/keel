@@ -9,9 +9,11 @@ $(BUILD):
 	@mkdir -p $(BUILD)
 
 runtime: $(BUILD)
-	$(CC) -O3 -Iruntime -c runtime/keel_rt.c -o $(BUILD)/keel_rt.o
+	$(CC) -O3 -Iruntime -Iruntime/lmdb -c runtime/keel_rt.c -o $(BUILD)/keel_rt.o
+	$(CC) -O3 -Iruntime/lmdb -Wno-unused-parameter -c runtime/lmdb/mdb.c -o $(BUILD)/lmdb_mdb.o
+	$(CC) -O3 -Iruntime/lmdb -Wno-unused-parameter -c runtime/lmdb/midl.c -o $(BUILD)/lmdb_midl.o
 	$(CC) -c runtime/keel_ctx_arm64.S -o $(BUILD)/keel_ctx_arm64.o
-	ar rcs $(BUILD)/libkeel_rt.a $(BUILD)/keel_rt.o $(BUILD)/keel_ctx_arm64.o
+	ar rcs $(BUILD)/libkeel_rt.a $(BUILD)/keel_rt.o $(BUILD)/lmdb_mdb.o $(BUILD)/lmdb_midl.o $(BUILD)/keel_ctx_arm64.o
 
 test-runtime: runtime
 	$(CC) -O3 -Iruntime runtime/test_rt.c $(BUILD)/libkeel_rt.a -lsqlite3 -lm -lpthread -o $(BUILD)/test_rt
@@ -37,7 +39,6 @@ test: bootstrap test-runtime
 
 example: bootstrap
 	./$(BUILD)/keel2 build --release examples/orders_api/main.keel -o $(BUILD)/orders_api
-	./$(BUILD)/keel2 codegen --ts examples/orders_api/main.keel -o examples/orders_api/client.ts
 
 bench: example
 	$(CC) -O3 examples/orders_api/bench.c -lpthread -o $(BUILD)/bench

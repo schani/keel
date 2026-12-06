@@ -60,28 +60,33 @@ fn failing_tx_insert(db: sql.Db) -> Unit ! Err {
     let mut tx = db.begin()?
     defer tx.rollback_if_open()
     let name = "should_rollback"
-    tx.exec(sql"""INSERT INTO items (id, name) VALUES (99, {name})""")?
+    tx.exec(sql.query("INSERT INTO items (id, name) VALUES (?, ?)").bind_int(99).bind_str(name))?
     // Simulate downstream failure before commit!
     err(http_err(503, "UPSTREAM_FAIL", "payment failed"))
 }
 
-test "std.sql typed queries and defer transaction rollback" {
+test "std.sql parameterized queries, cached prepare, and defer transaction rollback" {
     let db = sql.open(":memory:").unwrap()
     defer db.close()
     db.exec_raw("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)").unwrap()
 
     let item_name = "widget'; DROP TABLE items; --"
-    db.exec(sql"""INSERT INTO items (id, name) VALUES (1, {item_name})""").unwrap()
+    db.exec(sql.query("INSERT INTO items (id, name) VALUES (?, ?)").bind_int(1).bind_str(item_name)).unwrap()
 
     // Verify SQL injection attempt was safely bound as a literal string!
-    let row = db.query_one(sql"""SELECT id, name FROM items WHERE id = {1}""").unwrap().unwrap()
+    let row = db.query_one(sql.query("SELECT id, name FROM items WHERE id = ?").bind_int(1)).unwrap().unwrap()
     assert_eq(row.get_int(0), 1)
     assert_eq(row.get_str(1), item_name)
+
+    // Verify cached prepared statement path
+    let row2 = db.query_one_cached(sql.query("SELECT id, name FROM items WHERE id = ?").bind_int(1)).unwrap().unwrap()
+    assert_eq(row2.get_int(0), 1)
+    assert_eq(row2.get_str(1), item_name)
 
     // Verify defer tx.rollback_if_open() rolled back uncommitted row on error
     let r = failing_tx_insert(db)
     assert(r.is_err())
-    let rows = db.query(sql"""SELECT id, name FROM items""").unwrap()
+    let rows = db.query(sql.query("SELECT id, name FROM items")).unwrap()
     assert_eq(rows.len(), 1)
 }
 
@@ -98,7 +103,7 @@ test "std.http request parsing, route params, and internal error redaction" {
     let oid = http.extract_param("/orders/:id", req.path, "id") ?? ""
     assert_eq(oid, "ord_99")
 
-    // Ensure @internal error detail is NEVER leaked in HTTP JSON response
+    // Ensure internal error detail is NEVER leaked in HTTP JSON response
     let e = http_err(500, "DB_FAILURE", "service unavailable", "pq: password auth failed for secret_db")
     let resp = http.err_resp(e)
     assert_eq(resp.status, 500)
@@ -110,7 +115,7 @@ test "std.time deterministic Clock capability override" {
     let real_ms = time.now_ms()
     assert(real_ms > 1700000000000)
 
-    let fake_ms = with (Clock = 1234567890000) {
+    let fake_ms = with (time.Clock = 1234567890000) {
         time.now_ms()
     }
     assert_eq(fake_ms, 1234567890000)

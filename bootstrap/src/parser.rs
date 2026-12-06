@@ -162,7 +162,6 @@ impl Parser {
         match &t.kind {
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn(is_pub)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(is_pub)?)),
-            TokenKind::Schema => Ok(Item::Schema(self.parse_schema(is_pub)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(is_pub)?)),
             TokenKind::Capability => Ok(Item::Capability(self.parse_capability(is_pub)?)),
             TokenKind::Impl => Ok(Item::Impl(self.parse_impl()?)),
@@ -172,6 +171,19 @@ impl Parser {
             TokenKind::Ident(s) if s == "const" => {
                 self.bump();
                 Ok(Item::Const(self.parse_const_after_kw(is_pub, t.line)?))
+            }
+            TokenKind::Ident(s) if s == "type" => {
+                self.bump();
+                let name = self.expect_ident()?;
+                self.expect(&TokenKind::Eq, "'='")?;
+                let target = self.parse_type()?;
+                self.skip_semis();
+                Ok(Item::TypeAlias(TypeAliasDecl {
+                    is_pub,
+                    name,
+                    target,
+                    line: t.line,
+                }))
             }
             _ => Err(format!(
                 "{}:{}: unexpected token at top level: {:?}",
@@ -244,6 +256,16 @@ impl Parser {
         let line = self.peek().line;
         self.expect(&TokenKind::Fn, "'fn'")?;
         let name = self.expect_ident()?;
+        let mut type_params = Vec::new();
+        if self.eat(&TokenKind::LBracket) {
+            while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+                type_params.push(self.expect_ident()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket, "']'")?;
+        }
         let params = self.parse_params()?;
         let mut ret_ty = TypeExpr::Unit;
         let mut err_union = Vec::new();
@@ -255,25 +277,14 @@ impl Parser {
         } else if self.eat(&TokenKind::Bang) {
             err_union = self.parse_err_union()?;
         }
-        let mut uses = Vec::new();
-        if self.eat(&TokenKind::Uses) {
-            self.expect(&TokenKind::LParen, "'('")?;
-            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                uses.push(self.expect_ident()?);
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "')'")?;
-        }
         let body = self.parse_block()?;
         Ok(FnDecl {
             is_pub,
             name,
+            type_params,
             params,
             ret_ty,
             err_union,
-            uses,
             body,
             line,
         })
@@ -387,19 +398,6 @@ impl Parser {
         })
     }
 
-    fn parse_schema(&mut self, is_pub: bool) -> Result<SchemaDecl, String> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::Schema, "'schema'")?;
-        let name = self.expect_ident()?;
-        let fields = self.parse_field_list()?;
-        Ok(SchemaDecl {
-            is_pub,
-            name,
-            fields,
-            line,
-        })
-    }
-
     fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         let line = self.peek().line;
         self.expect(&TokenKind::Enum, "'enum'")?;
@@ -459,33 +457,13 @@ impl Parser {
         let line = self.peek().line;
         self.expect(&TokenKind::Capability, "'capability'")?;
         let name = self.expect_ident()?;
-        self.expect(&TokenKind::LBrace, "'{'")?;
-        let mut methods = Vec::new();
-        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            self.expect(&TokenKind::Fn, "'fn'")?;
-            let mname = self.expect_ident()?;
-            let params = self.parse_params()?;
-            let mut ret_ty = TypeExpr::Unit;
-            let mut err_union = Vec::new();
-            if self.eat(&TokenKind::Arrow) {
-                ret_ty = self.parse_type()?;
-                if self.eat(&TokenKind::Bang) {
-                    err_union = self.parse_err_union()?;
-                }
-            }
-            methods.push(CapMethodSig {
-                name: mname,
-                params,
-                ret_ty,
-                err_union,
-            });
-            self.skip_semis();
-        }
-        self.expect(&TokenKind::RBrace, "'}'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let ty = self.parse_type()?;
+        self.skip_semis();
         Ok(CapDecl {
             is_pub,
             name,
-            methods,
+            ty,
             line,
         })
     }
@@ -522,8 +500,27 @@ impl Parser {
 
     fn parse_type(&mut self) -> Result<TypeExpr, String> {
         if self.eat(&TokenKind::LParen) {
+            if self.eat(&TokenKind::RParen) {
+                return Ok(TypeExpr::Unit);
+            }
+            let first = self.parse_type()?;
+            if self.eat(&TokenKind::Comma) {
+                let mut elems = vec![first];
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    elems.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+                let mut ty = TypeExpr::Tuple(elems);
+                if self.eat(&TokenKind::Question) {
+                    ty = TypeExpr::Option(Box::new(ty));
+                }
+                return Ok(ty);
+            }
             self.expect(&TokenKind::RParen, "')'")?;
-            return Ok(TypeExpr::Unit);
+            return Ok(first);
         }
         if self.eat(&TokenKind::Fn) {
             self.expect(&TokenKind::LParen, "'('")?;
@@ -614,6 +611,19 @@ impl Parser {
         match self.peek().kind {
             TokenKind::Let => {
                 self.bump();
+                if self.eat(&TokenKind::LParen) {
+                    let mut names = Vec::new();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        names.push(self.expect_ident()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    self.expect(&TokenKind::Eq, "'='")?;
+                    let value = self.parse_expr()?;
+                    return Ok(Stmt::LetTuple { names, value, line });
+                }
                 let is_mut = self.eat(&TokenKind::Mut);
                 let name = self.expect_ident()?;
                 let ty = if self.eat(&TokenKind::Colon) {
@@ -652,6 +662,21 @@ impl Parser {
             }
             TokenKind::While => {
                 self.bump();
+                if self.eat(&TokenKind::Let) {
+                    let pat = self.parse_pattern()?;
+                    self.expect(&TokenKind::Eq, "'='")?;
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let scrutinee = self.parse_expr()?;
+                    self.allow_struct_lit = prev;
+                    let body = self.parse_block()?;
+                    return Ok(Stmt::WhileLet {
+                        pat,
+                        scrutinee,
+                        body,
+                        line,
+                    });
+                }
                 let prev = self.allow_struct_lit;
                 self.allow_struct_lit = false;
                 let cond = self.parse_expr()?;
@@ -661,6 +686,29 @@ impl Parser {
             }
             TokenKind::For => {
                 self.bump();
+                if self.eat(&TokenKind::LParen) {
+                    let mut tuple_vars = Vec::new();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        tuple_vars.push(self.expect_ident()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    self.expect(&TokenKind::In, "'in'")?;
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = false;
+                    let iter = self.parse_expr()?;
+                    self.allow_struct_lit = prev;
+                    let body = self.parse_block()?;
+                    return Ok(Stmt::ForIn {
+                        var: String::new(),
+                        tuple_vars,
+                        iter,
+                        body,
+                        line,
+                    });
+                }
                 let var = self.expect_ident()?;
                 self.expect(&TokenKind::In, "'in'")?;
                 let prev = self.allow_struct_lit;
@@ -695,6 +743,7 @@ impl Parser {
                     let body = self.parse_block()?;
                     Ok(Stmt::ForIn {
                         var,
+                        tuple_vars: Vec::new(),
                         iter: start,
                         body,
                         line,
@@ -1027,7 +1076,12 @@ impl Parser {
                     line,
                 };
             } else if self.eat(&TokenKind::Dot) {
-                let field = self.expect_ident()?;
+                let field = if let TokenKind::Int(n) = self.peek().kind {
+                    self.bump();
+                    n.to_string()
+                } else {
+                    self.expect_ident()?
+                };
                 expr = Expr::Field {
                     obj: Box::new(expr),
                     field,
@@ -1112,10 +1166,6 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Float(v))
             }
-            TokenKind::Decimal(v) => {
-                self.bump();
-                Ok(Expr::Decimal(v))
-            }
             TokenKind::True => {
                 self.bump();
                 Ok(Expr::Bool(true))
@@ -1142,23 +1192,6 @@ impl Parser {
                 }
                 Ok(Expr::InterpStr(parts))
             }
-            TokenKind::SqlLit(chunks) => {
-                self.bump();
-                let mut parts = Vec::new();
-                for ch in chunks {
-                    match ch {
-                        InterpChunk::Lit(s) => parts.push(ExprInterpPart::Lit(s)),
-                        InterpChunk::Expr(es) => {
-                            let e = parse_expr_str(&es)?;
-                            parts.push(ExprInterpPart::Expr(e));
-                        }
-                    }
-                }
-                Ok(Expr::Sql {
-                    parts,
-                    line: t.line,
-                })
-            }
             TokenKind::Ident(s) => {
                 self.bump();
                 Ok(Expr::Ident(s, t.line))
@@ -1171,6 +1204,18 @@ impl Parser {
                 let prev = self.allow_struct_lit;
                 self.allow_struct_lit = true;
                 let e = self.parse_expr()?;
+                if self.eat(&TokenKind::Comma) {
+                    let mut elems = vec![e];
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.allow_struct_lit = prev;
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    return Ok(Expr::TupleLit { elems, line: t.line });
+                }
                 self.allow_struct_lit = prev;
                 self.expect(&TokenKind::RParen, "')'")?;
                 Ok(e)
@@ -1197,8 +1242,11 @@ impl Parser {
             TokenKind::If => self.parse_if(),
             TokenKind::Match => self.parse_match(),
             TokenKind::With => self.parse_with(),
-            TokenKind::Scope => self.parse_scope(),
-            TokenKind::TryTask => self.parse_try_task(),
+            TokenKind::Arena => {
+                self.bump();
+                let body = self.parse_block()?;
+                Ok(Expr::Arena { body, line: t.line })
+            }
             TokenKind::PipePipe => {
                 self.bump();
                 let body = self.parse_expr()?;
@@ -1241,6 +1289,35 @@ impl Parser {
     fn parse_if(&mut self) -> Result<Expr, String> {
         let line = self.peek().line;
         self.expect(&TokenKind::If, "'if'")?;
+        if self.eat(&TokenKind::Let) {
+            let pat = self.parse_pattern()?;
+            self.expect(&TokenKind::Eq, "'='")?;
+            let prev = self.allow_struct_lit;
+            self.allow_struct_lit = false;
+            let scrutinee = self.parse_expr()?;
+            self.allow_struct_lit = prev;
+            let then_blk = self.parse_block()?;
+            let else_blk = if self.eat(&TokenKind::Else) {
+                if self.check(&TokenKind::If) {
+                    let nested = self.parse_if()?;
+                    Some(Block {
+                        stmts: vec![],
+                        tail: Some(Box::new(nested)),
+                    })
+                } else {
+                    Some(self.parse_block()?)
+                }
+            } else {
+                None
+            };
+            return Ok(Expr::IfLet {
+                pat,
+                scrutinee: Box::new(scrutinee),
+                then_blk,
+                else_blk,
+                line,
+            });
+        }
         let prev = self.allow_struct_lit;
         self.allow_struct_lit = false;
         let cond = self.parse_expr()?;
@@ -1395,7 +1472,12 @@ impl Parser {
         self.expect(&TokenKind::LParen, "'('")?;
         let mut bindings = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-            let cap = self.expect_ident()?;
+            let mut cap = self.expect_ident()?;
+            if self.eat(&TokenKind::Dot) {
+                let sub = self.expect_ident()?;
+                cap.push('.');
+                cap.push_str(&sub);
+            }
             self.expect(&TokenKind::Eq, "'='")?;
             let val = self.parse_expr()?;
             bindings.push((cap, val));
@@ -1407,63 +1489,6 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Expr::With {
             bindings,
-            body,
-            line,
-        })
-    }
-
-    fn parse_scope(&mut self) -> Result<Expr, String> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::Scope, "'scope'")?;
-        self.expect(&TokenKind::LBrace, "'{'")?;
-        let var = if matches!(self.peek().kind, TokenKind::Ident(_))
-            && matches!(self.peek_at(1).kind, TokenKind::Arrow)
-        {
-            let v = self.expect_ident()?;
-            self.bump(); // ->
-            v
-        } else {
-            "s".to_string()
-        };
-        let mut stmts = Vec::new();
-        let mut tail = None;
-        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            self.skip_semis();
-            if self.check(&TokenKind::RBrace) {
-                break;
-            }
-            let stmt = self.parse_stmt()?;
-            let had_semi = self.eat(&TokenKind::Semi);
-            self.skip_semis();
-            if self.check(&TokenKind::RBrace) && !had_semi {
-                if let Stmt::Expr(e) = stmt {
-                    tail = Some(Box::new(e));
-                    break;
-                }
-            }
-            stmts.push(stmt);
-        }
-        self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(Expr::Scope {
-            var,
-            body: Block { stmts, tail },
-            line,
-        })
-    }
-
-    fn parse_try_task(&mut self) -> Result<Expr, String> {
-        let line = self.peek().line;
-        self.expect(&TokenKind::TryTask, "'try_task'")?;
-        let max_heap_mb = if self.eat(&TokenKind::LParen) {
-            let e = self.parse_expr()?;
-            self.expect(&TokenKind::RParen, "')'")?;
-            Some(Box::new(e))
-        } else {
-            None
-        };
-        let body = self.parse_block()?;
-        Ok(Expr::TryTask {
-            max_heap_mb,
             body,
             line,
         })

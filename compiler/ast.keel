@@ -6,17 +6,18 @@ module compiler.ast
 pub const TY_NAMED: Int = 1     // name, args (List[Int] of TypeNode ids)
 pub const TY_FN: Int = 2        // args = param TypeNode ids, ret = return TypeNode id
 pub const TY_UNIT: Int = 3
+pub const TY_TUPLE: Int = 4     // args = element TypeNode ids
 
 // ItemNode kinds
 pub const ITEM_FN: Int = 1
 pub const ITEM_EXTERN_FN: Int = 2
 pub const ITEM_STRUCT: Int = 3
-pub const ITEM_SCHEMA: Int = 4
 pub const ITEM_ENUM: Int = 5
 pub const ITEM_IMPL: Int = 6
 pub const ITEM_CAP: Int = 7
 pub const ITEM_CONST: Int = 8
 pub const ITEM_TEST: Int = 9
+pub const ITEM_TYPE_ALIAS: Int = 10 // name, ret_ty = base TypeNode id
 
 // StmtNode kinds
 pub const STMT_LET: Int = 1       // name, is_mut, ty_id, expr_id
@@ -27,17 +28,17 @@ pub const STMT_BREAK: Int = 5
 pub const STMT_CONTINUE: Int = 6
 pub const STMT_WHILE: Int = 7     // expr_id (cond), block_id
 pub const STMT_FOR_RANGE: Int = 8 // name, expr_id (start), expr2_id (end), is_mut (inclusive), block_id
-pub const STMT_FOR_IN: Int = 9    // name, expr_id (iter), block_id
+pub const STMT_FOR_IN: Int = 9    // name, names (non-empty if tuple destructuring), expr_id (iter), block_id
 pub const STMT_DEFER: Int = 10    // expr_id (body)
+pub const STMT_WHILE_LET: Int = 11 // ty_id (ArmNode id), expr_id (scrutinee), block_id
+pub const STMT_LET_TUPLE: Int = 12 // names, expr_id
 
 // ExprNode kinds
 pub const EXPR_INT: Int = 1       // i1
 pub const EXPR_FLOAT: Int = 2     // f1, s1 (raw text)
-pub const EXPR_DEC: Int = 3       // i1 (scaled * 1e6)
 pub const EXPR_BOOL: Int = 4      // b1
 pub const EXPR_STR: Int = 5       // s1
 pub const EXPR_INTERP: Int = 6    // s1 (template with {expr})
-pub const EXPR_SQL: Int = 7       // s1 (raw sql), strs (param names)
 pub const EXPR_IDENT: Int = 8     // s1
 pub const EXPR_UNARY: Int = 9     // i1 (op: 1=neg,2=not,3=bitnot), a (expr)
 pub const EXPR_BINARY: Int = 10   // i1 (op), a (lhs), b (rhs)
@@ -53,12 +54,13 @@ pub const EXPR_TRY: Int = 19      // a (inner expr)
 pub const EXPR_CATCH: Int = 20    // a (inner expr), s1 (bind), b (handler expr)
 pub const EXPR_COALESCE: Int = 21 // a (lhs), b (rhs)
 pub const EXPR_WITH: Int = 22     // strs (cap names), kids (val expr ids), a (block_id)
-pub const EXPR_SCOPE: Int = 23    // s1 (handle var), a (block_id)
-pub const EXPR_TRY_TASK: Int = 24 // a (max_mem expr or -1), b (block_id)
-pub const EXPR_LAMBDA: Int = 25   // strs (param names), a (body expr)
+pub const EXPR_LAMBDA: Int = 25   // strs (param names), kids (param TypeNode ids or -1), a (body expr)
 pub const EXPR_CAST: Int = 26     // a (expr), b (TypeNode id)
 pub const EXPR_UNIT: Int = 27     // ()
 pub const EXPR_INOUT: Int = 28    // a (inner lvalue expr)
+pub const EXPR_IF_LET: Int = 29   // i1 (ArmNode id), a (scrutinee), b (then block), c (else block or -1)
+pub const EXPR_ARENA: Int = 30    // a (block_id)
+pub const EXPR_TUPLE_LIT: Int = 31 // kids (elem expr ids)
 
 // Binary op codes
 pub const BOP_ADD: Int = 1
@@ -134,6 +136,7 @@ pub struct StmtNode {
     pub kind: Int,
     pub line: Int,
     pub name: String,
+    pub names: List[String],
     pub is_mut: Bool,
     pub op: Int,
     pub ty_id: Int,
@@ -181,13 +184,13 @@ pub struct ItemNode {
     pub is_pub: Bool,
     pub c_symbol: String,     // for extern fn
     pub attrs: List[Int],     // AttrNode ids
+    pub type_params: List[String], // generic type parameter names (for fn)
     pub params: List[Int],    // ParamNode ids (for fn)
-    pub ret_ty: Int,          // TypeNode id (-1 = Unit)
+    pub ret_ty: Int,          // TypeNode id (-1 = Unit; or capability value type for ITEM_CAP; or base type for ITEM_TYPE_ALIAS)
     pub is_fallible: Bool,
     pub err_types: List[Int], // TypeNode ids
-    pub uses_caps: List[String],
     pub block_id: Int,        // BlockNode id (-1 if extern/struct/etc)
-    pub fields: List[Int],    // FieldNode ids (struct/schema)
+    pub fields: List[Int],    // FieldNode ids (struct)
     pub variants: List[Int],  // VariantNode ids (enum)
     pub methods: List[Int],   // ItemNode ids (impl)
     pub expr_id: Int,         // ExprNode id (const)

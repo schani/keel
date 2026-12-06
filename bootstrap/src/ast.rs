@@ -18,13 +18,21 @@ pub struct ImportDecl {
 pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
-    Schema(SchemaDecl),
     Enum(EnumDecl),
+    TypeAlias(TypeAliasDecl),
     Capability(CapDecl),
     Impl(ImplDecl),
     ExternFn(ExternFnDecl),
     Test(TestDecl),
     Const(ConstDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeAliasDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub target: TypeExpr,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -40,10 +48,10 @@ pub struct ConstDecl {
 pub struct FnDecl {
     pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub err_union: Vec<String>, // non-empty means fallible: T ! E1 | E2
-    pub uses: Vec<String>,      // declared capabilities
     pub body: Block,
     pub line: usize,
 }
@@ -68,14 +76,6 @@ pub struct Param {
 
 #[derive(Debug, Clone)]
 pub struct StructDecl {
-    pub is_pub: bool,
-    pub name: String,
-    pub fields: Vec<FieldDecl>,
-    pub line: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct SchemaDecl {
     pub is_pub: bool,
     pub name: String,
     pub fields: Vec<FieldDecl>,
@@ -115,16 +115,8 @@ pub struct VariantDecl {
 pub struct CapDecl {
     pub is_pub: bool,
     pub name: String,
-    pub methods: Vec<CapMethodSig>,
+    pub ty: TypeExpr,
     pub line: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct CapMethodSig {
-    pub name: String,
-    pub params: Vec<Param>,
-    pub ret_ty: TypeExpr,
-    pub err_union: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +139,7 @@ pub enum TypeExpr {
     Option(Box<TypeExpr>),
     Result(Box<TypeExpr>, Vec<String>),
     Fn(Vec<TypeExpr>, Box<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
     Unit,
 }
 
@@ -165,6 +158,11 @@ pub enum Stmt {
         value: Expr,
         line: usize,
     },
+    LetTuple {
+        names: Vec<String>,
+        value: Expr,
+        line: usize,
+    },
     Assign {
         target: Expr,
         op: AssignOp,
@@ -180,6 +178,12 @@ pub enum Stmt {
         body: Block,
         line: usize,
     },
+    WhileLet {
+        pat: Pattern,
+        scrutinee: Expr,
+        body: Block,
+        line: usize,
+    },
     ForRange {
         var: String,
         start: Expr,
@@ -190,6 +194,7 @@ pub enum Stmt {
     },
     ForIn {
         var: String,
+        tuple_vars: Vec<String>,
         iter: Expr,
         body: Block,
         line: usize,
@@ -213,14 +218,9 @@ pub enum AssignOp {
 pub enum Expr {
     Int(i64),
     Float(f64),
-    Decimal(i64),
     Bool(bool),
     Str(String),
     InterpStr(Vec<ExprInterpPart>),
-    Sql {
-        parts: Vec<ExprInterpPart>,
-        line: usize,
-    },
     Unit,
     Ident(String, usize),
     Unary {
@@ -258,6 +258,10 @@ pub enum Expr {
         elems: Vec<Expr>,
         line: usize,
     },
+    TupleLit {
+        elems: Vec<Expr>,
+        line: usize,
+    },
     MapLit {
         entries: Vec<(Expr, Expr)>,
         line: usize,
@@ -266,6 +270,17 @@ pub enum Expr {
         cond: Box<Expr>,
         then_blk: Block,
         else_blk: Option<Block>,
+        line: usize,
+    },
+    IfLet {
+        pat: Pattern,
+        scrutinee: Box<Expr>,
+        then_blk: Block,
+        else_blk: Option<Block>,
+        line: usize,
+    },
+    Arena {
+        body: Block,
         line: usize,
     },
     Match {
@@ -291,16 +306,6 @@ pub enum Expr {
     },
     With {
         bindings: Vec<(String, Expr)>,
-        body: Block,
-        line: usize,
-    },
-    Scope {
-        var: String,
-        body: Block,
-        line: usize,
-    },
-    TryTask {
-        max_heap_mb: Option<Box<Expr>>,
         body: Block,
         line: usize,
     },
