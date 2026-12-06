@@ -1587,6 +1587,124 @@ KeelList keel_map_keys(KeelMap m) {
     return out;
 }
 
+static inline uint64_t int64_hash(int64_t k) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+KeelIntMap keel_intmap_new(int64_t initial_cap) {
+    int64_t cap = 16;
+    while (cap < initial_cap * 2) cap *= 2;
+    KeelIntMapHdr *h = (KeelIntMapHdr *)keel_alloc(sizeof(KeelIntMapHdr));
+    h->entries = (KeelIntMapEntry *)keel_alloc_zero((size_t)cap * sizeof(KeelIntMapEntry));
+    h->len = 0;
+    h->used = 0;
+    h->cap = cap;
+    return (KeelIntMap){ .hdr = h };
+}
+
+static void intmap_rehash(KeelIntMapHdr *h, int64_t ncap) {
+    KeelIntMapEntry *ne = (KeelIntMapEntry *)keel_alloc_zero((size_t)ncap * sizeof(KeelIntMapEntry));
+    uint64_t mask = (uint64_t)(ncap - 1);
+    for (int64_t i = 0; i < h->cap; i++) {
+        if (h->entries[i].state == 1) {
+            uint64_t slot = int64_hash(h->entries[i].key) & mask;
+            while (ne[slot].state == 1) slot = (slot + 1) & mask;
+            ne[slot] = h->entries[i];
+        }
+    }
+    h->entries = ne;
+    h->cap = ncap;
+    h->used = h->len;
+}
+
+int64_t keel_intmap_len(KeelIntMap m) {
+    return m.hdr ? m.hdr->len : 0;
+}
+
+void keel_intmap_set(KeelIntMap *m, int64_t key, int64_t val) {
+    if (!m->hdr) *m = keel_intmap_new(8);
+    KeelIntMapHdr *h = m->hdr;
+    if ((h->used + 1) * 10 >= h->cap * 7) {
+        int64_t ncap = (h->len * 10 >= h->cap * 5) ? h->cap * 2 : h->cap;
+        intmap_rehash(h, ncap);
+    }
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        KeelIntMapEntry *e = &h->entries[slot];
+        if (e->state == 0) {
+            uint64_t dst = first_tomb >= 0 ? (uint64_t)first_tomb : slot;
+            if (h->entries[dst].state == 0) h->used++;
+            h->entries[dst].key = key;
+            h->entries[dst].val = val;
+            h->entries[dst].state = 1;
+            h->len++;
+            return;
+        }
+        if (e->state == 1 && e->key == key) {
+            e->val = val;
+            return;
+        }
+        if (e->state == 2 && first_tomb < 0) first_tomb = (int64_t)slot;
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_intmap_get(KeelIntMap m, int64_t key, int64_t *out_val) {
+    if (!m.hdr || m.hdr->len == 0) return false;
+    KeelIntMapHdr *h = m.hdr;
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    for (;;) {
+        KeelIntMapEntry *e = &h->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->key == key) {
+            if (out_val) *out_val = e->val;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_intmap_has(KeelIntMap m, int64_t key) {
+    return keel_intmap_get(m, key, NULL);
+}
+
+bool keel_intmap_remove(KeelIntMap *m, int64_t key) {
+    if (!m->hdr || m->hdr->len == 0) return false;
+    KeelIntMapHdr *h = m->hdr;
+    uint64_t mask = (uint64_t)(h->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    for (;;) {
+        KeelIntMapEntry *e = &h->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->key == key) {
+            e->state = 2;
+            h->len--;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+KeelList keel_intmap_keys(KeelIntMap m) {
+    KeelList out = keel_list_new((int32_t)sizeof(int64_t), m.hdr ? m.hdr->len + 1 : 4);
+    if (!m.hdr) return out;
+    for (int64_t i = 0; i < m.hdr->cap; i++) {
+        if (m.hdr->entries[i].state == 1) {
+            keel_list_push(&out, &m.hdr->entries[i].key);
+        }
+    }
+    return out;
+}
+
 /* =========================================================================
  * SQLite3 Native Substrate
  * ========================================================================= */
@@ -2794,6 +2912,147 @@ void keel_strmap_free(int64_t h) {
     for (int64_t i = 0; i < m->cap; i++) {
         if (m->entries[i].state == 1) free(m->entries[i].key_ptr);
     }
+    free(m->entries);
+    free(m);
+}
+
+typedef struct {
+    KeelIntMapEntry *entries;
+    int64_t len;
+    int64_t used;
+    int64_t cap;
+} KeelHIntMap;
+
+static void hintmap_rehash(KeelHIntMap *m, int64_t ncap) {
+    KeelIntMapEntry *ne = (KeelIntMapEntry *)calloc((size_t)ncap, sizeof(KeelIntMapEntry));
+    if (!ne) keel_trap("out of memory");
+    uint64_t mask = (uint64_t)(ncap - 1);
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->entries[i].state == 1) {
+            uint64_t slot = int64_hash(m->entries[i].key) & mask;
+            while (ne[slot].state == 1) slot = (slot + 1) & mask;
+            ne[slot] = m->entries[i];
+        }
+    }
+    free(m->entries);
+    m->entries = ne;
+    m->cap = ncap;
+    m->used = m->len;
+}
+
+int64_t keel_hintmap_new(void) {
+    KeelHIntMap *m = (KeelHIntMap *)calloc(1, sizeof(KeelHIntMap));
+    if (!m) keel_trap("out of memory");
+    m->cap = 16;
+    m->entries = (KeelIntMapEntry *)calloc((size_t)m->cap, sizeof(KeelIntMapEntry));
+    if (!m->entries) keel_trap("out of memory");
+    return (int64_t)(uintptr_t)m;
+}
+
+void keel_hintmap_set(int64_t h, int64_t key, int64_t val) {
+    if (!h) return;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    if ((m->used + 1) * 10 >= m->cap * 7) {
+        int64_t ncap = (m->len * 10 >= m->cap * 5) ? m->cap * 2 : m->cap;
+        hintmap_rehash(m, ncap);
+    }
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    int64_t first_tomb = -1;
+    for (;;) {
+        KeelIntMapEntry *e = &m->entries[slot];
+        if (e->state == 0) {
+            uint64_t dst = first_tomb >= 0 ? (uint64_t)first_tomb : slot;
+            if (m->entries[dst].state == 0) m->used++;
+            m->entries[dst].key = key;
+            m->entries[dst].val = val;
+            m->entries[dst].state = 1;
+            m->len++;
+            return;
+        }
+        if (e->state == 1 && e->key == key) {
+            e->val = val;
+            return;
+        }
+        if (e->state == 2 && first_tomb < 0) first_tomb = (int64_t)slot;
+        slot = (slot + 1) & mask;
+    }
+}
+
+int64_t keel_hintmap_get(int64_t h, int64_t key, int64_t fallback) {
+    if (!h) return fallback;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    if (m->len == 0) return fallback;
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    for (;;) {
+        KeelIntMapEntry *e = &m->entries[slot];
+        if (e->state == 0) return fallback;
+        if (e->state == 1 && e->key == key) return e->val;
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_hintmap_has(int64_t h, int64_t key) {
+    if (!h) return false;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    if (m->len == 0) return false;
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    for (;;) {
+        KeelIntMapEntry *e = &m->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->key == key) return true;
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool keel_hintmap_del(int64_t h, int64_t key) {
+    if (!h) return false;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    if (m->len == 0) return false;
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t slot = int64_hash(key) & mask;
+    for (;;) {
+        KeelIntMapEntry *e = &m->entries[slot];
+        if (e->state == 0) return false;
+        if (e->state == 1 && e->key == key) {
+            e->state = 2;
+            m->len--;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+int64_t keel_hintmap_len(int64_t h) {
+    if (!h) return 0;
+    return ((KeelHIntMap *)(uintptr_t)h)->len;
+}
+
+KeelList keel_hintmap_keys(int64_t h) {
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    KeelList out = keel_list_new((int32_t)sizeof(int64_t), m ? m->len + 1 : 4);
+    if (!m) return out;
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->entries[i].state == 1) {
+            keel_list_push(&out, &m->entries[i].key);
+        }
+    }
+    return out;
+}
+
+void keel_hintmap_clear(int64_t h) {
+    if (!h) return;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
+    memset(m->entries, 0, (size_t)m->cap * sizeof(KeelIntMapEntry));
+    m->len = 0;
+    m->used = 0;
+}
+
+void keel_hintmap_free(int64_t h) {
+    if (!h) return;
+    KeelHIntMap *m = (KeelHIntMap *)(uintptr_t)h;
     free(m->entries);
     free(m);
 }

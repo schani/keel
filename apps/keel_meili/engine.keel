@@ -55,7 +55,7 @@ pub struct Engine {
     pub db_tasks_status: Int
     pub indexes: SharedMap[String, Shared[lmdb_write.Index]]
     pub tasks: SharedVec[Shared[TaskRecord]]
-    pub tasks_by_uid: SharedMap[String, Shared[TaskRecord]]
+    pub tasks_by_uid: SharedMap[Int, Shared[TaskRecord]]
     pub next_task_uid: Int
 }
 
@@ -419,12 +419,11 @@ fn recover_pending_update_files(eng: Shared[Engine]) {
     let empty_ids: List[String] = List.new()
     for env in pending {
         let tid = env.tid
-        let tid_k = tid.to_string()
         let mut has_task = false
         let mut already_done = false
         let mut orig_enq = os.iso8601_now()
         eng.rw.rlock()
-        let existing = eng.tasks_by_uid.get(tid_k)
+        let existing = eng.tasks_by_uid.get(tid)
         if !existing.is_null() {
             has_task = true
             orig_enq = existing.enqueued_at
@@ -558,7 +557,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
 
     // Reload persisted task history from `tasks/all-tasks`, tracking true max_uid!
     let tasks: SharedVec[Shared[TaskRecord]] = SharedVec.new()
-    let tasks_by_uid: SharedMap[String, Shared[TaskRecord]] = SharedMap.new()
+    let tasks_by_uid: SharedMap[Int, Shared[TaskRecord]] = SharedMap.new()
     let mut max_uid = -1
     let tcur = ttxn.cursor(db_all_tasks)
     if tcur.first() {
@@ -572,7 +571,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
                 if rec.uid > max_uid { max_uid = rec.uid }
                 let srec = Shared.new(rec)
                 tasks.push(srec)
-                tasks_by_uid.set(rec.uid.to_string(), srec)
+                tasks_by_uid.set(rec.uid, srec)
             }
             ok_t = tcur.next()
         }
@@ -685,16 +684,15 @@ fn allocate_enqueued_task(eng: Shared[Engine], index_uid: String, task_type: Str
     }
     let srec = Shared.new(rec)
     eng.tasks.push(srec)
-    eng.tasks_by_uid.set(tid.to_string(), srec)
+    eng.tasks_by_uid.set(tid, srec)
     eng.rw.wunlock()
     rec
 }
 
 fn update_task_in_memory(eng: Shared[Engine], rec: TaskRecord) {
     let srec = Shared.new(rec)
-    let key = rec.uid.to_string()
     eng.rw.wlock()
-    eng.tasks_by_uid.set(key, srec)
+    eng.tasks_by_uid.set(rec.uid, srec)
     let mut i = eng.tasks.len() - 1
     while i >= 0 {
         if eng.tasks[i].uid == rec.uid {
@@ -763,7 +761,7 @@ fn format_enqueued_resp(tid: Int, index_uid: String, task_type: String, enqueued
 
 pub fn get_task_by_uid(eng: Shared[Engine], tid: Int) -> Shared[TaskRecord] {
     eng.rw.rlock()
-    let rec = eng.tasks_by_uid.get(tid.to_string())
+    let rec = eng.tasks_by_uid.get(tid)
     eng.rw.runlock()
     rec
 }

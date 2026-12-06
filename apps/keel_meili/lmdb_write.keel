@@ -1884,7 +1884,7 @@ fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: List[String],
 // Scans source LMDB table ONCE, decodes each value AT MOST ONCE (into deepest active prefix),
 // propagates child bitsets upward on prefix close, and reuses pre-allocated bitset pools with zero churn!
 fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
-                                pref_set: SharedMap[String, Int],
+                                pref_set: SharedSet[String],
                                 num_slots: Int, bs_words: Int, is_pos: Bool) -> Unit ! Err {
     if num_slots <= 0 { return ok(()) }
     let total_slots = 4 * num_slots
@@ -1924,7 +1924,7 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
                     let plen = d + 1
                     if !stop_ascii && wl >= plen {
                         let cand = k.slice(0, plen)
-                        if pref_set.get_or(cand, 0) != 0 {
+                        if pref_set.has(cand) {
                             new_p.set(d, cand)
                             deepest = d
                         } else {
@@ -2319,7 +2319,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
             sort_strs_list(inout chosen)
 
             let uniq_prefs_sv: SharedVec[String] = SharedVec.new()
-            let pref_set: SharedMap[String, Int] = SharedMap.new()
+            let pref_set: SharedSet[String] = SharedSet.new()
             defer {
                 pref_set.free()
                 uniq_prefs_sv.free()
@@ -2328,7 +2328,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                 let p = chosen.get(pi)
                 if uniq_prefs_sv.len() == 0 || uniq_prefs_sv[uniq_prefs_sv.len() - 1] != p {
                     uniq_prefs_sv.push(p)
-                    pref_set.set(p, 1)
+                    pref_set.insert(p)
                 }
             }
 
@@ -2359,7 +2359,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                                 let plen = d + 1
                                 if wl >= plen {
                                     let cand = w.slice(0, plen)
-                                    if pref_set.get_or(cand, 0) != 0 {
+                                    if pref_set.has(cand) {
                                         new_p[d] = cand
                                         deepest = d
                                     } else {
@@ -2461,7 +2461,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                     for plen in 1..(max_p + 1) {
                         if utf8.is_char_boundary(ew, plen) {
                             let p = ew.slice(0, plen)
-                            if pref_set.get_or(p, 0) != 0 {
+                            if pref_set.has(p) {
                                 for di in 0..dv.len() { delta_add(exact_pref_dt, p, dv[di]) }
                             }
                         }
@@ -4136,11 +4136,11 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
                 let old_prefs = if pref_fst.len() >= 36 { fst.fst_all_words(pref_fst) } else { List.new() }
                 let mut prefs_changed = false
                 // Check demoted prefixes (in old_prefs, not in chosen)
-                let new_pmap: SharedMap[String, Int] = SharedMap.new()
+                let new_pmap: SharedSet[String] = SharedSet.new()
                 defer new_pmap.free()
-                for p in chosen { new_pmap.set(p, 1) }
+                for p in chosen { new_pmap.insert(p) }
                 for op in old_prefs {
-                    if new_pmap.get_or(op, 0) == 0 {
+                    if !new_pmap.has(op) {
                         prefs_changed = true
                         arena {
                             let rc1 = txn.del(idx.db_word_prefix_docids, op)
@@ -4358,9 +4358,9 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     let delta_old_obkvs: SharedVec[String] = SharedVec.new()
     let delta_new_dids: SharedVec[Int] = SharedVec.new()
     let delta_new_obkvs: SharedVec[String] = SharedVec.new()
-    let delta_old_seen: SharedMap[String, Int] = SharedMap.new()
-    let batch_created_dids: SharedMap[String, Int] = SharedMap.new()
-    let delta_new_idx: SharedMap[String, Int] = SharedMap.new()
+    let delta_old_seen: SharedSet[Int] = SharedSet.new()
+    let batch_created_dids: SharedSet[Int] = SharedSet.new()
+    let delta_new_idx: SharedMap[Int, Int] = SharedMap.new()
     let err_box: SharedVec[String] = SharedVec.new()
     defer {
         err_box.free()
@@ -4470,10 +4470,9 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
                 had_overwrite = true
                 let old_obkv = txn.get_raw(idx.db_documents, ex_v)
                 if !was_empty && old_obkv.len() > 0 {
-                    let dk_s = did.to_string()
                     // Only record pre-batch on-disk OBKV if this doc existed BEFORE this batch!
-                    if batch_created_dids.get_or(dk_s, 0) == 0 && delta_old_seen.get_or(dk_s, 0) == 0 {
-                        delta_old_seen.set(dk_s, 1)
+                    if !batch_created_dids.has(did) && !delta_old_seen.has(did) {
+                        delta_old_seen.insert(did)
                         delta_old_dids.push(did)
                         delta_old_obkvs.push(old_obkv)
                     }
@@ -4498,7 +4497,7 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
             } else {
                 did = next_doc_id
                 next_doc_id += 1
-                batch_created_dids.set(did.to_string(), 1)
+                batch_created_dids.insert(did)
                 let rc_ext = txn.put(idx.db_external_ids, ext_id, obkv.key_u32_be(did))
                 if rc_ext != 0 { lmdb_err_code = rc_ext; break }
             }
@@ -4528,12 +4527,11 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
                     }
                 }
             } else if !was_empty && received <= 2048 {
-                let dk_s = did.to_string()
-                let prev_slot = delta_new_idx.get_or(dk_s, -1)
+                let prev_slot = delta_new_idx.get_or(did, -1)
                 if prev_slot >= 0 {
                     delta_new_obkvs.set(prev_slot, obkv_val)
                 } else {
-                    delta_new_idx.set(dk_s, delta_new_dids.len())
+                    delta_new_idx.set(did, delta_new_dids.len())
                     delta_new_dids.push(did)
                     delta_new_obkvs.push(obkv_val)
                 }

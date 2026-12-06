@@ -619,3 +619,85 @@ test "bit intrinsics (popcount, ctz, clz) and unsigned right shift >>>" {
     assert_eq((1 << 63) >>> 63, 1)
     assert_eq((0x123400) >>> 8, 0x1234)
 }
+
+test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
+    // Arena Map[Int, String]
+    let mut im: Map[Int, String] = Map.new()
+    assert(im.is_empty())
+    for i in 0..50 {
+        im.set(i * 17 - 100, "v" + i.to_string())
+    }
+    assert_eq(im.len(), 50)
+    assert(!im.is_empty())
+    assert(im.has(17 - 100))
+    assert(!im.has(99999))
+    assert_eq(im.get(34 - 100).unwrap(), "v2")
+    assert(im.get(99999).is_none())
+    assert(im.remove(34 - 100))
+    assert(!im.remove(34 - 100))
+    assert_eq(im.len(), 49)
+    assert_eq(im.keys().len(), 49)
+
+    // Arena Set[Int] and Set[String]
+    let mut iset: Set[Int] = Set.new()
+    iset.insert(10)
+    iset.add(20)
+    iset.insert(10)
+    assert_eq(iset.len(), 2)
+    assert(iset.has(10))
+    assert(iset.has(20))
+    assert(!iset.has(30))
+    assert(iset.remove(10))
+    assert(!iset.has(10))
+    assert_eq(iset.values().len(), 1)
+
+    let mut sset: Set[String] = Set.new()
+    sset.insert("alpha")
+    sset.insert("beta")
+    sset.insert("alpha")
+    assert_eq(sset.len(), 2)
+    assert(sset.has("alpha"))
+    assert(!sset.has("gamma"))
+    assert(sset.remove("alpha"))
+    assert_eq(sset.to_list().len(), 1)
+
+    // Heap SharedMap[Int, Int]
+    let sm: SharedMap[Int, Int] = SharedMap.new()
+    defer sm.free()
+    assert(sm.is_empty())
+    for i in 0..100 {
+        sm.set(i * 1000, i * i)
+    }
+    assert_eq(sm.len(), 100)
+    assert(sm.has(7000))
+    assert_eq(sm.get(7000), 49)
+    assert_eq(sm.get_or(999999, -1), -1)
+    sm.del(7000)
+    assert(!sm.has(7000))
+    assert_eq(sm.len(), 99)
+    assert_eq(sm.keys().len(), 99)
+    sm.clear()
+    assert(sm.is_empty())
+
+    // Heap SharedSet[Int] and SharedSet[String]
+    let sh_iset: SharedSet[Int] = SharedSet.new()
+    defer sh_iset.free()
+    sh_iset.insert(42)
+    sh_iset.insert(99)
+    sh_iset.insert(42)
+    assert_eq(sh_iset.len(), 2)
+    assert(sh_iset.has(42))
+    sh_iset.del(42)
+    assert(!sh_iset.has(42))
+    assert_eq(sh_iset.values().len(), 1)
+
+    let sh_sset: SharedSet[String] = SharedSet.new()
+    defer sh_sset.free()
+    sh_sset.insert("foo")
+    sh_sset.insert("bar")
+    assert_eq(sh_sset.len(), 2)
+    assert(sh_sset.has("foo"))
+    sh_sset.remove("foo")
+    assert_eq(sh_sset.to_list().len(), 1)
+}
+

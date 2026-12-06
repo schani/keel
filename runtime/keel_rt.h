@@ -53,6 +53,23 @@ typedef struct {
     KeelMapHdr *hdr;
 } KeelMap;
 
+typedef struct {
+    int64_t key;
+    int64_t val;
+    uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+} KeelIntMapEntry;
+
+typedef struct {
+    KeelIntMapEntry *entries;
+    int64_t len;
+    int64_t used;
+    int64_t cap;
+} KeelIntMapHdr;
+
+typedef struct {
+    KeelIntMapHdr *hdr;
+} KeelIntMap;
+
 /* =========================================================================
  * Per-Task Bump-Pointer Arena & Allocation
  * ========================================================================= */
@@ -421,6 +438,15 @@ bool     keel_map_has(KeelMap m, KeelStr key);
 bool     keel_map_remove(KeelMap *m, KeelStr key);
 KeelList keel_map_keys(KeelMap m);
 
+/* Arena Int Maps (int64_t -> int64_t / boxed pointer) */
+KeelIntMap keel_intmap_new(int64_t initial_cap);
+int64_t    keel_intmap_len(KeelIntMap m);
+void       keel_intmap_set(KeelIntMap *m, int64_t key, int64_t val);
+bool       keel_intmap_get(KeelIntMap m, int64_t key, int64_t *out_val);
+bool       keel_intmap_has(KeelIntMap m, int64_t key);
+bool       keel_intmap_remove(KeelIntMap *m, int64_t key);
+KeelList   keel_intmap_keys(KeelIntMap m);
+
 /* =========================================================================
  * Non-Blocking Fiber-Aware Networking (kqueue + SO_REUSEPORT)
  * ========================================================================= */
@@ -703,6 +729,16 @@ int64_t keel_strmap_len(int64_t h);
 KeelList keel_strmap_keys(int64_t h);
 void    keel_strmap_clear(int64_t h);
 void    keel_strmap_free(int64_t h);
+
+int64_t keel_hintmap_new(void);
+void    keel_hintmap_set(int64_t h, int64_t key, int64_t val);
+int64_t keel_hintmap_get(int64_t h, int64_t key, int64_t fallback);
+bool    keel_hintmap_has(int64_t h, int64_t key);
+bool    keel_hintmap_del(int64_t h, int64_t key);
+int64_t keel_hintmap_len(int64_t h);
+KeelList keel_hintmap_keys(int64_t h);
+void    keel_hintmap_clear(int64_t h);
+void    keel_hintmap_free(int64_t h);
 
 /* Thread-safe coalescing async-drain socket writer (std.net.OutBuf) & trap hooks */
 void    keel_task_set_trap_cleanup(KeelClosure cleanup, int64_t arg);

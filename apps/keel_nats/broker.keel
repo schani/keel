@@ -29,7 +29,7 @@ pub struct Broker {
     auth_pass: String
     rw: sync.RwLock
     sl: Shared[sublist.Sublist]
-    clients_by_cid: SharedMap[String, Shared[types.Client]]
+    clients_by_cid: SharedMap[Int, Shared[types.Client]]
     next_cid: sync.AtomicInt
     in_msgs: sync.AtomicInt
     out_msgs: sync.AtomicInt
@@ -383,7 +383,7 @@ pub fn register_client(b: Shared[Broker], fd: Int, max_pending: Int) -> Shared[t
         by_sid: SharedMap.new()
     })
     b.rw.wlock()
-    b.clients_by_cid.set(cid.to_string(), cli)
+    b.clients_by_cid.set(cid, cli)
     b.rw.wunlock()
     let _ = b.total_conns.add_relaxed(1)
     let _ = b.active_conns.add_relaxed(1)
@@ -460,14 +460,13 @@ pub fn remove_client(b: Shared[Broker], cli: Shared[types.Client]) {
 }
 
 pub fn remove_client_by_cid(b: Shared[Broker], cid: Int) {
-    let key = cid.to_string()
     b.rw.wlock()
-    let cli = b.clients_by_cid.get(key)
+    let cli = b.clients_by_cid.get(cid)
     if cli.is_null() {
         b.rw.wunlock()
         return
     }
-    b.clients_by_cid.del(key)
+    b.clients_by_cid.del(cid)
     for sub in cli.subs {
         if sub.active {
             sub.active = false
