@@ -1,0 +1,79 @@
+module std.utf8
+
+// Zero-allocation UTF-8 encoding, decoding, and boundary helpers.
+
+// Append a Unicode scalar value as UTF-8 bytes to `b`.
+pub fn encode(b: Buf, cp: Int) {
+    if cp < 128 {
+        b.push_byte(cp)
+    } else if cp < 2048 {
+        b.push_byte(192 | (cp >> 6))
+        b.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        b.push_byte(224 | (cp >> 12))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    } else {
+        b.push_byte(240 | ((cp >> 18) & 7))
+        b.push_byte(128 | ((cp >> 12) & 63))
+        b.push_byte(128 | ((cp >> 6) & 63))
+        b.push_byte(128 | (cp & 63))
+    }
+}
+
+// Decode one UTF-8 codepoint starting at byte offset `off`.
+// Returns `(codepoint, next_off)`. On invalid byte sequences, returns `(0xFFFD, off + 1)`.
+pub fn decode_at(s: String, off: Int) -> (Int, Int) {
+    let n = s.len()
+    if off < 0 || off >= n {
+        return (0, off)
+    }
+    let b0 = s[off] as Int
+    if b0 < 128 {
+        return (b0, off + 1)
+    }
+    if (b0 & 224) == 192 && off + 1 < n {
+        let b1 = s[off + 1] as Int
+        if (b1 & 192) == 128 {
+            return (((b0 & 31) << 6) | (b1 & 63), off + 2)
+        }
+    } else if (b0 & 240) == 224 && off + 2 < n {
+        let b1 = s[off + 1] as Int
+        let b2 = s[off + 2] as Int
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            return (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), off + 3)
+        }
+    } else if (b0 & 248) == 240 && off + 3 < n {
+        let b1 = s[off + 1] as Int
+        let b2 = s[off + 2] as Int
+        let b3 = s[off + 3] as Int
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            return (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), off + 4)
+        }
+    }
+    (65533, off + 1)
+}
+
+// Returns true if byte index `idx` lies on a valid UTF-8 character boundary.
+pub fn is_char_boundary(s: String, idx: Int) -> Bool {
+    let n = s.len()
+    if idx == 0 || idx == n {
+        return true
+    }
+    if idx < 0 || idx > n {
+        return false
+    }
+    (((s[idx] as Int) & 192) != 128)
+}
+
+// Count Unicode scalar values in `s`.
+pub fn char_count(s: String) -> Int {
+    let n = s.len()
+    let mut cnt = 0
+    for i in 0..n {
+        if (((s[i] as Int) & 192) != 128) {
+            cnt += 1
+        }
+    }
+    cnt
+}

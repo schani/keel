@@ -169,7 +169,6 @@ fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderRe
     let status = "confirmed"
 
     let mut tx = db.begin()?
-    defer tx.rollback_if_open()
 
     let _ = tx.exec(
         sql.query("INSERT INTO orders (id, user_email, sku, qty, unit_price_cents, total_cents, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")

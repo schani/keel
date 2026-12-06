@@ -6,6 +6,12 @@ import std.uuid
 import std.sql
 import std.http
 import std.time
+import std.utf8
+import std.bytes
+import std.fs
+import std.cli
+import std.sync
+import std.net
 
 test "std.crypto SHA-256 NIST vectors, Base64URL, and HS256 JWT" {
     // Official NIST SHA-256 test vector for "abc"
@@ -30,22 +36,51 @@ test "std.crypto SHA-256 NIST vectors, Base64URL, and HS256 JWT" {
     assert_eq(bad.error().http_status, 401)
 }
 
-test "std.json parser, stringify, and ObjBuilder" {
+test "std.json parser, builders, as_str_list, scan_string_at, and skip_value" {
     let raw = "{\"name\":\"Keel\",\"year\":2026,\"fast\":true,\"tags\":[\"aot\",\"arena\"]}"
     let parsed = json.parse(raw).unwrap()
     let name_v = json.obj_get(parsed, "name").unwrap()
     assert_eq(json.as_str(name_v).unwrap(), "Keel")
     let yr_v = json.obj_get(parsed, "year").unwrap()
     assert_eq(json.as_int(yr_v).unwrap(), 2026)
+    let tags = json.as_str_list(json.obj_get(parsed, "tags").unwrap())
+    assert_eq(tags.len(), 2)
+    assert_eq(tags.get(0), "aot")
+    assert_eq(tags.get(1), "arena")
 
     let mut ob = json.ObjBuilder.new()
     ob.str_field("lang", "keel")
     ob.int_field("ms", 12)
+    ob.float_field("pi", 3.5)
     ob.bool_field("safe", true)
-    assert_eq(ob.finish(), "{\"lang\":\"keel\",\"ms\":12,\"safe\":true}")
+    ob.null_field("none")
+    assert_eq(ob.finish(), "{\"lang\":\"keel\",\"ms\":12,\"pi\":3.5,\"safe\":true,\"none\":null}")
+
+    let mut ab = json.ArrBuilder.new()
+    ab.push_str("hi")
+    ab.push_int(7)
+    ab.push_bool(false)
+    ab.push_null()
+    ab.push_raw("{\"ok\":1}")
+    assert_eq(ab.finish(), "[\"hi\",7,false,null,{\"ok\":1}]")
+
+    // Zero-copy fast path + escaped + UTF-16 surrogate pair
+    let (s1, next1, ok1) = json.scan_string_at("\"hello\", 123", 0)
+    assert(ok1)
+    assert_eq(s1, "hello")
+    assert_eq(next1, 7)
+
+    let (s2, _, ok2) = json.scan_string_at("\"a\\nb\\u00e9\\uD83D\\uDE80\"", 0)
+    assert(ok2)
+    assert_eq(s2, "a\nbé🚀")
+
+    // skip_value over nested object
+    let nested = "{\"a\":[1,\"x\\\"y\",{\"b\":true}]},99"
+    let after = json.skip_value(nested, 0)
+    assert_eq(nested.slice(after, nested.len()), ",99")
 }
 
-test "std.uuid v7 and v4 formatting" {
+test "std.uuid v7/v4 strings, raw bytes, format, and parse" {
     let u7 = uuid.v7()
     assert_eq(u7.len(), 36)
     assert_eq(u7.slice(14, 15), "7")
@@ -54,18 +89,34 @@ test "std.uuid v7 and v4 formatting" {
     assert_eq(u4.len(), 36)
     assert_eq(u4.slice(14, 15), "4")
     assert(u7 != u4)
+
+    let raw4 = uuid.v4_bytes()
+    assert_eq(raw4.len(), 16)
+    let fmt4 = uuid.format(raw4)
+    assert_eq(fmt4.len(), 36)
+    assert_eq(fmt4.slice(14, 15), "4")
+    let parsed4 = uuid.parse(fmt4).unwrap()
+    assert_eq(parsed4.as_str(), raw4.as_str())
+
+    let raw7 = uuid.v7_bytes()
+    assert_eq(raw7.len(), 16)
+    let fmt7 = uuid.format(raw7)
+    assert_eq(uuid.parse(fmt7).unwrap().as_str(), raw7.as_str())
+
+    assert(uuid.parse("not-a-uuid").is_none())
+    assert(uuid.parse("12345678-1234-1234-1234-1234567890zz").is_none())
 }
 
 fn failing_tx_insert(db: sql.Db) -> Unit ! Err {
     let mut tx = db.begin()?
-    defer tx.rollback_if_open()
+    // Rely on RAII fn drop(mut self) on sql.Tx — no explicit defer needed!
     let name = "should_rollback"
     tx.exec(sql.query("INSERT INTO items (id, name) VALUES (?, ?)").bind_int(99).bind_str(name))?
     // Simulate downstream failure before commit!
     err(http_err(503, "UPSTREAM_FAIL", "payment failed"))
 }
 
-test "std.sql parameterized queries, cached prepare, and defer transaction rollback" {
+test "std.sql parameterized queries, cached prepare, and RAII transaction rollback" {
     let db = sql.open(":memory:").unwrap()
     defer db.close()
     db.exec_raw("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)").unwrap()
@@ -83,15 +134,15 @@ test "std.sql parameterized queries, cached prepare, and defer transaction rollb
     assert_eq(row2.get_int(0), 1)
     assert_eq(row2.get_str(1), item_name)
 
-    // Verify defer tx.rollback_if_open() rolled back uncommitted row on error
+    // Verify RAII Tx.drop rolled back uncommitted row on error
     let r = failing_tx_insert(db)
     assert(r.is_err())
     let rows = db.query(sql.query("SELECT id, name FROM items")).unwrap()
     assert_eq(rows.len(), 1)
 }
 
-test "std.http request parsing, route params, and internal error redaction" {
-    let wire = "POST /orders/ord_99?dry_run=1 HTTP/1.1\r\nHost: api.keel.dev\r\nAuthorization: Bearer tok123\r\nContent-Length: 11\r\n\r\n{\"qty\":100}"
+test "std.http request parsing, url_decode, with_header, and internal error redaction" {
+    let wire = "POST /orders/ord_99?dry_run=1&q=hello+world%21%20%C3%A9 HTTP/1.1\r\nHost: api.keel.dev\r\nAuthorization: Bearer tok123\r\nContent-Length: 11\r\n\r\n{\"qty\":100}"
     let req = http.parse_request(wire).unwrap()
     assert_eq(req.method, "POST")
     assert_eq(req.path, "/orders/ord_99")
@@ -100,8 +151,22 @@ test "std.http request parsing, route params, and internal error redaction" {
     assert_eq(req.query_param("dry_run") ?? "", "1")
     assert_eq(req.body, "{\"qty\":100}")
 
+    assert_eq(http.url_decode("plain"), "plain")
+    assert_eq(http.url_decode("hello+world%21%20%C3%A9"), "hello world! é")
+
+    let frame = http.parse_next(wire, 0).unwrap()
+    assert_eq(frame.query_param_decoded("q") ?? "", "hello world! é")
+
     let oid = http.extract_param("/orders/:id", req.path, "id") ?? ""
     assert_eq(oid, "ord_99")
+
+    // Response.with_header emits custom headers on the wire
+    let custom = http.ok_json("{\"ok\":true}").with_header("X-Keel", "fast").with_header("Cache-Control", "no-store")
+    let mut resp_buf = Buf.new(256)
+    http.append_response(resp_buf, custom, true)
+    let wire_resp = resp_buf.finish()
+    assert(wire_resp.contains("X-Keel: fast\r\n"))
+    assert(wire_resp.contains("Cache-Control: no-store\r\n"))
 
     // Ensure internal error detail is NEVER leaked in HTTP JSON response
     let e = http_err(500, "DB_FAILURE", "service unavailable", "pq: password auth failed for secret_db")
@@ -119,4 +184,165 @@ test "std.time deterministic Clock capability override" {
         time.now_ms()
     }
     assert_eq(fake_ms, 1234567890000)
+}
+
+test "std.utf8 encode, decode_at, is_char_boundary, and char_count" {
+    let mut b = Buf.new(32)
+    utf8.encode(b, 65)      // 'A' (1 byte)
+    utf8.encode(b, 233)     // 'é' (2 bytes)
+    utf8.encode(b, 20013)   // '中' (3 bytes)
+    utf8.encode(b, 128640)  // '🚀' (4 bytes)
+    let s = b.finish()
+    assert_eq(s, "Aé中🚀")
+    assert_eq(s.len(), 10)
+    assert_eq(utf8.char_count(s), 4)
+
+    assert(utf8.is_char_boundary(s, 0))
+    assert(utf8.is_char_boundary(s, 1))
+    assert(!utf8.is_char_boundary(s, 2))
+    assert(utf8.is_char_boundary(s, 3))
+    assert(!utf8.is_char_boundary(s, 4))
+    assert(utf8.is_char_boundary(s, 6))
+    assert(!utf8.is_char_boundary(s, 7))
+    assert(utf8.is_char_boundary(s, 10))
+
+    let (cp0, off1) = utf8.decode_at(s, 0)
+    assert_eq(cp0, 65)
+    let (cp1, off2) = utf8.decode_at(s, off1)
+    assert_eq(cp1, 233)
+    let (cp2, off3) = utf8.decode_at(s, off2)
+    assert_eq(cp2, 20013)
+    let (cp3, off4) = utf8.decode_at(s, off3)
+    assert_eq(cp3, 128640)
+    assert_eq(off4, 10)
+}
+
+test "std.bytes hex and unsigned LEB128 varint" {
+    assert_eq(bytes.hex_nibble(b'0'), 0)
+    assert_eq(bytes.hex_nibble(b'a'), 10)
+    assert_eq(bytes.hex_nibble(b'F'), 15)
+    assert_eq(bytes.hex_nibble(b'z'), -1)
+
+    let raw = "Keel!".as_bytes()
+    let hx = bytes.hex_encode(raw)
+    assert_eq(hx, "4b65656c21")
+    let dec = bytes.hex_decode(hx).unwrap()
+    assert_eq(dec.as_str(), "Keel!")
+    assert(bytes.hex_decode("abc").is_none())
+    assert(bytes.hex_decode("zz").is_none())
+
+    let mut b = Buf.new(64)
+    bytes.put_uvarint(b, 0)
+    bytes.put_uvarint(b, 127)
+    bytes.put_uvarint(b, 128)
+    bytes.put_uvarint(b, 16384)
+    bytes.put_uvarint(b, 9876543210)
+    let enc = b.finish_bytes()
+
+    let (v0, p1) = bytes.read_uvarint(enc, 0)
+    let (v1, p2) = bytes.read_uvarint(enc, p1)
+    let (v2, p3) = bytes.read_uvarint(enc, p2)
+    let (v3, p4) = bytes.read_uvarint(enc, p3)
+    let (v4, p5) = bytes.read_uvarint(enc, p4)
+    assert_eq(v0, 0)
+    assert_eq(v1, 127)
+    assert_eq(v2, 128)
+    assert_eq(v3, 16384)
+    assert_eq(v4, 9876543210)
+    assert_eq(p5, enc.len())
+}
+
+test "std.fs RAII File, BufWriter, and path helpers" {
+    assert_eq(fs.path_join("/tmp/a", "b.txt"), "/tmp/a/b.txt")
+    assert_eq(fs.path_join("/tmp/a/", "/b.txt"), "/tmp/a/b.txt")
+    assert_eq(fs.path_join("", "b.txt"), "b.txt")
+
+    let dir = "/tmp/keel_stdlib_fs_test_" + uuid.v4()
+    defer fs.remove_all(dir)
+    assert(fs.mkdir_all(dir))
+    assert(fs.exists(dir))
+    assert(fs.is_dir(dir))
+
+    let p = fs.path_join(dir, "sample.txt")
+    {
+        let f = fs.File.create(p).unwrap()
+        let mut bw = fs.BufWriter.new(f.fd, 8)
+        assert(bw.write("hello "))
+        assert(bw.write("keel-fs"))
+        assert(bw.write_byte(33))
+        assert(bw.flush())
+    }
+    assert(fs.exists(p))
+    assert_eq(fs.size(p), 14)
+    assert_eq(fs.read_to_string(p), "hello keel-fs!")
+
+    let entries = fs.list_dir(dir)
+    assert_eq(entries.len(), 1)
+    assert_eq(entries.get(0), "sample.txt")
+
+    {
+        let r = fs.File.open_ro(p).unwrap()
+        assert_eq(r.read(64), "hello keel-fs!")
+    }
+}
+
+test "std.cli parse_byte_size and Args" {
+    assert_eq(cli.parse_byte_size("1024").unwrap(), 1024)
+    assert_eq(cli.parse_byte_size("4KiB").unwrap(), 4096)
+    assert_eq(cli.parse_byte_size("64MB").unwrap(), 67108864)
+    assert_eq(cli.parse_byte_size("2G").unwrap(), 2147483648)
+    assert(cli.parse_byte_size("invalid").is_none())
+
+    let mut raw: List[String] = List.new()
+    raw.push("-v")
+    raw.push("--port")
+    raw.push("7700")
+    raw.push("--db-path=/tmp/data")
+    raw.push("--max-mem=128MiB")
+    let args = cli.Args.from_list(raw)
+    assert(args.has_flag("-v", "--verbose"))
+    assert(!args.has_flag("-q", "--quiet"))
+    assert_eq(args.int_or("-p", "--port", 8080), 7700)
+    assert_eq(args.str_or("-d", "--db-path", "./db"), "/tmp/data")
+    assert_eq(args.bytes_or("-m", "--max-mem", 0), 134217728)
+    assert_eq(args.str_or("-x", "--missing", "fallback"), "fallback")
+}
+
+test "std.sync RAII lock guards and std.net parse_host_port" {
+    let m = sync.mutex()
+    {
+        let _g = m.lock_guard()
+        assert(true)
+    }
+    // Re-acquiring proves MutexGuard.drop released the lock automatically
+    {
+        let mut g2 = m.lock_guard()
+        g2.unlock()
+    }
+
+    let rw = sync.rwlock()
+    {
+        let _rg = rw.read_guard()
+        assert(true)
+    }
+    {
+        let _wg = rw.write_guard()
+        assert(true)
+    }
+    {
+        let _rg2 = rw.read_guard()
+        assert(true)
+    }
+
+    let (h1, p1) = net.parse_host_port("0.0.0.0:7700", "127.0.0.1", 4222)
+    assert_eq(h1, "0.0.0.0")
+    assert_eq(p1, 7700)
+
+    let (h2, p2) = net.parse_host_port(":9090", "127.0.0.1", 4222)
+    assert_eq(h2, "127.0.0.1")
+    assert_eq(p2, 9090)
+
+    let (h3, p3) = net.parse_host_port("localhost", "127.0.0.1", 4222)
+    assert_eq(h3, "localhost")
+    assert_eq(p3, 4222)
 }

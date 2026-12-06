@@ -131,6 +131,7 @@ pub extern "C" fn net_outbuf_new(fd: Int, max_pending: Int) -> Int = "keel_net_o
 pub extern "C" fn net_outbuf_append(h: Int, data: String) -> Bool = "keel_net_outbuf_append"
 pub extern "C" fn net_outbuf_append2(h: Int, a: String, b: String) -> Bool = "keel_net_outbuf_append2"
 pub extern "C" fn net_outbuf_append3(h: Int, a: String, b: String, c: String) -> Bool = "keel_net_outbuf_append3"
+pub extern "C" fn net_outbuf_write_now(h: Int, data: String) -> Bool = "keel_net_outbuf_write_now"
 pub extern "C" fn net_outbuf_flush(h: Int) -> Bool = "keel_net_outbuf_flush"
 pub extern "C" fn net_outbuf_pending(h: Int) -> Int = "keel_net_outbuf_pending"
 pub extern "C" fn net_outbuf_is_closed(h: Int) -> Bool = "keel_net_outbuf_is_closed"

@@ -335,4 +335,11 @@ impl Tx {
             self.open = false
         }
     }
+
+    pub fn drop(mut self) {
+        if self.open {
+            os.sql_tx_rollback(self.db)
+            self.open = false
+        }
+    }
 }

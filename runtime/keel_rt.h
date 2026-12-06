@@ -708,6 +708,7 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending);
 bool    keel_net_outbuf_append(int64_t h, KeelStr data);
 bool    keel_net_outbuf_append2(int64_t h, KeelStr a, KeelStr b);
 bool    keel_net_outbuf_append3(int64_t h, KeelStr a, KeelStr b, KeelStr c);
+bool    keel_net_outbuf_write_now(int64_t h, KeelStr data);
 bool    keel_net_outbuf_flush(int64_t h);
 int64_t keel_net_outbuf_pending(int64_t h);
 bool    keel_net_outbuf_is_closed(int64_t h);

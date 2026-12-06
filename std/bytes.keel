@@ -1,0 +1,77 @@
+module std.bytes
+
+// Binary encoding utilities: hex encode/decode and unsigned LEB128 varints.
+
+// Parse a single ASCII hex character into 0..15, or -1 if invalid.
+pub fn hex_nibble(ch: Byte) -> Int {
+    let c = ch as Int
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+// Lowercase hexadecimal encoding of raw bytes.
+pub fn hex_encode(b: Bytes) -> String {
+    let n = b.len()
+    let hex = "0123456789abcdef"
+    let mut out = Buf.new(n * 2)
+    for i in 0..n {
+        let v = b[i] as Int
+        out.push_byte(hex[(v >> 4) & 15] as Int)
+        out.push_byte(hex[v & 15] as Int)
+    }
+    out.finish()
+}
+
+// Decode an even-length hexadecimal string into raw Bytes.
+pub fn hex_decode(s: String) -> Option[Bytes] {
+    let n = s.len()
+    if (n & 1) != 0 {
+        return None
+    }
+    let mut out = Buf.new(n >> 1)
+    let mut i = 0
+    while i < n {
+        let hi = hex_nibble(s[i])
+        let lo = hex_nibble(s[i + 1])
+        if hi < 0 || lo < 0 {
+            return None
+        }
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    Some(out.finish_bytes())
+}
+
+// Append an unsigned LEB128 varint (up to 64-bit non-negative integer) to `b`.
+pub fn put_uvarint(b: Buf, v: Int) {
+    let mut x = v
+    while x >= 128 {
+        b.push_byte((x & 127) | 128)
+        x = x >> 7
+    }
+    b.push_byte(x & 127)
+}
+
+// Decode an unsigned LEB128 varint from `b` starting at `off`.
+// Returns `(value, next_off)`.
+pub fn read_uvarint(b: Bytes, off: Int) -> (Int, Int) {
+    let n = b.len()
+    let mut pos = off
+    let mut val = 0
+    let mut shift = 0
+    while pos < n {
+        let cur = b[pos] as Int
+        pos += 1
+        val = val | ((cur & 127) << shift)
+        if cur < 128 {
+            return (val, pos)
+        }
+        shift += 7
+        if shift >= 63 {
+            return (val, pos)
+        }
+    }
+    (val, pos)
+}

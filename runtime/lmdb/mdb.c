@@ -126,7 +126,15 @@ typedef SSIZE_T	ssize_t;
 #if defined(__FreeBSD__) && defined(__FreeBSD_version) && __FreeBSD_version >= 1100110
 # define MDB_USE_POSIX_MUTEX	1
 # define MDB_USE_ROBUST	1
-#elif defined(__APPLE__) || defined (BSD) || defined(__FreeBSD_kernel__)
+#elif defined(__APPLE__)
+# define MDB_USE_POSIX_SEM	1
+static inline int mdb_apple_fullfsync(int fd) {
+    int rc = fcntl(fd, F_FULLFSYNC);
+    if (rc == -1) rc = fsync(fd);
+    return rc;
+}
+# define MDB_FDATASYNC		mdb_apple_fullfsync
+#elif defined (BSD) || defined(__FreeBSD_kernel__)
 # define MDB_USE_POSIX_SEM	1
 # define MDB_FDATASYNC		fsync
 #elif defined(ANDROID)

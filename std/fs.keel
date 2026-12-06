@@ -1,0 +1,151 @@
+module std.fs
+
+import std.os
+
+// RAII filesystem handles, buffered writers, and path helpers.
+
+pub struct File {
+    pub fd: Int
+}
+
+impl File {
+    pub fn open_ro(path: String) -> File ! Err {
+        let fd = os.fs_open_ro(path)
+        if fd < 0 {
+            return err(http_err(500, "FS_OPEN_FAILED", "file open failed", "failed to open for read: " + path))
+        }
+        ok(File { fd: fd })
+    }
+
+    pub fn create(path: String) -> File ! Err {
+        let fd = os.fs_open_wo(path)
+        if fd < 0 {
+            return err(http_err(500, "FS_CREATE_FAILED", "file create failed", "failed to open for write: " + path))
+        }
+        ok(File { fd: fd })
+    }
+
+    pub fn is_open(self) -> Bool {
+        self.fd >= 0
+    }
+
+    pub fn read(self, max_bytes: Int) -> String {
+        if self.fd < 0 { return "" }
+        os.fs_read_fd(self.fd, max_bytes)
+    }
+
+    pub fn write(self, data: String) -> Bool {
+        if self.fd < 0 { return false }
+        os.fs_write_fd(self.fd, data)
+    }
+
+    pub fn close(mut self) {
+        if self.fd >= 0 {
+            os.fs_close_fd(self.fd)
+            self.fd = -1
+        }
+    }
+
+    pub fn drop(mut self) {
+        if self.fd >= 0 {
+            os.fs_close_fd(self.fd)
+            self.fd = -1
+        }
+    }
+}
+
+pub struct BufWriter {
+    fd: Int
+    buf: Buf
+    cap: Int
+}
+
+impl BufWriter {
+    pub fn new(fd: Int, cap: Int) -> BufWriter {
+        let c = if cap > 0 { cap } else { 65536 }
+        BufWriter { fd: fd, buf: Buf.new(c), cap: c }
+    }
+
+    pub fn write(mut self, data: String) -> Bool {
+        self.buf.push(data)
+        if self.buf.len() >= self.cap {
+            return self.flush()
+        }
+        true
+    }
+
+    pub fn write_byte(mut self, b: Int) -> Bool {
+        self.buf.push_byte(b)
+        if self.buf.len() >= self.cap {
+            return self.flush()
+        }
+        true
+    }
+
+    pub fn flush(mut self) -> Bool {
+        if self.buf.len() == 0 {
+            return true
+        }
+        let ok_w = os.fs_write_fd(self.fd, self.buf.finish())
+        self.buf = Buf.new(self.cap)
+        ok_w
+    }
+}
+
+pub fn read_to_string(path: String) -> String {
+    os.fs_read(path)
+}
+
+pub fn write_all(path: String, content: String) -> Bool {
+    os.fs_write(path, content)
+}
+
+pub fn write_sync(path: String, content: String) -> Bool {
+    os.fs_write_sync(path, content)
+}
+
+pub fn append(path: String, data: String) -> Bool {
+    os.fs_append(path, data)
+}
+
+pub fn exists(path: String) -> Bool {
+    os.fs_exists(path)
+}
+
+pub fn is_dir(path: String) -> Bool {
+    os.fs_is_dir(path)
+}
+
+pub fn size(path: String) -> Int {
+    os.fs_size(path)
+}
+
+pub fn mkdir_all(path: String) -> Bool {
+    os.fs_mkdir_all(path)
+}
+
+pub fn list_dir(path: String) -> List[String] {
+    os.fs_list_dir(path)
+}
+
+pub fn remove(path: String) -> Bool {
+    os.fs_remove(path)
+}
+
+pub fn remove_all(path: String) -> Bool {
+    os.fs_remove_all(path)
+}
+
+pub fn path_join(a: String, b: String) -> String {
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    let a_slash = a[a.len() - 1] == b'/'
+    let b_slash = b[0] == b'/'
+    if a_slash && b_slash {
+        return a + b.slice(1, b.len())
+    }
+    if a_slash || b_slash {
+        return a + b
+    }
+    a + "/" + b
+}

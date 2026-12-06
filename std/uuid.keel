@@ -2,54 +2,105 @@ module std.uuid
 
 import std.os
 import std.time
+import std.bytes
 
-fn hex_nibble(n: Int) -> String {
-    let digits = "0123456789abcdef"
-    let idx = n & 15
-    digits.slice(idx, idx + 1)
-}
+// RFC 4122 (UUIDv4) and RFC 9562 (UUIDv7) generators with raw 16-byte and string forms.
 
-fn to_hex_padded(val: Int, width: Int) -> String {
-    let mut b = Buf.new()
-    let mut i = width - 1
-    while i >= 0 {
-        let shift = i * 4
-        b.push(hex_nibble((val >> shift) & 15))
-        i -= 1
+// Format 16 raw bytes as canonical lowercase hyphenated UUID string (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+pub fn format(b: Bytes) -> String {
+    if b.len() != 16 {
+        return ""
     }
-    b.finish()
+    let hex = bytes.hex_encode(b)
+    let mut out = Buf.new(36)
+    out.push(hex.slice(0, 8))
+    out.push_byte(b'-' as Int)
+    out.push(hex.slice(8, 12))
+    out.push_byte(b'-' as Int)
+    out.push(hex.slice(12, 16))
+    out.push_byte(b'-' as Int)
+    out.push(hex.slice(16, 20))
+    out.push_byte(b'-' as Int)
+    out.push(hex.slice(20, 32))
+    out.finish()
 }
 
-// RFC 9562 time-ordered UUIDv7 generated in pure Keel
-pub fn v7() -> String {
+// Parse a 36-char hyphenated (or 32-char compact hex) UUID string into 16 raw bytes.
+pub fn parse(s: String) -> Option[Bytes] {
+    let n = s.len()
+    if n == 32 {
+        return bytes.hex_decode(s)
+    }
+    if n != 36 {
+        return None
+    }
+    if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
+        return None
+    }
+    let mut compact = Buf.new(32)
+    compact.push(s.slice(0, 8))
+    compact.push(s.slice(9, 13))
+    compact.push(s.slice(14, 18))
+    compact.push(s.slice(19, 23))
+    compact.push(s.slice(24, 36))
+    bytes.hex_decode(compact.finish())
+}
+
+// Generate 16 raw bytes for an RFC 9562 time-ordered UUIDv7.
+pub fn v7_bytes() -> Bytes {
     let ms = time.now_ms()
-    let ts_hex = to_hex_padded(ms, 12)
-    let rnd = os.rand_hex(10) // 20 hex chars
-    let mut b = Buf.new()
-    b.push(ts_hex.slice(0, 8))
-    b.push("-")
-    b.push(ts_hex.slice(8, 12))
-    b.push("-7")
-    b.push(rnd.slice(0, 3))
-    b.push("-a")
-    b.push(rnd.slice(3, 6))
-    b.push("-")
-    b.push(rnd.slice(6, 18))
-    b.finish()
+    let r1 = os.rand_u64()
+    let r2 = os.rand_u64()
+    let mut b = Buf.new(16)
+    b.push_byte((ms >> 40) & 255)
+    b.push_byte((ms >> 32) & 255)
+    b.push_byte((ms >> 24) & 255)
+    b.push_byte((ms >> 16) & 255)
+    b.push_byte((ms >> 8) & 255)
+    b.push_byte(ms & 255)
+    b.push_byte(112 | ((r1 >> 8) & 15))
+    b.push_byte(r1 & 255)
+    b.push_byte(128 | ((r1 >> 16) & 63))
+    b.push_byte((r1 >> 24) & 255)
+    b.push_byte((r1 >> 32) & 255)
+    b.push_byte((r1 >> 40) & 255)
+    b.push_byte((r2 >> 24) & 255)
+    b.push_byte((r2 >> 16) & 255)
+    b.push_byte((r2 >> 8) & 255)
+    b.push_byte(r2 & 255)
+    b.finish_bytes()
 }
 
-// RFC 4122 random UUIDv4 generated in pure Keel
+// Generate 16 raw bytes for an RFC 4122 random UUIDv4.
+pub fn v4_bytes() -> Bytes {
+    let a = os.rand_u64()
+    let c = os.rand_u64()
+    let mut b = Buf.new(16)
+    b.push_byte((a >> 56) & 255)
+    b.push_byte((a >> 48) & 255)
+    b.push_byte((a >> 40) & 255)
+    b.push_byte((a >> 32) & 255)
+    b.push_byte((a >> 24) & 255)
+    b.push_byte((a >> 16) & 255)
+    b.push_byte(64 | ((a >> 8) & 15))
+    b.push_byte(a & 255)
+    b.push_byte(128 | ((c >> 56) & 63))
+    b.push_byte((c >> 48) & 255)
+    b.push_byte((c >> 40) & 255)
+    b.push_byte((c >> 32) & 255)
+    b.push_byte((c >> 24) & 255)
+    b.push_byte((c >> 16) & 255)
+    b.push_byte((c >> 8) & 255)
+    b.push_byte(c & 255)
+    b.finish_bytes()
+}
+
+// RFC 9562 time-ordered UUIDv7 string.
+pub fn v7() -> String {
+    format(v7_bytes())
+}
+
+// RFC 4122 random UUIDv4 string.
 pub fn v4() -> String {
-    let rnd = os.rand_hex(16)
-    let mut b = Buf.new()
-    b.push(rnd.slice(0, 8))
-    b.push("-")
-    b.push(rnd.slice(8, 12))
-    b.push("-4")
-    b.push(rnd.slice(13, 16))
-    b.push("-a")
-    b.push(rnd.slice(17, 20))
-    b.push("-")
-    b.push(rnd.slice(20, 32))
-    b.finish()
+    format(v4_bytes())
 }

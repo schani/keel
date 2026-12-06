@@ -2,8 +2,29 @@ module std.sync
 
 import std.os
 
-// Thread-safe synchronization primitives and heap-owned persistent collections
+// Thread-safe synchronization primitives with opt-in RAII lock guards
 // for cross-fiber and cross-worker shared state in Keel backends.
+// For typed heap collections, use built-in SharedVec[T] and SharedMap[String, V].
+
+pub struct MutexGuard {
+    handle: Int
+}
+
+impl MutexGuard {
+    pub fn unlock(mut self) {
+        if self.handle != 0 {
+            os.mutex_unlock(self.handle)
+            self.handle = 0
+        }
+    }
+
+    pub fn drop(mut self) {
+        if self.handle != 0 {
+            os.mutex_unlock(self.handle)
+            self.handle = 0
+        }
+    }
+}
 
 pub struct Mutex {
     handle: Int
@@ -20,6 +41,51 @@ impl Mutex {
 
     pub fn unlock(self) {
         os.mutex_unlock(self.handle)
+    }
+
+    pub fn lock_guard(self) -> MutexGuard {
+        os.mutex_lock(self.handle)
+        MutexGuard { handle: self.handle }
+    }
+}
+
+pub struct RwReadGuard {
+    handle: Int
+}
+
+impl RwReadGuard {
+    pub fn unlock(mut self) {
+        if self.handle != 0 {
+            os.rwlock_runlock(self.handle)
+            self.handle = 0
+        }
+    }
+
+    pub fn drop(mut self) {
+        if self.handle != 0 {
+            os.rwlock_runlock(self.handle)
+            self.handle = 0
+        }
+    }
+}
+
+pub struct RwWriteGuard {
+    handle: Int
+}
+
+impl RwWriteGuard {
+    pub fn unlock(mut self) {
+        if self.handle != 0 {
+            os.rwlock_wunlock(self.handle)
+            self.handle = 0
+        }
+    }
+
+    pub fn drop(mut self) {
+        if self.handle != 0 {
+            os.rwlock_wunlock(self.handle)
+            self.handle = 0
+        }
     }
 }
 
@@ -46,6 +112,16 @@ impl RwLock {
 
     pub fn wunlock(self) {
         os.rwlock_wunlock(self.handle)
+    }
+
+    pub fn read_guard(self) -> RwReadGuard {
+        os.rwlock_rlock(self.handle)
+        RwReadGuard { handle: self.handle }
+    }
+
+    pub fn write_guard(self) -> RwWriteGuard {
+        os.rwlock_wlock(self.handle)
+        RwWriteGuard { handle: self.handle }
     }
 }
 
@@ -80,131 +156,5 @@ impl AtomicInt {
 
     pub fn free(self) {
         os.atomic_free(self.handle)
-    }
-}
-
-pub struct IntVec {
-    handle: Int
-}
-
-pub fn intvec() -> IntVec {
-    IntVec { handle: os.intvec_new() }
-}
-
-pub fn intvec_from_handle(h: Int) -> IntVec {
-    IntVec { handle: h }
-}
-
-impl IntVec {
-    pub fn push(self, val: Int) {
-        os.intvec_push(self.handle, val)
-    }
-
-    pub fn get(self, idx: Int) -> Int {
-        os.intvec_get(self.handle, idx)
-    }
-
-    pub fn set(self, idx: Int, val: Int) {
-        os.intvec_set(self.handle, idx, val)
-    }
-
-    pub fn len(self) -> Int {
-        os.intvec_len(self.handle)
-    }
-
-    pub fn remove_swap(self, idx: Int) {
-        os.intvec_remove_swap(self.handle, idx)
-    }
-
-    pub fn clear(self) {
-        os.intvec_clear(self.handle)
-    }
-
-    pub fn free(self) {
-        os.intvec_free(self.handle)
-    }
-}
-
-pub struct StrVec {
-    handle: Int
-}
-
-pub fn strvec() -> StrVec {
-    StrVec { handle: os.strvec_new() }
-}
-
-pub fn strvec_from_handle(h: Int) -> StrVec {
-    StrVec { handle: h }
-}
-
-impl StrVec {
-    pub fn push(self, val: String) {
-        os.strvec_push(self.handle, val)
-    }
-
-    pub fn get(self, idx: Int) -> String {
-        os.strvec_get(self.handle, idx)
-    }
-
-    pub fn set(self, idx: Int, val: String) {
-        os.strvec_set(self.handle, idx, val)
-    }
-
-    pub fn len(self) -> Int {
-        os.strvec_len(self.handle)
-    }
-
-    pub fn remove_swap(self, idx: Int) {
-        os.strvec_remove_swap(self.handle, idx)
-    }
-
-    pub fn free(self) {
-        os.strvec_free(self.handle)
-    }
-}
-
-pub struct StrMap {
-    handle: Int
-}
-
-pub fn strmap() -> StrMap {
-    StrMap { handle: os.strmap_new() }
-}
-
-pub fn strmap_from_handle(h: Int) -> StrMap {
-    StrMap { handle: h }
-}
-
-impl StrMap {
-    pub fn set(self, key: String, val: Int) {
-        os.strmap_set(self.handle, key, val)
-    }
-
-    pub fn get(self, key: String, fallback: Int) -> Int {
-        os.strmap_get(self.handle, key, fallback)
-    }
-
-    pub fn has(self, key: String) -> Bool {
-        os.strmap_has(self.handle, key)
-    }
-
-    pub fn del(self, key: String) -> Bool {
-        os.strmap_del(self.handle, key)
-    }
-
-    pub fn len(self) -> Int {
-        os.strmap_len(self.handle)
-    }
-
-    pub fn keys(self) -> List[String] {
-        os.strmap_keys(self.handle)
-    }
-
-    pub fn clear(self) {
-        os.strmap_clear(self.handle)
-    }
-
-    pub fn free(self) {
-        os.strmap_free(self.handle)
     }
 }

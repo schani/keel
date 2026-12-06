@@ -1,0 +1,113 @@
+module std.cli
+
+import std.os
+
+// Lightweight CLI flag and human-readable byte-size parser.
+
+// Parse human-readable byte sizes like "64MB", "512MiB", "2G", "1024", "4KiB".
+pub fn parse_byte_size(raw: String) -> Option[Int] {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 {
+        return None
+    }
+    let mut i = 0
+    while i < n && s[i] >= b'0' && s[i] <= b'9' {
+        i += 1
+    }
+    if i == 0 {
+        return None
+    }
+    let num = s.slice(0, i).to_int() ?? -1
+    if num < 0 {
+        return None
+    }
+    let suf = s.slice(i, n).trim().to_lower()
+    if suf.len() == 0 || suf == "b" {
+        return Some(num)
+    }
+    if suf == "k" || suf == "kb" || suf == "kib" {
+        return Some(num * 1024)
+    }
+    if suf == "m" || suf == "mb" || suf == "mib" {
+        return Some(num * 1024 * 1024)
+    }
+    if suf == "g" || suf == "gb" || suf == "gib" {
+        return Some(num * 1024 * 1024 * 1024)
+    }
+    if suf == "t" || suf == "tb" || suf == "tib" {
+        return Some(num * 1024 * 1024 * 1024 * 1024)
+    }
+    None
+}
+
+pub struct Args {
+    pub raw: List[String]
+}
+
+impl Args {
+    pub fn from_env() -> Args {
+        let argc = os.argc()
+        let mut xs: List[String] = List.with_cap(if argc > 1 { argc - 1 } else { 0 })
+        for i in 1..argc {
+            xs.push(os.argv(i))
+        }
+        Args { raw: xs }
+    }
+
+    pub fn from_list(xs: List[String]) -> Args {
+        Args { raw: xs }
+    }
+
+    pub fn has_flag(self, short: String, long: String) -> Bool {
+        for a in self.raw {
+            if (short.len() > 0 && a == short) || (long.len() > 0 && a == long) {
+                return true
+            }
+        }
+        false
+    }
+
+    // Extract value for `-f val`, `--flag val`, or `--flag=val`.
+    pub fn str_opt(self, short: String, long: String) -> Option[String] {
+        let n = self.raw.len()
+        let long_eq = if long.len() > 0 { long + "=" } else { "" }
+        let short_eq = if short.len() > 0 { short + "=" } else { "" }
+        let mut i = 0
+        while i < n {
+            let a = self.raw.get(i)
+            if (short.len() > 0 && a == short) || (long.len() > 0 && a == long) {
+                if i + 1 < n {
+                    return Some(self.raw.get(i + 1))
+                }
+                return None
+            }
+            if long_eq.len() > 0 && a.starts_with(long_eq) {
+                return Some(a.slice(long_eq.len(), a.len()))
+            }
+            if short_eq.len() > 0 && a.starts_with(short_eq) {
+                return Some(a.slice(short_eq.len(), a.len()))
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub fn str_or(self, short: String, long: String, fallback: String) -> String {
+        self.str_opt(short, long) ?? fallback
+    }
+
+    pub fn int_or(self, short: String, long: String, fallback: Int) -> Int {
+        if let Some(s) = self.str_opt(short, long) {
+            return s.to_int() ?? fallback
+        }
+        fallback
+    }
+
+    pub fn bytes_or(self, short: String, long: String, fallback: Int) -> Int {
+        if let Some(s) = self.str_opt(short, long) {
+            return parse_byte_size(s) ?? fallback
+        }
+        fallback
+    }
+}
