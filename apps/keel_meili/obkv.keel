@@ -75,6 +75,7 @@ pub fn push_varint32(inout b: Buf, v: Int) {
 }
 
 pub fn obkv_push(inout b: Buf, fid: Int, val_bytes: String) {
+    if fid < 0 || fid > 65535 { return }
     b.put_u16_be(fid)
     bytes.put_uvarint(b, val_bytes.len())
     b.push(val_bytes)
@@ -134,7 +135,7 @@ pub fn key_facet_str_group(fid: Int, level: Int, norm_val: String) -> String {
 }
 
 // ============================================================================
-// Bincode Vec<String> (used for searchable-fields in milli main DB)
+// Bincode Vec<String> & BTreeMap<String, Vec<String>> (milli main DB codecs)
 // ============================================================================
 
 pub fn encode_bincode_str_vec(items: List[String]) -> String {
@@ -164,6 +165,60 @@ pub fn decode_bincode_str_vec(raw: String) -> List[String] {
         pos += slen
     }
     out
+}
+
+// Bincode BTreeMap<String, Vec<String>> (sorted keys, u64 LE lengths)
+pub fn encode_bincode_synonyms(keys: List[String], vals: List[List[String]]) -> String {
+    let n = keys.len()
+    let mut order: List[Int] = List.with_cap(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a, b| keys.get(a).cmp(keys.get(b)))
+    let mut b = Buf.new(n * 48 + 8)
+    b.put_u64_le(n)
+    for idx in order {
+        let k = keys.get(idx)
+        let vs = vals.get(idx)
+        b.put_u64_le(k.len())
+        b.push(k)
+        b.put_u64_le(vs.len())
+        for s in vs {
+            b.put_u64_le(s.len())
+            b.push(s)
+        }
+    }
+    b.finish()
+}
+
+pub fn decode_bincode_synonyms(raw: String) -> (List[String], List[List[String]]) {
+    let mut keys: List[String] = List.new()
+    let mut vals: List[List[String]] = List.new()
+    let bs = raw.as_bytes()
+    if bs.len() < 8 { return (keys, vals) }
+    let count = bs.u64_le(0)
+    let mut pos = 8
+    for _ in 0..count {
+        if pos + 8 > bs.len() { break }
+        let klen = bs.u64_le(pos)
+        pos += 8
+        if pos + klen > bs.len() { break }
+        let k = raw.slice(pos, pos + klen)
+        pos += klen
+        if pos + 8 > bs.len() { break }
+        let vcnt = bs.u64_le(pos)
+        pos += 8
+        let mut vs: List[String] = List.with_cap(vcnt)
+        for _ in 0..vcnt {
+            if pos + 8 > bs.len() { break }
+            let slen = bs.u64_le(pos)
+            pos += 8
+            if pos + slen > bs.len() { break }
+            vs.push(raw.slice(pos, pos + slen))
+            pos += slen
+        }
+        keys.push(k)
+        vals.push(vs)
+    }
+    (keys, vals)
 }
 
 // ============================================================================

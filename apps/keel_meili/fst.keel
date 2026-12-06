@@ -629,13 +629,77 @@ fn dfa_dfs_flat(data: String, addr: Int, qbytes: List[Int], qlen: Int,
             out.push(FstMatch { word: b.finish(), typos: d_end, is_exact: 1 })
             if max_matches > 0 && out.len() >= max_matches { return }
         }
-        // Prefix mode: once we've matched the entire query within `d_end <= max_d`,
-        // every descendant in the FST is a valid prefix match with `d_end` typos!
+        // Prefix mode: every descendant has prefix_dist <= d_end.
         if allow_prefix && cur_bytes.len() > 0 {
-            if d_end >= min_d {
+            // If d_end < min_d, every descendant also has prefix_dist < min_d -> prune entire subtree!
+            if d_end < min_d { return }
+            if d_end == 0 {
                 for i in 0..nd.ntrans {
                     let ch = node_trans_input(data, nd, i)
                     let next_a = node_trans_addr(data, nd, i)
+                    let mut sub_words: List[String] = List.new()
+                    cur_bytes.push(ch)
+                    let rem = if max_matches > 0 { max_matches - out.len() } else { 0 }
+                    collect_subtree(data, next_a, inout cur_bytes, rem, inout sub_words)
+                    let _ = cur_bytes.pop()
+                    for sw in sub_words {
+                        out.push(FstMatch { word: sw, typos: 0, is_exact: 0 })
+                        if max_matches > 0 && out.len() >= max_matches { return }
+                    }
+                }
+                return
+            }
+            // d_end > 0: check each child transition before collecting its subtree so a branch
+            // that improves distance below d_end (e.g. "matri" + 'x' -> "matrix" at d=0) is
+            // traversed instead of polluting the d_end typo quota with lower-distance prefixes.
+            let prev2_p = if depth > 0 { (depth - 1) * stride } else { 0 }
+            let cur_p = (depth + 1) * stride
+            let can_step = depth < qlen + max_d
+            for i in 0..nd.ntrans {
+                if max_matches > 0 && out.len() >= max_matches { return }
+                let ch = node_trans_input(data, nd, i)
+                let next_a = node_trans_addr(data, nd, i)
+                if can_step {
+                    let rmin = dfa_step_row(qbytes, qlen, max_d, depth, prev_ch, ch, prev2_p, prev_off, cur_p, inout dp)
+                    if rmin < d_end {
+                        cur_bytes.push(ch)
+                        dfa_dfs_flat(data, next_a, qbytes, qlen, min_d, max_d, allow_prefix,
+                            depth + 1, ch, rmin, inout dp, inout cur_bytes, max_matches, inout out)
+                        let _ = cur_bytes.pop()
+                        continue
+                    }
+                    // Child cannot beat d_end; check if child itself is an exact d_end word match
+                    let cnd = fst_node(data, next_a)
+                    let child_d = dp.get(cur_p + qlen)
+                    cur_bytes.push(ch)
+                    if cnd.is_final {
+                        let mut b = Buf.new(cur_bytes.len())
+                        for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+                        let is_ex = if child_d == d_end { 1 } else { 0 }
+                        out.push(FstMatch { word: b.finish(), typos: d_end, is_exact: is_ex })
+                        if max_matches > 0 && out.len() >= max_matches {
+                            let _ = cur_bytes.pop()
+                            return
+                        }
+                    }
+                    for ci in 0..cnd.ntrans {
+                        let cch = node_trans_input(data, cnd, ci)
+                        let cnext = node_trans_addr(data, cnd, ci)
+                        let mut sub_words: List[String] = List.new()
+                        cur_bytes.push(cch)
+                        let rem = if max_matches > 0 { max_matches - out.len() } else { 0 }
+                        collect_subtree(data, cnext, inout cur_bytes, rem, inout sub_words)
+                        let _ = cur_bytes.pop()
+                        for sw in sub_words {
+                            out.push(FstMatch { word: sw, typos: d_end, is_exact: 0 })
+                            if max_matches > 0 && out.len() >= max_matches {
+                                let _ = cur_bytes.pop()
+                                return
+                            }
+                        }
+                    }
+                    let _ = cur_bytes.pop()
+                } else {
                     let mut sub_words: List[String] = List.new()
                     cur_bytes.push(ch)
                     let rem = if max_matches > 0 { max_matches - out.len() } else { 0 }

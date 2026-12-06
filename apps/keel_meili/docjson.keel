@@ -25,6 +25,7 @@ pub struct ParsedField {
     pub has_num: Bool
     pub is_empty: Bool
     pub arr_items: List[String]
+    pub arr_is_num: List[Bool]
 }
 
 pub struct ParsedDoc {
@@ -129,6 +130,7 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
     pos = skip_ws(s, pos + 1, n)
     let mut fields: List[ParsedField] = List.new()
     let empty_arr: List[String] = List.new()
+    let empty_is_num: List[Bool] = List.new()
 
     if pos < n && s[pos] == b'}' {
         pos += 1
@@ -167,10 +169,12 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
                 num_val: 0,
                 has_num: false,
                 is_empty: vs.val.len() == 0,
-                arr_items: empty_arr
+                arr_items: empty_arr,
+                arr_is_num: empty_is_num
             })
         } else if vch == b'[' {
             let mut arr_items: List[String] = List.new()
+            let mut arr_is_num: List[Bool] = List.new()
             let mut cur = skip_ws(s, pos + 1, n)
             let mut is_emp = false
             if cur < n && s[cur] == b']' {
@@ -187,6 +191,7 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
                         let es = scan_string(s, cur, n)
                         if !es.ok { return err(http_err(400, "malformed_payload", "unterminated string in array")) }
                         arr_items.push(es.val)
+                        arr_is_num.push(false)
                         cur = es.next_pos
                     } else {
                         let vend = skip_value(s, cur, n)
@@ -194,6 +199,8 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
                         let elem_raw = s.slice(cur, vend)
                         if ec != b'{' && ec != b'[' && elem_raw != "null" {
                             arr_items.push(elem_raw)
+                            let is_n = (ec >= b'0' && ec <= b'9') || ec == b'-'
+                            arr_is_num.push(is_n)
                         }
                         cur = vend
                     }
@@ -228,7 +235,8 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
                 num_val: 0,
                 has_num: false,
                 is_empty: is_emp,
-                arr_items: arr_items
+                arr_items: arr_items,
+                arr_is_num: arr_is_num
             })
         } else if vch == b'{' {
             let vend = skip_value(s, pos, n)
@@ -245,7 +253,8 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
                 num_val: 0,
                 has_num: false,
                 is_empty: is_emp,
-                arr_items: empty_arr
+                arr_items: empty_arr,
+                arr_is_num: empty_is_num
             })
         } else {
             let vend = skip_value(s, pos, n)
@@ -255,19 +264,22 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
             if raw_v == "null" {
                 fields.push(ParsedField {
                     name: fname, kind: KIND_NULL, text: "", raw_val: raw_v,
-                    num_val: 0, has_num: false, is_empty: false, arr_items: empty_arr
+                    num_val: 0, has_num: false, is_empty: false,
+                    arr_items: empty_arr, arr_is_num: empty_is_num
                 })
             } else if raw_v == "true" || raw_v == "false" {
                 fields.push(ParsedField {
                     name: fname, kind: KIND_BOOL, text: raw_v, raw_val: raw_v,
                     num_val: if raw_v == "true" { NUM_SCALE } else { 0 },
-                    has_num: false, is_empty: false, arr_items: empty_arr
+                    has_num: false, is_empty: false,
+                    arr_items: empty_arr, arr_is_num: empty_is_num
                 })
             } else {
                 let sn = parse_scaled_num(raw_v)
                 fields.push(ParsedField {
                     name: fname, kind: KIND_NUM, text: raw_v, raw_val: raw_v,
-                    num_val: sn.val, has_num: sn.ok, is_empty: false, arr_items: empty_arr
+                    num_val: sn.val, has_num: sn.ok, is_empty: false,
+                    arr_items: empty_arr, arr_is_num: empty_is_num
                 })
             }
         }
@@ -341,6 +353,51 @@ pub fn parse_single_doc(raw: String) -> ParsedDoc ! Err {
     scan_object(raw, raw.len(), inout pos)
 }
 
+// Recursively expand nested KIND_OBJ fields into dot-separated leaf fields (e.g., "user.name"),
+// matching Rust Meilisearch's recursive leaf indexing (up to depth 16).
+fn flatten_nested_rec(prefix: String, raw_obj: String, depth: Int, inout out: List[ParsedField]) {
+    if depth >= 16 { return }
+    let dr = parse_single_doc(raw_obj)
+    if dr.is_err() { return }
+    for cf in dr.unwrap().fields {
+        let full_name = prefix + "." + cf.name
+        if cf.kind == KIND_OBJ && !cf.is_empty {
+            flatten_nested_rec(full_name, cf.raw_val, depth + 1, inout out)
+        } else {
+            out.push(ParsedField {
+                name: full_name,
+                kind: cf.kind,
+                text: cf.text,
+                raw_val: cf.raw_val,
+                num_val: cf.num_val,
+                has_num: cf.has_num,
+                is_empty: cf.is_empty,
+                arr_items: cf.arr_items,
+                arr_is_num: cf.arr_is_num
+            })
+        }
+    }
+}
+
+pub fn expand_nested_fields(fields: List[ParsedField]) -> List[ParsedField] {
+    let mut has_nested = false
+    for f in fields {
+        if f.kind == KIND_OBJ && !f.is_empty {
+            has_nested = true
+            break
+        }
+    }
+    if !has_nested { return fields }
+    let mut out: List[ParsedField] = List.with_cap(fields.len() + 4)
+    for f in fields {
+        out.push(f)
+        if f.kind == KIND_OBJ && !f.is_empty {
+            flatten_nested_rec(f.name, f.raw_val, 0, inout out)
+        }
+    }
+    out
+}
+
 pub fn list_contains(xs: List[String], target: String) -> Bool {
     for x in xs {
         if x == target { return true }
@@ -374,6 +431,7 @@ fn format_ranking_score(score: Float) -> String {
 
 // Append a formatted search hit JSON object to `out`.
 // Ultra-fast zero-parse path when retrieving all attributes with no highlighting/cropping/positions!
+// Explicit empty `displayed_attrs` or `retrieve_attrs` emits zero document fields (not "*").
 pub fn append_hit_json(out: Buf, raw_json: String,
                        retrieve_attrs: List[String], displayed_attrs: List[String],
                        highlight_attrs: List[String], pre_tag: String, post_tag: String,
@@ -381,8 +439,8 @@ pub fn append_hit_json(out: Buf, raw_json: String,
                        show_positions: Bool, q_words: List[String],
                        typo_enabled: Bool, one_typo: Int, two_typos: Int,
                        show_ranking_score: Bool, ranking_score: Float) {
-    let retrieve_all = retrieve_attrs.len() == 0 || list_contains(retrieve_attrs, "*")
-    let display_all = displayed_attrs.len() == 0 || list_contains(displayed_attrs, "*")
+    let retrieve_all = list_contains(retrieve_attrs, "*")
+    let display_all = list_contains(displayed_attrs, "*")
     let want_hl = highlight_attrs.len() > 0
     let want_crop = crop_attrs.len() > 0
 
@@ -472,6 +530,8 @@ pub fn append_hit_json(out: Buf, raw_json: String,
         out.push("\"_matchesPosition\":{")
         let mut pem = 0
         for f in doc.fields {
+            let allow_disp = display_all || list_contains(displayed_attrs, f.name)
+            if !allow_disp { continue }
             if f.kind == KIND_STR {
                 let spans = text.find_matches(f.text, q_words, typo_enabled, one_typo, two_typos)
                 if spans.len() > 0 {

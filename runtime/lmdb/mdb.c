@@ -130,7 +130,9 @@ typedef SSIZE_T	ssize_t;
 # define MDB_USE_POSIX_SEM	1
 static inline int mdb_apple_fullfsync(int fd) {
     int rc = fcntl(fd, F_FULLFSYNC);
-    if (rc == -1) rc = fsync(fd);
+    if (rc == -1 && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL)) {
+        rc = fsync(fd);
+    }
     return rc;
 }
 # define MDB_FDATASYNC		mdb_apple_fullfsync

@@ -182,7 +182,7 @@ def bench_server(kind, bin_path, workers=16, duration=2.0):
         proc4, url4 = spawn_server(kind, bin_path, db_dir, port4)
         wait_healthy(url4)
         inc_out = subprocess.check_output(
-            [MEILIBENCH_BIN, "-mode", "incremental", "-url", url4],
+            [MEILIBENCH_BIN, "-mode", "incremental", "-url", url4, "-dataset", MOVIES_JSON],
             text=True,
         )
         inc_data = json.loads(inc_out)["incremental"]
@@ -242,6 +242,7 @@ def print_comparison(keel, rust):
     print(f"{'Scenario':<22} {'Keel p50':>10} {'Rust p50':>10} {'Speedup':>9} {'Keel p99':>10} {'Rust p99':>10} {'EstHits (K/R)':>14} {'Top Hit (Keel | Rust)'}")
     print("-" * 102)
     r_single = {s["name"]: s for s in rust["single"]}
+    mismatches = []
     for ks in keel["single"]:
         rs = r_single[ks["name"]]
         est = f"{ks.get('sample_est_hits',0)}/{rs.get('sample_est_hits',0)}"
@@ -251,6 +252,17 @@ def print_comparison(keel, rust):
             f"{ks['p99_ms']:>8.3f}ms {rs['p99_ms']:>8.3f}ms "
             f"{est:>14}  {ks['sample_top']} | {rs['sample_top']}"
         )
+        if ks.get("sample_top3") != rs.get("sample_top3") or ks.get("sample_est_hits") != rs.get("sample_est_hits"):
+            mismatches.append((ks["name"], ks.get("sample_top3"), rs.get("sample_top3"), ks.get("sample_est_hits"), rs.get("sample_est_hits")))
+        if ks.get("sample_facets") != rs.get("sample_facets"):
+            mismatches.append((ks["name"] + " (facets)", ks.get("sample_facets"), rs.get("sample_facets"), None, None))
+
+    if not mismatches:
+        print("PARITY CHECK: 100% EXACT MATCH across all scenarios (top-3 hits, estimatedTotalHits, facets)!")
+    else:
+        print(f"PARITY DIFFS ({len(mismatches)}):")
+        for m in mismatches:
+            print(f"  - {m[0]}: Keel={m[1]} (est={m[3]}) vs Rust={m[2]} (est={m[4]})")
 
     print(f"\n--- {keel['concurrent']['workers']}-Worker Concurrent Search QPS & p99 ---")
     print(f"{'Scenario':<22} {'Keel QPS':>12} {'Rust QPS':>12} {'Speedup':>10} {'Keel p99':>10} {'Rust p99':>10} {'AvgHits (K/R)':>14} {'Errors'}")

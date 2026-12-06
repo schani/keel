@@ -211,32 +211,33 @@ func runIndex(baseURL, datasetPath string) (*IndexResult, error) {
 	}, nil
 }
 
-func runIncremental(baseURL string) (*IncrementalResult, error) {
+func runIncremental(baseURL, datasetPath string) (*IncrementalResult, error) {
 	client := makeClient(4)
 	beforeCount, err := getIndexDocCount(client, baseURL)
 	if err != nil {
 		return nil, err
 	}
 
-	// Build 100-doc incremental batch: 50 brand-new docs + 50 overwrites of existing movie IDs
-	// Fetch 50 existing movie IDs first via a deterministic query.
-	code, respBody, err := doJSON(client, "POST", baseURL+"/indexes/movies/search", []byte(`{"q":"","limit":50}`))
-	if err != nil || code != 200 {
-		return nil, fmt.Errorf("fetch existing IDs failed: code=%d err=%v", code, err)
+	// Load the first 50 movie IDs deterministically from movies.json so Keel and Rust
+	// overwrite the exact same 50 existing documents regardless of internal doc order.
+	raw, err := os.ReadFile(datasetPath)
+	if err != nil {
+		return nil, fmt.Errorf("read dataset %s: %w", datasetPath, err)
 	}
-	var existingResp struct {
-		Hits []map[string]any `json:"hits"`
+	var corpus []struct {
+		ID any `json:"id"`
 	}
-	if err := json.Unmarshal(respBody, &existingResp); err != nil {
-		return nil, err
+	if err := json.Unmarshal(raw, &corpus); err != nil {
+		return nil, fmt.Errorf("parse dataset %s: %w", datasetPath, err)
 	}
+	if len(corpus) < 50 {
+		return nil, fmt.Errorf("dataset has only %d docs, need at least 50", len(corpus))
+	}
+
 	batch := make([]map[string]any, 0, 100)
-	for i, h := range existingResp.Hits {
-		if i >= 50 {
-			break
-		}
+	for i := 0; i < 50; i++ {
 		batch = append(batch, map[string]any{
-			"id":           h["id"],
+			"id":           corpus[i].ID,
 			"title":        fmt.Sprintf("Updated Benchmark Film %d", i),
 			"overview":     fmt.Sprintf("Revised director cut edition number %d featuring remastered soundtrack", i),
 			"genres":       []string{"Action", "Drama"},
@@ -266,7 +267,7 @@ func runIncremental(baseURL string) (*IncrementalResult, error) {
 
 	// 1. Timed incremental upsert of 100 documents (50 overwrites + 50 inserts)
 	tUpsert := time.Now()
-	code, respBody, err = doJSON(client, "POST", baseURL+"/indexes/movies/documents", upsertPayload)
+	code, respBody, err := doJSON(client, "POST", baseURL+"/indexes/movies/documents", upsertPayload)
 	if err != nil || (code != 202 && code != 200) {
 		return nil, fmt.Errorf("incremental upsert code=%d err=%v body=%s", code, err, string(respBody))
 	}
@@ -284,6 +285,34 @@ func runIncremental(baseURL string) (*IncrementalResult, error) {
 	}
 	if afterUpsert != beforeCount+50 {
 		return nil, fmt.Errorf("after upsert doc count=%d, expected %d", afterUpsert, beforeCount+50)
+	}
+
+	// Verify overwritten doc & newly inserted sentinel doc are searchable
+	checkHitTitle := func(q, wantTitle string) error {
+		c, b, e := doJSON(client, "POST", baseURL+"/indexes/movies/search", []byte(fmt.Sprintf(`{"q":%q,"limit":10}`, q)))
+		if e != nil || c != 200 {
+			return fmt.Errorf("search %q failed: code=%d err=%v body=%s", q, c, e, string(b))
+		}
+		var r struct {
+			Hits []struct {
+				Title string `json:"title"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return fmt.Errorf("parse search %q: %w", q, err)
+		}
+		for _, h := range r.Hits {
+			if h.Title == wantTitle {
+				return nil
+			}
+		}
+		return fmt.Errorf("search %q missing expected hit %q (got %+v)", q, wantTitle, r.Hits)
+	}
+	if err := checkHitTitle("Updated Benchmark Film 0", "Updated Benchmark Film 0"); err != nil {
+		return nil, fmt.Errorf("post-upsert overwrite verification failed: %w", err)
+	}
+	if err := checkHitTitle("Quantum Horizon Chronicle 49", "Quantum Horizon Chronicle 49"); err != nil {
+		return nil, fmt.Errorf("post-upsert insert verification failed: %w", err)
 	}
 
 	// 2. Timed incremental batch delete of 20 documents
@@ -311,6 +340,33 @@ func runIncremental(baseURL string) (*IncrementalResult, error) {
 	}
 	if finalCount != beforeCount+30 {
 		return nil, fmt.Errorf("after delete doc count=%d, expected %d", finalCount, beforeCount+30)
+	}
+
+	// Verify deleted doc 99000001 is gone from GET and search, while surviving doc 99000050 remains
+	code, _, err = doJSON(client, "GET", baseURL+"/indexes/movies/documents/99000001", nil)
+	if err != nil || code != 404 {
+		return nil, fmt.Errorf("deleted doc 99000001 expected 404, got code=%d err=%v", code, err)
+	}
+	code, srBody, err := doJSON(client, "POST", baseURL+"/indexes/movies/search", []byte(`{"q":"Quantum Horizon Chronicle 0","limit":10}`))
+	if err != nil || code != 200 {
+		return nil, fmt.Errorf("post-delete search failed: code=%d err=%v body=%s", code, err, string(srBody))
+	}
+	var delSearch struct {
+		Hits []struct {
+			ID    int    `json:"id"`
+			Title string `json:"title"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(srBody, &delSearch); err != nil {
+		return nil, fmt.Errorf("parse post-delete search: %w", err)
+	}
+	for _, h := range delSearch.Hits {
+		if h.ID == 99000001 || h.Title == "Quantum Horizon Chronicle 0" {
+			return nil, fmt.Errorf("deleted doc still appears in search hits: %+v", h)
+		}
+	}
+	if err := checkHitTitle("Quantum Horizon Chronicle 49", "Quantum Horizon Chronicle 49"); err != nil {
+		return nil, fmt.Errorf("surviving doc missing after delete: %w", err)
 	}
 
 	return &IncrementalResult{
@@ -561,7 +617,7 @@ func main() {
 		}
 		out.Index = res
 	case "incremental":
-		res, err := runIncremental(*url)
+		res, err := runIncremental(*url, *dataset)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "incremental error: %v\n", err)
 			os.Exit(1)

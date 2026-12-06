@@ -48,6 +48,13 @@ struct KeelSlab {
     uint8_t data[];
 };
 
+typedef struct {
+    int64_t handle;
+    uint8_t kind; /* 0 = mutex, 1 = rwlock */
+} KeelHeldLock;
+
+#define KEEL_MAX_HELD_LOCKS 16
+
 struct KeelTask {
     KeelArena arena;
     sigjmp_buf trap_jmp;
@@ -57,6 +64,12 @@ struct KeelTask {
     _Atomic bool cancelled;
     KeelCapSlot caps[KEEL_MAX_CAPS];
     int32_t cap_count;
+    KeelHeldLock held_locks[KEEL_MAX_HELD_LOCKS];
+    int32_t held_lock_count;
+    KeelClosure trap_cleanup;
+    int64_t trap_cleanup_arg;
+    int64_t last_pace_ns;
+    bool last_read_timed_out;
 };
 
 static _Thread_local KeelTask *tls_task = NULL;
@@ -376,6 +389,7 @@ typedef enum {
     FIBER_RUNNING,
     FIBER_WAITING_IO,
     FIBER_WAITING_TIMER,
+    FIBER_WAITING_IO_TIMER,
     FIBER_DONE
 } FiberState;
 
@@ -397,6 +411,8 @@ struct KeelFiber {
     int64_t wake_ns;
     int wait_fd;
     int reg_read_fd;
+    int consec_reads;
+    bool timed_out;
     KeelFiber *next_ready;
     KeelFiber *next_timer;
     KeelFiber *next_free;
@@ -455,6 +471,18 @@ static void sched_add_timer(KeelSched *s, KeelFiber *f, int64_t wake_ns) {
     cur->next_timer = f;
 }
 
+static void sched_remove_timer(KeelSched *s, KeelFiber *f) {
+    KeelFiber **pp = &s->timers_head;
+    while (*pp) {
+        if (*pp == f) {
+            *pp = f->next_timer;
+            f->next_timer = NULL;
+            return;
+        }
+        pp = &(*pp)->next_timer;
+    }
+}
+
 static KeelFiber *fiber_acquire(KeelSched *s) {
     KeelFiber *f;
     if (s->free_fibers) {
@@ -484,8 +512,16 @@ static KeelFiber *fiber_acquire(KeelSched *s) {
     f->task.deadline_ns = 0;
     atomic_store_explicit(&f->task.cancelled, false, memory_order_relaxed);
     f->task.cap_count = 0;
+    f->task.held_lock_count = 0;
+    f->task.trap_cleanup.fn = NULL;
+    f->task.trap_cleanup.env = NULL;
+    f->task.trap_cleanup_arg = 0;
+    f->task.last_pace_ns = 0;
+    f->task.last_read_timed_out = false;
     f->active_task = &f->task;
     f->reg_read_fd = -1;
+    f->consec_reads = 0;
+    f->timed_out = false;
     f->has_trap = false;
     f->trap_msg = NULL;
     f->result = 0;
@@ -539,6 +575,15 @@ static void sched_yield_current(void) {
     keel_ctx_switch(&f->ctx, &s->sched_ctx);
 }
 
+static void sched_sleep_ns(int64_t ns) {
+    KeelSched *s = tls_sched;
+    if (!s || ns <= 0) return;
+    KeelFiber *f = s->current;
+    f->consec_reads = 0;
+    sched_add_timer(s, f, keel_clock_mono_ns() + ns);
+    sched_yield_current();
+}
+
 static bool sched_wait_fd(int fd, int16_t filter) {
     KeelSched *s = tls_sched;
     KeelFiber *f = s->current;
@@ -558,10 +603,43 @@ static bool sched_wait_fd(int fd, int16_t filter) {
             return false;
         }
     }
+    f->consec_reads = 0;
     f->state = FIBER_WAITING_IO;
     f->wait_fd = fd;
     sched_yield_current();
     return true;
+}
+
+/* Returns 1 if IO became ready, 0 if timed out, -1 on kqueue error. */
+static int sched_wait_fd_timeout(int fd, int16_t filter, int64_t timeout_ms) {
+    if (timeout_ms <= 0) {
+        return sched_wait_fd(fd, filter) ? 1 : -1;
+    }
+    KeelSched *s = tls_sched;
+    KeelFiber *f = s->current;
+    if (filter == EVFILT_READ) {
+        if (f->reg_read_fd != fd) {
+            struct kevent ev;
+            EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, f);
+            if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
+                return -1;
+            }
+            f->reg_read_fd = fd;
+        }
+    } else {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)fd, filter, EV_ADD | EV_ONESHOT, 0, 0, f);
+        if (kevent(s->kq, &ev, 1, NULL, 0, NULL) < 0) {
+            return -1;
+        }
+    }
+    f->consec_reads = 0;
+    f->timed_out = false;
+    sched_add_timer(s, f, keel_clock_mono_ns() + timeout_ms * 1000000LL);
+    f->state = FIBER_WAITING_IO_TIMER;
+    f->wait_fd = fd;
+    sched_yield_current();
+    return f->timed_out ? 0 : 1;
 }
 
 static void sched_run(KeelSched *s) {
@@ -574,44 +652,62 @@ static void sched_run(KeelSched *s) {
             KeelFiber *tf = s->timers_head;
             s->timers_head = tf->next_timer;
             tf->next_timer = NULL;
-            sched_push_ready(s, tf);
+            if (tf->state == FIBER_WAITING_IO_TIMER) {
+                tf->timed_out = true;
+                sched_push_ready(s, tf);
+            } else if (tf->state == FIBER_WAITING_TIMER) {
+                sched_push_ready(s, tf);
+            }
         }
 
-        /* 2. Run all ready fibers */
-        KeelFiber *f;
-        while ((f = sched_pop_ready(s)) != NULL) {
-            s->current = f;
-            tls_task = f->active_task ? f->active_task : &f->task;
-            f->state = FIBER_RUNNING;
-            keel_ctx_switch(&s->sched_ctx, &f->ctx);
-            f->active_task = tls_task;
-            s->current = NULL;
-            tls_task = NULL;
-            if (f->state == FIBER_DONE && f->reusable) {
-                fiber_release(s, f);
+        /* 2. Run one bounded pass of currently ready fibers */
+        KeelFiber *batch_end = s->ready_tail;
+        if (batch_end) {
+            for (;;) {
+                KeelFiber *f = sched_pop_ready(s);
+                if (!f) break;
+                s->current = f;
+                tls_task = f->active_task ? f->active_task : &f->task;
+                f->state = FIBER_RUNNING;
+                keel_ctx_switch(&s->sched_ctx, &f->ctx);
+                f->active_task = tls_task;
+                s->current = NULL;
+                tls_task = NULL;
+                bool done_batch = (f == batch_end);
+                if (f->state == FIBER_DONE && f->reusable) {
+                    fiber_release(s, f);
+                }
+                if (done_batch) break;
             }
         }
 
         if (s->active_fibers <= 0 || atomic_load(&g_server_stop)) break;
 
-        /* 3. Poll kqueue until next IO event or timer */
+        /* 3. Poll kqueue (non-blocking if fibers remain ready, else until IO or timer) */
         struct timespec ts;
-        struct timespec *ts_ptr = NULL;
-        int64_t timeout_ns = 100 * 1000000LL; /* 100ms heartbeat for clean shutdown */
-        if (s->timers_head) {
-            int64_t diff = s->timers_head->wake_ns - keel_clock_mono_ns();
-            if (diff < 0) diff = 0;
-            if (diff < timeout_ns) timeout_ns = diff;
+        if (s->ready_head) {
+            ts.tv_sec = 0;
+            ts.tv_nsec = 0;
+        } else {
+            int64_t timeout_ns = 100 * 1000000LL; /* 100ms heartbeat for clean shutdown */
+            if (s->timers_head) {
+                int64_t diff = s->timers_head->wake_ns - keel_clock_mono_ns();
+                if (diff < 0) diff = 0;
+                if (diff < timeout_ns) timeout_ns = diff;
+            }
+            ts.tv_sec = timeout_ns / 1000000000LL;
+            ts.tv_nsec = timeout_ns % 1000000000LL;
         }
-        ts.tv_sec = timeout_ns / 1000000000LL;
-        ts.tv_nsec = timeout_ns % 1000000000LL;
-        ts_ptr = &ts;
 
-        int n = kevent(s->kq, NULL, 0, events, 128, ts_ptr);
+        int n = kevent(s->kq, NULL, 0, events, 128, &ts);
         if (n > 0) {
             for (int i = 0; i < n; i++) {
                 KeelFiber *wf = (KeelFiber *)events[i].udata;
-                if (wf && wf->state == FIBER_WAITING_IO) {
+                if (wf && (wf->state == FIBER_WAITING_IO || wf->state == FIBER_WAITING_IO_TIMER)) {
+                    if (wf->state == FIBER_WAITING_IO_TIMER) {
+                        sched_remove_timer(s, wf);
+                        wf->timed_out = false;
+                    }
                     sched_push_ready(s, wf);
                 }
             }
@@ -644,6 +740,19 @@ static void set_nonblocking(int fd) {
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+void keel_task_set_trap_cleanup(KeelClosure cleanup, int64_t arg) {
+    KeelTask *t = cur_task();
+    t->trap_cleanup = cleanup;
+    t->trap_cleanup_arg = arg;
+}
+
+void keel_task_clear_trap_cleanup(void) {
+    KeelTask *t = cur_task();
+    t->trap_cleanup.fn = NULL;
+    t->trap_cleanup.env = NULL;
+    t->trap_cleanup_arg = 0;
+}
+
 static void conn_fiber_entry(void *arg) {
     ConnFiberArg *ca = (ConnFiberArg *)arg;
     int fd = ca->fd;
@@ -658,8 +767,30 @@ static void conn_fiber_entry(void *arg) {
     } else {
         t->has_trap_handler = false;
         t->arena.max_bytes = 0;
+        /* Unwind any Mutex/RwLock held across the faulting trap in LIFO order */
+        while (t->held_lock_count > 0) {
+            KeelHeldLock hl = t->held_locks[--t->held_lock_count];
+            if (hl.kind == 0) {
+                pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)hl.handle);
+            } else {
+                pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)hl.handle);
+            }
+        }
+        keel_arena_reset(&t->arena);
+        if (t->trap_cleanup.fn) {
+            KeelClosure cl = t->trap_cleanup;
+            int64_t carg = t->trap_cleanup_arg;
+            t->trap_cleanup.fn = NULL;
+            t->trap_cleanup.env = NULL;
+            t->trap_cleanup_arg = 0;
+            KeelNetConnFn cfn = (KeelNetConnFn)cl.fn;
+            cfn(cl.env, carg);
+        }
         if (jv == 2 && t->trap_msg) free((void *)t->trap_msg);
     }
+    t->trap_cleanup.fn = NULL;
+    t->trap_cleanup.env = NULL;
+    t->trap_cleanup_arg = 0;
     close(fd);
 }
 
@@ -918,34 +1049,59 @@ int64_t keel_net_connect(KeelStr host, int64_t port) {
     return (int64_t)fd;
 }
 
-KeelStr keel_net_read(int64_t fd, int64_t max_bytes) {
+static inline void net_maybe_cooperative_yield(void) {
+    if (tls_sched && tls_sched->current) {
+        KeelFiber *f = tls_sched->current;
+        if (++f->consec_reads >= 16) {
+            f->consec_reads = 0;
+            sched_push_ready(tls_sched, f);
+            sched_yield_current();
+        }
+    }
+}
+
+bool keel_net_last_timed_out(void) {
+    return cur_task()->last_read_timed_out;
+}
+
+KeelStr keel_net_read_timed(int64_t fd, int64_t max_bytes, int64_t timeout_ms) {
+    KeelTask *t = cur_task();
+    t->last_read_timed_out = false;
     if (max_bytes <= 0) return (KeelStr){ .ptr = "", .len = 0 };
+    net_maybe_cooperative_yield();
     size_t req_sz = (size_t)max_bytes + 1;
     char *buf = (char *)keel_alloc(req_sz);
     for (;;) {
         ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
         if (n >= 0) {
             buf[n] = '\0';
-            arena_shrink_tail(&cur_task()->arena, buf, req_sz, (size_t)n + 1);
+            arena_shrink_tail(&t->arena, buf, req_sz, (size_t)n + 1);
             return (KeelStr){ .ptr = buf, .len = (int64_t)n };
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (tls_sched) {
-                if (!sched_wait_fd((int)fd, EVFILT_READ)) {
-                    arena_shrink_tail(&cur_task()->arena, buf, req_sz, 1);
-                    return (KeelStr){ .ptr = "", .len = 0 };
-                }
-                continue;
+                int wr = sched_wait_fd_timeout((int)fd, EVFILT_READ, timeout_ms);
+                if (wr == 1) continue;
+                if (wr == 0) t->last_read_timed_out = true;
+                arena_shrink_tail(&t->arena, buf, req_sz, 1);
+                return (KeelStr){ .ptr = "", .len = 0 };
             }
         }
         if (errno == EINTR) continue;
-        arena_shrink_tail(&cur_task()->arena, buf, req_sz, 1);
+        arena_shrink_tail(&t->arena, buf, req_sz, 1);
         return (KeelStr){ .ptr = "", .len = 0 };
     }
 }
 
+KeelStr keel_net_read(int64_t fd, int64_t max_bytes) {
+    return keel_net_read_timed(fd, max_bytes, 0);
+}
+
 KeelStr keel_net_read_append(int64_t fd, KeelStr prefix, int64_t max_bytes) {
+    KeelTask *t = cur_task();
+    t->last_read_timed_out = false;
     if (max_bytes <= 0) return prefix;
+    net_maybe_cooperative_yield();
     size_t plen = prefix.len > 0 ? (size_t)prefix.len : 0;
     size_t req_sz = plen + (size_t)max_bytes + 1;
     char *buf = (char *)keel_alloc(req_sz);
@@ -954,25 +1110,58 @@ KeelStr keel_net_read_append(int64_t fd, KeelStr prefix, int64_t max_bytes) {
         ssize_t n = recv((int)fd, buf + plen, (size_t)max_bytes, 0);
         if (n > 0) {
             buf[plen + (size_t)n] = '\0';
-            arena_shrink_tail(&cur_task()->arena, buf, req_sz, plen + (size_t)n + 1);
+            arena_shrink_tail(&t->arena, buf, req_sz, plen + (size_t)n + 1);
             return (KeelStr){ .ptr = buf, .len = (int64_t)(plen + (size_t)n) };
         }
         if (n == 0) {
-            arena_shrink_tail(&cur_task()->arena, buf, req_sz, 1);
+            arena_shrink_tail(&t->arena, buf, req_sz, 1);
             return (KeelStr){ .ptr = "", .len = 0 };
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (tls_sched) {
                 if (!sched_wait_fd((int)fd, EVFILT_READ)) {
-                    arena_shrink_tail(&cur_task()->arena, buf, req_sz, 1);
+                    arena_shrink_tail(&t->arena, buf, req_sz, 1);
                     return (KeelStr){ .ptr = "", .len = 0 };
                 }
                 continue;
             }
         }
         if (errno == EINTR) continue;
-        arena_shrink_tail(&cur_task()->arena, buf, req_sz, 1);
+        arena_shrink_tail(&t->arena, buf, req_sz, 1);
         return (KeelStr){ .ptr = "", .len = 0 };
+    }
+}
+
+/* Read directly into KeelBuf with zero extra arena slabs. Returns >0 bytes, 0 EOF/err, -2 timeout. */
+int64_t keel_net_read_into_buf(int64_t fd, KeelBuf *b, int64_t max_bytes, int64_t timeout_ms) {
+    KeelTask *t = cur_task();
+    t->last_read_timed_out = false;
+    if (!b || max_bytes <= 0) return 0;
+    net_maybe_cooperative_yield();
+    if (b->len + max_bytes + 1 > b->cap) {
+        keel_buf_grow(b, max_bytes);
+    }
+    for (;;) {
+        ssize_t n = recv((int)fd, b->buf + b->len, (size_t)max_bytes, 0);
+        if (n > 0) {
+            b->len += (int64_t)n;
+            b->buf[b->len] = '\0';
+            return (int64_t)n;
+        }
+        if (n == 0) return 0;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (tls_sched) {
+                int wr = sched_wait_fd_timeout((int)fd, EVFILT_READ, timeout_ms);
+                if (wr == 1) continue;
+                if (wr == 0) {
+                    t->last_read_timed_out = true;
+                    return -2;
+                }
+                return 0;
+            }
+        }
+        if (errno == EINTR) continue;
+        return 0;
     }
 }
 
@@ -1606,6 +1795,18 @@ bool keel_fs_write(KeelStr path, KeelStr content) {
     return true;
 }
 
+static inline int keel_fd_fullsync(int fd) {
+#ifdef __APPLE__
+    int rc = fcntl(fd, F_FULLFSYNC);
+    if (rc == -1 && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL)) {
+        rc = fsync(fd);
+    }
+    return rc;
+#else
+    return fsync(fd);
+#endif
+}
+
 bool keel_fs_write_sync(KeelStr path, KeelStr content) {
     const char *p = keel_str_to_cstr(path);
     size_t plen = strlen(p);
@@ -1633,12 +1834,7 @@ bool keel_fs_write_sync(KeelStr path, KeelStr content) {
             return false;
         }
     }
-#ifdef __APPLE__
-    int rc = fcntl(fd, F_FULLFSYNC);
-    if (rc == -1) rc = fsync(fd);
-#else
-    int rc = fsync(fd);
-#endif
+    int rc = keel_fd_fullsync(fd);
     if (close(fd) != 0) rc = -1;
     if (rc != 0) {
         unlink(tmp);
@@ -1654,21 +1850,26 @@ bool keel_fs_write_sync(KeelStr path, KeelStr content) {
 
     /* Sync parent directory so the renamed entry is durable across power loss */
     const char *slash = strrchr(p, '/');
-    if (slash && slash > p) {
-        size_t dlen = (size_t)(slash - p);
-        char *dir = (char *)malloc(dlen + 1);
-        if (dir) {
+    char *dir = NULL;
+    const char *dir_path = ".";
+    if (slash) {
+        if (slash == p) {
+            dir_path = "/";
+        } else {
+            size_t dlen = (size_t)(slash - p);
+            dir = (char *)malloc(dlen + 1);
+            if (!dir) return false;
             memcpy(dir, p, dlen);
             dir[dlen] = '\0';
-            int dfd = open(dir, O_RDONLY);
-            if (dfd >= 0) {
-                fsync(dfd);
-                close(dfd);
-            }
-            free(dir);
+            dir_path = dir;
         }
     }
-    return true;
+    int dfd = open(dir_path, O_RDONLY);
+    if (dir) free(dir);
+    if (dfd < 0) return false;
+    int drc = keel_fd_fullsync(dfd);
+    if (close(dfd) != 0) drc = -1;
+    return drc == 0;
 }
 
 int64_t keel_fs_open_ro(KeelStr path) {
@@ -2206,12 +2407,40 @@ int64_t keel_mutex_new(void) {
     return (int64_t)(uintptr_t)m;
 }
 
+static inline void task_track_lock(int64_t h, uint8_t kind) {
+    KeelTask *t = cur_task();
+    if (t->held_lock_count < KEEL_MAX_HELD_LOCKS) {
+        t->held_locks[t->held_lock_count].handle = h;
+        t->held_locks[t->held_lock_count].kind = kind;
+        t->held_lock_count++;
+    }
+}
+
+static inline void task_untrack_lock(int64_t h, uint8_t kind) {
+    KeelTask *t = cur_task();
+    for (int32_t i = t->held_lock_count - 1; i >= 0; i--) {
+        if (t->held_locks[i].handle == h && t->held_locks[i].kind == kind) {
+            t->held_lock_count--;
+            if (i < t->held_lock_count) {
+                t->held_locks[i] = t->held_locks[t->held_lock_count];
+            }
+            return;
+        }
+    }
+}
+
 void keel_mutex_lock(int64_t h) {
-    if (h) pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)h);
+    if (h) {
+        pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)h);
+        task_track_lock(h, 0);
+    }
 }
 
 void keel_mutex_unlock(int64_t h) {
-    if (h) pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)h);
+    if (h) {
+        task_untrack_lock(h, 0);
+        pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)h);
+    }
 }
 
 int64_t keel_rwlock_new(void) {
@@ -2222,19 +2451,31 @@ int64_t keel_rwlock_new(void) {
 }
 
 void keel_rwlock_rlock(int64_t h) {
-    if (h) pthread_rwlock_rdlock((pthread_rwlock_t *)(uintptr_t)h);
+    if (h) {
+        pthread_rwlock_rdlock((pthread_rwlock_t *)(uintptr_t)h);
+        task_track_lock(h, 1);
+    }
 }
 
 void keel_rwlock_runlock(int64_t h) {
-    if (h) pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)h);
+    if (h) {
+        task_untrack_lock(h, 1);
+        pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)h);
+    }
 }
 
 void keel_rwlock_wlock(int64_t h) {
-    if (h) pthread_rwlock_wrlock((pthread_rwlock_t *)(uintptr_t)h);
+    if (h) {
+        pthread_rwlock_wrlock((pthread_rwlock_t *)(uintptr_t)h);
+        task_track_lock(h, 1);
+    }
 }
 
 void keel_rwlock_wunlock(int64_t h) {
-    if (h) pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)h);
+    if (h) {
+        task_untrack_lock(h, 1);
+        pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)h);
+    }
 }
 
 int64_t keel_atomic_new(int64_t init) {
@@ -2586,9 +2827,8 @@ void keel_strmap_free(int64_t h) {
 #define KEEL_OUTBUF_MED_CAP          65536u
 #define KEEL_OUTBUF_MMAP_CHUNK       (128u * 1024u)
 #define KEEL_OUTBUF_PACE_HIGH        (1024u * 1024u)
-#define KEEL_OUTBUF_PACE_LOW         (512u * 1024u)
 #define KEEL_OUTBUF_ACTIVE_WINDOW_NS (5LL * 1000000LL)
-#define KEEL_OUTBUF_PACE_WAIT_NS     (1000000LL)
+#define KEEL_OUTBUF_PACE_WAIT_NS     (50000LL)
 
 typedef struct KeelOutChunk {
     struct KeelOutChunk *next;
@@ -2603,11 +2843,12 @@ typedef struct KeelOutChunk {
 typedef struct {
     _Atomic bool mu_init;
     pthread_mutex_t mu;
-    pthread_cond_t drain_cv;
     uint32_t gen;
     _Atomic uint32_t gen_atomic;
     _Atomic size_t len_atomic;
     _Atomic bool closed_atomic;
+    _Atomic bool armed;
+    _Atomic bool in_use;
     int fd;
     KeelOutChunk *q_head;
     KeelOutChunk *q_tail;
@@ -2616,10 +2857,7 @@ typedef struct {
     size_t max_pending;
     uint64_t total_sent;
     int64_t stall_since_ns;
-    int waiters;
     bool closed;
-    bool armed;
-    bool in_use;
 } KeelOutBuf;
 
 static KeelOutBuf g_outbufs[KEEL_OUTBUF_SLOTS];
@@ -2628,10 +2866,16 @@ static uint32_t g_outbuf_next = 0;
 static _Atomic uint32_t g_outbuf_hi_water = 0;
 static pthread_once_t g_drain_once = PTHREAD_ONCE_INIT;
 static int g_drain_kqs[KEEL_DRAIN_SHARDS] = { -1, -1, -1, -1 };
+static bool g_drain_ready = false;
 
 static inline int outbuf_kq_for_fd(int fd) {
     if (fd < 0) return -1;
-    return g_drain_kqs[fd & (KEEL_DRAIN_SHARDS - 1)];
+    int kq = g_drain_kqs[fd & (KEEL_DRAIN_SHARDS - 1)];
+    if (kq >= 0) return kq;
+    for (int i = 0; i < KEEL_DRAIN_SHARDS; i++) {
+        if (g_drain_kqs[i] >= 0) return g_drain_kqs[i];
+    }
+    return -1;
 }
 
 static KeelOutBuf *outbuf_lock(int64_t h) {
@@ -2641,20 +2885,34 @@ static KeelOutBuf *outbuf_lock(int64_t h) {
     KeelOutBuf *ob = &g_outbufs[idx];
     if (!atomic_load_explicit(&ob->mu_init, memory_order_acquire)) return NULL;
     pthread_mutex_lock(&ob->mu);
-    if (!ob->in_use || ob->gen != gen) {
+    if (!atomic_load_explicit(&ob->in_use, memory_order_relaxed) || ob->gen != gen) {
         pthread_mutex_unlock(&ob->mu);
         return NULL;
     }
     return ob;
 }
 
+static void outbuf_clear_queue_locked(KeelOutBuf *ob, bool allow_spare);
+
+static void outbuf_mark_closed_locked(KeelOutBuf *ob) {
+    ob->closed = true;
+    atomic_store_explicit(&ob->closed_atomic, true, memory_order_relaxed);
+    outbuf_clear_queue_locked(ob, false);
+    if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
+}
+
 static void outbuf_arm_locked(KeelOutBuf *ob, int64_t h) {
+    if (ob->len > 0 && ob->stall_since_ns == 0) {
+        ob->stall_since_ns = keel_clock_mono_ns();
+    }
     int kq = outbuf_kq_for_fd(ob->fd);
-    if (!ob->armed && !ob->closed && ob->fd >= 0 && kq >= 0) {
+    if (!atomic_load_explicit(&ob->armed, memory_order_relaxed) && !ob->closed && ob->fd >= 0 && kq >= 0) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)ob->fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, (void *)(intptr_t)h);
         if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) {
-            ob->armed = true;
+            atomic_store_explicit(&ob->armed, true, memory_order_release);
+        } else if (errno == EBADF || errno == ENOENT || errno == EPIPE) {
+            outbuf_mark_closed_locked(ob);
         }
     }
 }
@@ -2724,14 +2982,6 @@ static void outbuf_clear_queue_locked(KeelOutBuf *ob, bool allow_spare) {
     ob->q_tail = NULL;
     ob->len = 0;
     atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
-}
-
-static void outbuf_mark_closed_locked(KeelOutBuf *ob) {
-    ob->closed = true;
-    atomic_store_explicit(&ob->closed_atomic, true, memory_order_relaxed);
-    outbuf_clear_queue_locked(ob, false);
-    if (ob->fd >= 0) shutdown(ob->fd, SHUT_RD);
-    if (ob->waiters > 0) pthread_cond_broadcast(&ob->drain_cv);
 }
 
 static bool outbuf_queue_append_locked(KeelOutBuf *ob, const char *p, size_t n) {
@@ -2806,9 +3056,6 @@ static void outbuf_drain_locked(KeelOutBuf *ob, int64_t h) {
             ob->total_sent += (uint64_t)n;
             ob->stall_since_ns = 0;
             outbuf_consume_locked(ob, (size_t)n);
-            if (ob->waiters > 0 && ob->len <= KEEL_OUTBUF_PACE_LOW) {
-                pthread_cond_broadcast(&ob->drain_cv);
-            }
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -2831,11 +3078,21 @@ static void outbuf_sweep_deadlines(int shard_id) {
     for (uint32_t idx = (uint32_t)shard_id; idx < hi; idx += KEEL_DRAIN_SHARDS) {
         KeelOutBuf *ob = &g_outbufs[idx];
         if (!atomic_load_explicit(&ob->mu_init, memory_order_acquire)) continue;
-        if (!ob->in_use || atomic_load_explicit(&ob->closed_atomic, memory_order_relaxed) || !ob->armed) continue;
+        if (!atomic_load_explicit(&ob->in_use, memory_order_acquire) ||
+            atomic_load_explicit(&ob->closed_atomic, memory_order_relaxed) ||
+            atomic_load_explicit(&ob->len_atomic, memory_order_relaxed) == 0) {
+            continue;
+        }
         pthread_mutex_lock(&ob->mu);
-        if (ob->in_use && !ob->closed && ob->len > 0 && ob->stall_since_ns > 0 &&
-            (now - ob->stall_since_ns) >= KEEL_OUTBUF_WRITE_DEADLINE_NS) {
-            outbuf_mark_closed_locked(ob);
+        if (atomic_load_explicit(&ob->in_use, memory_order_relaxed) && !ob->closed && ob->len > 0) {
+            if (ob->stall_since_ns == 0) {
+                ob->stall_since_ns = now;
+            } else if ((now - ob->stall_since_ns) >= KEEL_OUTBUF_WRITE_DEADLINE_NS) {
+                outbuf_mark_closed_locked(ob);
+            } else if (!atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
+                int64_t h = (((int64_t)ob->gen) << 16) | (int64_t)idx;
+                outbuf_drain_locked(ob, h);
+            }
         }
         pthread_mutex_unlock(&ob->mu);
     }
@@ -2854,7 +3111,7 @@ static void *outbuf_drain_thread(void *arg) {
                 int64_t h = (int64_t)(intptr_t)evs[i].udata;
                 KeelOutBuf *ob = outbuf_lock(h);
                 if (!ob) continue;
-                ob->armed = false;
+                atomic_store_explicit(&ob->armed, false, memory_order_release);
                 if ((evs[i].flags & EV_EOF) && ob->len == 0) {
                     outbuf_mark_closed_locked(ob);
                 } else {
@@ -2879,18 +3136,27 @@ static void outbuf_drain_start(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int started = 0;
     for (int i = 0; i < KEEL_DRAIN_SHARDS; i++) {
-        g_drain_kqs[i] = kqueue();
-        if (g_drain_kqs[i] >= 0) {
+        int kq = kqueue();
+        if (kq >= 0) {
+            g_drain_kqs[i] = kq;
             pthread_t th;
-            pthread_create(&th, &attr, outbuf_drain_thread, (void *)(intptr_t)i);
+            if (pthread_create(&th, &attr, outbuf_drain_thread, (void *)(intptr_t)i) == 0) {
+                started++;
+            } else {
+                close(kq);
+                g_drain_kqs[i] = -1;
+            }
         }
     }
+    g_drain_ready = (started > 0);
     pthread_attr_destroy(&attr);
 }
 
 int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
     pthread_once(&g_drain_once, outbuf_drain_start);
+    if (!g_drain_ready) return 0;
     pthread_mutex_lock(&g_outbuf_alloc_mu);
     int64_t handle = 0;
     for (uint32_t tries = 0; tries < KEEL_OUTBUF_SLOTS; tries++) {
@@ -2898,11 +3164,10 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
         KeelOutBuf *ob = &g_outbufs[idx];
         if (!atomic_load_explicit(&ob->mu_init, memory_order_relaxed)) {
             pthread_mutex_init(&ob->mu, NULL);
-            pthread_cond_init(&ob->drain_cv, NULL);
             atomic_store_explicit(&ob->mu_init, true, memory_order_release);
         }
         pthread_mutex_lock(&ob->mu);
-        if (!ob->in_use && ob->waiters == 0) {
+        if (!atomic_load_explicit(&ob->in_use, memory_order_relaxed)) {
             g_outbuf_next = (idx + 1) & (KEEL_OUTBUF_SLOTS - 1);
             uint32_t hi = atomic_load_explicit(&g_outbuf_hi_water, memory_order_relaxed);
             if (idx + 1 > hi) {
@@ -2918,11 +3183,11 @@ int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending) {
             ob->total_sent = 0;
             ob->stall_since_ns = 0;
             ob->closed = false;
-            ob->armed = false;
-            ob->in_use = true;
+            atomic_store_explicit(&ob->armed, false, memory_order_relaxed);
             atomic_store_explicit(&ob->len_atomic, 0, memory_order_relaxed);
             atomic_store_explicit(&ob->closed_atomic, false, memory_order_relaxed);
             atomic_store_explicit(&ob->gen_atomic, ob->gen, memory_order_release);
+            atomic_store_explicit(&ob->in_use, true, memory_order_release);
             handle = (((int64_t)ob->gen) << 16) | (int64_t)idx;
             pthread_mutex_unlock(&ob->mu);
             break;
@@ -2958,7 +3223,7 @@ static bool outbuf_append_parts(int64_t h,
     /* Zero-copy direct send / scatter-gather sendmsg for batched writes (>= 16KB) or immediate flush */
     bool tried_send = false;
     bool hit_eagain = false;
-    if (!ob->armed && (flush_now || total >= 16384u)) {
+    if (!atomic_load_explicit(&ob->armed, memory_order_relaxed) && (flush_now || total >= 16384u)) {
         struct iovec iov[16];
         int iovcnt = 0;
         bool queue_fits = true;
@@ -3002,9 +3267,6 @@ static bool outbuf_append_parts(int64_t h,
                 if (sent >= s2) { sent -= s2; s2 = 0; } else { p2 += sent; s2 -= sent; sent = 0; }
                 if (sent >= s3) { s3 = 0; } else { p3 += sent; s3 -= sent; }
                 total = s1 + s2 + s3;
-                if (ob->waiters > 0 && ob->len <= KEEL_OUTBUF_PACE_LOW) {
-                    pthread_cond_broadcast(&ob->drain_cv);
-                }
                 if (total == 0 && ob->len == 0) {
                     pthread_mutex_unlock(&ob->mu);
                     return true;
@@ -3042,10 +3304,14 @@ static bool outbuf_append_parts(int64_t h,
             return false;
         }
     }
-    if (ob->len > 0 && !ob->armed) {
+    if (ob->len > 0 && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
         if (!hit_eagain && (flush_now || (!tried_send && ob->len >= 65536u))) {
             outbuf_drain_locked(ob, h);
         } else if (hit_eagain || flush_now || tried_send) {
+            /* Partial direct send or EAGAIN: ensure write deadline clock starts before arming */
+            if (ob->stall_since_ns == 0) {
+                ob->stall_since_ns = keel_clock_mono_ns();
+            }
             outbuf_arm_locked(ob, h);
         }
     }
@@ -3073,37 +3339,34 @@ bool keel_net_outbuf_write_now(int64_t h, KeelStr data) {
 bool keel_net_outbuf_flush(int64_t h) {
     KeelOutBuf *ob = outbuf_lock(h);
     if (!ob) return false;
-    if (!ob->closed && ob->len > 0 && !ob->armed) {
+    if (!ob->closed && ob->len > 0 && !atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
         outbuf_drain_locked(ob, h);
     }
-    /* Active-consumer soft backpressure: keeps RSS low when subscriber is actively draining,
-       while returning immediately (0ns wait) on stalled/dead slow consumers. */
-    if (!ob->closed && ob->len >= KEEL_OUTBUF_PACE_HIGH &&
-        ob->max_pending >= KEEL_OUTBUF_PACE_HIGH * 2u && ob->armed) {
+    /* Fiber-cooperative soft backpressure: never blocks the worker pthread.
+       Yields only the publishing fiber (at most once per 500us across all subscribers)
+       so other connections on the same worker keep full low-latency service. */
+    bool should_pace = false;
+    size_t pace_high = (ob->max_pending * 3u) / 4u;
+    if (pace_high > KEEL_OUTBUF_PACE_HIGH) {
+        pace_high = KEEL_OUTBUF_PACE_HIGH;
+    }
+    if (!ob->closed && pace_high > 0 && ob->len >= pace_high &&
+        atomic_load_explicit(&ob->armed, memory_order_relaxed)) {
         int64_t now = keel_clock_mono_ns();
         if (ob->stall_since_ns == 0 || (now - ob->stall_since_ns) < KEEL_OUTBUF_ACTIVE_WINDOW_NS) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += KEEL_OUTBUF_PACE_WAIT_NS;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            uint32_t expected_gen = ob->gen;
-            ob->waiters++;
-            pthread_cond_timedwait(&ob->drain_cv, &ob->mu, &ts);
-            ob->waiters--;
-            if (!ob->in_use || ob->gen != expected_gen) {
-                pthread_mutex_unlock(&ob->mu);
-                return false;
-            }
-            if (!ob->closed && ob->len > 0 && !ob->armed) {
-                outbuf_drain_locked(ob, h);
+            KeelTask *t = cur_task();
+            if (tls_sched && (now - t->last_pace_ns) >= KEEL_OUTBUF_PACE_WAIT_NS) {
+                t->last_pace_ns = now;
+                should_pace = true;
             }
         }
     }
     bool ok = !ob->closed;
     pthread_mutex_unlock(&ob->mu);
+    if (should_pace) {
+        sched_sleep_ns(KEEL_OUTBUF_PACE_WAIT_NS);
+        ok = !keel_net_outbuf_is_closed(h);
+    }
     return ok;
 }
 
@@ -3129,15 +3392,15 @@ void keel_net_outbuf_close(int64_t h) {
     KeelOutBuf *ob = outbuf_lock(h);
     if (!ob) return;
     int kq = outbuf_kq_for_fd(ob->fd);
-    if (ob->armed && ob->fd >= 0 && kq >= 0) {
+    if (atomic_load_explicit(&ob->armed, memory_order_relaxed) && ob->fd >= 0 && kq >= 0) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)ob->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
         kevent(kq, &ev, 1, NULL, 0, NULL);
-        ob->armed = false;
+        atomic_store_explicit(&ob->armed, false, memory_order_release);
     }
     ob->closed = true;
     atomic_store_explicit(&ob->closed_atomic, true, memory_order_relaxed);
-    ob->in_use = false;
+    atomic_store_explicit(&ob->in_use, false, memory_order_release);
     ob->fd = -1;
     ob->stall_since_ns = 0;
     outbuf_clear_queue_locked(ob, false);
@@ -3148,7 +3411,6 @@ void keel_net_outbuf_close(int64_t h) {
     ob->gen++;
     if (ob->gen == 0) ob->gen = 1;
     atomic_store_explicit(&ob->gen_atomic, ob->gen, memory_order_release);
-    if (ob->waiters > 0) pthread_cond_broadcast(&ob->drain_cv);
     pthread_mutex_unlock(&ob->mu);
 }
 

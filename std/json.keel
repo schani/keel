@@ -259,7 +259,12 @@ fn parse_str_raw(s: String, start: Int) -> ParseRes ! Err {
     err(http_err(400, "JSON_ERROR", "unterminated json string"))
 }
 
-fn parse_value(s: String, start: Int) -> ParseRes ! Err {
+const MAX_JSON_DEPTH: Int = 64
+
+fn parse_value(s: String, start: Int, depth: Int) -> ParseRes ! Err {
+    if depth > MAX_JSON_DEPTH {
+        return err(http_err(400, "JSON_ERROR", "maximum json nesting depth exceeded"))
+    }
     let p = skip_ws(s, start)
     let n = s.len()
     if p >= n {
@@ -291,7 +296,7 @@ fn parse_value(s: String, start: Int) -> ParseRes ! Err {
             if cur >= n || (s.byte_at(cur) as Int) != 58 {
                 return err(http_err(400, "JSON_ERROR", "expected ':' in json object"))
             }
-            let vr = parse_value(s, cur + 1)?
+            let vr = parse_value(s, cur + 1, depth + 1)?
             keys.push(key_s)
             vals.push(vr.val)
             cur = skip_ws(s, vr.next_pos)
@@ -313,7 +318,7 @@ fn parse_value(s: String, start: Int) -> ParseRes ! Err {
             return ok(ParseRes { val: JsonVal.Arr(items), next_pos: cur + 1 })
         }
         while cur < n {
-            let er = parse_value(s, cur)?
+            let er = parse_value(s, cur, depth + 1)?
             items.push(er.val)
             cur = skip_ws(s, er.next_pos)
             if cur < n && (s.byte_at(cur) as Int) == 44 {
@@ -363,7 +368,11 @@ fn parse_value(s: String, start: Int) -> ParseRes ! Err {
 }
 
 pub fn parse(raw: String) -> JsonVal ! Err {
-    let r = parse_value(raw, 0)?
+    let r = parse_value(raw, 0, 0)?
+    let tail = skip_ws(raw, r.next_pos)
+    if tail < raw.len() {
+        return err(http_err(400, "JSON_ERROR", "unexpected trailing tokens in json"))
+    }
     ok(r.val)
 }
 

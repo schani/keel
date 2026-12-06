@@ -541,7 +541,8 @@ pub fn tokenize_words(s: String) -> List[String] {
 
 fn is_hard_sep_at(s: String, i: Int, n: Int) -> Bool {
     let c = s[i]
-    if c == b'.' || c == b'!' || c == b'?' || c == b';' || c == b':' || c == b'\n' || c == b'\r' {
+    if c == b'.' || c == b'!' || c == b'?' || c == b';' || c == b'\n' || c == b'\r' ||
+       c == b'(' || c == b')' || c == b'[' || c == b']' || c == b'{' || c == b'}' || c == b'|' {
         return true
     }
     if c == b',' && i + 1 < n {

@@ -48,12 +48,17 @@ fn new_chunk_state(chunk_bytes: Int) -> ChunkState {
     }
 }
 
+const AUTH_TIMEOUT_MS: Int = 2000
+const PING_INTERVAL_MS: Int = 120000
+const MAX_PINGS_OUT: Int = 2
+
 fn flush_batch(b: Shared[broker.Broker], inout cs: ChunkState,
                touched: SharedVec[net.OutBuf], exhausted: SharedVec[Shared[types.Sub]]) {
     if cs.stage.obs.len() > 0 {
         broker.flush_stage(inout cs.stage, touched)
     }
     if cs.holding_rlock {
+        broker.invalidate_cache(inout cs.stage)
         b.rw.runlock()
         cs.holding_rlock = false
     }
@@ -353,6 +358,9 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
         return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
     }
     let opts = opts_r.unwrap()
+    if opts.protocol < 0 || opts.protocol > 1 {
+        return fatal_err(b, cli.out, "Unsupported Protocol Version", inout cs, touched, exhausted)
+    }
     if opts.no_responders && !opts.headers {
         return fatal_err(b, cli.out, "no responders requires headers support", inout cs, touched, exhausted)
     }
@@ -383,14 +391,27 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
 
 capability Broker: Shared[broker.Broker]
 
+fn cleanup_trapped_client(cid: Int) {
+    let b = Broker.get()
+    broker.remove_client_by_cid(b, cid)
+}
+
 fn handle_conn(fd: Int) {
     let b = Broker.get()
     let cli = broker.register_client(b, fd, DEFAULT_MAX_PENDING)
-    defer { broker.remove_client(b, cli) }
+    os.task_set_trap_cleanup(cleanup_trapped_client, cli.cid)
+    defer {
+        os.task_clear_trap_cleanup()
+        broker.remove_client(b, cli)
+    }
 
     let ob = cli.out
+    if ob.handle == 0 {
+        return
+    }
     let mut flags = cli.flags
     let mut pending_connect_info = false
+    let mut pings_out = 0
 
     // Send NATS server greeting INFO immediately on connect
     if !ob.write_now(broker.info_for_client(b, cli.cid, false)) {
@@ -410,17 +431,27 @@ fn handle_conn(fd: Int) {
     os.arena_reset_current()
 
     while !ob.is_closed() {
+        let authed = (flags & protocol.FLAG_AUTHED) != 0
+        let timeout_ms = if authed { PING_INTERVAL_MS } else { AUTH_TIMEOUT_MS }
         let mut buf = ""
+        let mut timed_out = false
+
         if carry.tail.len() == 0 {
-            buf = net.read(fd, READ_CHUNK_BYTES)
-            if buf.len() == 0 { break }
+            buf = net.read_timed(fd, READ_CHUNK_BYTES, timeout_ms)
+            if buf.len() == 0 {
+                if net.last_timed_out() {
+                    timed_out = true
+                } else {
+                    break
+                }
+            }
         } else {
             // Fast zero-copy append when the needed frame fits in a single READ_CHUNK_BYTES recv;
-            // falls back to amortized Buf growth for large multi-chunk fragmented payloads.
+            // falls back to direct recv into a single target-sized Buf with zero extra slab waste.
             let target = carry.need_bytes
             let tlen = carry.tail.len()
             carry.need_bytes = 0
-            if target <= tlen + READ_CHUNK_BYTES {
+            if target <= tlen + READ_CHUNK_BYTES && authed {
                 let b1 = net.read_append(fd, carry.tail, READ_CHUNK_BYTES)
                 carry.tail = ""
                 if b1.len() <= tlen { break }
@@ -431,34 +462,74 @@ fn handle_conn(fd: Int) {
                     rbuf.push(b1)
                     let mut eof = false
                     while rbuf.len() < target {
-                        let chunk = net.read(fd, READ_CHUNK_BYTES)
-                        if chunk.len() == 0 {
+                        let rem = target - rbuf.len()
+                        let want = if rem > READ_CHUNK_BYTES { READ_CHUNK_BYTES } else { rem }
+                        let got = net.read_into_buf(fd, rbuf, want, timeout_ms)
+                        if got == -2 {
+                            timed_out = true
+                            break
+                        }
+                        if got <= 0 {
                             eof = true
                             break
                         }
-                        rbuf.push(chunk)
                     }
                     if eof { break }
-                    buf = rbuf.finish()
+                    if timed_out {
+                        carry.tail = rbuf.finish()
+                        carry.need_bytes = target
+                    } else {
+                        buf = rbuf.finish()
+                    }
                 }
             } else {
-                let mut rbuf = Buf.new(target + 64)
+                let init_sz = if target > tlen { target + 64 } else { tlen + READ_CHUNK_BYTES + 64 }
+                let mut rbuf = Buf.new(init_sz)
                 rbuf.push(carry.tail)
                 carry.tail = ""
                 let mut eof = false
-                while rbuf.len() < target {
-                    let chunk = net.read(fd, READ_CHUNK_BYTES)
-                    if chunk.len() == 0 {
+                let want_target = if target > tlen { target } else { tlen + 1 }
+                while rbuf.len() < want_target {
+                    let rem = if target > rbuf.len() { target - rbuf.len() } else { READ_CHUNK_BYTES }
+                    let want = if rem > READ_CHUNK_BYTES { READ_CHUNK_BYTES } else { rem }
+                    let got = net.read_into_buf(fd, rbuf, want, timeout_ms)
+                    if got == -2 {
+                        timed_out = true
+                        break
+                    }
+                    if got <= 0 {
                         eof = true
                         break
                     }
-                    rbuf.push(chunk)
                 }
                 if eof { break }
-                buf = rbuf.finish()
+                if timed_out {
+                    carry.tail = rbuf.finish()
+                    carry.need_bytes = target
+                } else {
+                    buf = rbuf.finish()
+                }
             }
         }
 
+        if timed_out {
+            if !authed {
+                let _ = ob.write_now(protocol.err_line("Authentication Timeout"))
+                break
+            }
+            if pings_out >= MAX_PINGS_OUT {
+                let _ = ob.write_now(protocol.err_line("Stale Connection"))
+                break
+            }
+            pings_out += 1
+            if !ob.write_now("PING\r\n") {
+                break
+            }
+            os.arena_reset_current()
+            continue
+        }
+
+        pings_out = 0
         let blen = buf.len()
         let mut pos = 0
         let mut next_need = 0
@@ -470,6 +541,11 @@ fn handle_conn(fd: Int) {
             if blen - pos >= 6 && buf[pos] == b'P' && buf[pos + 1] == b'I' &&
                buf[pos + 2] == b'N' && buf[pos + 3] == b'G' &&
                buf[pos + 4] == b'\r' && buf[pos + 5] == b'\n' {
+                if (flags & protocol.FLAG_AUTHED) == 0 {
+                    let _ = fatal_err(b, ob, "Authorization Violation", inout cs, touched, exhausted)
+                    close_conn = true
+                    break
+                }
                 if cs.holding_rlock || cs.stage.obs.len() > 0 || !touched.is_empty() || !exhausted.is_empty() {
                     flush_batch(b, inout cs, touched, exhausted)
                 }
@@ -542,17 +618,22 @@ fn handle_conn(fd: Int) {
                 if protocol.cmd_eq(buf, line_start, cmd_end, "PUB") {
                     st = handle_pub(b, cli, flags, buf, cmd_end, eol, blen, inout pos, inout next_need, inout cs, touched, exhausted)
                 } else if protocol.cmd_eq(buf, line_start, cmd_end, "PING") {
-                    // Flush all subscriber deliveries BEFORE sending PONG (strict Flush() ordering)
-                    flush_batch(b, inout cs, touched, exhausted)
-                    pos = eol + 2
-                    let ok_p = if !pending_connect_info {
-                        ob.write_now(protocol.PONG_LINE)
+                    if (flags & protocol.FLAG_AUTHED) == 0 {
+                        st = fatal_err(b, ob, "Authorization Violation", inout cs, touched, exhausted)
                     } else {
-                        pending_connect_info = false
-                        ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
+                        // Flush all subscriber deliveries BEFORE sending PONG (strict Flush() ordering)
+                        flush_batch(b, inout cs, touched, exhausted)
+                        pos = eol + 2
+                        let ok_p = if !pending_connect_info {
+                            ob.write_now(protocol.PONG_LINE)
+                        } else {
+                            pending_connect_info = false
+                            ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
+                        }
+                        st = if ok_p { CmdStatus.Continue } else { CmdStatus.Close }
                     }
-                    st = if ok_p { CmdStatus.Continue } else { CmdStatus.Close }
                 } else if protocol.cmd_eq(buf, line_start, cmd_end, "PONG") {
+                    pings_out = 0
                     pos = eol + 2
                     st = CmdStatus.Continue
                 } else {
@@ -592,6 +673,13 @@ fn handle_conn(fd: Int) {
 
 fn main() {
     let args = cli.Args.from_env()
+    let bool_flags = ["-q", "--quiet"]
+    let val_flags = ["-a", "--addr", "-p", "--port", "-w", "--workers", "--max_payload", "--auth", "--user", "--pass"]
+    if let Some(bad) = args.unknown_arg(bool_flags, val_flags) {
+        eprintln("fatal: keel-nats unrecognized option or missing value: " + bad)
+        os.exit_code(1)
+        return
+    }
     let (host, addr_port) = net.parse_host_port(args.str_or("-a", "--addr", "0.0.0.0"), "0.0.0.0", DEFAULT_PORT)
     let port = args.int_or("-p", "--port", addr_port)
     let workers = args.int_or("-w", "--workers", os.cpu_count())

@@ -110,4 +110,50 @@ impl Args {
         }
         fallback
     }
+
+    // Validate all arguments against allowed boolean flags and value-taking option flags.
+    // Returns Some(bad_arg) on the first unrecognized flag/argument or missing option value.
+    pub fn unknown_arg(self, bool_flags: List[String], val_flags: List[String]) -> Option[String] {
+        let n = self.raw.len()
+        let mut i = 0
+        while i < n {
+            let a = self.raw.get(i)
+            let mut matched = false
+            for bf in bool_flags {
+                if a == bf {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                i += 1
+                continue
+            }
+            let mut matched_val_eq = false
+            for vf in val_flags {
+                if a == vf {
+                    if i + 1 >= n {
+                        return Some(a)
+                    }
+                    matched = true
+                    break
+                }
+                let eq = vf + "="
+                if a.starts_with(eq) {
+                    matched_val_eq = true
+                    break
+                }
+            }
+            if matched {
+                i += 2
+                continue
+            }
+            if matched_val_eq {
+                i += 1
+                continue
+            }
+            return Some(a)
+        }
+        None
+    }
 }

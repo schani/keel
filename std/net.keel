@@ -134,6 +134,18 @@ pub fn read_append(fd: Int, prefix: String, max_bytes: Int) -> String {
     os.net_read_append(fd, prefix, max_bytes)
 }
 
+pub fn read_timed(fd: Int, max_bytes: Int, timeout_ms: Int) -> String {
+    os.net_read_timed(fd, max_bytes, timeout_ms)
+}
+
+pub fn last_timed_out() -> Bool {
+    os.net_last_timed_out()
+}
+
+pub fn read_into_buf(fd: Int, buf: Buf, max_bytes: Int, timeout_ms: Int) -> Int {
+    os.net_read_into_buf(fd, buf, max_bytes, timeout_ms)
+}
+
 pub fn write(fd: Int, data: String) -> Int {
     os.net_write(fd, data)
 }

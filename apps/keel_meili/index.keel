@@ -45,6 +45,8 @@ pub struct SearchParams {
 }
 
 pub fn default_search_params() -> SearchParams {
+    let mut def_ret: List[String] = List.new()
+    def_ret.push("*")
     SearchParams {
         q: "",
         offset: 0,
@@ -56,7 +58,7 @@ pub fn default_search_params() -> SearchParams {
         has_filter_groups: false,
         sort_specs: List.new(),
         facets: List.new(),
-        retrieve_attrs: List.new(),
+        retrieve_attrs: def_ret,
         search_attrs: List.new(),
         highlight_attrs: List.new(),
         pre_tag: "<em>",
@@ -77,9 +79,13 @@ pub fn default_search_params() -> SearchParams {
 // ============================================================================
 
 pub fn get_document_json(idx: Shared[lmdb_write.Index], ext_id: String) -> Option[String] {
+    idx.close_rw.rlock()
+    defer idx.close_rw.runlock()
+    if idx.deleted { return None }
     let tr = idx.env.begin_ro()
     if tr.is_err() { return None }
-    let txn = tr.unwrap()
+    let mut txn = tr.unwrap()
+    defer txn.abort()
 
     let ex_v = txn.get_raw(idx.db_external_ids, ext_id)
     if ex_v.len() != 4 { return None }
@@ -90,11 +96,17 @@ pub fn get_document_json(idx: Shared[lmdb_write.Index], ext_id: String) -> Optio
 }
 
 pub fn list_documents_json(idx: Shared[lmdb_write.Index], off: Int, lim: Int) -> String {
+    idx.close_rw.rlock()
+    defer idx.close_rw.runlock()
+    if idx.deleted {
+        return "{\"results\":[],\"offset\":0,\"limit\":20,\"total\":0}"
+    }
     let tr = idx.env.begin_ro()
     if tr.is_err() {
         return "{\"results\":[],\"offset\":0,\"limit\":20,\"total\":0}"
     }
-    let txn = tr.unwrap()
+    let mut txn = tr.unwrap()
+    defer txn.abort()
 
     let meta = lmdb_write.load_meta(idx, txn)
     let total = txn.stat_entries(idx.db_documents)
@@ -274,6 +286,9 @@ fn filter_cands_by_words(cands: List[Int], words: List[Int]) -> List[Int] {
 fn attr_in_list(list: List[String], target: String) -> Bool {
     for x in list {
         if x == "*" || x == target { return true }
+        if target.len() > x.len() && target.starts_with(x) && target[x.len()] == b'.' {
+            return true
+        }
     }
     false
 }
@@ -281,8 +296,9 @@ fn attr_in_list(list: List[String], target: String) -> Bool {
 fn eval_filter_eq(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, fid: Int,
                   str_val: String, has_num: Bool, num_val: Int) -> List[Int] {
     let mut out: List[Int] = List.new()
-    // Check string facet level 0
-    let sv = txn.get_raw(idx.db_facet_str, obkv.key_facet_str_group(fid, 0, str_val))
+    // Check string facet level 0 (truncated to MAX_FACET_KEY_NORM to match LMDB storage)
+    let norm_s = lmdb_write.truncate_facet_norm(str_val)
+    let sv = txn.get_raw(idx.db_facet_str, obkv.key_facet_str_group(fid, 0, norm_s))
     if sv.len() > 1 {
         out = roaring.cbo_to_ids(facet_group_cbo(sv))
     }
@@ -601,32 +617,94 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
     // + QueryGraph word splitting (cost = 1 typo, e.g. `darkknight` -> `dark` + `knight`)
     let mut typo1_docs: List[Int] = List.new()
     let mut typo2_docs: List[Int] = List.new()
-    if meta.typo_enabled && words_fst.len() >= 36 {
+    let mut q_typo_disabled = false
+    for dw in meta.disable_on_words {
+        if dw == q_tok { q_typo_disabled = true; break }
+    }
+    if meta.typo_enabled && !q_typo_disabled && words_fst.len() >= 36 {
         let q_chars = utf8.char_count(q_tok)
         let mut max_d = 0
         if q_chars >= meta.two_typos_min { max_d = 2 }
         else if q_chars >= meta.one_typo_min { max_d = 1 }
         if max_d > 0 {
+            let has_disable_words = meta.disable_on_words.len() > 0
+            let has_disable_attrs = meta.disable_on_attrs.len() > 0
             let mut t1_bs: List[Int] = List.new()
             let mut t2_bs: List[Int] = List.new()
             let mut any_t1 = false
             let mut any_t2 = false
             let matches1 = fst.fst_typo_search_range(words_fst, q_tok, 1, 1, is_last_prefix, 150)
             for m in matches1 {
-                typo1_words.push(m.word)
-                let raw = txn.get_raw(idx.db_word_docids, m.word)
-                if raw.len() > 0 {
-                    roaring.cbo_or_into_list_bitset(raw, inout t1_bs)
+                if has_disable_words && docjson.list_contains(meta.disable_on_words, m.word) {
+                    continue
+                }
+                let mut added = false
+                if !has_disable_attrs {
+                    let raw = txn.get_raw(idx.db_word_docids, m.word)
+                    if raw.len() > 0 {
+                        roaring.cbo_or_into_list_bitset(raw, inout t1_bs)
+                        added = true
+                    }
+                } else {
+                    let ex_raw = txn.get_raw(idx.db_exact_word_docids, m.word)
+                    if ex_raw.len() <= 0 {
+                        let raw = txn.get_raw(idx.db_word_docids, m.word)
+                        if raw.len() > 0 {
+                            roaring.cbo_or_into_list_bitset(raw, inout t1_bs)
+                            added = true
+                        }
+                    } else {
+                        for fid in 0..meta.id_to_name.len() {
+                            if !attr_in_list(meta.disable_on_attrs, meta.id_to_name.get(fid)) {
+                                let fraw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid))
+                                if fraw.len() > 0 {
+                                    roaring.cbo_or_into_list_bitset(fraw, inout t1_bs)
+                                    added = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if added {
+                    typo1_words.push(m.word)
                     any_t1 = true
                 }
             }
             if max_d >= 2 {
                 let matches2 = fst.fst_typo_search_range(words_fst, q_tok, 2, 2, is_last_prefix, 50)
                 for m in matches2 {
-                    typo2_words.push(m.word)
-                    let raw = txn.get_raw(idx.db_word_docids, m.word)
-                    if raw.len() > 0 {
-                        roaring.cbo_or_into_list_bitset(raw, inout t2_bs)
+                    if has_disable_words && docjson.list_contains(meta.disable_on_words, m.word) {
+                        continue
+                    }
+                    let mut added = false
+                    if !has_disable_attrs {
+                        let raw = txn.get_raw(idx.db_word_docids, m.word)
+                        if raw.len() > 0 {
+                            roaring.cbo_or_into_list_bitset(raw, inout t2_bs)
+                            added = true
+                        }
+                    } else {
+                        let ex_raw = txn.get_raw(idx.db_exact_word_docids, m.word)
+                        if ex_raw.len() <= 0 {
+                            let raw = txn.get_raw(idx.db_word_docids, m.word)
+                            if raw.len() > 0 {
+                                roaring.cbo_or_into_list_bitset(raw, inout t2_bs)
+                                added = true
+                            }
+                        } else {
+                            for fid in 0..meta.id_to_name.len() {
+                                if !attr_in_list(meta.disable_on_attrs, meta.id_to_name.get(fid)) {
+                                    let fraw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid))
+                                    if fraw.len() > 0 {
+                                        roaring.cbo_or_into_list_bitset(fraw, inout t2_bs)
+                                        added = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if added {
+                        typo2_words.push(m.word)
                         any_t2 = true
                     }
                 }
@@ -733,13 +811,36 @@ fn parse_sort_spec(meta: lmdb_write.IndexMeta, raw: String) -> SortSpec ! Err {
     ok(SortSpec { field: fname, fid: lmdb_write.field_id_of(meta, fname), desc: desc })
 }
 
-// Lookup a single doc's f64 value from `field-id-docid-facet-f64s` (key = u16(fid) + u32(did) + OrderedF64)
-fn lookup_doc_f64(cur: lmdb.Cursor, fid: Int, did: Int) -> Option[Float] {
+// Lookup a single doc's f64 value from `field-id-docid-facet-f64s` (key = u16(fid) + u32(did) + OrderedF64).
+// When `desc` is true, returns the maximum value for multi-valued fields; when false, the minimum.
+fn lookup_doc_f64_dir(cur: lmdb.Cursor, fid: Int, did: Int, desc: Bool) -> Option[Float] {
     let mut kb = Buf.new(6)
     kb.put_u16_be(fid)
     kb.put_u32_be(did)
     let pref = kb.finish()
-    if cur.set_range(pref) {
+    if !desc {
+        if cur.set_range(pref) {
+            let k = cur.key()
+            if k.len() >= 22 && k.starts_with(pref) {
+                return Some(obkv.decode_ordered_f64(k, 6))
+            }
+        }
+        return None
+    }
+    let mut found = false
+    if did < 4294967295 {
+        let mut nb = Buf.new(6)
+        nb.put_u16_be(fid)
+        nb.put_u32_be(did + 1)
+        found = if cur.set_range(nb.finish()) { cur.prev() } else { cur.last() }
+    } else if fid < 65535 {
+        let mut nb = Buf.new(2)
+        nb.put_u16_be(fid + 1)
+        found = if cur.set_range(nb.finish()) { cur.prev() } else { cur.last() }
+    } else {
+        found = cur.last()
+    }
+    if found {
         let k = cur.key()
         if k.len() >= 22 && k.starts_with(pref) {
             return Some(obkv.decode_ordered_f64(k, 6))
@@ -748,19 +849,50 @@ fn lookup_doc_f64(cur: lmdb.Cursor, fid: Int, did: Int) -> Option[Float] {
     None
 }
 
-// Lookup a single doc's normalized string value from `field-id-docid-facet-strings`
-fn lookup_doc_str(cur: lmdb.Cursor, fid: Int, did: Int) -> Option[String] {
+fn lookup_doc_f64(cur: lmdb.Cursor, fid: Int, did: Int) -> Option[Float] {
+    lookup_doc_f64_dir(cur, fid, did, false)
+}
+
+// Lookup a single doc's normalized string value from `field-id-docid-facet-strings`.
+// When `desc` is true, returns the maximum value for multi-valued fields; when false, the minimum.
+fn lookup_doc_str_dir(cur: lmdb.Cursor, fid: Int, did: Int, desc: Bool) -> Option[String] {
     let mut kb = Buf.new(6)
     kb.put_u16_be(fid)
     kb.put_u32_be(did)
     let pref = kb.finish()
-    if cur.set_range(pref) {
+    if !desc {
+        if cur.set_range(pref) {
+            let k = cur.key()
+            if k.len() >= 6 && k.starts_with(pref) {
+                return Some(k.slice(6, k.len()))
+            }
+        }
+        return None
+    }
+    let mut found = false
+    if did < 4294967295 {
+        let mut nb = Buf.new(6)
+        nb.put_u16_be(fid)
+        nb.put_u32_be(did + 1)
+        found = if cur.set_range(nb.finish()) { cur.prev() } else { cur.last() }
+    } else if fid < 65535 {
+        let mut nb = Buf.new(2)
+        nb.put_u16_be(fid + 1)
+        found = if cur.set_range(nb.finish()) { cur.prev() } else { cur.last() }
+    } else {
+        found = cur.last()
+    }
+    if found {
         let k = cur.key()
         if k.len() >= 6 && k.starts_with(pref) {
             return Some(k.slice(6, k.len()))
         }
     }
     None
+}
+
+fn lookup_doc_str(cur: lmdb.Cursor, fid: Int, did: Int) -> Option[String] {
+    lookup_doc_str_dir(cur, fid, did, false)
 }
 
 struct SortRow {
@@ -788,28 +920,31 @@ fn split_bucket_by_sort(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
         let cur_s = txn.cursor(idx.db_fid_doc_str)
         let mut rows: List[SortRow] = List.with_cap(bn)
 
+        let desc = spec.desc
         for did in bucket {
-            if let Some(fv) = lookup_doc_f64(cur_f, spec.fid, did) {
+            if let Some(fv) = lookup_doc_f64_dir(cur_f, spec.fid, did, desc) {
                 rows.push(SortRow { did: did, kind: 0, fval: fv, sval: "" })
-            } else if let Some(sv) = lookup_doc_str(cur_s, spec.fid, did) {
+            } else if let Some(sv) = lookup_doc_str_dir(cur_s, spec.fid, did, desc) {
                 rows.push(SortRow { did: did, kind: 1, fval: 0.0, sval: sv })
             } else {
                 rows.push(SortRow { did: did, kind: 2, fval: 0.0, sval: "" })
             }
         }
 
-        let desc = spec.desc
+        // Tie-break strictly by ascending `did` so emitted tie sub-buckets maintain the
+        // sorted-ID invariant required by `sorted_is_subset`, `dense_bitset_from_sorted`, etc.
         rows.sort_by(|a, b| {
             if a.kind != b.kind { return a.kind - b.kind }
             if a.kind == 0 {
-                if a.fval == b.fval { return 0 }
+                if a.fval == b.fval { return a.did - b.did }
                 return if desc { if a.fval > b.fval { -1 } else { 1 } } else { if a.fval < b.fval { -1 } else { 1 } }
             }
             if a.kind == 1 {
                 let c = a.sval.cmp(b.sval)
+                if c == 0 { return a.did - b.did }
                 return if desc { -c } else { c }
             }
-            0
+            a.did - b.did
         })
 
         // Group ties into equal-key sub-buckets
@@ -909,9 +1044,10 @@ fn split_bucket_by_sort(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
 }
 
 // Placeholder query ultra-fast sort path when there is NO text query and NO filter:
-// streams directly from `db_facet_f64` / `db_facet_str` level 0 WITHOUT ever decoding `documents-ids`!
+// streams directly from `db_facet_f64` / `db_facet_str` level 0 WITHOUT decoding `documents-ids`
+// unless fewer than `need` documents have the sort field (in which case missing-field docs go last).
 fn placeholder_sort_stream(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
-                           spec: SortSpec, need: Int) -> List[List[Int]] {
+                           all_docs_raw: String, spec: SortSpec, need: Int) -> List[List[Int]] {
     let mut out: List[List[Int]] = List.new()
     if spec.fid < 0 { return out }
     let mut collected = 0
@@ -969,6 +1105,13 @@ fn placeholder_sort_stream(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             }
             s_ok = if spec.desc { cur_s.prev() } else { cur_s.next() }
         }
+    }
+
+    // Documents missing the sort field always trail after all valued documents
+    if collected < need && all_docs_raw.len() >= 8 {
+        let all_ids = roaring.roaring_to_ids(all_docs_raw)
+        let rest = if seen_docs.len() > 0 { roaring.difference_sorted(all_ids, seen_docs) } else { all_ids }
+        if rest.len() > 0 { out.push(rest) }
     }
     out
 }
@@ -1107,9 +1250,10 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
                        max_words: Int, skip_prefix_when_mat: Bool) -> List[String] {
     let mut out: List[String] = List.new()
     let all_zero_typo = sorted_is_subset(bucket, tm.zero_typo_docs)
+    let mat_skip = skip_prefix_when_mat && tm.is_prefix_mat
     for w in tm.exact_words {
-        if out.len() >= max_words { return out }
-        if tm.exact_words.len() == 1 && all_zero_typo && (skip_prefix_when_mat || tm.prefix_words.len() == 0) && tm.split_words.len() == 0 {
+        if max_words > 0 && out.len() >= max_words { return out }
+        if tm.exact_words.len() == 1 && all_zero_typo && (mat_skip || (!tm.is_prefix_mat && tm.prefix_words.len() == 0)) && tm.split_words.len() == 0 {
             out.push(w)
             return out
         }
@@ -1118,29 +1262,48 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
             out.push(w)
         }
     }
-    if !(skip_prefix_when_mat && tm.is_prefix_mat) {
-        for i in 0..tm.prefix_words.len() {
-            if out.len() >= max_words { return out }
-            let w = tm.prefix_words.get(i)
-            let raw = txn.get_raw(idx.db_word_docids, w)
-            if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
-                out.push(w)
+    if !mat_skip {
+        if tm.is_prefix_mat && tm.query_word.len() > 0 {
+            // Materialized prefix has no pre-populated `prefix_words`; scan `word-docids`
+            // for prefix descendants present in `bucket` so proximity gets real word pairs.
+            let cur = txn.cursor(idx.db_word_docids)
+            if cur.set_range(tm.query_word) {
+                let mut ok_c = true
+                while ok_c {
+                    if max_words > 0 && out.len() >= max_words { break }
+                    let k = cur.key()
+                    if !k.starts_with(tm.query_word) { break }
+                    if k != tm.query_word {
+                        let v = cur.val()
+                        if v.len() > 0 && roaring.cbo_intersects_bitset(v, bbs) {
+                            out.push(k)
+                        }
+                    }
+                    ok_c = cur.next()
+                }
+            }
+        } else {
+            for i in 0..tm.prefix_words.len() {
+                if max_words > 0 && out.len() >= max_words { return out }
+                let w = tm.prefix_words.get(i)
+                let raw = txn.get_raw(idx.db_word_docids, w)
+                if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
+                    out.push(w)
+                }
             }
         }
     }
     if !all_zero_typo {
-        let l1 = if tm.typo1_words.len() < 64 { tm.typo1_words.len() } else { 64 }
-        for i in 0..l1 {
-            if out.len() >= max_words { return out }
+        for i in 0..tm.typo1_words.len() {
+            if max_words > 0 && out.len() >= max_words { return out }
             let w = tm.typo1_words.get(i)
             let raw = txn.get_raw(idx.db_word_docids, w)
             if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
                 out.push(w)
             }
         }
-        let l2 = if tm.typo2_words.len() < 64 { tm.typo2_words.len() } else { 64 }
-        for i in 0..l2 {
-            if out.len() >= max_words { return out }
+        for i in 0..tm.typo2_words.len() {
+            if max_words > 0 && out.len() >= max_words { return out }
             let w = tm.typo2_words.get(i)
             let raw = txn.get_raw(idx.db_word_docids, w)
             if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
@@ -1148,9 +1311,8 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
             }
         }
     }
-    let ls = if tm.split_words.len() < 64 { tm.split_words.len() } else { 64 }
-    for i in 0..ls {
-        if out.len() >= max_words { return out }
+    for i in 0..tm.split_words.len() {
+        if max_words > 0 && out.len() >= max_words { return out }
         let w = tm.split_words.get(i)
         let raw = txn.get_raw(idx.db_word_docids, w)
         if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
@@ -1181,7 +1343,7 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
     let bbs = roaring.dense_bitset_from_sorted(bucket, bucket.get(n - 1))
     let mut active_ws: List[List[String]] = List.with_cap(active_t)
     for ti in 0..active_t {
-        active_ws.push(bucket_active_words(idx, txn, terms.get(ti), bucket, bbs, 32, false))
+        active_ws.push(bucket_active_words(idx, txn, terms.get(ti), bucket, bbs, 0, false))
     }
 
     let mut scores: List[Int] = List.filled(n, 0)
@@ -1273,7 +1435,7 @@ fn term_fid_cands(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: ResolvedTerm
                   fid: Int, bucket: List[Int]) -> List[Int] {
     if bucket.len() == 0 { return List.new() }
     let bbs = roaring.dense_bitset_from_sorted(bucket, bucket.get(bucket.len() - 1))
-    let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 256, true)
+    let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 0, true)
     term_fid_cands_active(idx, txn, tm, active_ws, fid, bucket)
 }
 
@@ -1318,7 +1480,7 @@ fn split_bucket_by_attribute_rank(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, 
     let mut scores: List[Int] = List.filled(n, 0)
     for ti in 0..active_t {
         let tm = terms.get(ti)
-        let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 128, true)
+        let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 0, true)
         let mut assigned: List[Int] = List.filled(n, nf)
         let mut remaining = n
         for fi in 0..nf {
@@ -1362,7 +1524,7 @@ fn split_bucket_by_word_position(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
     bpos_checks.push(256); bpos_checks.push(512); bpos_checks.push(1024)
     for ti in 0..active_t {
         let tm = terms.get(ti)
-        let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 128, true)
+        let active_ws = bucket_active_words(idx, txn, tm, bucket, bbs, 0, true)
         let mut best_p: List[Int] = List.filled(fn_len, 2048)
         let mut rem = fn_len
         for bi in 0..bpos_checks.len() {
@@ -1873,13 +2035,70 @@ fn compute_ranking_scores(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
     scores
 }
 
+// Enforce exact quoted phrase proximity:
+// 1. Adjacent phrase tokens (i-1, i) must appear at forward distance 1.
+// 2. For phrases of length >= 3, outer pairs (s, i) with d = i - s in 2..=3 must also
+//    appear within forward distance <= d (rejecting "a b" and "b c" in separate fields).
+fn enforce_phrase_prox(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
+                       q_toks: List[String], q_phrase_cont: List[Bool],
+                       rem_idxs: List[Int], cands: List[Int]) -> List[Int] {
+    let mut cur = cands
+    let nr = rem_idxs.len()
+    let mut ri = 1
+    while ri < nr && cur.len() > 0 {
+        let ti = rem_idxs.get(ri)
+        let prev_ti = rem_idxs.get(ri - 1)
+        if ti == prev_ti + 1 && q_phrase_cont.get(ti) {
+            let praw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(prev_ti), q_toks.get(ti)))
+            if praw.len() > 0 {
+                cur = roaring.cbo_intersect_cands(praw, cur)
+            } else {
+                return List.new()
+            }
+            // Check outer pairs back to start of this contiguous phrase (up to distance 3)
+            let mut back = 2
+            while back <= 3 && ri >= back && cur.len() > 0 {
+                let st_ti = rem_idxs.get(ri - back)
+                if st_ti != ti - back { break }
+                // Ensure the entire span [st_ti .. ti] is one contiguous phrase
+                let mut contiguous = true
+                for k in (st_ti + 1)..(ti + 1) {
+                    if !q_phrase_cont.get(k) { contiguous = false; break }
+                }
+                if !contiguous { break }
+                let mut outer_ok: List[Int] = List.new()
+                for d in 1..(back + 1) {
+                    let oraw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(d, q_toks.get(st_ti), q_toks.get(ti)))
+                    if oraw.len() > 0 {
+                        let m = roaring.cbo_intersect_cands(oraw, cur)
+                        if m.len() > 0 {
+                            outer_ok = if outer_ok.len() == 0 { m } else { roaring.union_sorted(outer_ok, m) }
+                        }
+                    }
+                }
+                cur = outer_ok
+                back += 1
+            }
+        }
+        ri += 1
+    }
+    cur
+}
+
 // ============================================================================
 // Main Search Entrypoint (100% On-Disk LMDB Read Transaction)
 // ============================================================================
 
 pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! Err {
+    idx.close_rw.rlock()
+    defer idx.close_rw.runlock()
+    if idx.deleted {
+        return err(http_err(404, "index_not_found", "Index `" + idx.uid + "` not found."))
+    }
+
     let t0_ms = (os.clock_mono_ns() / 1000000)
-    let txn = idx.env.begin_ro()?
+    let mut txn = idx.env.begin_ro()?
+    defer txn.abort()
 
     let meta = lmdb_write.load_meta(idx, txn)
     let all_docs_raw = txn.get_raw(idx.db_main, "documents-ids")
@@ -1923,6 +2142,7 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
             sortable_attrs: meta.sortable_attrs,
             displayed_attrs: meta.displayed_attrs,
             ranking_rules: meta.ranking_rules,
+            has_custom_ranking_rules: meta.has_custom_ranking_rules,
             distinct_attr: meta.distinct_attr,
             typo_enabled: meta.typo_enabled,
             one_typo_min: meta.one_typo_min,
@@ -1983,8 +2203,8 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
             facet_is_all = true
             if total_hits > 0 && eff_limit > 0 {
                 if sort_specs.len() > 0 {
-                    // Ultra-fast LMDB sorted stream — NEVER decodes all 32k docids!
-                    let mut cur_bs = placeholder_sort_stream(idx, txn, sort_specs.get(0), need)
+                    // Ultra-fast LMDB sorted stream — NEVER decodes all 32k docids unless missing-field tail needed!
+                    let mut cur_bs = placeholder_sort_stream(idx, txn, all_docs_raw, sort_specs.get(0), need)
                     // Refine ties by remaining sort specs
                     for si in 1..sort_specs.len() {
                         let mut next_bs: List[List[Int]] = List.new()
@@ -2169,81 +2389,63 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
         }
 
         // Full Meilisearch `words` ranking rule + `matchingStrategy`:
-        // - "all": evaluate only active_t == nt.
-        // - "last" (default): descend active_t from nt down to 1, ranking each newly-matched tier
-        //   with the full ranking-rule pipeline until `ordered_dids.len() >= need` (and collecting
-        //   all tier candidates into `seen_ids` for accurate `estimatedTotalHits` / `facetDistribution`).
-        let mut active_t = nt
+        // - "all": evaluate only all nt terms.
+        // - "last" (default): drop rightmost non-phrase term at each tier.
+        // - "frequency": drop highest-frequency non-phrase term at each tier.
+        let mut rem_idxs: List[Int] = List.with_cap(nt)
+        for ti in 0..nt { rem_idxs.push(ti) }
         let mut seen_ids: List[Int] = List.new()
         let mut best_active_t = 0
         let mut best_tier_terms = terms
-        while active_t > 0 {
-            let mut cur_ids = if has_filter { filter_docs } else { terms.get(0).all_docs }
-            let start_ti = if has_filter { 0 } else { 1 }
-            for ti in start_ti..active_t {
+        while rem_idxs.len() > 0 {
+            let active_t = rem_idxs.len()
+            let is_contiguous_prefix = (rem_idxs.get(active_t - 1) == active_t - 1)
+            let mut cur_ids = if has_filter { filter_docs } else { terms.get(rem_idxs.get(0)).all_docs }
+            let start_ri = if has_filter { 0 } else { 1 }
+            for ri in start_ri..active_t {
                 if cur_ids.len() == 0 { break }
-                cur_ids = roaring.intersect_sorted(cur_ids, terms.get(ti).all_docs)
+                cur_ids = roaring.intersect_sorted(cur_ids, terms.get(rem_idxs.get(ri)).all_docs)
             }
-            // Enforce quoted exact phrase proximity = 1
-            for ti in 1..active_t {
-                if cur_ids.len() == 0 { break }
-                if q_phrase_cont.get(ti) {
-                    let praw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(ti - 1), q_toks.get(ti)))
-                    if praw.len() > 0 {
-                        cur_ids = roaring.cbo_intersect_cands(praw, cur_ids)
-                    } else {
-                        cur_ids = List.new()
-                    }
-                }
+            // Enforce quoted exact phrase proximity (adjacent d=1 + outer pairs d<=3)
+            if cur_ids.len() > 0 {
+                cur_ids = enforce_phrase_prox(idx, txn, q_toks, q_phrase_cont, rem_idxs, cur_ids)
             }
-            // Union 2-word concatenation paths for consecutive pairs `(ci, ci+1)` inside `0..active_t`
+            // Union 2-word concatenation paths for consecutive pairs `(ci, ci+1)` inside active subset
             if any_concat && active_t >= 2 {
-                for ci in 0..(active_t - 1) {
+                for rci in 0..(active_t - 1) {
+                    let ci = rem_idxs.get(rci)
+                    if rem_idxs.get(rci + 1) != ci + 1 { continue }
                     let cdocs = concat_pair_docs.get(ci)
                     if cdocs.len() == 0 { continue }
                     let mut alt = if has_filter { roaring.intersect_sorted(filter_docs, cdocs) } else { cdocs }
-                    for ti in 0..active_t {
+                    for ri in 0..active_t {
                         if alt.len() == 0 { break }
-                        if ti == ci || ti == ci + 1 { continue }
-                        alt = roaring.intersect_sorted(alt, terms.get(ti).all_docs)
+                        if ri == rci || ri == rci + 1 { continue }
+                        alt = roaring.intersect_sorted(alt, terms.get(rem_idxs.get(ri)).all_docs)
                     }
-                    for ti in 1..active_t {
-                        if alt.len() == 0 { break }
-                        if q_phrase_cont.get(ti) {
-                            let praw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(ti - 1), q_toks.get(ti)))
-                            if praw.len() > 0 {
-                                alt = roaring.cbo_intersect_cands(praw, alt)
-                            } else {
-                                alt = List.new()
-                            }
-                        }
+                    if alt.len() > 0 {
+                        alt = enforce_phrase_prox(idx, txn, q_toks, q_phrase_cont, rem_idxs, alt)
                     }
                     if alt.len() > 0 {
                         cur_ids = roaring.union_sorted(cur_ids, alt)
                     }
                 }
             }
-            // Union 3-word concatenation paths for consecutive triples `(ci, ci+1, ci+2)` inside `0..active_t`
+            // Union 3-word concatenation paths for consecutive triples `(ci, ci+1, ci+2)` inside active subset
             if any_tri_concat && active_t >= 3 {
-                for ci in 0..(active_t - 2) {
+                for rci in 0..(active_t - 2) {
+                    let ci = rem_idxs.get(rci)
+                    if rem_idxs.get(rci + 1) != ci + 1 || rem_idxs.get(rci + 2) != ci + 2 { continue }
                     let cdocs = concat_tri_docs.get(ci)
                     if cdocs.len() == 0 { continue }
                     let mut alt = if has_filter { roaring.intersect_sorted(filter_docs, cdocs) } else { cdocs }
-                    for ti in 0..active_t {
+                    for ri in 0..active_t {
                         if alt.len() == 0 { break }
-                        if ti == ci || ti == ci + 1 || ti == ci + 2 { continue }
-                        alt = roaring.intersect_sorted(alt, terms.get(ti).all_docs)
+                        if ri == rci || ri == rci + 1 || ri == rci + 2 { continue }
+                        alt = roaring.intersect_sorted(alt, terms.get(rem_idxs.get(ri)).all_docs)
                     }
-                    for ti in 1..active_t {
-                        if alt.len() == 0 { break }
-                        if q_phrase_cont.get(ti) {
-                            let praw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(ti - 1), q_toks.get(ti)))
-                            if praw.len() > 0 {
-                                alt = roaring.cbo_intersect_cands(praw, alt)
-                            } else {
-                                alt = List.new()
-                            }
-                        }
+                    if alt.len() > 0 {
+                        alt = enforce_phrase_prox(idx, txn, q_toks, q_phrase_cont, rem_idxs, alt)
                     }
                     if alt.len() > 0 {
                         cur_ids = roaring.union_sorted(cur_ids, alt)
@@ -2263,43 +2465,67 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                 // Only rank this tier if we still need more docs to fill `need`!
                 if eff_limit > 0 && ordered_dids.len() < need {
                     let rem_need = need - ordered_dids.len()
-                    let mut tier_terms = terms
+                    let mut tier_terms: List[ResolvedTerm] = if is_contiguous_prefix {
+                        terms
+                    } else {
+                        let mut sub_t: List[ResolvedTerm] = List.with_cap(active_t)
+                        for ri in 0..active_t { sub_t.push(terms.get(rem_idxs.get(ri))) }
+                        sub_t
+                    }
+                    let mut tier_concat: List[List[Int]] = if is_contiguous_prefix {
+                        concat_pair_docs
+                    } else {
+                        let mut sub_c: List[List[Int]] = List.with_cap(active_t)
+                        for rci in 0..(active_t - 1) {
+                            let ci = rem_idxs.get(rci)
+                            if rem_idxs.get(rci + 1) == ci + 1 && ci < concat_pair_docs.len() {
+                                sub_c.push(concat_pair_docs.get(ci))
+                            } else {
+                                sub_c.push(List.new())
+                            }
+                        }
+                        sub_c
+                    }
                     if (any_concat && active_t >= 2) || (any_tri_concat && active_t >= 3) {
-                        // Clone term slots locally so concat folding does not bleed into lower active_t tiers
-                        let mut cloned: List[ResolvedTerm] = List.new()
-                        for ti in 0..nt { cloned.push(terms.get(ti)) }
+                        // Clone term slots locally so concat folding does not bleed into lower tiers
+                        let mut cloned: List[ResolvedTerm] = List.with_cap(active_t)
+                        for ri in 0..active_t { cloned.push(terms.get(rem_idxs.get(ri))) }
                         if any_concat && active_t >= 2 {
-                            for ci in 0..(active_t - 1) {
+                            for rci in 0..(active_t - 1) {
+                                let ci = rem_idxs.get(rci)
+                                if rem_idxs.get(rci + 1) != ci + 1 { continue }
                                 let cdocs = concat_pair_docs.get(ci)
                                 let cw = concat_pair_words.get(ci)
                                 if cdocs.len() == 0 { continue }
-                                let mut t_a = cloned.get(ci)
+                                let mut t_a = cloned.get(rci)
                                 t_a.exact_docs = roaring.union_sorted(t_a.exact_docs, cdocs)
                                 t_a.zero_typo_docs = roaring.union_sorted(t_a.zero_typo_docs, cdocs)
                                 t_a.all_docs = roaring.union_sorted(t_a.all_docs, cdocs)
                                 if cw.len() > 0 && !docjson.list_contains(t_a.exact_words, cw) { t_a.exact_words.push(cw) }
-                                cloned.set(ci, t_a)
+                                cloned.set(rci, t_a)
 
-                                let mut t_b = cloned.get(ci + 1)
+                                let mut t_b = cloned.get(rci + 1)
                                 t_b.exact_docs = roaring.union_sorted(t_b.exact_docs, cdocs)
                                 t_b.zero_typo_docs = roaring.union_sorted(t_b.zero_typo_docs, cdocs)
                                 t_b.all_docs = roaring.union_sorted(t_b.all_docs, cdocs)
                                 if cw.len() > 0 && !docjson.list_contains(t_b.exact_words, cw) { t_b.exact_words.push(cw) }
-                                cloned.set(ci + 1, t_b)
+                                cloned.set(rci + 1, t_b)
                             }
                         }
                         if any_tri_concat && active_t >= 3 {
-                            for ci in 0..(active_t - 2) {
+                            for rci in 0..(active_t - 2) {
+                                let ci = rem_idxs.get(rci)
+                                if rem_idxs.get(rci + 1) != ci + 1 || rem_idxs.get(rci + 2) != ci + 2 { continue }
                                 let cdocs = concat_tri_docs.get(ci)
                                 let cw = concat_tri_words.get(ci)
                                 if cdocs.len() == 0 { continue }
                                 for off in 0..3 {
-                                    let mut tm = cloned.get(ci + off)
+                                    let mut tm = cloned.get(rci + off)
                                     tm.exact_docs = roaring.union_sorted(tm.exact_docs, cdocs)
                                     tm.zero_typo_docs = roaring.union_sorted(tm.zero_typo_docs, cdocs)
                                     tm.all_docs = roaring.union_sorted(tm.all_docs, cdocs)
                                     if cw.len() > 0 && !docjson.list_contains(tm.exact_words, cw) { tm.exact_words.push(cw) }
-                                    cloned.set(ci + off, tm)
+                                    cloned.set(rci + off, tm)
                                 }
                             }
                         }
@@ -2314,17 +2540,20 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                     while ri < nr {
                         let rule = eff_meta.ranking_rules.get(ri)
                         if rule == "attribute" {
-                            buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "attributeRank", tier_terms, active_t, concat_pair_docs, sort_specs, rem_need)
-                            if ri + 1 < nr && eff_meta.ranking_rules.get(ri + 1) == "sort" {
-                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "sort", tier_terms, active_t, concat_pair_docs, sort_specs, rem_need)
-                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "wordPosition", tier_terms, active_t, concat_pair_docs, sort_specs, rem_need)
+                            buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "attributeRank", tier_terms, active_t, tier_concat, sort_specs, rem_need)
+                            // Rust Meilisearch puts `sort` between attributeRank and wordPosition ONLY
+                            // in the default ranking rules; an explicitly configured `attribute` expands
+                            // both attributeRank and wordPosition together!
+                            if !eff_meta.has_custom_ranking_rules && ri + 1 < nr && eff_meta.ranking_rules.get(ri + 1) == "sort" {
+                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "sort", tier_terms, active_t, tier_concat, sort_specs, rem_need)
+                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "wordPosition", tier_terms, active_t, tier_concat, sort_specs, rem_need)
                                 ri += 2
                             } else {
-                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "wordPosition", tier_terms, active_t, concat_pair_docs, sort_specs, rem_need)
+                                buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, "wordPosition", tier_terms, active_t, tier_concat, sort_specs, rem_need)
                                 ri += 1
                             }
                         } else {
-                            buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, rule, tier_terms, active_t, concat_pair_docs, sort_specs, rem_need)
+                            buckets = apply_rule_to_buckets(idx, txn, eff_meta, buckets, rule, tier_terms, active_t, tier_concat, sort_specs, rem_need)
                             ri += 1
                         }
                     }
@@ -2339,11 +2568,35 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
             }
 
             if p.matching_strategy == "all" { break }
-            if q_in_phrase.get(active_t - 1) { break }
             if ordered_dids.len() >= need && seen_ids.len() >= 1000 && p.facets.len() == 0 && !want_scores {
                 break
             }
-            active_t -= 1
+            if active_t <= 1 { break }
+
+            if p.matching_strategy == "frequency" {
+                // Drop the non-phrase term with the highest document frequency (ties broken rightmost)
+                let mut drop_pos = -1
+                let mut best_freq = -1
+                for ri in 0..active_t {
+                    let orig_ti = rem_idxs.get(ri)
+                    if q_in_phrase.get(orig_ti) { continue }
+                    let freq = terms.get(orig_ti).all_docs.len()
+                    if freq >= best_freq {
+                        best_freq = freq
+                        drop_pos = ri
+                    }
+                }
+                if drop_pos < 0 { break }
+                let mut next_rem: List[Int] = List.with_cap(active_t - 1)
+                for ri in 0..active_t {
+                    if ri != drop_pos { next_rem.push(rem_idxs.get(ri)) }
+                }
+                rem_idxs = next_rem
+            } else {
+                // Default "last": drop the rightmost term unless inside a quoted phrase
+                if q_in_phrase.get(rem_idxs.get(active_t - 1)) { break }
+                let _ = rem_idxs.pop()
+            }
         }
 
         resolved_terms = best_tier_terms

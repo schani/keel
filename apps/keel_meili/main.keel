@@ -6,6 +6,8 @@ import std.json
 import std.crypto
 import std.cli
 import std.net
+import std.lmdb
+import obkv
 import text
 import docjson
 import filter
@@ -89,7 +91,12 @@ fn parse_search_params_json(jv: json.JsonVal, raw_body: String) -> index.SearchP
     if vfac.is_some() { p.facets = json.as_str_list(vfac.unwrap()) }
 
     let vret = json.obj_get(jv, "attributesToRetrieve")
-    if vret.is_some() { p.retrieve_attrs = json.as_str_list(vret.unwrap()) }
+    if vret.is_some() {
+        match vret.unwrap() {
+            JsonVal.Null => {}
+            _ => { p.retrieve_attrs = json.as_str_list(vret.unwrap()) }
+        }
+    }
 
     let vsa = json.obj_get(jv, "attributesToSearchOn")
     if vsa.is_some() { p.search_attrs = json.as_str_list(vsa.unwrap()) }
@@ -151,6 +158,13 @@ fn parse_search_params_query(req: http.ParsedFrame) -> index.SearchParams {
             if t.len() > 0 { p.facets.push(t) }
         }
     }
+    if let Some(ra) = req.query_param_decoded("attributesToRetrieve") {
+        p.retrieve_attrs = List.new()
+        for f in ra.split(",") {
+            let t = f.trim()
+            if t.len() > 0 { p.retrieve_attrs.push(t) }
+        }
+    }
     if let Some(sa) = req.query_param_decoded("attributesToSearchOn") {
         for f in sa.split(",") {
             let t = f.trim()
@@ -186,7 +200,7 @@ fn handle_sub_setting(eng: Shared[engine.Engine], uid: String, method: String,
     else if sub_name == "stop-words" { key = "stopWords"; reset_val = "[]" }
     else if sub_name == "synonyms" { key = "synonyms"; reset_val = "{}" }
     else if sub_name == "distinct-attribute" { key = "distinctAttribute"; reset_val = "null" }
-    else if sub_name == "typo-tolerance" { key = "typoTolerance"; reset_val = "{\"enabled\":true,\"minWordSizeForTypos\":{\"oneTypo\":5,\"twoTypos\":9}}" }
+    else if sub_name == "typo-tolerance" { key = "typoTolerance"; reset_val = "{\"enabled\":true,\"minWordSizeForTypos\":{\"oneTypo\":5,\"twoTypos\":9},\"disableOnWords\":[],\"disableOnAttributes\":[]}" }
     else {
         return meili_err_resp(404, "not_found", "unknown setting route", "invalid_request")
     }
@@ -340,14 +354,14 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     if method == "GET" && path.starts_with("/tasks/") {
         let tid_str = path.slice(7, path.len())
         let tid = tid_str.to_int() ?? -1
-        eng.rw.rlock()
-        if tid < 0 || tid >= eng.tasks.len() {
-            eng.rw.runlock()
+        if tid < 0 {
             return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
         }
-        let body = engine.task_to_json(eng.tasks[tid])
-        eng.rw.runlock()
-        return http.ok_json(body)
+        let rec = engine.get_task_by_uid(eng, tid)
+        if rec.is_null() {
+            return meili_err_resp(404, "task_not_found", "Task `" + tid_str + "` not found.", "invalid_request")
+        }
+        return http.ok_json(engine.task_to_json(rec))
     }
 
     // Indexes collection: GET /indexes, POST /indexes
@@ -771,20 +785,47 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
     assert(sr.contains("Chronicles of Adventure"))
     assert(sr.contains("\"estimatedTotalHits\":300"))
 
-    // Plant an unfinished update_files/*.pending crash artifact (with original task uid) and restart engine!
-    let crash_payload = "T:9999\nbooks\nid\n0\n[{\"id\":999,\"title\":\"Crash Recovered Phoenix\",\"overview\":\"Survived power loss\"}]"
-    assert(os.fs_write_sync(dir + "/update_files/crash_test.pending", crash_payload))
+    // Plant:
+    //  1) An orphan update_files/*.pending with NO matching enqueued task in tasks/all-tasks -> MUST be deleted, NOT replayed!
+    //  2) Two real enqueued tasks (tid=2 and tid=10) whose filenames sort lexicographically backwards ("task_10" < "task_2")
+    //     -> MUST replay in numeric tid order (2 then 10), so tid=10 overwrites tid=2!
+    let orphan_payload = "T:9999\nbooks\nid\n0\n[{\"id\":888,\"title\":\"Orphan Ghost\",\"overview\":\"Must never be replayed\"}]"
+    assert(os.fs_write_sync(dir + "/update_files/orphan_9999.pending", orphan_payload))
+
+    let mut ptxn = eng1.tasks_env.begin_rw().unwrap()
+    let t2_j = "{\"uid\":2,\"status\":\"enqueued\",\"enqueuedAt\":\"2026-01-01T00:00:00Z\",\"startedAt\":null,\"finishedAt\":null,\"error\":null,\"kind\":{\"documentAdditionOrUpdate\":{\"index_uid\":\"books\"}}}"
+    let t10_j = "{\"uid\":10,\"status\":\"enqueued\",\"enqueuedAt\":\"2026-01-01T00:00:01Z\",\"startedAt\":null,\"finishedAt\":null,\"error\":null,\"kind\":{\"documentAdditionOrUpdate\":{\"index_uid\":\"books\"}}}"
+    assert_eq(ptxn.put(eng1.db_all_tasks, obkv.key_u32_be(2), t2_j), 0)
+    assert_eq(ptxn.put(eng1.db_all_tasks, obkv.key_u32_be(10), t10_j), 0)
+    assert_eq(ptxn.commit(), 0)
+
+    let p2_payload = "T:2\nbooks\nid\n0\n[{\"id\":999,\"title\":\"Early Phoenix\",\"overview\":\"First version\"}]"
+    let p10_payload = "T:10\nbooks\nid\n0\n[{\"id\":999,\"title\":\"Crash Recovered Phoenix\",\"overview\":\"Second version wins\"}]"
+    assert(os.fs_write_sync(dir + "/update_files/task_10.pending", p10_payload))
+    assert(os.fs_write_sync(dir + "/update_files/task_2.pending", p2_payload))
 
     let eng2 = engine.new_engine(dir, "", 0)
-    // Task history reloaded from ACID tasks/ LMDB!
-    assert(eng2.tasks.len() >= 2)
-    // Pending file replayed and deleted!
-    assert(!os.fs_exists(dir + "/update_files/crash_test.pending"))
+    // Task history reloaded with true max_uid tracking (next_task_uid == 11)!
+    assert_eq(eng2.next_task_uid, 11)
+    let t10_rec = engine.get_task_by_uid(eng2, 10)
+    assert(!t10_rec.is_null())
+    assert_eq(t10_rec.status, "succeeded")
+    // All pending files cleaned up!
+    assert(!os.fs_exists(dir + "/update_files/orphan_9999.pending"))
+    assert(!os.fs_exists(dir + "/update_files/task_2.pending"))
+    assert(!os.fs_exists(dir + "/update_files/task_10.pending"))
+
     let idx2 = engine.get_index(eng2, "books")
     let mut sp2 = index.default_search_params()
     sp2.q = "phoenix"
     let sr2 = index.search_json(idx2, sp2).unwrap()
     assert(sr2.contains("Crash Recovered Phoenix"))
+    assert(!sr2.contains("Early Phoenix"))
+
+    let mut sp_orph = index.default_search_params()
+    sp_orph.q = "orphan ghost"
+    let sr_orph = index.search_json(idx2, sp_orph).unwrap()
+    assert(!sr_orph.contains("Orphan Ghost"))
 
     let _ = os.fs_remove_all(dir)
 }
@@ -850,6 +891,163 @@ test "incremental delta updates, matchingStrategy last pagination, exactness fie
     // Delete id=6 via incremental delete
     let _ = engine.delete_one_document(eng, "movies", "6")
     assert(!index.search_json(idx, sp_new).unwrap().contains("Nebula Odyssey"))
+
+    let _ = os.fs_remove_all(dir)
+}
+
+test "Round 2: repeated batch ID, long facet >511B, empty retrieve/display, and _matchesPosition" {
+    let dir = "/tmp/keel_meili_test_r2a_" + os.clock_unix_ns().to_string()
+    let eng = engine.new_engine(dir, "", 0)
+    let _ = engine.create_index(eng, "items", "id")
+    let _ = engine.apply_settings_json(eng, "items", "{\"filterableAttributes\":[\"tag\"]}")
+
+    let mut long_tag = Buf.new(600)
+    for _ in 0..60 { long_tag.push("longfacet_") }
+    let long_tag_s = long_tag.finish()
+
+    let init_docs = "[{\"id\":1,\"title\":\"alpha beta gamma\",\"tag\":" + json.escape(long_tag_s) + "},{\"id\":2,\"title\":\"other\",\"tag\":\"short\"}]"
+    let _ = engine.add_or_update_documents(eng, "items", init_docs, "id", false)
+
+    // 1. Repeated brand-new external ID inside one incremental batch (CRITICAL-1)
+    let dup_batch = "[{\"id\":100,\"title\":\"Duplicate First\"},{\"id\":100,\"title\":\"Duplicate Final\"}]"
+    let _ = engine.add_or_update_documents(eng, "items", dup_batch, "id", false)
+    let idx = engine.get_index(eng, "items")
+    assert(engine.index_stats_json(idx).contains("\"numberOfDocuments\":3"))
+    let mut sp_dup = index.default_search_params()
+    sp_dup.q = "duplicate"
+    let r_dup = index.search_json(idx, sp_dup).unwrap()
+    assert(r_dup.contains("Duplicate Final"))
+    assert(!r_dup.contains("Duplicate First"))
+    assert(r_dup.contains("\"estimatedTotalHits\":1"))
+
+    // 2. >511B facet string indexed & filterable without LMDB MDB_BAD_VALSIZE (CRITICAL-4)
+    let mut sp_long = index.default_search_params()
+    sp_long.filter_str = "tag = " + json.escape(long_tag_s)
+    let r_long = index.search_json(idx, sp_long).unwrap()
+    assert(r_long.contains("\"id\":1"))
+    assert(!r_long.contains("\"id\":2"))
+
+    // 3. attributesToRetrieve: [] returns empty objects {} (CRITICAL-7)
+    let mut sp_ret = index.default_search_params()
+    sp_ret.q = "alpha"
+    sp_ret.retrieve_attrs = List.new()
+    let r_ret = index.search_json(idx, sp_ret).unwrap()
+    assert(r_ret.contains("\"hits\":[{}"))
+    assert(!r_ret.contains("\"title\""))
+
+    // 4. displayedAttributes: [] hides fields and _matchesPosition (CRITICAL-7)
+    let _ = engine.apply_settings_json(eng, "items", "{\"displayedAttributes\":[]}")
+    let mut sp_disp = index.default_search_params()
+    sp_disp.q = "alpha"
+    sp_disp.show_positions = true
+    let r_disp = index.search_json(idx, sp_disp).unwrap()
+    assert(!r_disp.contains("\"title\""))
+    assert(r_disp.contains("\"_matchesPosition\":{}"))
+
+    let _ = os.fs_remove_all(dir)
+}
+
+test "Round 2: phrase outer-pair, matchingStrategy frequency, multivalue DESC sort + tie-break" {
+    let dir = "/tmp/keel_meili_test_r2b_" + os.clock_unix_ns().to_string()
+    let eng = engine.new_engine(dir, "", 0)
+    let _ = engine.create_index(eng, "items", "id")
+    let _ = engine.apply_settings_json(eng, "items", "{\"sortableAttributes\":[\"scores\",\"rank\"]}")
+
+    let init_docs = "[" +
+        "{\"id\":1,\"title\":\"alpha beta gamma\",\"scores\":[10,90],\"rank\":2}," +
+        "{\"id\":2,\"title\":\"alpha beta filler gamma\",\"scores\":[50],\"rank\":2}," +
+        "{\"id\":3,\"title\":\"other doc\",\"scores\":[20],\"rank\":1}," +
+        "{\"id\":4,\"title\":\"missing score doc\"}" +
+        "]"
+    let _ = engine.add_or_update_documents(eng, "items", init_docs, "id", false)
+    let idx = engine.get_index(eng, "items")
+
+    // Multi-word phrase outer-pair enforcement (HIGH-5)
+    let mut sp_phr = index.default_search_params()
+    sp_phr.q = "\"alpha beta gamma\""
+    let r_phr = index.search_json(idx, sp_phr).unwrap()
+    assert(r_phr.contains("\"id\":1"))
+    assert(!r_phr.contains("\"id\":2"))
+
+    // matchingStrategy: "frequency" drops higher-frequency word ("alpha", freq=2) before rarer word ("other", freq=1) (HIGH-5)
+    let mut sp_freq = index.default_search_params()
+    sp_freq.q = "alpha other"
+    sp_freq.matching_strategy = "frequency"
+    let r_freq = index.search_json(idx, sp_freq).unwrap()
+    assert(r_freq.contains("\"id\":3"))
+    assert(!r_freq.contains("\"id\":1"))
+
+    // Multivalue DESC sort (scores: [10,90] > [50] > [20] > missing) (HIGH-6)
+    let mut sp_sort = index.default_search_params()
+    sp_sort.sort_specs.push("scores:desc")
+    let r_sort = index.search_json(idx, sp_sort).unwrap()
+    let s1 = r_sort.index_of("\"id\":1")
+    let s2 = r_sort.index_of("\"id\":2")
+    let s3 = r_sort.index_of("\"id\":3")
+    let s4 = r_sort.index_of("\"id\":4")
+    assert(s1 >= 0 && s2 > s1 && s3 > s2 && s4 > s3)
+
+    let _ = os.fs_remove_all(dir)
+}
+
+test "Round 2: nested dot-paths, numeric arrays, booleans, typoTolerance disable lists, bincode synonyms, FST 1-typo prefix" {
+    let dir = "/tmp/keel_meili_test_r2c_" + os.clock_unix_ns().to_string()
+    let eng = engine.new_engine(dir, "", 0)
+    let _ = engine.create_index(eng, "items", "id")
+    let _ = engine.apply_settings_json(eng, "items",
+        "{\"filterableAttributes\":[\"author.name\",\"ratings\",\"active\"],\"synonyms\":{\"car\":[\"automobile\"]},\"typoTolerance\":{\"enabled\":true,\"minWordSizeForTypos\":{\"oneTypo\":5,\"twoTypos\":9},\"disableOnWords\":[\"exactonly\"],\"disableOnAttributes\":[\"code\"]}}")
+
+    let init_docs = "[" +
+        "{\"id\":1,\"title\":\"first\",\"code\":\"secretword\",\"author\":{\"name\":\"Ada Lovelace\"},\"ratings\":[3,9],\"active\":true}," +
+        "{\"id\":2,\"title\":\"second\",\"code\":\"exactonly\",\"author\":{\"name\":\"Alan Turing\"},\"ratings\":[1,4],\"active\":false}," +
+        "{\"id\":3,\"title\":\"automobile sedan\",\"code\":\"other\",\"author\":{\"name\":\"Grace Hopper\"},\"ratings\":[7],\"active\":true}" +
+        "]"
+    let _ = engine.add_or_update_documents(eng, "items", init_docs, "id", false)
+    let idx = engine.get_index(eng, "items")
+
+    // Nested object dot-path filter/search + numeric array filter + boolean filter (HIGH-7)
+    let mut sp_nest = index.default_search_params()
+    sp_nest.q = "lovelace"
+    sp_nest.filter_str = "author.name = \"Ada Lovelace\" AND ratings > 8 AND active = true"
+    let r_nest = index.search_json(idx, sp_nest).unwrap()
+    assert(r_nest.contains("\"id\":1"))
+    assert(!r_nest.contains("\"id\":2"))
+
+    // typoTolerance.disableOnAttributes ("code") & disableOnWords ("exactonly") (HIGH-7)
+    let mut sp_tattr = index.default_search_params()
+    sp_tattr.q = "secretwrod"
+    assert(!index.search_json(idx, sp_tattr).unwrap().contains("\"id\":1"))
+
+    let mut sp_tword = index.default_search_params()
+    sp_tword.q = "exactonlu"
+    assert(!index.search_json(idx, sp_tword).unwrap().contains("\"id\":2"))
+
+    // Synonyms persisted in bincode survive engine restart (HIGH-7)
+    let eng_re = engine.new_engine(dir, "", 0)
+    let idx_re = engine.get_index(eng_re, "items")
+    let mut sp_syn = index.default_search_params()
+    sp_syn.q = "car"
+    assert(index.search_json(idx_re, sp_syn).unwrap().contains("\"id\":3"))
+
+    // FST 1-typo prefix expansion even with d_end > 0 (HIGH-2)
+    let _ = engine.create_index(eng_re, "fsttest", "id")
+    let mut fdocs = Buf.new(8192)
+    fdocs.push("[")
+    for i in 0..40 {
+        if i > 0 { fdocs.push(",") }
+        fdocs.push("{\"id\":")
+        fdocs.push_int(i + 1)
+        fdocs.push(",\"title\":\"matrix")
+        fdocs.push_int(100 + i)
+        fdocs.push("\"}")
+    }
+    fdocs.push("]")
+    let _ = engine.add_or_update_documents(eng_re, "fsttest", fdocs.finish(), "id", false)
+    let idx_fst = engine.get_index(eng_re, "fsttest")
+    let mut sp_fst = index.default_search_params()
+    sp_fst.q = "matriz"
+    let r_fst = index.search_json(idx_fst, sp_fst).unwrap()
+    assert(r_fst.contains("\"estimatedTotalHits\":40"))
 
     let _ = os.fs_remove_all(dir)
 }

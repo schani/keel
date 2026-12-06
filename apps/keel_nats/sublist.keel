@@ -140,7 +140,7 @@ impl Sublist {
         }
 
         let tokens = subject.split(".")
-        if remove_trie_rec(self.root, tokens, 0, sub) && self.wild_count > 0 {
+        if remove_trie_iter(self.root, tokens, sub) && self.wild_count > 0 {
             self.wild_count -= 1
         }
     }
@@ -154,70 +154,111 @@ fn trie_node_is_empty(node: Shared[TrieNode]) -> Bool {
     true
 }
 
-fn remove_trie_rec(mut node: Shared[TrieNode], tokens: List[String], idx: Int,
-                   sub: Shared[types.Sub]) -> Bool {
-    if idx >= tokens.len() {
-        if node.subs.is_null() { return false }
-        let removed = node.subs.remove_val(sub)
-        if removed && node.subs.is_empty() {
-            node.subs.free()
-            node.subs = SharedVec.null()
+fn remove_trie_iter(root: Shared[TrieNode], tokens: List[String], sub: Shared[types.Sub]) -> Bool {
+    let n = tokens.len()
+    let mut parents: List[Shared[TrieNode]] = List.new()
+    let mut edge_toks: List[String] = List.new()
+    let mut children: List[Shared[TrieNode]] = List.new()
+
+    let mut node = root
+    let mut removed = false
+    let mut i = 0
+    while i < n {
+        let tok = tokens.get(i)
+        if tok == ">" {
+            if !node.pwc_subs.is_null() {
+                removed = node.pwc_subs.remove_val(sub)
+                if removed && node.pwc_subs.is_empty() {
+                    node.pwc_subs.free()
+                    node.pwc_subs = SharedVec.null()
+                }
+            }
+            break
         }
-        return removed
-    }
-    let tok = tokens.get(idx)
-    if tok == ">" {
-        if node.pwc_subs.is_null() { return false }
-        let removed = node.pwc_subs.remove_val(sub)
-        if removed && node.pwc_subs.is_empty() {
-            node.pwc_subs.free()
-            node.pwc_subs = SharedVec.null()
+        let mut next: Shared[TrieNode] = Shared.null()
+        if tok == "*" {
+            next = node.star
+        } else if !node.children.is_null() {
+            next = node.children.get(tok)
         }
-        return removed
+        if next.is_null() {
+            return false
+        }
+        parents.push(node)
+        edge_toks.push(tok)
+        children.push(next)
+        node = next
+        i += 1
     }
-    if tok == "*" {
-        if node.star.is_null() { return false }
-        let child = node.star
-        let removed = remove_trie_rec(child, tokens, idx + 1, sub)
-        if removed && trie_node_is_empty(child) {
-            node.star = Shared.null()
+    if i == n {
+        if !node.subs.is_null() {
+            removed = node.subs.remove_val(sub)
+            if removed && node.subs.is_empty() {
+                node.subs.free()
+                node.subs = SharedVec.null()
+            }
+        }
+    }
+    if !removed {
+        return false
+    }
+    let mut k = parents.len() - 1
+    while k >= 0 {
+        let child = children.get(k)
+        if !trie_node_is_empty(child) {
+            break
+        }
+        let mut parent = parents.get(k)
+        let tok = edge_toks.get(k)
+        if tok == "*" {
+            parent.star = Shared.null()
             child.free()
+        } else {
+            parent.children.del(tok)
+            child.free()
+            if parent.children.len() == 0 {
+                parent.children.free()
+                parent.children = SharedMap.null()
+            }
         }
-        return removed
+        k -= 1
     }
-    if node.children.is_null() { return false }
-    let child = node.children.get(tok)
-    if child.is_null() { return false }
-    let removed = remove_trie_rec(child, tokens, idx + 1, sub)
-    if removed && trie_node_is_empty(child) {
-        node.children.del(tok)
-        child.free()
-        if node.children.len() == 0 {
-            node.children.free()
-            node.children = SharedMap.null()
-        }
-    }
-    removed
+    true
 }
 
-fn match_trie_rec(node: Shared[TrieNode], tokens: List[String], idx: Int,
-                  inout out: List[Shared[types.Sub]]) {
-    if idx >= tokens.len() {
-        for sub in node.subs {
+fn match_trie_iter(root: Shared[TrieNode], tokens: List[String],
+                   inout out: List[Shared[types.Sub]]) {
+    let n = tokens.len()
+    let mut stack_nodes: List[Shared[TrieNode]] = List.new()
+    let mut stack_idx: List[Int] = List.new()
+    stack_nodes.push(root)
+    stack_idx.push(0)
+    while stack_nodes.len() > 0 {
+        let top = stack_nodes.len() - 1
+        let node = stack_nodes.get(top)
+        let idx = stack_idx.get(top)
+        let _ = stack_nodes.pop()
+        let _ = stack_idx.pop()
+
+        if idx >= n {
+            for sub in node.subs {
+                out.push(sub)
+            }
+            continue
+        }
+        for sub in node.pwc_subs {
             out.push(sub)
         }
-        return
-    }
-    for sub in node.pwc_subs {
-        out.push(sub)
-    }
-    if !node.star.is_null() {
-        match_trie_rec(node.star, tokens, idx + 1, inout out)
-    }
-    if !node.children.is_null() {
-        let next = node.children.get(tokens.get(idx))
-        if !next.is_null() {
-            match_trie_rec(next, tokens, idx + 1, inout out)
+        if !node.children.is_null() {
+            let next = node.children.get(tokens.get(idx))
+            if !next.is_null() {
+                stack_nodes.push(next)
+                stack_idx.push(idx + 1)
+            }
+        }
+        if !node.star.is_null() {
+            stack_nodes.push(node.star)
+            stack_idx.push(idx + 1)
         }
     }
 }
@@ -237,7 +278,7 @@ pub fn match_all(sl: Shared[Sublist], subject: String) -> List[Shared[types.Sub]
     }
     if sl.has_wildcards() {
         let tokens = subject.split(".")
-        match_trie_rec(sl.root, tokens, 0, inout out)
+        match_trie_iter(sl.root, tokens, inout out)
     }
     out
 }

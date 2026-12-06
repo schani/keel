@@ -702,8 +702,13 @@ KeelList keel_strmap_keys(int64_t h);
 void    keel_strmap_clear(int64_t h);
 void    keel_strmap_free(int64_t h);
 
-/* Thread-safe coalescing async-drain socket writer (std.net.OutBuf) */
+/* Thread-safe coalescing async-drain socket writer (std.net.OutBuf) & trap hooks */
+void    keel_task_set_trap_cleanup(KeelClosure cleanup, int64_t arg);
+void    keel_task_clear_trap_cleanup(void);
 KeelStr keel_net_read_append(int64_t fd, KeelStr prefix, int64_t max_bytes);
+KeelStr keel_net_read_timed(int64_t fd, int64_t max_bytes, int64_t timeout_ms);
+bool    keel_net_last_timed_out(void);
+int64_t keel_net_read_into_buf(int64_t fd, KeelBuf *b, int64_t max_bytes, int64_t timeout_ms);
 int64_t keel_net_outbuf_new(int64_t fd, int64_t max_pending);
 bool    keel_net_outbuf_append(int64_t h, KeelStr data);
 bool    keel_net_outbuf_append2(int64_t h, KeelStr a, KeelStr b);
