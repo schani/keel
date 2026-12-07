@@ -1,6 +1,6 @@
 {
   "meta": {
-    "duration": "4s",
+    "duration": "5s",
     "threads": 4,
     "connections": 64,
     "pipeline_depth": 16
@@ -8,47 +8,47 @@
   "servers": {
     "keel": {
       "name": "Keel (native)",
-      "binary_kb": 112.1,
-      "source_loc": 228,
+      "binary_kb": 227.4,
+      "source_loc": 229,
       "tests": {
         "plaintext": {
-          "rps": 2138331.2,
-          "avg_ms": 0.285,
-          "p99_ms": 1.55,
+          "rps": 2002101.5,
+          "avg_ms": 0.363,
+          "p99_ms": 2.56,
           "errors": 0
         },
         "json": {
-          "rps": 142486.9,
-          "avg_ms": 0.42,
-          "p99_ms": 0.661,
+          "rps": 134064.8,
+          "avg_ms": 0.514,
+          "p99_ms": 3.2,
           "errors": 0
         },
         "db": {
-          "rps": 140703.2,
-          "avg_ms": 0.445,
-          "p99_ms": 1.59,
+          "rps": 125707.1,
+          "avg_ms": 0.526,
+          "p99_ms": 2.67,
           "errors": 0
         },
         "queries20": {
-          "rps": 21670.5,
-          "avg_ms": 2.94,
-          "p99_ms": 4.66,
+          "rps": 24198.6,
+          "avg_ms": 2.7,
+          "p99_ms": 7.49,
           "errors": 0
         },
         "fortunes": {
-          "rps": 132445.5,
-          "avg_ms": 0.559,
-          "p99_ms": 4.27,
+          "rps": 126568.6,
+          "avg_ms": 0.515,
+          "p99_ms": 2.46,
           "errors": 0
         },
         "updates20": {
-          "rps": 8185.9,
-          "avg_ms": 100.34,
-          "p99_ms": 937.93,
+          "rps": 7001.5,
+          "avg_ms": 9.07,
+          "p99_ms": 16.73,
           "errors": 0
         }
       },
-      "peak_rss_mb": 10.72
+      "peak_rss_mb": 9.17
     },
     "rust_axum": {
       "name": "Rust (Axum 0.8 + Tokio)",
@@ -56,43 +56,43 @@
       "source_loc": 270,
       "tests": {
         "plaintext": {
-          "rps": 1095429.9,
-          "avg_ms": 0.638,
-          "p99_ms": 0.0,
+          "rps": 987408.3,
+          "avg_ms": 0.673,
+          "p99_ms": 2.88,
           "errors": 0
         },
         "json": {
-          "rps": 150137.5,
-          "avg_ms": 0.543,
-          "p99_ms": 2.24,
+          "rps": 130203.7,
+          "avg_ms": 0.458,
+          "p99_ms": 2.31,
           "errors": 0
         },
         "db": {
-          "rps": 149783.3,
-          "avg_ms": 0.395,
-          "p99_ms": 0.707,
+          "rps": 114662.6,
+          "avg_ms": 0.598,
+          "p99_ms": 3.67,
           "errors": 0
         },
         "queries20": {
-          "rps": 22403.1,
-          "avg_ms": 2.85,
-          "p99_ms": 5.72,
+          "rps": 24244.2,
+          "avg_ms": 2.6,
+          "p99_ms": 5.93,
           "errors": 0
         },
         "fortunes": {
-          "rps": 137142.8,
-          "avg_ms": 0.429,
-          "p99_ms": 1.25,
+          "rps": 96519.5,
+          "avg_ms": 0.828,
+          "p99_ms": 5.75,
           "errors": 0
         },
         "updates20": {
-          "rps": 6651.9,
-          "avg_ms": 21.98,
-          "p99_ms": 358.41,
+          "rps": 4703.0,
+          "avg_ms": 28.64,
+          "p99_ms": 348.03,
           "errors": 0
         }
       },
-      "peak_rss_mb": 15.28
+      "peak_rss_mb": 15.44
     },
     "go_fasthttp": {
       "name": "Go (fasthttp)",
@@ -100,43 +100,43 @@
       "source_loc": 291,
       "tests": {
         "plaintext": {
-          "rps": 2191435.4,
-          "avg_ms": 0.272,
-          "p99_ms": 1.42,
+          "rps": 1668752.2,
+          "avg_ms": 0.746,
+          "p99_ms": 6.61,
           "errors": 0
         },
         "json": {
-          "rps": 135468.9,
-          "avg_ms": 0.464,
-          "p99_ms": 2.77,
+          "rps": 123848.8,
+          "avg_ms": 0.566,
+          "p99_ms": 4.36,
           "errors": 0
         },
         "db": {
-          "rps": 107309.1,
-          "avg_ms": 1.14,
-          "p99_ms": 13.28,
+          "rps": 116474.4,
+          "avg_ms": 0.646,
+          "p99_ms": 4.66,
           "errors": 0
         },
         "queries20": {
-          "rps": 11161.6,
-          "avg_ms": 5.77,
-          "p99_ms": 13.68,
+          "rps": 14373.3,
+          "avg_ms": 4.45,
+          "p99_ms": 6.83,
           "errors": 0
         },
         "fortunes": {
-          "rps": 56428.6,
-          "avg_ms": 2.25,
-          "p99_ms": 21.47,
+          "rps": 97281.2,
+          "avg_ms": 0.762,
+          "p99_ms": 3.33,
           "errors": 0
         },
         "updates20": {
-          "rps": 8021.0,
-          "avg_ms": 8.03,
-          "p99_ms": 12.8,
+          "rps": 6631.5,
+          "avg_ms": 9.51,
+          "p99_ms": 14.68,
           "errors": 0
         }
       },
-      "peak_rss_mb": 33.95
+      "peak_rss_mb": 33.11
     },
     "go_nethttp": {
       "name": "Go (net/http)",
@@ -144,43 +144,43 @@
       "source_loc": 291,
       "tests": {
         "plaintext": {
-          "rps": 294264.2,
-          "avg_ms": 3.36,
-          "p99_ms": 13.78,
+          "rps": 230633.3,
+          "avg_ms": 4.77,
+          "p99_ms": 19.93,
           "errors": 0
         },
         "json": {
-          "rps": 117428.6,
-          "avg_ms": 0.617,
-          "p99_ms": 5.77,
+          "rps": 108303.9,
+          "avg_ms": 0.642,
+          "p99_ms": 3.95,
           "errors": 0
         },
         "db": {
-          "rps": 85278.3,
-          "avg_ms": 1.15,
-          "p99_ms": 8.89,
+          "rps": 86855.9,
+          "avg_ms": 0.96,
+          "p99_ms": 5.75,
           "errors": 0
         },
         "queries20": {
-          "rps": 9622.2,
-          "avg_ms": 6.66,
-          "p99_ms": 15.83,
+          "rps": 11446.0,
+          "avg_ms": 5.56,
+          "p99_ms": 10.9,
           "errors": 0
         },
         "fortunes": {
-          "rps": 44093.5,
-          "avg_ms": 1.88,
-          "p99_ms": 10.14,
+          "rps": 55203.8,
+          "avg_ms": 1.4,
+          "p99_ms": 5.96,
           "errors": 0
         },
         "updates20": {
-          "rps": 7294.0,
-          "avg_ms": 8.76,
-          "p99_ms": 12.42,
+          "rps": 6822.4,
+          "avg_ms": 9.28,
+          "p99_ms": 14.82,
           "errors": 0
         }
       },
-      "peak_rss_mb": 35.42
+      "peak_rss_mb": 34.62
     }
   }
 }

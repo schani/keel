@@ -441,19 +441,22 @@ pub fn parse_next(raw: String, start: Int) -> Option[ParsedFrame] {
     while pos < header_end {
         let mut nl = raw.index_of("\r\n", pos)
         if nl < 0 || nl > header_end { nl = header_end }
-        let colon = raw.index_of(":", pos)
-        if colon > pos && colon < nl {
-            let klen = colon - pos
-            if klen == 10 {
-                let k = raw.slice(pos, colon).to_lower()
-                if k == "connection" {
-                    let v = raw.slice(colon + 1, nl).trim().to_lower()
-                    if v == "close" { keep_alive = false }
-                }
-            } else if klen == 14 {
-                let k = raw.slice(pos, colon).to_lower()
-                if k == "content-length" {
-                    content_len = raw.slice(colon + 1, nl).trim().to_int() ?? 0
+        let c0 = raw.byte_at(pos) as Int
+        if c0 == 67 || c0 == 99 {
+            let colon = raw.index_of(":", pos)
+            if colon > pos && colon < nl {
+                let klen = colon - pos
+                if klen == 10 {
+                    let k = raw.slice(pos, colon).to_lower()
+                    if k == "connection" {
+                        let vt = raw.slice(colon + 1, nl).trim()
+                        if vt.len() == 5 && vt.to_lower() == "close" { keep_alive = false }
+                    }
+                } else if klen == 14 {
+                    let k = raw.slice(pos, colon).to_lower()
+                    if k == "content-length" {
+                        content_len = raw.slice(colon + 1, nl).trim().to_int() ?? 0
+                    }
                 }
             }
         }
@@ -605,11 +608,15 @@ pub fn html_resp(status: Int, body: String) -> Response {
 }
 
 pub fn append_response(b: Buf, resp: Response, keep_alive: Bool) {
-    b.push("HTTP/1.1 ")
-    b.push_int(resp.status)
-    b.push(" ")
-    b.push(status_text(resp.status))
-    b.push("\r\nServer: Keel\r\nDate: ")
+    if resp.status == 200 {
+        b.push("HTTP/1.1 200 OK\r\nServer: Keel\r\nDate: ")
+    } else {
+        b.push("HTTP/1.1 ")
+        b.push_int(resp.status)
+        b.push(" ")
+        b.push(status_text(resp.status))
+        b.push("\r\nServer: Keel\r\nDate: ")
+    }
     b.push(os.http_date())
     b.push("\r\nContent-Type: ")
     b.push(resp.content_type)

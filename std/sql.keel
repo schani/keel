@@ -108,6 +108,54 @@ impl Row {
     }
 }
 
+pub struct Stmt {
+    handle: Int
+    db: Int
+}
+
+impl Stmt {
+    pub fn bind_int(self, idx: Int, val: Int) {
+        os.sql_bind_int(self.handle, idx, val)
+    }
+
+    pub fn bind_float(self, idx: Int, val: Float) {
+        os.sql_bind_float(self.handle, idx, val)
+    }
+
+    pub fn bind_str(self, idx: Int, val: String) {
+        os.sql_bind_text(self.handle, idx, val)
+    }
+
+    pub fn bind_null(self, idx: Int) {
+        os.sql_bind_null(self.handle, idx)
+    }
+
+    pub fn step(self) -> Int ! Err {
+        let rc = os.sql_step(self.handle)
+        if rc < 0 {
+            let msg = os.sql_last_error(self.db)
+            return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
+        }
+        ok(rc)
+    }
+
+    pub fn col_int(self, idx: Int) -> Int {
+        os.sql_col_int(self.handle, idx)
+    }
+
+    pub fn col_float(self, idx: Int) -> Float {
+        os.sql_col_float(self.handle, idx)
+    }
+
+    pub fn col_text(self, idx: Int) -> String {
+        os.sql_col_text_fast(self.handle, idx)
+    }
+
+    pub fn reset(self) {
+        os.sql_reset(self.handle)
+    }
+}
+
 pub fn open(path: String) -> Db ! Err {
     let h = os.sql_open(path)
     if h == 0 {
@@ -288,6 +336,15 @@ impl Db {
         ok(None)
     }
 
+    pub fn prepare_cached(self, raw_sql: String) -> Stmt ! Err {
+        let h = os.sql_prepare_cached(self.handle, raw_sql)
+        if h == 0 {
+            let msg = os.sql_last_error(self.handle)
+            return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
+        }
+        ok(Stmt { handle: h, db: self.handle })
+    }
+
     pub fn begin(self) -> Tx ! Err {
         let rc = os.sql_tx_begin(self.handle)
         if rc != 0 {
@@ -298,6 +355,11 @@ impl Db {
 }
 
 impl Tx {
+    pub fn prepare_cached(self, raw_sql: String) -> Stmt ! Err {
+        let d = Db { handle: self.db }
+        d.prepare_cached(raw_sql)
+    }
+
     pub fn exec(self, q: Query) -> Int ! Err {
         let d = Db { handle: self.db }
         d.exec(q)

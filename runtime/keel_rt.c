@@ -24,6 +24,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -622,25 +625,27 @@ static void sched_run(KeelSched *s) {
         sched_drain_wakes(s);
 
         /* 1. Wake expired timers */
-        int64_t now = keel_clock_mono_ns();
-        while (s->timers_head && s->timers_head->wake_ns <= now) {
-            KeelFiber *tf = s->timers_head;
-            s->timers_head = tf->next_timer;
-            tf->next_timer = NULL;
-            if (tf->state == FIBER_WAITING_IO_TIMER) {
-                tf->timed_out = true;
-                sched_push_ready(s, tf);
-            } else if (tf->state == FIBER_WAITING_PACE) {
-                pthread_mutex_lock(&s->wake_mu);
-                bool claimed = tf->pace_waiting;
-                if (claimed) tf->pace_waiting = false;
-                pthread_mutex_unlock(&s->wake_mu);
-                if (claimed) {
-                    tf->pace_claimed_by_timer = true;
+        if (s->timers_head) {
+            int64_t now = keel_clock_mono_ns();
+            while (s->timers_head && s->timers_head->wake_ns <= now) {
+                KeelFiber *tf = s->timers_head;
+                s->timers_head = tf->next_timer;
+                tf->next_timer = NULL;
+                if (tf->state == FIBER_WAITING_IO_TIMER) {
+                    tf->timed_out = true;
+                    sched_push_ready(s, tf);
+                } else if (tf->state == FIBER_WAITING_PACE) {
+                    pthread_mutex_lock(&s->wake_mu);
+                    bool claimed = tf->pace_waiting;
+                    if (claimed) tf->pace_waiting = false;
+                    pthread_mutex_unlock(&s->wake_mu);
+                    if (claimed) {
+                        tf->pace_claimed_by_timer = true;
+                        sched_push_ready(s, tf);
+                    }
+                } else if (tf->state == FIBER_WAITING_TIMER) {
                     sched_push_ready(s, tf);
                 }
-            } else if (tf->state == FIBER_WAITING_TIMER) {
-                sched_push_ready(s, tf);
             }
         }
 
@@ -893,12 +898,23 @@ static void *worker_thread_main(void *arg) {
     return NULL;
 }
 
+static int64_t keel_perf_cpu_count(void) {
+#ifdef __APPLE__
+    int32_t pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, NULL, 0) == 0 && pcores > 0) {
+        return (int64_t)pcores;
+    }
+#endif
+    return keel_cpu_count();
+}
+
 int64_t keel_net_serve(KeelStr host, int64_t port, int64_t workers,
                        KeelConnHandler handler, void *user_ctx) {
     signal(SIGPIPE, SIG_IGN);
     atomic_store(&g_server_stop, false);
 
-    if (workers <= 0) workers = keel_cpu_count();
+    if (workers <= 0) workers = keel_perf_cpu_count();
     if (workers < 1) workers = 1;
     if (workers > 64) workers = 64;
 
@@ -1168,7 +1184,13 @@ int64_t keel_net_write(int64_t fd, KeelStr data) {
 }
 
 void keel_net_close(int64_t fd) {
-    if (fd >= 0) close((int)fd);
+    if (fd >= 0) {
+        KeelFiber *f = tls_sched ? tls_sched->current : NULL;
+        if (f && f->reg_read_fd == (int)fd) {
+            f->reg_read_fd = -1;
+        }
+        close((int)fd);
+    }
 }
 
 /* =========================================================================
@@ -1269,10 +1291,18 @@ KeelStr keel_str_replace(KeelStr s, KeelStr old_s, KeelStr new_s) {
 }
 
 KeelStr keel_str_from_int(int64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    char tmp[24];
+    char *p = tmp + sizeof(tmp);
+    uint64_t uv = v < 0 ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+    do {
+        *--p = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv != 0ULL);
+    if (v < 0) *--p = '-';
+    int64_t n = (int64_t)((tmp + sizeof(tmp)) - p);
     char *buf = (char *)keel_alloc((size_t)n + 1);
-    memcpy(buf, tmp, (size_t)n + 1);
+    memcpy(buf, p, (size_t)n);
+    buf[n] = '\0';
     return (KeelStr){ .ptr = buf, .len = n };
 }
 
@@ -1350,20 +1380,6 @@ void keel_buf_grow(KeelBuf *b, int64_t need) {
     if (b->len > 0) memcpy(nb, b->buf, (size_t)b->len);
     b->buf = nb;
     b->cap = ncap;
-}
-
-void keel_buf_push_int(KeelBuf *b, int64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
-    keel_buf_grow(b, n);
-    memcpy(b->buf + b->len, tmp, (size_t)n);
-    b->len += n;
-}
-
-KeelStr keel_buf_finish(KeelBuf *b) {
-    keel_buf_grow(b, 1);
-    b->buf[b->len] = '\0';
-    return (KeelStr){ .ptr = b->buf, .len = b->len };
 }
 
 /* =========================================================================

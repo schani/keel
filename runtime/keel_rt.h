@@ -350,8 +350,30 @@ static inline void keel_buf_put_u64_le(KeelBuf *b, int64_t v) {
     b->len += 8;
 }
 
-void     keel_buf_push_int(KeelBuf *b, int64_t v);
-KeelStr  keel_buf_finish(KeelBuf *b);
+static inline void keel_buf_push_int(KeelBuf *b, int64_t v) {
+    char tmp[24];
+    char *p = tmp + sizeof(tmp);
+    uint64_t uv = v < 0 ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+    do {
+        *--p = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv != 0ULL);
+    if (v < 0) *--p = '-';
+    int64_t n = (int64_t)((tmp + sizeof(tmp)) - p);
+    if (__builtin_expect(b->len + n + 1 > b->cap, 0)) {
+        keel_buf_grow(b, n);
+    }
+    memcpy(b->buf + b->len, p, (size_t)n);
+    b->len += n;
+}
+
+static inline KeelStr keel_buf_finish(KeelBuf *b) {
+    if (__builtin_expect(b->len + 1 > b->cap, 0)) {
+        keel_buf_grow(b, 1);
+    }
+    b->buf[b->len] = '\0';
+    return (KeelStr){ .ptr = b->buf, .len = b->len };
+}
 
 /* CoW Lists (inlined unique-owner fast path, out-of-line CoW clone / grow) */
 KeelList keel_list_new(int32_t elem_size, int64_t initial_cap);

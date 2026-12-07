@@ -15,10 +15,22 @@ pub enum JsonVal {
     Obj(keys: List[String], vals: List[JsonVal])
 }
 
-pub fn escape(s: String) -> String {
-    let mut b = Buf.new()
-    b.push_byte(34)
+pub fn push_escaped(b: Buf, s: String) {
     let n = s.len()
+    let mut clean = true
+    for i in 0..n {
+        let ch = s.byte_at(i) as Int
+        if ch < 32 || ch == 34 || ch == 92 {
+            clean = false
+            break
+        }
+    }
+    b.push_byte(34)
+    if clean {
+        b.push(s)
+        b.push_byte(34)
+        return
+    }
     for i in 0..n {
         let ch = s.byte_at(i) as Int
         if ch == 34 {
@@ -36,6 +48,11 @@ pub fn escape(s: String) -> String {
         }
     }
     b.push_byte(34)
+}
+
+pub fn escape(s: String) -> String {
+    let mut b = Buf.new(s.len() + 2)
+    push_escaped(b, s)
     b.finish()
 }
 
@@ -384,22 +401,22 @@ pub struct ObjBuilder {
 
 impl ObjBuilder {
     pub fn new() -> ObjBuilder {
-        let mut b = Buf.new()
+        let mut b = Buf.new(64)
         b.push_byte(123)
         ObjBuilder { buf: b, count: 0 }
     }
 
     pub fn str_field(mut self, k: String, v: String) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
-        self.buf.push(escape(v))
+        push_escaped(self.buf, v)
         self.count += 1
     }
 
     pub fn int_field(mut self, k: String, v: Int) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
         self.buf.push_int(v)
         self.count += 1
@@ -407,7 +424,7 @@ impl ObjBuilder {
 
     pub fn bool_field(mut self, k: String, v: Bool) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
         if v { self.buf.push("true") } else { self.buf.push("false") }
         self.count += 1
@@ -415,7 +432,7 @@ impl ObjBuilder {
 
     pub fn float_field(mut self, k: String, v: Float) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
         self.buf.push(str(v))
         self.count += 1
@@ -423,7 +440,7 @@ impl ObjBuilder {
 
     pub fn null_field(mut self, k: String) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
         self.buf.push("null")
         self.count += 1
@@ -431,7 +448,7 @@ impl ObjBuilder {
 
     pub fn raw_field(mut self, k: String, raw_json: String) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(k))
+        push_escaped(self.buf, k)
         self.buf.push_byte(58)
         self.buf.push(raw_json)
         self.count += 1
@@ -451,14 +468,14 @@ pub struct ArrBuilder {
 
 impl ArrBuilder {
     pub fn new() -> ArrBuilder {
-        let mut b = Buf.new()
+        let mut b = Buf.new(64)
         b.push_byte(91)
         ArrBuilder { buf: b, count: 0 }
     }
 
     pub fn push_str(mut self, v: String) {
         if self.count > 0 { self.buf.push_byte(44) }
-        self.buf.push(escape(v))
+        push_escaped(self.buf, v)
         self.count += 1
     }
 

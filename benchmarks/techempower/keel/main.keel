@@ -36,40 +36,41 @@ fn handle_json() -> http.Response {
     http.ok_json(b.finish())
 }
 
-fn handle_db() -> http.Response ! Err {
-    let db = sql.thread_db(db_path())?
+fn handle_db(db: sql.Db) -> http.Response ! Err {
     let id = os.fast_rand_range(1, 10000)
-    let row = db.query_one_cached(sql"""
-        SELECT id, randomNumber FROM World WHERE id = {id}
-    """)?
-    if row.is_none() {
+    let st = db.prepare_cached("SELECT id, randomNumber FROM World WHERE id = ?")?
+    st.bind_int(1, id)
+    let rc = st.step()?
+    if rc == 0 {
+        st.reset()
         return ok(http.not_found())
     }
-    let r = row.unwrap()
+    let wid = st.col_int(0)
+    let rnum = st.col_int(1)
+    st.reset()
     let mut b = json.ObjBuilder.new()
-    b.int_field("id", r.get_int(0))
-    b.int_field("randomNumber", r.get_int(1))
+    b.int_field("id", wid)
+    b.int_field("randomNumber", rnum)
     ok(http.ok_json(b.finish()))
 }
 
-fn handle_queries(count: Int) -> http.Response ! Err {
-    let db = sql.thread_db(db_path())?
+fn handle_queries(db: sql.Db, count: Int) -> http.Response ! Err {
+    let st = db.prepare_cached("SELECT id, randomNumber FROM World WHERE id = ?")?
     let mut out = Buf.new(count * 36 + 4)
     out.push_byte(91) // '['
     for i in 0..count {
         if i > 0 { out.push_byte(44) }
         let id = os.fast_rand_range(1, 10000)
-        let row = db.query_one_cached(sql"""
-            SELECT id, randomNumber FROM World WHERE id = {id}
-        """)?
-        if row.is_some() {
-            let r = row.unwrap()
+        st.bind_int(1, id)
+        let rc = st.step()?
+        if rc == 1 {
             out.push("{\"id\":")
-            out.push_int(r.get_int(0))
+            out.push_int(st.col_int(0))
             out.push(",\"randomNumber\":")
-            out.push_int(r.get_int(1))
+            out.push_int(st.col_int(1))
             out.push_byte(125)
         }
+        st.reset()
     }
     out.push_byte(93) // ']'
     ok(http.ok_json(out.finish()))
@@ -88,16 +89,13 @@ fn sort_fortunes(items: List[Fortune]) {
     }
 }
 
-fn handle_fortunes() -> http.Response ! Err {
-    let db = sql.thread_db(db_path())?
-    let rows = db.query_cached(sql"""
-        SELECT id, message FROM Fortune
-    """)?
+fn handle_fortunes(db: sql.Db) -> http.Response ! Err {
+    let st = db.prepare_cached("SELECT id, message FROM Fortune")?
     let mut fortunes: List[Fortune] = List.new()
-    for i in 0..rows.len() {
-        let r = rows.get(i)
-        fortunes.push(Fortune { id: r.get_int(0), message: r.get_str(1) })
+    while st.step()? == 1 {
+        fortunes.push(Fortune { id: st.col_int(0), message: st.col_text(1) })
     }
+    st.reset()
     fortunes.push(Fortune { id: 0, message: "Additional fortune added at request time." })
     sort_fortunes(fortunes)
 
@@ -115,34 +113,35 @@ fn handle_fortunes() -> http.Response ! Err {
     ok(http.html_resp(200, html.finish()))
 }
 
-fn handle_updates(count: Int) -> http.Response ! Err {
-    let db = sql.thread_db(db_path())?
+fn handle_updates(db: sql.Db, count: Int) -> http.Response ! Err {
+    let sel = db.prepare_cached("SELECT id, randomNumber FROM World WHERE id = ?")?
     let mut ids: List[Int] = List.new()
     let mut nums: List[Int] = List.new()
     for i in 0..count {
         let id = os.fast_rand_range(1, 10000)
-        let row = db.query_one_cached(sql"""
-            SELECT id, randomNumber FROM World WHERE id = {id}
-        """)?
-        if row.is_some() {
-            let r = row.unwrap()
-            ids.push(r.get_int(0))
+        sel.bind_int(1, id)
+        let rc = sel.step()?
+        if rc == 1 {
+            ids.push(sel.col_int(0))
             nums.push(os.fast_rand_range(1, 10000))
         }
+        sel.reset()
     }
 
     // Batch updates in a single WAL transaction to prevent lock contention
     let mut tx = db.begin()?
     defer tx.rollback_if_open()
+    let upd = tx.prepare_cached("UPDATE World SET randomNumber = ? WHERE id = ?")?
     let mut out = Buf.new(ids.len() * 36 + 4)
     out.push_byte(91)
     for i in 0..ids.len() {
         if i > 0 { out.push_byte(44) }
         let wid = ids.get(i)
         let rnum = nums.get(i)
-        tx.exec_cached(sql"""
-            UPDATE World SET randomNumber = {rnum} WHERE id = {wid}
-        """)?
+        upd.bind_int(1, rnum)
+        upd.bind_int(2, wid)
+        let _ = upd.step()?
+        upd.reset()
         out.push("{\"id\":")
         out.push_int(wid)
         out.push(",\"randomNumber\":")
@@ -154,29 +153,29 @@ fn handle_updates(count: Int) -> http.Response ! Err {
     ok(http.ok_json(out.finish()))
 }
 
-fn dispatch(req: http.ParsedFrame) -> http.Response {
+fn dispatch(req: http.ParsedFrame, db: sql.Db) -> http.Response {
     if req.path == "/plaintext" { return handle_plaintext() }
     if req.path == "/json" { return handle_json() }
     if req.path == "/db" {
-        return match handle_db() {
+        return match handle_db(db) {
             Ok(r) => r
             Err(e) => http.err_resp(e)
         }
     }
     if req.path == "/queries" {
-        return match handle_queries(parse_queries_count(req)) {
+        return match handle_queries(db, parse_queries_count(req)) {
             Ok(r) => r
             Err(e) => http.err_resp(e)
         }
     }
     if req.path == "/fortunes" {
-        return match handle_fortunes() {
+        return match handle_fortunes(db) {
             Ok(r) => r
             Err(e) => http.err_resp(e)
         }
     }
     if req.path == "/updates" {
-        return match handle_updates(parse_queries_count(req)) {
+        return match handle_updates(db, parse_queries_count(req)) {
             Ok(r) => r
             Err(e) => http.err_resp(e)
         }
@@ -185,20 +184,27 @@ fn dispatch(req: http.ParsedFrame) -> http.Response {
 }
 
 fn on_conn(fd: Int) {
+    match sql.thread_db(db_path()) {
+        Ok(db) => serve_conn(fd, db)
+        Err(_) => {}
+    }
+}
+
+fn serve_conn(fd: Int, db: sql.Db) {
     let mut pending = ""
     while true {
         let chunk = os.net_read(fd, 8192)
         if chunk.len() == 0 { break }
         let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
         let mut pos = 0
-        let mut out = Buf.new(4096)
+        let mut out = Buf.new(512)
         let mut close_after = false
         let mut handled = 0
         while pos < buf_in.len() {
             let f_opt = http.parse_next(buf_in, pos)
             if f_opt.is_none() { break }
             let frame = f_opt.unwrap()
-            let resp = dispatch(frame)
+            let resp = dispatch(frame, db)
             http.append_response(out, resp, frame.keep_alive)
             handled += 1
             pos = frame.next_pos
