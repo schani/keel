@@ -116,10 +116,10 @@ fn lex_filter(src: String) -> List[FTok] ! Err {
                 }
                 if c == b'\\' && i + 1 < n {
                     i += 1
-                    b.push_byte(src[i] as Int)
+                    b.push_byte(src[i])
                     i += 1
                 } else {
-                    b.push_byte(c as Int)
+                    b.push_byte(c)
                     i += 1
                 }
             }
@@ -403,16 +403,16 @@ pub fn parse_groups(and_groups: List[List[String]]) -> FilterPlan ! Err {
     for grp in and_groups {
         if grp.len() == 0 { continue }
         if gcount > 0 { combined.push(" AND ") }
-        combined.push_byte(b'(' as Int)
+        combined.push_byte(b'(')
         let mut ic = 0
         for expr in grp {
             if ic > 0 { combined.push(" OR ") }
-            combined.push_byte(b'(' as Int)
+            combined.push_byte(b'(')
             combined.push(expr)
-            combined.push_byte(b')' as Int)
+            combined.push_byte(b')')
             ic += 1
         }
-        combined.push_byte(b')' as Int)
+        combined.push_byte(b')')
         gcount += 1
     }
     parse(combined.finish())

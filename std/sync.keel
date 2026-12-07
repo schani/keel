@@ -2,159 +2,41 @@ module std.sync
 
 import std.os
 
-// Thread-safe synchronization primitives with opt-in RAII lock guards
-// for cross-fiber and cross-worker shared state in Keel backends.
-// For typed heap collections, use built-in SharedVec[T] and SharedMap[String, V].
-
-pub struct MutexGuard {
-    handle: Int
-}
-
-impl MutexGuard {
-    pub fn unlock(mut self) {
-        if self.handle != 0 {
-            os.mutex_unlock(self.handle)
-            self.handle = 0
-        }
-    }
-
-    pub fn drop(mut self) {
-        if self.handle != 0 {
-            os.mutex_unlock(self.handle)
-            self.handle = 0
-        }
-    }
-}
-
-pub struct Mutex {
-    handle: Int
-}
-
-pub fn mutex() -> Mutex {
-    Mutex { handle: os.mutex_new() }
-}
-
-impl Mutex {
-    pub fn lock(self) {
-        os.mutex_lock(self.handle)
-    }
-
-    pub fn unlock(self) {
-        os.mutex_unlock(self.handle)
-    }
-
-    pub fn lock_guard(self) -> MutexGuard {
-        os.mutex_lock(self.handle)
-        MutexGuard { handle: self.handle }
-    }
-}
-
-pub struct RwReadGuard {
-    handle: Int
-}
-
-impl RwReadGuard {
-    pub fn unlock(mut self) {
-        if self.handle != 0 {
-            os.rwlock_runlock(self.handle)
-            self.handle = 0
-        }
-    }
-
-    pub fn drop(mut self) {
-        if self.handle != 0 {
-            os.rwlock_runlock(self.handle)
-            self.handle = 0
-        }
-    }
-}
-
-pub struct RwWriteGuard {
-    handle: Int
-}
-
-impl RwWriteGuard {
-    pub fn unlock(mut self) {
-        if self.handle != 0 {
-            os.rwlock_wunlock(self.handle)
-            self.handle = 0
-        }
-    }
-
-    pub fn drop(mut self) {
-        if self.handle != 0 {
-            os.rwlock_wunlock(self.handle)
-            self.handle = 0
-        }
-    }
-}
-
-pub struct RwLock {
-    handle: Int
-}
-
-pub fn rwlock() -> RwLock {
-    RwLock { handle: os.rwlock_new() }
-}
-
-impl RwLock {
-    pub fn rlock(self) {
-        os.rwlock_rlock(self.handle)
-    }
-
-    pub fn runlock(self) {
-        os.rwlock_runlock(self.handle)
-    }
-
-    pub fn wlock(self) {
-        os.rwlock_wlock(self.handle)
-    }
-
-    pub fn wunlock(self) {
-        os.rwlock_wunlock(self.handle)
-    }
-
-    pub fn read_guard(self) -> RwReadGuard {
-        os.rwlock_rlock(self.handle)
-        RwReadGuard { handle: self.handle }
-    }
-
-    pub fn write_guard(self) -> RwWriteGuard {
-        os.rwlock_wlock(self.handle)
-        RwWriteGuard { handle: self.handle }
-    }
-}
-
 pub struct AtomicInt {
-    handle: Int
+    handle: AtomicHandle
 }
 
 pub fn atomic_int(init: Int) -> AtomicInt {
-    AtomicInt { handle: os.atomic_new(init) }
+    AtomicInt { handle: unsafe { os.atomic_new(init) } }
 }
 
 impl AtomicInt {
     pub fn load(self) -> Int {
-        os.atomic_load(self.handle)
+        unsafe { os.atomic_load(self.handle) }
     }
 
     pub fn load_relaxed(self) -> Int {
-        os.atomic_load_relaxed(self.handle)
+        unsafe { os.atomic_load_relaxed(self.handle) }
     }
 
     pub fn store(self, val: Int) {
-        os.atomic_store(self.handle, val)
+        unsafe { os.atomic_store(self.handle, val) }
     }
 
     pub fn add(self, delta: Int) -> Int {
-        os.atomic_add(self.handle, delta)
+        unsafe { os.atomic_add(self.handle, delta) }
     }
 
     pub fn add_relaxed(self, delta: Int) -> Int {
-        os.atomic_add_relaxed(self.handle, delta)
+        unsafe { os.atomic_add_relaxed(self.handle, delta) }
     }
 
-    pub fn free(self) {
-        os.atomic_free(self.handle)
+    pub fn free(mut self) {
+        unsafe { os.atomic_free(self.handle) }
+        self.handle = unsafe { os.make_AtomicHandle(0) }
+    }
+
+    pub fn drop(mut self) {
+        self.free()
     }
 }

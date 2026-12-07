@@ -326,7 +326,7 @@ pub fn roaring_append_ids(raw: String, inout out: List[Int]) {
                 let base = hi_shifted | (wi << 6)
                 while w != 0 {
                     out.push(base | w.ctz())
-                    w = w & (w - 1)
+                    w = w & w.wrapping_sub(1)
                 }
             }
         }
@@ -612,15 +612,21 @@ pub struct DenseBitset {
 
 pub fn dense_bitset_from_sorted(ids: List[Int], max_doc: Int) -> DenseBitset {
     let nw = (max_doc >> 6) + 1
-    let mut w: List[Int] = List.new()
-    for _ in 0..nw { w.push(0) }
-    for i in 0..ids.len() {
-        let d = ids.get(i)
+    let mut w: List[Int] = List.filled(nw, 0)
+    let mut word = -1
+    let mut mask = 0
+    for d in ids {
         if d >= 0 && d <= max_doc {
             let wi = d >> 6
-            w[wi] |= 1 << (d & 63)
+            if wi != word {
+                if word >= 0 { w[word] |= mask }
+                word = wi
+                mask = 0
+            }
+            mask |= 1 << (d & 63)
         }
     }
+    if word >= 0 { w[word] |= mask }
     DenseBitset { words: w, max_doc: max_doc }
 }
 
@@ -800,6 +806,11 @@ pub fn cbo_or_into_list_bitset(raw: String, inout words: List[Int]) {
     let n = raw.len()
     if n <= 0 { return }
     if n <= CBO_THRESHOLD * 4 && (n & 3) == 0 {
+        if words.len() == 0 {
+            // Compact posting IDs are stored in ascending order.
+            let last = obkv.read_u32_le(raw, n - 4)
+            words = List.filled((last >> 6) + 1, 0)
+        }
         let mut p = 0
         while p < n {
             let d = obkv.read_u32_le(raw, p)
@@ -879,7 +890,7 @@ pub fn list_bitset_to_ids(words: List[Int]) -> List[Int] {
         let base = wi << 6
         while w != 0 {
             out.push(base + w.ctz())
-            w &= w - 1
+            w &= w.wrapping_sub(1)
         }
     }
     out
@@ -923,7 +934,7 @@ pub fn svec_bitset_extract_clear(bs: Vec[Int]) -> List[Int] {
         let base = wi << 6
         while w != 0 {
             out.push(base + w.ctz())
-            w &= w - 1
+            w &= w.wrapping_sub(1)
         }
     }
     out
@@ -967,7 +978,7 @@ pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
                 let dbase = wi << 6
                 while w != 0 {
                     obkv.push_u32_le(inout b, dbase + w.ctz())
-                    w = w & (w - 1)
+                    w = w & w.wrapping_sub(1)
                 }
             }
         }
@@ -1006,7 +1017,7 @@ pub fn encode_cbo_from_list_bitset(words: List[Int]) -> String {
                 let lbase = (wi - base) << 6
                 while w != 0 {
                     obkv.push_u16_le(inout b, lbase + w.ctz())
-                    w = w & (w - 1)
+                    w = w & w.wrapping_sub(1)
                 }
             }
         } else {
@@ -1127,7 +1138,7 @@ pub fn patch_cbo_or_roaring(raw: String, rem_ids: List[Int], add_ids: List[Int],
                         if bo > prev {
                             b.push(raw.slice(data_off + prev, data_off + bo))
                         }
-                        b.push_byte(mod_vals.get(mi))
+                        b.push_byte(mod_vals.get(mi) as Byte)
                         prev = bo + 1
                     }
                     if prev < 8192 {

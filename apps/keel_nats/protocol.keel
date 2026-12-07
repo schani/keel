@@ -37,9 +37,8 @@ pub fn err_line(msg: String) -> String {
     "-ERR '" + msg + "'\r\n"
 }
 
-pub fn info_line(server_id: String, server_name: String, host: String, port: Int,
-                 max_payload: Int, auth_required: Bool, client_id: Int,
-                 connect_info: Bool) -> String {
+pub fn info_prefix(server_id: String, server_name: String, host: String, port: Int,
+                   max_payload: Int, auth_required: Bool) -> String {
     let mut b = json.ObjBuilder.new()
     b.str_field("server_id", server_id)
     b.str_field("server_name", server_name)
@@ -49,14 +48,19 @@ pub fn info_line(server_id: String, server_name: String, host: String, port: Int
     b.int_field("port", port)
     b.bool_field("headers", true)
     b.int_field("max_payload", max_payload)
-    b.int_field("client_id", client_id)
     if auth_required {
         b.bool_field("auth_required", true)
     }
-    if connect_info {
-        b.bool_field("connect_info", true)
-    }
-    "INFO " + b.finish() + "\r\n"
+    let fields = b.finish()
+    "INFO " + fields.slice(0, fields.len() - 1) + ",\"client_id\":"
+}
+
+pub fn info_line(prefix: String, client_id: Int, connect_info: Bool) -> String {
+    let b = Buf.new(prefix.len() + 48)
+    b.push(prefix)
+    b.push_int(client_id)
+    b.push(if connect_info { ",\"connect_info\":true}\r\n" } else { "}\r\n" })
+    b.finish()
 }
 
 pub fn msg_header(subject: String, sid: String, reply: String, payload_len: Int) -> String {

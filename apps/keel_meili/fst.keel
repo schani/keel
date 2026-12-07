@@ -139,7 +139,7 @@ fn pack_uint_size(v: Int) -> Int {
 
 fn push_packed_uint(inout b: Buf, v: Int, nbytes: Int) {
     for i in 0..nbytes {
-        b.push_byte((v >> (i * 8)) & 255)
+        b.push_byte(((v >> (i * 8)) & 255) as Byte)
     }
 }
 
@@ -180,20 +180,20 @@ fn compile_node(inout b: Buf, node: UnfinNode, common_tbl: List[Int]) -> Int {
         if ta != EMPTY_ADDR && ta == addr - 1 {
             // StateOneTransNext: top2 = 3 (0xC0)
             if cidx == 0 {
-                b.push_byte(inp)
+                b.push_byte(inp as Byte)
             }
-            b.push_byte(192 | cidx)
+            b.push_byte((192 | cidx) as Byte)
             return b.len() - 1
         }
         // StateOneTrans: top2 = 2 (0x80)
         let delta = if ta == EMPTY_ADDR { 0 } else { addr - ta }
         let tsize = pack_uint_size(delta)
         push_packed_uint(inout b, delta, tsize)
-        b.push_byte((tsize & 15) << 4)
+        b.push_byte(((tsize & 15) << 4) as Byte)
         if cidx == 0 {
-            b.push_byte(inp)
+            b.push_byte(inp as Byte)
         }
-        b.push_byte(128 | cidx)
+        b.push_byte((128 | cidx) as Byte)
         return b.len() - 1
     }
 
@@ -218,7 +218,7 @@ fn compile_node(inout b: Buf, node: UnfinNode, common_tbl: List[Int]) -> Int {
     // Write transition inputs in reverse order
     ri = nt - 1
     while ri >= 0 {
-        b.push_byte(node.trans_inp.get(ri))
+        b.push_byte(node.trans_inp.get(ri) as Byte)
         ri -= 1
     }
 
@@ -229,12 +229,12 @@ fn compile_node(inout b: Buf, node: UnfinNode, common_tbl: List[Int]) -> Int {
             idx_tbl.set(node.trans_inp.get(i), i)
         }
         for i in 0..256 {
-            b.push_byte(idx_tbl.get(i))
+            b.push_byte(idx_tbl.get(i) as Byte)
         }
     }
 
     // PackSizes byte: (tsize << 4) | osize(0)
-    b.push_byte((tsize & 15) << 4)
+    b.push_byte(((tsize & 15) << 4) as Byte)
 
     // State byte (StateAnyTrans): bit7=0, bit6=is_final, bits0..5=nt (or 0 if nt==0 or nt>63)
     let mut state = if node.is_final { 64 } else { 0 }
@@ -242,9 +242,9 @@ fn compile_node(inout b: Buf, node: UnfinNode, common_tbl: List[Int]) -> Int {
         state = state | nt
     } else {
         // Explicit ntrans byte before state byte (256 encoded as 1)
-        b.push_byte(if nt == 256 { 1 } else { nt })
+        b.push_byte((if nt == 256 { 1 } else { nt }) as Byte)
     }
-    b.push_byte(state)
+    b.push_byte(state as Byte)
     b.len() - 1
 }
 
@@ -503,7 +503,7 @@ fn collect_subtree(data: String, addr: Int, inout cur_bytes: List[Int], max_resu
     let nd = fst_node(data, addr)
     if nd.is_final {
         let mut b = Buf.new(cur_bytes.len())
-        for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+        for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
         out.push(b.finish())
         if max_results > 0 && out.len() >= max_results { return }
     }
@@ -613,7 +613,7 @@ fn dfa_dfs_flat(data: String, addr: Int, qbytes: List[Int], qlen: Int,
     if d_end <= max_d {
         if d_end >= min_d && nd.is_final {
             let mut b = Buf.new(cur_bytes.len())
-            for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+            for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
             out.push(FstMatch { word: b.finish(), typos: d_end, is_exact: 1 })
             if max_matches > 0 && out.len() >= max_matches { return }
         }
@@ -662,7 +662,7 @@ fn dfa_dfs_flat(data: String, addr: Int, qbytes: List[Int], qlen: Int,
                     cur_bytes.push(ch)
                     if cnd.is_final {
                         let mut b = Buf.new(cur_bytes.len())
-                        for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+                        for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
                         let is_ex = if child_d == d_end { 1 } else { 0 }
                         out.push(FstMatch { word: b.finish(), typos: d_end, is_exact: is_ex })
                         if max_matches > 0 && out.len() >= max_matches {
@@ -779,7 +779,7 @@ fn dfa_dfs_flat(data: String, addr: Int, qbytes: List[Int], qlen: Int,
             if matched && max_d >= min_d {
                 if cur_nd.is_final {
                     let mut b = Buf.new(cur_bytes.len())
-                    for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+                    for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
                     out.push(FstMatch { word: b.finish(), typos: max_d, is_exact: 1 })
                 }
                 if allow_prefix && cur_bytes.len() > 0 && (max_matches <= 0 || out.len() < max_matches) {
@@ -871,7 +871,7 @@ fn exact_suffix_walk(data: String, start_nd: FstNode, qbytes: List[Int], start_k
     if matched && typos >= min_d {
         if cur_nd.is_final {
             let mut b = Buf.new(cur_bytes.len())
-            for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+            for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
             out.push(FstMatch { word: b.finish(), typos: typos, is_exact: 1 })
         }
         if allow_prefix && cur_bytes.len() > 0 && (max_matches <= 0 || out.len() < max_matches) {
@@ -912,7 +912,7 @@ fn utf8_cp_step(data: String, addr: Int, qcps: List[Int], qlen: Int,
         if dist_at_end >= min_d {
             if nd.is_final {
                 let mut b = Buf.new(cur_bytes.len())
-                for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi)) }
+                for bi in 0..cur_bytes.len() { b.push_byte(cur_bytes.get(bi) as Byte) }
                 out.push(FstMatch { word: b.finish(), typos: dist_at_end, is_exact: 1 })
             }
             if allow_prefix && cur_bytes.len() > 0 && (max_matches <= 0 || out.len() < max_matches) {

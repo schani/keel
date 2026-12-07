@@ -5,19 +5,19 @@ module std.utf8
 // Append a Unicode scalar value as UTF-8 bytes to `b`.
 pub fn encode(b: Buf, cp: Int) {
     if cp < 128 {
-        b.push_byte(cp)
+        b.push_byte(cp as Byte)
     } else if cp < 2048 {
-        b.push_byte(192 | (cp >> 6))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((192 | (cp >> 6)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else if cp < 65536 {
-        b.push_byte(224 | (cp >> 12))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((224 | (cp >> 12)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else {
-        b.push_byte(240 | ((cp >> 18) & 7))
-        b.push_byte(128 | ((cp >> 12) & 63))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((240 | ((cp >> 18) & 7)) as Byte)
+        b.push_byte((128 | ((cp >> 12) & 63)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     }
 }
 

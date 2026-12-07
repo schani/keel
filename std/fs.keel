@@ -5,65 +5,65 @@ import std.os
 // RAII filesystem handles, buffered writers, and path helpers.
 
 pub struct File {
-    pub fd: Int
+    fd: FileDescriptor
 }
 
 impl File {
     pub fn open_ro(path: String) -> File ! Err {
-        let fd = os.fs_open_ro(path)
+        let fd = unsafe { os.fs_open_ro(path) }
         if fd < 0 {
             return err(http_err(500, "FS_OPEN_FAILED", "file open failed", "failed to open for read: " + path))
         }
-        ok(File { fd: fd })
+        ok(File { fd: unsafe { os.make_FileDescriptor(fd) } })
     }
 
     pub fn create(path: String) -> File ! Err {
-        let fd = os.fs_open_wo(path)
+        let fd = unsafe { os.fs_open_wo(path) }
         if fd < 0 {
             return err(http_err(500, "FS_CREATE_FAILED", "file create failed", "failed to open for write: " + path))
         }
-        ok(File { fd: fd })
+        ok(File { fd: unsafe { os.make_FileDescriptor(fd) } })
     }
 
     pub fn is_open(self) -> Bool {
-        self.fd >= 0
+        unsafe { os.raw_FileDescriptor(self.fd) } >= 0
     }
 
     pub fn read(self, max_bytes: Int) -> String {
-        if self.fd < 0 { return "" }
-        os.fs_read_fd(self.fd, max_bytes)
+        if unsafe { os.raw_FileDescriptor(self.fd) } < 0 { return "" }
+        unsafe { os.fs_read_fd(os.raw_FileDescriptor(self.fd), max_bytes) }
     }
 
     pub fn write(self, data: String) -> Bool {
-        if self.fd < 0 { return false }
-        os.fs_write_fd(self.fd, data)
+        if unsafe { os.raw_FileDescriptor(self.fd) } < 0 { return false }
+        unsafe { os.fs_write_fd(os.raw_FileDescriptor(self.fd), data) }
     }
 
     pub fn close(mut self) {
-        if self.fd >= 0 {
-            os.fs_close_fd(self.fd)
-            self.fd = -1
+        if unsafe { os.raw_FileDescriptor(self.fd) } >= 0 {
+            unsafe { os.fs_close_fd(os.raw_FileDescriptor(self.fd)) }
+            self.fd = unsafe { os.make_FileDescriptor(-1) }
         }
     }
 
     pub fn drop(mut self) {
-        if self.fd >= 0 {
-            os.fs_close_fd(self.fd)
-            self.fd = -1
+        if unsafe { os.raw_FileDescriptor(self.fd) } >= 0 {
+            unsafe { os.fs_close_fd(os.raw_FileDescriptor(self.fd)) }
+            self.fd = unsafe { os.make_FileDescriptor(-1) }
         }
     }
 }
 
 pub struct BufWriter {
-    fd: Int
+    fd: FileDescriptor
     buf: Buf
     cap: Int
 }
 
 impl BufWriter {
-    pub fn new(fd: Int, cap: Int) -> BufWriter {
+    pub fn new(file: File, cap: Int) -> BufWriter {
         let c = if cap > 0 { cap } else { 65536 }
-        BufWriter { fd: fd, buf: Buf.new(c), cap: c }
+        BufWriter { fd: file.fd, buf: Buf.new(c), cap: c }
     }
 
     pub fn write(mut self, data: String) -> Bool {
@@ -75,7 +75,7 @@ impl BufWriter {
     }
 
     pub fn write_byte(mut self, b: Int) -> Bool {
-        self.buf.push_byte(b)
+        self.buf.push_byte(b as Byte)
         if self.buf.len() >= self.cap {
             return self.flush()
         }
@@ -86,7 +86,7 @@ impl BufWriter {
         if self.buf.len() == 0 {
             return true
         }
-        let ok_w = os.fs_write_fd(self.fd, self.buf.finish())
+        let ok_w = unsafe { os.fs_write_fd(os.raw_FileDescriptor(self.fd), self.buf.finish()) }
         self.buf = Buf.new(self.cap)
         ok_w
     }

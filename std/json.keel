@@ -16,16 +16,16 @@ pub enum JsonVal {
 }
 
 pub fn push_escaped(b: Buf, s: String) {
+    b.push_byte(34)
     let n = s.len()
     let mut clean = true
     for i in 0..n {
         let ch = s.byte_at(i) as Int
-        if ch < 32 || ch == 34 || ch == 92 {
+        if ch == 34 || ch == 92 || ch == 10 || ch == 13 || ch == 9 {
             clean = false
             break
         }
     }
-    b.push_byte(34)
     if clean {
         b.push(s)
         b.push_byte(34)
@@ -44,7 +44,7 @@ pub fn push_escaped(b: Buf, s: String) {
         } else if ch == 9 {
             b.push("\\t")
         } else {
-            b.push_byte(ch)
+            b.push_byte(ch as Byte)
         }
     }
     b.push_byte(34)
@@ -181,24 +181,24 @@ fn hex_digit(ch: Int) -> Int {
     if ch >= 48 && ch <= 57 { return ch - 48 }
     if ch >= 97 && ch <= 102 { return 10 + (ch - 97) }
     if ch >= 65 && ch <= 70 { return 10 + (ch - 65) }
-    -1
+    return -1
 }
 
 fn push_utf8_cp(b: Buf, cp: Int) {
     if cp < 128 {
-        b.push_byte(cp)
+        b.push_byte(cp as Byte)
     } else if cp < 2048 {
-        b.push_byte(192 | (cp >> 6))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((192 | (cp >> 6)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else if cp < 65536 {
-        b.push_byte(224 | (cp >> 12))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((224 | (cp >> 12)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else {
-        b.push_byte(240 | (cp >> 18))
-        b.push_byte(128 | ((cp >> 12) & 63))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((240 | (cp >> 18)) as Byte)
+        b.push_byte((128 | ((cp >> 12) & 63)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     }
 }
 
@@ -261,15 +261,15 @@ fn parse_str_raw(s: String, start: Int) -> ParseRes ! Err {
                     }
                     push_utf8_cp(b, cp)
                 } else {
-                    b.push_byte(esc)
+                    b.push_byte(esc as Byte)
                     p += 1
                 }
             } else {
-                b.push_byte(esc)
+                b.push_byte(esc as Byte)
                 p += 1
             }
         } else {
-            b.push_byte(ch)
+            b.push_byte(ch as Byte)
             p += 1
         }
     }
@@ -580,15 +580,15 @@ pub fn scan_string_at(s: String, start: Int) -> (String, Int, Bool) {
                     }
                     utf8.encode(b, cp)
                 } else {
-                    b.push_byte(esc as Int)
+                    b.push_byte(esc)
                     i += 2
                 }
             } else {
-                b.push_byte(esc as Int)
+                b.push_byte(esc)
                 i += 2
             }
         } else {
-            b.push_byte(ch as Int)
+            b.push_byte(ch)
             i += 1
         }
     }

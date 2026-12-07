@@ -50,7 +50,7 @@ fn slugify(title: String) -> String {
     for i in 0..lower.len() {
         let ch = lower.byte_at(i) as Int
         if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
-            b.push_byte(ch)
+            b.push_byte(ch as Byte)
             last_dash = false
         } else if !last_dash {
             b.push_byte(45) // '-'
@@ -445,7 +445,7 @@ fn dispatch(req: http.ParsedFrame) -> http.Response {
 fn on_conn(fd: Int) {
     let mut pending = ""
     while true {
-        let chunk = os.net_read(fd, 8192)
+        let chunk = unsafe { os.net_read(fd, 8192) }
         if chunk.len() == 0 { break }
         let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
         let mut pos = 0
@@ -466,14 +466,14 @@ fn on_conn(fd: Int) {
             }
         }
         if handled > 0 {
-            if os.net_write(fd, out.finish()) < 0 { break }
+            if unsafe { os.net_write(fd, out.finish()) } < 0 { break }
         }
         if close_after { break }
         if pos < buf_in.len() {
             pending = buf_in.slice(pos, buf_in.len())
         } else {
             pending = ""
-            os.arena_reset_current()
+            unsafe { os.arena_reset_current() }
         }
     }
 }

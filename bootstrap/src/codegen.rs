@@ -1,9 +1,10 @@
 use crate::ast::*;
-use crate::checker::LoadedProgram;
+use crate::checker::{concurrency_safe, Concurrency, LoadedProgram};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
+    Protected(Protection, Box<Ty>),
     Int,
     Float,
     Bool,
@@ -14,19 +15,39 @@ pub enum Ty {
     Buf,
     Err,
     List(Box<Ty>),
-    Map(Box<Ty>),
+    Map(Box<Ty>, bool),
+    Set(bool),
     Option(Box<Ty>),
     Result(Box<Ty>),
     Boxed(Box<Ty>),
     Shared(Box<Ty>),
-    SharedVec(Box<Ty>),
-    SharedMap(Box<Ty>),
+    Own(Box<Ty>),
+    Weak(Box<Ty>),
+    Vec(Box<Ty>),
+    HeapMap(Box<Ty>, bool),
+    HeapSet(Box<Ty>),
     Struct(String),  // C name (e.g. m_main__Order or Order)
     Enum(String),
     Newtype(String), // C name (e.g. m_main__DocId); zero-cost base C type
+    Opaque(String),
     Tuple(Vec<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protection { Mutex, RwLock, MutexGuard, RwReadGuard, RwWriteGuard, Frozen }
+
+impl Protection {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Mutex" => Self::Mutex, "RwLock" => Self::RwLock, "Frozen" => Self::Frozen,
+            "MutexGuard" => Self::MutexGuard, "RwReadGuard" => Self::RwReadGuard, "RwWriteGuard" => Self::RwWriteGuard,
+            _ => return None,
+        })
+    }
+    fn guard(self) -> bool { matches!(self, Self::MutexGuard | Self::RwReadGuard | Self::RwWriteGuard) }
+    fn projects(self) -> bool { self.guard() || self == Self::Frozen }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +55,7 @@ enum TypeKind {
     Struct,
     Enum,
     Newtype,
+    Opaque,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +87,7 @@ struct FnSig {
     ret: Ty,
     is_fallible: bool,
     is_extern: bool,
+    is_unsafe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,14 +148,39 @@ pub struct Codegen<'a> {
     cur_mod: usize,
     cur_fn_ret: Ty,
     cur_fn_fallible: bool,
+    unsafe_context: bool,
+    heap_receiver: bool,
+    inout_persist: HashMap<String, String>,
+    inout_place: bool,
     type_env: HashMap<String, Ty>,
     scopes: Vec<HashMap<String, LocalVar>>,
+    moved: HashSet<String>,
+    readonly_params: HashSet<(String, String)>,
+    readonly_bindings: HashSet<String>,
+    cleanup_slots: HashMap<String, String>,
+    type_error: std::cell::RefCell<Option<String>>,
+    worker_callbacks: HashSet<String>,
+    owned_projections: HashSet<usize>,
+    string_loans: HashMap<String, HashSet<String>>,
+    string_loan_exprs: HashMap<usize, HashSet<String>>,
     cleanup_scopes: Vec<CleanupScope>,
     tmp_counter: usize,
+    needs_stack_probe: bool,
     out: String,
 }
 
 pub fn generate_c(prog: &LoadedProgram, test_mode: bool) -> Result<String, String> {
+    let mut readonly = HashSet::new();
+    loop {
+        let count = readonly.len();
+        let (output, params) = generate_checked_pass(prog, test_mode, readonly)?;
+        if params.len() == count { return Ok(output); }
+        readonly = params;
+    }
+}
+
+fn generate_checked_pass(prog: &LoadedProgram, test_mode: bool, readonly: HashSet<(String, String)>)
+    -> Result<(String, HashSet<(String, String)>), String> {
     let mut cg = Codegen {
         prog,
         test_mode,
@@ -159,17 +207,81 @@ pub fn generate_c(prog: &LoadedProgram, test_mode: bool) -> Result<String, Strin
         cur_mod: 0,
         cur_fn_ret: Ty::Unit,
         cur_fn_fallible: false,
+        unsafe_context: false,
+        heap_receiver: false,
+        inout_persist: HashMap::new(),
+        inout_place: false,
         type_env: HashMap::new(),
         scopes: Vec::new(),
+        moved: HashSet::new(),
+        readonly_params: readonly,
+        readonly_bindings: HashSet::new(),
+        cleanup_slots: HashMap::new(),
+        type_error: Default::default(),
+        worker_callbacks: HashSet::new(),
+        owned_projections: HashSet::new(),
+        string_loans: HashMap::new(),
+        string_loan_exprs: HashMap::new(),
         cleanup_scopes: Vec::new(),
         tmp_counter: 0,
+        needs_stack_probe: false,
         out: String::new(),
     };
     cg.collect_symbols()?;
-    cg.emit_program()
+    cg.check_wrapper_declarations()?;
+    let output = cg.emit_program()?;
+    if let Some(error) = cg.type_error.into_inner() { return Err(error); }
+    Ok((output, cg.readonly_params))
 }
 
 impl<'a> Codegen<'a> {
+    fn concurrency_safe(&self, ty: &Ty, property: Concurrency) -> bool {
+        concurrency_safe(ty, property, &|nominal| match nominal {
+            Ty::Struct(n) => self.structs[n].fields.iter().map(|f| f.1.clone()).collect(),
+            Ty::Enum(n) => self.enums[n].variants.iter().flat_map(|v| &v.fields).map(|f| f.1.clone()).collect(),
+            Ty::Newtype(n) => vec![self.newtype_base(n)],
+            _ => unreachable!(),
+        })
+    }
+
+    fn check_wrapper(&self, ty: &Ty) -> Result<(), String> {
+        let (inner, property) = match ty {
+            Ty::Shared(t) | Ty::Weak(t) => (t, Concurrency::Syncable),
+            Ty::Protected(Protection::Mutex | Protection::RwLock, t) => (t, Concurrency::Sendable),
+            Ty::Protected(Protection::Frozen, t) => (t, Concurrency::Freezable),
+            Ty::Option(t) | Ty::Result(t) | Ty::Own(t) | Ty::Vec(t) | Ty::HeapMap(t, _) |
+            Ty::HeapSet(t) | Ty::List(t) | Ty::Map(t, _) | Ty::Boxed(t) |
+            Ty::Protected(_, t) => return self.check_wrapper(t),
+            Ty::Fn(params, ret) => {
+                for p in params { self.check_wrapper(p)?; }
+                return self.check_wrapper(ret);
+            }
+            Ty::Tuple(ts) => return ts.iter().try_for_each(|t| self.check_wrapper(t)),
+            _ => return Ok(()),
+        };
+        if !self.concurrency_safe(inner, property) {
+            return Err(format!("{:?} requires a {:?} payload", ty, property));
+        }
+        self.check_wrapper(inner)
+    }
+
+    fn check_wrapper_declarations(&self) -> Result<(), String> {
+        for s in self.structs.values() {
+            for f in &s.fields { self.check_wrapper(&f.1)?; }
+        }
+        for e in self.enums.values() {
+            for v in &e.variants {
+                for f in &v.fields { self.check_wrapper(&f.1)?; }
+            }
+        }
+        for sig in self.fns.values().chain(self.methods.values()) {
+            for (_, ty, _, _) in &sig.params { self.check_wrapper(ty)?; }
+            self.check_wrapper(&sig.ret)?;
+        }
+        for ty in self.newtypes.values() { self.check_wrapper(ty)?; }
+        Ok(())
+    }
+
     fn next_tmp(&mut self) -> usize {
         self.tmp_counter += 1;
         self.tmp_counter
@@ -213,9 +325,37 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn has_niche(ty: &Ty) -> bool {
+        matches!(ty, Ty::Own(_) | Ty::Shared(_) | Ty::Weak(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) | Ty::Protected(..))
+    }
+
+    fn option_test(value: &str, inner: &Ty) -> String {
+        if Self::has_niche(inner) { format!("(({}) != 0)", value) }
+        else { format!("({}).is_some", value) }
+    }
+
+    fn option_value(value: &str, inner: &Ty) -> String {
+        if Self::has_niche(inner) { value.to_string() }
+        else { format!("({}).val", value) }
+    }
+
+    fn option_some(&mut self, value: &str, inner: &Ty) -> String {
+        if Self::has_niche(inner) { value.to_string() }
+        else {
+            let ct = self.c_type(&Ty::Option(Box::new(inner.clone())));
+            format!("(({}){{ .is_some = true, .val = ({}) }})", ct, value)
+        }
+    }
+
+    fn option_none(&mut self, opt: &Ty) -> String {
+        let ct = self.c_type(opt);
+        if matches!(opt, Ty::Option(inner) if Self::has_niche(inner)) { format!("(({})0)", ct) }
+        else { format!("(({}){{ .is_some = false }})", ct) }
+    }
+
     fn c_type(&mut self, ty: &Ty) -> String {
         match ty {
-            Ty::Int | Ty::Unit => "int64_t".to_string(),
+            Ty::Int | Ty::Unit | Ty::Opaque(_) => "int64_t".to_string(),
             Ty::Float => "double".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Byte => "uint8_t".to_string(),
@@ -223,7 +363,8 @@ impl<'a> Codegen<'a> {
             Ty::Buf => "KeelBuf*".to_string(),
             Ty::Err => "KeelErr".to_string(),
             Ty::List(_) => "KeelList".to_string(),
-            Ty::Map(_) => "KeelMap".to_string(),
+            Ty::Map(_, int) | Ty::Set(int) => if *int { "KeelIntMap" } else { "KeelMap" }.into(),
+            Ty::Option(inner) if Self::has_niche(inner) => self.c_type(inner),
             Ty::Option(inner) => {
                 let _ = self.c_type(inner);
                 let m = self.mangle_ty(inner);
@@ -238,9 +379,10 @@ impl<'a> Codegen<'a> {
                 self.needed_results.entry(name.clone()).or_insert_with(|| (**inner).clone());
                 name
             }
-            Ty::Boxed(inner) => format!("{}*", self.c_type(inner)),
-            Ty::Shared(inner) => format!("{}*", self.c_type(inner)),
-            Ty::SharedVec(_) | Ty::SharedMap(_) => "int64_t".to_string(),
+            Ty::Protected(Protection::Frozen, inner) | Ty::Boxed(inner) => format!("{}*", self.c_type(inner)),
+            Ty::Protected(..) => "KeelProtect *".into(),
+            Ty::Shared(inner) | Ty::Own(inner) | Ty::Weak(inner) => format!("{}*", self.c_type(inner)),
+            Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => "int64_t".to_string(),
             Ty::Struct(c) | Ty::Enum(c) => c.clone(),
             Ty::Newtype(c) => {
                 let base = self.newtype_base(c);
@@ -274,14 +416,19 @@ impl<'a> Codegen<'a> {
             Ty::Buf => "Buf".to_string(),
             Ty::Err => "Err".to_string(),
             Ty::List(inner) => format!("List_{}", self.mangle_ty(inner)),
-            Ty::Map(inner) => format!("Map_{}", self.mangle_ty(inner)),
+            Ty::Map(inner, int) => format!("Map_{}_{}", Self::map_key_name(*int), self.mangle_ty(inner)),
+            Ty::Set(int) => format!("Set_{}", Self::map_key_name(*int)),
             Ty::Option(inner) => format!("Opt_{}", self.mangle_ty(inner)),
             Ty::Result(inner) => format!("Res_{}", self.mangle_ty(inner)),
+            Ty::Protected(kind, inner) => format!("{:?}_{}", kind, self.mangle_ty(inner)),
             Ty::Boxed(inner) => format!("Box_{}", self.mangle_ty(inner)),
             Ty::Shared(inner) => format!("Shared_{}", self.mangle_ty(inner)),
-            Ty::SharedVec(inner) => format!("SharedVec_{}", self.mangle_ty(inner)),
-            Ty::SharedMap(inner) => format!("SharedMap_{}", self.mangle_ty(inner)),
-            Ty::Struct(c) | Ty::Enum(c) | Ty::Newtype(c) => c.clone(),
+            Ty::Own(inner) => format!("Own_{}", self.mangle_ty(inner)),
+            Ty::Weak(inner) => format!("Weak_{}", self.mangle_ty(inner)),
+            Ty::Vec(inner) => format!("Vec_{}", self.mangle_ty(inner)),
+            Ty::HeapMap(inner, int) => format!("HeapMap_{}_{}", if *int { "Int" } else { "Str" }, self.mangle_ty(inner)),
+            Ty::HeapSet(inner) => format!("HeapSet_{}", self.mangle_ty(inner)),
+            Ty::Struct(c) | Ty::Enum(c) | Ty::Newtype(c) | Ty::Opaque(c) => c.clone(),
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|e| self.mangle_ty(e)).collect();
                 format!("Tup_{}_{}", elems.len(), parts.join("_"))
@@ -305,14 +452,15 @@ impl<'a> Codegen<'a> {
 
     fn pack_shared_i64(&self, expr_c: &str, ty: &Ty) -> String {
         match ty {
-            Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) => expr_c.to_string(),
+            Ty::Option(inner) if Self::has_niche(inner) => self.pack_shared_i64(expr_c, inner),
+            Ty::Int | Ty::Unit | Ty::Opaque(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => expr_c.to_string(),
             Ty::Bool | Ty::Byte => format!("((int64_t)({}))", expr_c),
             Ty::Float => format!("keel_float_to_bits({})", expr_c),
             Ty::Newtype(cn) => {
                 let base = self.newtype_base(cn);
                 self.pack_shared_i64(expr_c, &base)
             }
-            Ty::Shared(_) | Ty::Boxed(_) => format!("((int64_t)(intptr_t)({}))", expr_c),
+            Ty::Protected(..) | Ty::Shared(_) | Ty::Own(_) | Ty::Weak(_) | Ty::Boxed(_) => format!("((int64_t)(intptr_t)({}))", expr_c),
             Ty::Struct(scn) => {
                 if let Some(fname) = self.single_int_field(scn) {
                     format!("({}).{}", expr_c, sanitize_c_ident(&fname))
@@ -326,7 +474,8 @@ impl<'a> Codegen<'a> {
 
     fn unpack_shared_i64(&mut self, expr_c: &str, ty: &Ty) -> String {
         match ty {
-            Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) => expr_c.to_string(),
+            Ty::Option(inner) if Self::has_niche(inner) => self.unpack_shared_i64(expr_c, inner),
+            Ty::Int | Ty::Unit | Ty::Opaque(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => expr_c.to_string(),
             Ty::Bool => format!("(({}) != 0)", expr_c),
             Ty::Byte => format!("((uint8_t)({}))", expr_c),
             Ty::Float => format!("keel_bits_to_float({})", expr_c),
@@ -334,7 +483,8 @@ impl<'a> Codegen<'a> {
                 let base = self.newtype_base(cn);
                 self.unpack_shared_i64(expr_c, &base)
             }
-            Ty::Shared(inner) | Ty::Boxed(inner) => {
+            Ty::Protected(..) => format!("(({})(intptr_t)({}))", self.c_type(ty), expr_c),
+            Ty::Shared(inner) | Ty::Own(inner) | Ty::Weak(inner) | Ty::Boxed(inner) => {
                 let ict = self.c_type(inner);
                 format!("(({} *)(intptr_t)({}))", ict, expr_c)
             }
@@ -349,41 +499,744 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_shared_owned_cleanup(&self, fv: &str, inner: &Ty, out: &mut String) {
-        if *inner == Ty::Str || *inner == Ty::Bytes {
-            out.push_str(&format!("    keel_str_free_persist(*{});\n", fv));
-        } else if let Ty::Struct(scn) = inner {
-            if let Some(si) = self.structs.get(scn) {
-                for (fname, fty, _, _) in &si.fields {
-                    let sfn = sanitize_c_ident(fname);
-                    match fty {
-                        Ty::Str | Ty::Bytes => {
-                            out.push_str(&format!("    keel_str_free_persist({}->{});\n", fv, sfn));
+    fn track_list(&mut self, list: String, ty: &Ty) -> String {
+        if !self.has_ownership(ty) { return list; }
+        let retain = self.ownership_hook(ty, "retain");
+        let release = self.ownership_hook(ty, "drop");
+        format!("keel_list_track_elements({}, {}, {})", list, retain, release)
+    }
+
+    fn heap_set_managed_key(ty: &Ty) -> bool {
+        Self::has_niche(ty) || matches!(ty, Ty::Option(inner) if Self::has_niche(inner))
+    }
+
+    fn heap_set_key_kind(ty: &Ty) -> Result<&'static str, String> {
+        match ty {
+            Ty::Str => Ok("strmap"),
+            Ty::Int => Ok("hintmap"),
+            _ if Self::heap_set_managed_key(ty) => Ok("hintmap"),
+            _ => Err(format!("invalid HeapSet element type {:?}", ty)),
+        }
+    }
+
+    fn map_key_type(int: bool) -> Ty { if int { Ty::Int } else { Ty::Str } }
+
+    fn map_key_name(int: bool) -> &'static str { if int { "Int" } else { "Str" } }
+
+    fn map_prefix(int: bool) -> &'static str { if int { "keel_intmap_" } else { "keel_map_" } }
+
+    fn heap_element_boxed(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct(cn) => self.single_int_field(cn).is_none(),
+            Ty::Tuple(_) | Ty::Enum(_) | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Result(_) => true,
+            Ty::Option(inner) => !Self::has_niche(inner),
+            _ => false,
+        }
+    }
+
+    fn heap_element_pack(&mut self, pre: &mut String, value: &str, ty: &Ty) -> String {
+        if !self.heap_element_boxed(ty) { return self.pack_shared_i64(value, ty); }
+        let ct = self.c_type(ty);
+        let tmp = format!("__elem_{}", self.next_tmp());
+        let persist = self.ownership_code(&format!("(*{})", tmp), ty, "persist");
+        pre.push_str(&format!("{} *{} = malloc(sizeof({}));\nif (!{}) abort();\n*{} = {};\n{}", ct, tmp, ct, tmp, tmp, value, persist));
+        format!("((int64_t)(intptr_t){})", tmp)
+    }
+
+    fn heap_element_unpack(&mut self, value: &str, ty: &Ty) -> String {
+        if !self.heap_element_boxed(ty) { return self.unpack_shared_i64(value, ty); }
+        let ct = self.c_type(ty);
+        format!("(*({} *)(intptr_t)({}))", ct, value)
+    }
+
+    fn heap_element_track(&mut self, handle: &str, kind: &str, ty: &Ty) -> String {
+        let boxed = self.heap_element_boxed(ty);
+        if !boxed && !self.has_ownership(ty) { return handle.to_string(); }
+        let hook = format!("__keel_heap_elem_drop_{}", self.mangle_ty(ty));
+        if self.needed_helpers.insert(hook.clone()) {
+            self.lifted_decls.push_str(&format!("static void {}(int64_t);\n", hook));
+            let value = self.heap_element_unpack("raw", ty);
+            let drop = self.ownership_code(&value, ty, if boxed { "heap_drop" } else { "drop" });
+            let body = if boxed { format!("if (!raw) return;\n{}free((void *)(intptr_t)raw);\n", drop) } else { drop };
+            self.lifted_defs.push_str(&format!("static void {}(int64_t raw) {{\n{}}}\n", hook, body));
+        }
+        format!("keel_{}_track({}, {})", kind, handle, hook)
+    }
+
+    fn has_heap_receiver(sig: &FnSig) -> bool {
+        matches!(sig.params.first(), Some((name, _, mutable, inout)) if name == "self" && (*mutable || *inout))
+    }
+
+    fn inout_persists(param: &(String, Ty, bool, bool)) -> bool {
+        param.3 && param.0 != "self" && matches!(param.1, Ty::Str | Ty::Bytes)
+    }
+
+    fn persisted_place(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(var) = self.lookup_var(name) {
+                    if let Some(flag) = self.inout_persist.get(&var.c_name) { return flag.clone(); }
+                    if name == "self" && self.heap_receiver { return "__heap_self".into(); }
+                }
+                "false".into()
+            }
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } => {
+                if self.heap_place(expr) || matches!(self.place_type(obj), Ty::Protected(k, _) if k.guard()) { "true".into() }
+                else { self.persisted_place(obj) }
+            }
+            Expr::Inout { expr, .. } => self.persisted_place(expr),
+            _ if self.heap_place(expr) => "true".into(),
+            _ => "false".into(),
+        }
+    }
+
+    fn guard_place(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } =>
+                matches!(self.place_type(obj), Ty::Protected(Protection::MutexGuard | Protection::RwWriteGuard, _)) || self.guard_place(obj),
+            _ => false,
+        }
+    }
+
+    fn drop_call(sig: &FnSig, value: &str, heap: bool) -> String {
+        if Self::has_heap_receiver(sig) { format!("{}(&({}), {});\n", sig.c_name, value, heap) }
+        else { format!("{}({});\n", sig.c_name, value) }
+    }
+
+    fn ownership_code(&mut self, value: &str, ty: &Ty, op: &str) -> String {
+        let retain = op == "retain";
+        let persist = op == "persist";
+        let mut out = String::new();
+        let f = match ty {
+            Ty::Protected(kind, _) if !persist && kind.guard() => { if retain { return out; } "keel_protect_unlock" }
+            Ty::Protected(..) | Ty::Shared(_) if !persist => if retain { "keel_shared_retain" } else { "keel_shared_release" },
+            Ty::Fn(_, _) if !persist => if retain { "keel_closure_retain" } else { "keel_closure_release" },
+            Ty::Weak(_) if !persist => if retain { "keel_weak_retain" } else { "keel_weak_release" },
+            Ty::Own(inner) if !retain && !persist => {
+                let hook = self.ownership_hook(inner, "heap_drop");
+                return format!("keel_own_dispose({value}, {hook});\n");
+            }
+            Ty::Str | Ty::Bytes if persist => return format!("{0} = keel_str_persist({0});\n", value),
+            Ty::Str | Ty::Bytes if matches!(op, "heap_drop" | "capture_drop") => "keel_str_free_persist",
+            Ty::Vec(inner) if !retain && !persist => {
+                if matches!(inner.as_ref(), Ty::Str | Ty::Bytes) { "keel_strvec_free" } else { "keel_intvec_free" }
+            }
+            Ty::HeapMap(inner, int) if !retain && !persist => match (*int, matches!(inner.as_ref(), Ty::Str | Ty::Bytes)) {
+                (false, false) => "keel_strmap_free", (false, true) => "keel_strmap_free_str",
+                (true, false) => "keel_hintmap_free", (true, true) => "keel_hintmap_free_str",
+            },
+            Ty::HeapSet(inner) if !retain && !persist => if **inner == Ty::Str { "keel_strmap_free" } else { "keel_hintmap_free" },
+            Ty::List(_) if !persist => {
+                if retain { "keel_list_clone_shallow" } else { "keel_list_release" }
+            }
+            Ty::Map(_, int) | Ty::Set(int) if !persist => match (*int, retain) {
+                (false, true) => "keel_map_clone_shallow", (false, false) => "keel_map_release",
+                (true, true) => "keel_intmap_clone_shallow", (true, false) => "keel_intmap_release",
+            },
+            Ty::Option(inner) => {
+                let code = self.ownership_code(&Self::option_value(value, inner), inner, op);
+                return if code.is_empty() { code } else {
+                    format!("if ({}) {{\n{}}}\n", Self::option_test(value, inner), code)
+                };
+            }
+            Ty::Err if matches!(op, "persist" | "heap_drop" | "capture_drop") => {
+                return ["code", "public_msg", "internal_msg"].iter().map(|f|
+                    self.ownership_code(&format!("({}).{}", value, f), &Ty::Str, op)).collect();
+            }
+            Ty::Result(inner) => {
+                let err = self.ownership_code(&format!("({}).err", value), &Ty::Err, op);
+                let code = self.ownership_code(&format!("({}).ok", value), inner, op);
+                if !err.is_empty() {
+                    return format!("if (({}).is_ok) {{\n{}}} else {{\n{}}}\n", value, code, err);
+                }
+                return if code.is_empty() { code } else { format!("if (({}).is_ok) {{\n{}}}\n", value, code) };
+            }
+            Ty::Tuple(ts) => {
+                for (i, t) in ts.iter().enumerate().rev() {
+                    out.push_str(&self.ownership_code(&format!("({}).f{}", value, i), t, op));
+                }
+                return out;
+            }
+            Ty::Struct(cn) => {
+                if op == "heap_drop" || op == "drop" {
+                    if let Some(sig) = self.methods.get(&(cn.clone(), "drop".to_string())).cloned() {
+                        let wrapper = format!("__keel_user_drop_{cn}");
+                        if self.needed_helpers.insert(wrapper.clone()) {
+                            let args = if Self::has_heap_receiver(&sig) { "v, persistent".to_string() } else { format!("*({cn} *)v") };
+                            self.lifted_decls.push_str(&format!("static void {wrapper}(void *, bool);\n"));
+                            self.lifted_defs.push_str(&format!("static void {wrapper}(void *v, bool persistent) {{ {}({args}); }}\n", sig.c_name));
                         }
-                        Ty::SharedVec(elem) => {
-                            if **elem == Ty::Str || **elem == Ty::Bytes {
-                                out.push_str(&format!("    keel_strvec_free({}->{});\n", fv, sfn));
-                            } else {
-                                out.push_str(&format!("    keel_intvec_free({}->{});\n", fv, sfn));
-                            }
-                        }
-                        Ty::SharedMap(_) => {
-                            out.push_str(&format!("    keel_strmap_free({}->{});\n", fv, sfn));
-                        }
-                        Ty::Struct(fcn) if fcn == "m_std_sync__IntVec" => {
-                            out.push_str(&format!("    keel_intvec_free({}->{}.handle);\n", fv, sfn));
-                        }
-                        Ty::Struct(fcn) if fcn == "m_std_sync__StrMap" => {
-                            out.push_str(&format!("    keel_strmap_free({}->{}.handle);\n", fv, sfn));
-                        }
-                        Ty::Struct(fcn) if fcn == "m_std_sync__AtomicInt" => {
-                            out.push_str(&format!("    keel_atomic_free({}->{}.handle);\n", fv, sfn));
-                        }
-                        _ => {}
+                        out.push_str(&format!("keel_user_drop({wrapper}, &({value}), {});\n", op == "heap_drop"));
                     }
+                }
+                if let Some(si) = self.structs.get(cn).cloned() {
+                    for (field, t, _, _) in si.fields.iter().rev() {
+                        out.push_str(&self.ownership_code(&format!("({}).{}", value, sanitize_c_ident(field)), t, op));
+                    }
+                }
+                return out;
+            }
+            Ty::Enum(cn) => {
+                if let Some(ei) = self.enums.get(cn).cloned() {
+                    for v in &ei.variants {
+                        let mut body = String::new();
+                        for (field, t, _) in v.fields.iter().rev() {
+                            body.push_str(&self.ownership_code(&format!("({}).data.v_{}.{}", value, v.name, field), t, op));
+                        }
+                        if !body.is_empty() {
+                            out.push_str(&format!("if (({}).tag == {}) {{\n{}}}\n", value, v.tag, body));
+                        }
+                    }
+                }
+                return out;
+            }
+            _ => return out,
+        };
+        format!("{}({});\n", f, value)
+    }
+
+    fn protected_pointer(&mut self, kind: Protection, inner: &Ty, value: &str) -> String {
+        if kind == Protection::Frozen { value.to_string() }
+        else { format!("(({} *)keel_protect_value({}))", self.c_type(inner), value) }
+    }
+
+    fn project_protected(&mut self, pre: String, value: String, ty: Ty) -> (String, String, Ty) {
+        if let Ty::Protected(kind, inner) = &ty {
+            if kind.projects() {
+                let ptr = self.protected_pointer(*kind, inner, &value);
+                return (pre, format!("(*({}))", ptr), (**inner).clone());
+            }
+        }
+        (pre, value, ty)
+    }
+
+    fn stage_protected(&mut self, expr: &Expr, mut pre: String, value: String, ty: &Ty) -> (String, String, String) {
+        if !matches!(ty, Ty::Protected(k, _) if k.projects()) || self.expr_is_borrow(expr) {
+            return (pre, value, String::new());
+        }
+        let tmp = format!("__view_owner_{}", self.next_tmp());
+        let ct = self.c_type(ty);
+        pre.push_str(&format!("{} {} = {};\n", ct, tmp, value));
+        self.begin_call();
+        let (binding, _) = self.bind_local(&tmp, ty, &mut pre);
+        let cleanup = self.cleanup_scopes.pop().unwrap().cleanups.concat();
+        (pre, binding, cleanup)
+    }
+
+    fn finish_protected(&mut self, result: (String, String, Ty), cleanup: &str, copy: bool) -> Result<(String, String, Ty), String> {
+        let (mut pre, value, ty) = result;
+        if copy && self.ownership_kinds(&ty).1 {
+            return Err("cannot copy an affine protected payload".into());
+        }
+        let tmp = format!("__view_result_{}", self.next_tmp());
+        let walk = if copy { self.snapshot_code(&tmp, &ty, "thaw") } else { String::new() };
+        if cleanup.is_empty() && walk.is_empty() { return Ok((pre, value, ty)); }
+        if ty == Ty::Unit {
+            if value != "0" { pre.push_str(&format!("(void)({});\n", value)); }
+            pre.push_str(cleanup);
+            return Ok((pre, "0".into(), ty));
+        }
+        let ct = self.c_type(&ty);
+        pre.push_str(&format!("{} {} = {};\n", ct, tmp, value));
+        pre.push_str(&walk);
+        pre.push_str(cleanup);
+        Ok((pre, tmp, ty))
+    }
+
+    fn protected_origin(&self, expr: &Expr) -> bool {
+        if matches!(self.place_type(expr), Ty::Protected(k, _) if k.projects()) { return true; }
+        match expr {
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } => self.protected_origin(obj),
+            _ => false,
+        }
+    }
+
+    fn snapshot_code(&mut self, value: &str, ty: &Ty, mode: &str) -> String {
+        let drop = mode == "snapshot_drop";
+        let freeze = mode == "freeze";
+        match ty {
+            Ty::Own(inner) => {
+                let ct = self.c_type(inner);
+                if drop {
+                    let hook = self.ownership_hook(inner, "snapshot_drop");
+                    format!("if ({0}) {{ {1}({0}); free({0}); }}\n", value, hook)
+                } else {
+                    let tmp = format!("__snapshot_own_{}", self.next_tmp());
+                    let hook = self.ownership_hook(inner, "snapshot_freeze");
+                    format!("if ({0}) {{ {1} *{2} = keel_snapshot_alloc(sizeof({1}), true); *{2} = *({0}); {3}({2}); {0} = {2}; }}\n", value, ct, tmp, hook)
+                }
+            },
+            Ty::Str | Ty::Bytes => if drop { format!("keel_str_free_persist({});\n", value) }
+                else { format!("{0} = keel_str_{1}({0});\n", value, if freeze { "persist" } else { "copy" }) },
+            Ty::List(inner) => {
+                let i = format!("__i_{}", self.next_tmp());
+                let ct = self.c_type(inner);
+                let elem = format!("(({} *)({}).hdr->data)[{}]", ct, value, i);
+                let walk = self.snapshot_code(&elem, inner, mode);
+                let init = if drop { String::new() } else { format!("{0} = keel_snapshot_list({0}, {1});\n", value, freeze) };
+                let fini = if drop { format!("free(({0}).hdr->data); free(({0}).hdr);\n", value) } else { String::new() };
+                let walk = if walk.is_empty() { walk } else { format!("for (int64_t {0} = 0; {0} < ({1}).hdr->len; ++{0}) {{\n{2}}}\n", i, value, walk) };
+                format!("{0}if (({1}).hdr) {{\n{2}{3}}}\n", init, value, walk, fini)
+            },
+            Ty::Map(..) | Ty::Set(_) => {
+                let (inner, int) = match ty {
+                    Ty::Map(inner, int) => (inner.as_ref(), *int),
+                    Ty::Set(int) => (&Ty::Int, *int),
+                    _ => unreachable!(),
+                };
+                let i = format!("__i_{}", self.next_tmp());
+                let ent = format!("({}).hdr->entries[{}]", value, i);
+                let raw = format!("{}.val", ent);
+                let key = if int { String::new() } else { self.snapshot_code(&format!("{}.key", ent), &Ty::Str, mode) };
+                let raw_copy = if matches!(inner, Ty::Int | Ty::Unit | Ty::Bool | Ty::Byte) { String::new() }
+                    else if drop {
+                        let unpacked = self.unpack_map_val(&raw, inner);
+                        format!("{}free((void *)(intptr_t){});\n", self.snapshot_code(&unpacked, inner, mode), raw)
+                    } else {
+                        let ct = self.c_type(inner);
+                        let tmp = format!("__map_snapshot_{}", self.next_tmp());
+                        let unpacked = self.unpack_map_val(&raw, inner);
+                        let fixup = self.snapshot_code(&format!("(*{})", tmp), inner, mode);
+                        if freeze {
+                            format!("{} *{} = keel_snapshot_alloc(sizeof({}), true);\n*{} = {};\n{}{} = (int64_t)(intptr_t){};\n", ct, tmp, ct, tmp, unpacked, fixup, raw, tmp)
+                        } else {
+                            let alloc = if self.has_ownership(inner) { format!("keel_map_value_alloc(sizeof({}), {})", ct, self.ownership_hook(inner, "drop")) } else { format!("keel_alloc(sizeof({}))", ct) };
+                            format!("{} *{} = {};\n*{} = {};\n{}{} = (int64_t)(intptr_t){};\n", ct, tmp, alloc, tmp, unpacked, fixup, raw, tmp)
+                        }
+                    };
+                let snapshot = if int { "keel_snapshot_intmap" } else { "keel_snapshot_map" };
+                let init = if drop { String::new() } else { format!("{0} = {1}({0}, {2});\n", value, snapshot, freeze) };
+                let fini = if drop { format!("free(({0}).hdr->entries); free(({0}).hdr);\n", value) } else { String::new() };
+                format!("{0}if (({1}).hdr) {{\nfor (int64_t {2} = 0; {2} < ({1}).hdr->cap; ++{2}) {{ if ({3}.state == 1) {{\n{4}{5}}} }}\n{6}}}\n", init, value, i, ent, key, raw_copy, fini)
+            },
+            Ty::Option(inner) => {
+                let walk = self.snapshot_code(&Self::option_value(value, inner), inner, mode);
+                if walk.is_empty() { walk } else { format!("if ({}) {{\n{}}}\n", Self::option_test(value, inner), walk) }
+            },
+            Ty::Result(inner) => {
+                let ok = self.snapshot_code(&format!("({}).ok", value), inner, mode);
+                let err = self.snapshot_code(&format!("({}).err", value), &Ty::Err, mode);
+                format!("if (({}).is_ok) {{\n{}}} else {{\n{}}}\n", value, ok, err)
+            },
+            Ty::Err => ["code", "public_msg", "internal_msg"].iter().map(|f| self.snapshot_code(&format!("({}).{}", value, f), &Ty::Str, mode)).collect(),
+            Ty::Tuple(fields) => fields.iter().enumerate().map(|(i, t)| self.snapshot_code(&format!("({}).f{}", value, i), t, mode)).collect(),
+            Ty::Struct(cn) => self.structs.get(cn).cloned().map(|s| s.fields.iter().map(|(f, t, _, _)| self.snapshot_code(&format!("({}).{}", value, sanitize_c_ident(f)), t, mode)).collect()).unwrap_or_default(),
+            Ty::Enum(cn) => self.enums.get(cn).cloned().map(|e| e.variants.iter().map(|v| {
+                let body: String = v.fields.iter().map(|(f, t, _)| self.snapshot_code(&format!("({}).data.v_{}.{}", value, v.name, f), t, mode)).collect();
+                if body.is_empty() { body } else { format!("if (({}).tag == {}) {{\n{}}}\n", value, v.tag, body) }
+            }).collect()).unwrap_or_default(),
+            Ty::Newtype(cn) => self.snapshot_code(value, &self.newtype_base(cn), mode),
+            _ if !self.ownership_kinds(ty).1 => self.ownership_code(value, ty, if drop { "drop" } else { "retain" }),
+            _ => String::new(),
+        }
+    }
+
+    fn ownership_hook(&mut self, ty: &Ty, op: &str) -> String {
+        let hook = format!("__keel_{}_{}", op, self.mangle_ty(ty));
+        if self.needed_helpers.insert(hook.clone()) {
+            self.lifted_decls.push_str(&format!("static void {}(void *);\n", hook));
+            let ct = self.c_type(ty);
+            let code = match op {
+                "snapshot_drop" => self.snapshot_code("(*value)", ty, op),
+                "snapshot_freeze" => self.snapshot_code("(*value)", ty, "freeze"),
+                _ => self.ownership_code("(*value)", ty, op),
+            };
+            self.lifted_defs.push_str(&format!("static void {}(void *raw) {{ {} *value = raw;\n{}}}\n", hook, ct, code));
+        }
+        hook
+    }
+
+    fn ownership_kinds(&self, ty: &Ty) -> (bool, bool) {
+        self.ownership_kinds_in(ty, &mut HashSet::new(), true)
+    }
+
+    fn ownership_kinds_in(&self, ty: &Ty, visiting: &mut HashSet<String>, cow: bool) -> (bool, bool) {
+        fn union(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
+            (a.0 || b.0, a.1 || b.1)
+        }
+        match ty {
+            Ty::Protected(kind, _) => (true, *kind != Protection::Frozen),
+            Ty::Shared(_) | Ty::Weak(_) | Ty::Fn(_, _) => (true, false),
+            Ty::Struct(cn) if self.methods.contains_key(&(cn.clone(), "drop".into())) => (true, true),
+            Ty::Own(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => (true, true),
+            Ty::Option(t) | Ty::Result(t) => self.ownership_kinds_in(t, visiting, cow),
+            Ty::Set(_) => (cow, false),
+            Ty::List(t) | Ty::Map(t, _) => {
+                let (managed, affine) = self.ownership_kinds_in(t, visiting, cow);
+                (cow || managed, affine)
+            }
+            Ty::Tuple(ts) => ts.iter().map(|t| self.ownership_kinds_in(t, visiting, cow)).fold((false, false), union),
+            Ty::Struct(cn) | Ty::Enum(cn) => {
+                if !visiting.insert(cn.clone()) { return (false, false); }
+                let k = if let Some(si) = self.structs.get(cn) {
+                    si.fields.iter().map(|f| self.ownership_kinds_in(&f.1, visiting, cow)).fold((false, false), union)
+                } else if let Some(ei) = self.enums.get(cn) {
+                    ei.variants.iter().flat_map(|v| &v.fields).map(|f| self.ownership_kinds_in(&f.1, visiting, cow)).fold((false, false), union)
+                } else { (false, false) };
+                visiting.remove(cn);
+                k
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn requires_initializer(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        if Self::has_niche(ty) { return true; }
+        match ty {
+            Ty::Tuple(ts) => ts.iter().any(|t| self.requires_initializer(t, visiting)),
+            Ty::Struct(cn) | Ty::Enum(cn) => {
+                if !visiting.insert(cn.clone()) { return false; }
+                let required = self.structs.get(cn).map(|s| s.fields.iter().any(|f| self.requires_initializer(&f.1, visiting)))
+                    .or_else(|| self.enums.get(cn).and_then(|e| e.variants.first()).map(|v| v.fields.iter().any(|f| self.requires_initializer(&f.1, visiting))))
+                    .unwrap_or(false);
+                visiting.remove(cn);
+                required
+            }
+            _ => false,
+        }
+    }
+
+    fn has_ownership(&self, ty: &Ty) -> bool { self.ownership_kinds(ty).0 }
+
+    fn cleanup_size(ty: &Ty, place: &str) -> String {
+        match ty {
+            Ty::Struct(name) if !name.starts_with("m_std_") => "0".into(),
+            Ty::Enum(_) | Ty::Tuple(_) => "0".into(),
+            Ty::Result(inner) | Ty::Option(inner) => Self::cleanup_size(inner, place),
+            _ => format!("sizeof({place})"),
+        }
+    }
+
+    fn bind_local(&mut self, name: &str, ty: &Ty, init: &mut String) -> (String, String) {
+        if !self.has_ownership(ty) { return (name.into(), String::new()); }
+        let binding = if self.ownership_kinds_in(ty, &mut HashSet::new(), false).0 {
+            self.needs_stack_probe = true;
+            let slot = format!("{}_slot", name);
+            let ct = self.c_type(ty);
+            let hook = self.ownership_hook(ty, "drop");
+            let size = Self::cleanup_size(ty, name);
+            init.push_str(&format!("KeelCleanupNode *{slot} = keel_cleanup_bind({hook}, NULL, &{name}, {size});\n"));
+            self.cleanup_scopes.last_mut().unwrap().cleanups.push(format!("keel_cleanup_run_slot({slot});\n"));
+            let binding = format!("(*({ct} *){slot}->arg)");
+            self.cleanup_slots.insert(binding.clone(), slot);
+            binding
+        } else {
+            let drop = self.ownership_code(name, ty, "drop");
+            self.cleanup_scopes.last_mut().unwrap().cleanups.push(drop);
+            name.into()
+        };
+        (binding, "managed".into())
+    }
+
+    fn block_exits(block: &Block) -> bool {
+        block.stmts.iter().any(|s| matches!(s, Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_)))
+    }
+
+    fn owns_unwrap_receiver(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Ident(name, _) if matches!(self.lookup_var(name), Some(local)
+            if local.drop_skip_var == "managed" && self.ownership_kinds(&local.ty).1
+                && matches!(local.ty, Ty::Option(_) | Ty::Result(_))))
+    }
+
+    fn expr_is_borrow(&self, expr: &Expr) -> bool {
+        if self.owned_projections.contains(&(expr as *const Expr as usize)) { return false; }
+        match expr {
+            Expr::Ident(name, _) => name != "None",
+            Expr::Field { .. } | Expr::Index { .. } => true,
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Field { obj, field, .. } => {
+                    let ty = self.place_type(obj);
+                    match field.as_str() {
+                        "unbox" => matches!(ty, Ty::Boxed(_)),
+                        "get" | "get_or" | "get_copy" => self.expr_is_borrow(obj) &&
+                            matches!(ty, Ty::List(_) | Ty::Map(..) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::Shared(_) | Ty::Own(_)),
+                        "unwrap" | "unwrap_or" => self.expr_is_borrow(obj) &&
+                            !(field == "unwrap" && self.owns_unwrap_receiver(obj)),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn emit_owned_expr(&mut self, expr: &Expr, hint: Option<&Ty>) -> Result<(String, String, Ty), String> {
+        let (pre, value, ty) = self.emit_expr(expr, hint)?;
+        self.take_expression(expr, pre, value, ty)
+    }
+
+    fn place_type(&self, expr: &Expr) -> Ty {
+        match expr {
+            Expr::Ident(name, _) => self.lookup_var(name).map(|v| v.ty).unwrap_or(Ty::Unknown),
+            Expr::Field { obj, field, .. } => {
+                let t = self.place_type(obj);
+                let base = match &t { Ty::Own(i) | Ty::Shared(i) | Ty::Boxed(i) => i, Ty::Protected(k, i) if k.projects() => i, _ => &t };
+                match base {
+                    Ty::Struct(c) => self.structs.get(c).and_then(|s| s.fields.iter().find(|f| f.0 == *field)).map(|f| f.1.clone()).unwrap_or(Ty::Unknown),
+                    Ty::Tuple(ts) => field.parse::<usize>().ok().and_then(|i| ts.get(i)).cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                }
+            }
+            Expr::Index { obj, .. } => match self.place_type(obj) {
+                Ty::List(t) | Ty::Vec(t) => *t,
+                _ => Ty::Unknown,
+            },
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Field { obj, field, .. } if matches!(field.as_str(), "get" | "unwrap" | "get_or") => match self.place_type(obj) {
+                    Ty::Option(t) | Ty::Result(t) | Ty::Own(t) | Ty::Shared(t) | Ty::List(t) | Ty::Vec(t) => *t,
+                    Ty::HeapMap(t, _) if field == "get" && Self::has_niche(&t) => Ty::Option(t),
+                    Ty::HeapMap(t, _) => *t,
+                    _ => Ty::Unknown,
+                },
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn heap_place(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { obj, .. } => matches!(self.place_type(obj), Ty::Own(_) | Ty::Shared(_)) || matches!(self.place_type(obj), Ty::Protected(k, _) if k.guard()) || self.heap_place(obj),
+            Expr::Index { obj, .. } => matches!(self.place_type(obj), Ty::Vec(_)) || self.heap_place(obj),
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Field { obj, field, .. } if field == "get" => matches!(self.place_type(obj), Ty::Own(_) | Ty::Shared(_) | Ty::Vec(_) | Ty::HeapMap(..)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn readonly_receiver(&self, expr: &Expr) -> bool {
+        matches!(self.place_type(expr), Ty::Shared(_) | Ty::Protected(Protection::RwReadGuard | Protection::Frozen, _))
+            || matches!(expr, Expr::Ident(n, _) if self.lookup_var(n).is_some_and(|v| self.readonly_bindings.contains(&v.c_name)))
+            || self.readonly_projection(expr)
+    }
+
+    fn readonly_projection(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } => self.readonly_receiver(obj),
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Field { obj, field, .. }
+                if matches!(field.as_str(), "get" | "get_or" | "unwrap") && self.readonly_receiver(obj)),
+            _ => false,
+        }
+    }
+
+    fn check_writable(&self, expr: &Expr) -> Result<(), String> {
+        if self.readonly_projection(expr) {
+            return Err("cannot mutate a read-only projection".to_string());
+        }
+        Ok(())
+    }
+
+    fn place_root(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Ident(name, _) => Some(name),
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } => Self::place_root(obj),
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Field { obj, .. } => Self::place_root(obj),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn guard_resource(ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct(n) => matches!(n.as_str(), "m_std_lmdb__Txn" | "m_std_lmdb__Cursor" | "m_std_sql__Tx" | "m_std_sql__Stmt"),
+            Ty::Option(t) | Ty::Result(t) => Self::guard_resource(t),
+            _ => false,
+        }
+    }
+
+    fn check_persisted_transfer(&self, expr: &Expr, ty: &Ty) -> Result<(), String> {
+        if !self.string_loan_sources(expr).is_empty() && !self.concurrency_safe(ty, Concurrency::PersistentCopy) {
+            match (expr, ty) {
+                (Expr::StructLit { fields, .. }, Ty::Struct(n)) => {
+                    for (name, child) in fields {
+                        if let Some(f) = self.structs[n].fields.iter().find(|f| f.0 == *name) {
+                            self.check_persisted_transfer(child, &f.1)?;
+                        }
+                    }
+                }
+                (Expr::TupleLit { elems, .. }, Ty::Tuple(types)) => {
+                    for (child, t) in elems.iter().zip(types) { self.check_persisted_transfer(child, t)?; }
+                }
+                _ => return Err("cannot store a borrowed view in persistent storage".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_guard_views(&mut self, expr: &Expr) {
+        if let Some(guard) = Self::place_root(expr).and_then(|n| self.lookup_var(n)) {
+            for (name, sources) in &self.string_loans {
+                if sources.contains(&guard.c_name) { self.moved.insert(name.clone()); }
+            }
+        }
+    }
+
+    fn check_guard_resources(&self, guard: &Expr) -> Result<(), String> {
+        if let Some(owner) = Self::place_root(guard).and_then(|n| self.lookup_var(n)) {
+            for v in self.scopes.iter().flat_map(|s| s.values()) {
+                if Self::guard_resource(&v.ty) && !self.moved.contains(&v.c_name)
+                    && self.string_loans.get(&v.c_name).is_some_and(|src| src.contains(&owner.c_name)) {
+                    return Err("borrowed resource is still live when releasing its guard".into());
                 }
             }
         }
+        Ok(())
+    }
+
+    fn string_loan_sources(&self, expr: &Expr) -> HashSet<String> {
+        if let Some(sources) = self.string_loan_exprs.get(&(expr as *const Expr as usize)) {
+            return sources.clone();
+        }
+        let mut sources = HashSet::new();
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(local) = self.lookup_var(name) {
+                    if let Some(origins) = self.string_loans.get(&local.c_name) { sources.extend(origins.iter().cloned()); }
+                }
+            }
+            Expr::Field { obj, .. } | Expr::Index { obj, .. } => {
+                if matches!(self.place_type(expr), Ty::Str | Ty::Bytes)
+                    && matches!(self.place_type(obj), Ty::Own(_) | Ty::Vec(_)) {
+                    if let Some(root) = Self::place_root(obj).and_then(|n| self.lookup_var(n)) { sources.insert(root.c_name); }
+                }
+                if !matches!(self.place_type(obj), Ty::Shared(_)) { sources.extend(self.string_loan_sources(obj)); }
+            }
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
+                Expr::Ident(name, _) if matches!(name.as_str(), "Some" | "Ok" | "ok") => {
+                    for a in args { sources.extend(self.string_loan_sources(&a.value)); }
+                }
+                Expr::Field { obj, field, .. } => {
+                    if field == "new" && matches!(obj.as_ref(), Expr::Ident(base, _) if base == "Box") {
+                        for a in args { sources.extend(self.string_loan_sources(&a.value)); }
+                    }
+                    if field == "get" && matches!(self.place_type(obj), Ty::Own(t) | Ty::Vec(t) if matches!(*t, Ty::Str | Ty::Bytes)) {
+                        if let Some(root) = Self::place_root(obj).and_then(|n| self.lookup_var(n)) { sources.insert(root.c_name); }
+                    }
+                    if matches!(field.as_str(), "slice" | "as_str" | "as_bytes" | "trim" | "unwrap" | "unwrap_or" | "get" | "unbox"
+                        | "keys" | "values" | "to_list")
+                        && !matches!(self.place_type(obj), Ty::Shared(_)) {
+                        sources.extend(self.string_loan_sources(obj));
+                    }
+                    if field == "unwrap_or" {
+                        for a in args { sources.extend(self.string_loan_sources(&a.value)); }
+                    }
+                }
+                _ => {}
+            },
+            Expr::StructLit { fields, .. } => for (_, value) in fields { sources.extend(self.string_loan_sources(value)); },
+            Expr::TupleLit { elems, .. } | Expr::ListLit { elems, .. } => for e in elems { sources.extend(self.string_loan_sources(e)); },
+            Expr::Block(b) | Expr::Unsafe(b) | Expr::Arena { body: b, .. } => {
+                if let Some(tail) = &b.tail { sources.extend(self.string_loan_sources(tail)); }
+            }
+            Expr::If { then_blk, else_blk, .. } | Expr::IfLet { then_blk, else_blk, .. } => {
+                if let Some(tail) = &then_blk.tail { sources.extend(self.string_loan_sources(tail)); }
+                if let Some(tail) = else_blk.as_ref().and_then(|b| b.tail.as_ref()) { sources.extend(self.string_loan_sources(tail)); }
+            }
+            Expr::Match { arms, .. } => for arm in arms { sources.extend(self.string_loan_sources(&arm.body)); },
+            Expr::Coalesce { left, right, .. } => {
+                sources.extend(self.string_loan_sources(left));
+                sources.extend(self.string_loan_sources(right));
+            }
+            Expr::Try { expr, .. } => sources.extend(self.string_loan_sources(expr)),
+            _ => {}
+        }
+        sources
+    }
+
+    fn type_carries_string(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::Str | Ty::Bytes | Ty::Set(false) | Ty::Map(_, false) => true,
+            Ty::Option(t) | Ty::Result(t) | Ty::List(t) | Ty::Map(t, true) | Ty::Boxed(t) => self.type_carries_string(t, visiting),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.type_carries_string(t, visiting)),
+            Ty::Struct(cn) | Ty::Enum(cn) => {
+                if !visiting.insert(cn.clone()) { return false; }
+                let found = self.structs.get(cn).map(|s| s.fields.iter().any(|f| self.type_carries_string(&f.1, visiting)))
+                    .or_else(|| self.enums.get(cn).map(|e| e.variants.iter().flat_map(|v| &v.fields).any(|f| self.type_carries_string(&f.1, visiting))))
+                    .unwrap_or(false);
+                visiting.remove(cn);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    fn bind_string_loan(&mut self, target: &Expr, value: &Expr) -> Result<(), String> {
+        let sources = self.string_loan_sources(value);
+        if let Some(root) = Self::place_root(target) {
+            if let Some(local) = self.lookup_var(root) {
+                let target_level = self.scopes.iter().rposition(|scope| scope.get(root).map(|l| l.c_name == local.c_name).unwrap_or(false)).unwrap();
+                if !sources.is_empty() && (local.is_ptr || self.scopes.iter().skip(target_level + 1)
+                    .any(|scope| scope.values().any(|v| sources.contains(&v.c_name)))) {
+                    return Err("cannot store borrowed string view past its owner; use .copy()".to_string());
+                }
+                // Union across assignments so either arm of a conditional keeps the loan visible.
+                if !sources.is_empty() { self.string_loans.entry(local.c_name).or_default().extend(sources); }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_string_escape(&self, expr: &Expr, function_exit: bool) -> Result<(), String> {
+        let sources = self.string_loan_sources(expr);
+        if !sources.is_empty() && (function_exit ||
+            self.scopes.last().unwrap().values().any(|v| sources.contains(&v.c_name))) {
+            return Err("borrowed string view cannot escape its owner; use .copy()".to_string());
+        }
+        Ok(())
+    }
+
+    fn borrow_affine_projection(&self, expr: &Expr, ty: &Ty) -> bool {
+        self.ownership_kinds(ty).1 && match expr {
+            Expr::Field { .. } | Expr::Index { .. } => true,
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Field { field, .. } if matches!(field.as_str(), "get" | "get_or")),
+            _ => false,
+        }
+    }
+
+    fn take_expression(&mut self, expr: &Expr, mut pre: String, value: String, ty: Ty) -> Result<(String, String, Ty), String> {
+        let (managed, affine) = self.ownership_kinds(&ty);
+        if self.expr_is_borrow(expr) && self.protected_origin(expr) &&
+            matches!(expr, Expr::Field { .. } | Expr::Index { .. }) && !affine {
+            return self.finish_protected((pre, value, ty), "", true);
+        }
+        if !managed || !self.expr_is_borrow(expr) { return Ok((pre, value, ty)); }
+        let tmp = format!("__owned_{}", self.next_tmp());
+        let ct = self.c_type(&ty);
+        pre.push_str(&format!("{} {} = {};\n", ct, tmp, value));
+        if affine {
+            if let Expr::Ident(name, _) = expr {
+                let local = self.lookup_var(name);
+                if !matches!(local, Some(ref l) if !l.is_ptr && l.drop_skip_var == "managed") {
+                    return Err(format!("cannot move borrowed affine value '{}'", name));
+                }
+                let local = local.unwrap();
+                if let Some(slot) = self.cleanup_slots.get(&local.c_name) { pre.push_str(&format!("{}->moved = true;\n", slot)); }
+                self.moved.insert(local.c_name);
+                pre.push_str(&format!("memset(&{0}, 0, sizeof({0}));\n", value));
+            } else if let Expr::Call { callee, .. } = expr {
+                if let Expr::Field { obj, field, .. } = callee.as_ref() {
+                    if field != "unwrap" || !matches!(obj.as_ref(), Expr::Ident(name, _) if matches!(self.lookup_var(name), Some(l) if l.drop_skip_var == "managed")) {
+                        return Err("cannot move affine value out of a borrow".to_string());
+                    }
+                    if let Expr::Ident(name, _) = obj.as_ref() {
+                        let source = self.lookup_var(name).unwrap().c_name;
+                        if let Some(slot) = self.cleanup_slots.get(&source) { pre.push_str(&format!("{}->moved = true;\n", slot)); }
+                        self.moved.insert(source.clone());
+                        pre.push_str(&format!("memset(&{0}, 0, sizeof({0}));\n", source));
+                    }
+                }
+            } else {
+                return Err("cannot move affine value out of a borrow".to_string());
+            }
+        } else {
+            pre.push_str(&self.ownership_code(&tmp, &ty, "retain"));
+        }
+        Ok((pre, tmp, ty))
     }
 
     fn resolve_type(&self, mod_idx: usize, te: &TypeExpr) -> Ty {
@@ -412,39 +1265,54 @@ impl<'a> Codegen<'a> {
                     "Unit" => Ty::Unit,
                     "Buf" => Ty::Buf,
                     "Err" | "KeelErr" => Ty::Err,
+                    n if Protection::from_name(n).is_some() => Ty::Protected(Protection::from_name(n).unwrap(), Box::new(args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Unknown))),
                     "List" => {
                         let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
                         Ty::List(Box::new(t))
                     }
                     "Map" => {
                         let v = args.last().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Str);
-                        Ty::Map(Box::new(v))
+                        let int = args.len() > 1 && self.resolve_type(mod_idx, &args[0]) == Ty::Int;
+                        Ty::Map(Box::new(v), int)
                     }
+                    "Set" => Ty::Set(args.first().is_some_and(|a| self.resolve_type(mod_idx, a) == Ty::Int)),
                     "Box" => {
                         let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
                         Ty::Boxed(Box::new(t))
+                    }
+                    "Own" | "Weak" => {
+                        let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Unknown);
+                        if name == "Own" { Ty::Own(Box::new(t)) } else { Ty::Weak(Box::new(t)) }
                     }
                     "Shared" => {
                         let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
                         Ty::Shared(Box::new(t))
                     }
-                    "SharedVec" => {
+                    "Vec" => {
                         let t = args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
-                        Ty::SharedVec(Box::new(t))
+                        Ty::Vec(Box::new(t))
                     }
-                    "SharedMap" => {
+                    "HeapMap" => {
                         let v = args.last().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Int);
-                        Ty::SharedMap(Box::new(v))
+                        let int = args.first().map(|a| self.resolve_type(mod_idx, a) == Ty::Int).unwrap_or(false);
+                        Ty::HeapMap(Box::new(v), int)
                     }
+                    "HeapSet" => Ty::HeapSet(Box::new(args.first().map(|a| self.resolve_type(mod_idx, a)).unwrap_or(Ty::Str))),
                     _ => {
                         // Qualified name like http.Request or sql.Db
                         if let Some((m_part, t_part)) = name.split_once('.') {
                             if let Some(&target_mod) = self.mod_alias_lookup.get(&(mod_idx, m_part.to_string())) {
+                                if self.prog.modules[target_mod].logical_name == "std.sync" &&
+                                    matches!(t_part, "Mutex" | "RwLock" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard") {
+                                    self.type_error.replace(Some(format!("unknown type '{}'", name)));
+                                    return Ty::Unknown;
+                                }
                                 if let Some((cn, kind)) = self.type_lookup.get(&(target_mod, t_part.to_string())) {
                                     return match kind {
                                         TypeKind::Enum => Ty::Enum(cn.clone()),
                                         TypeKind::Struct => Ty::Struct(cn.clone()),
                                         TypeKind::Newtype => Ty::Newtype(cn.clone()),
+                                        TypeKind::Opaque => Ty::Opaque(cn.clone()),
                                     };
                                 }
                             }
@@ -454,6 +1322,7 @@ impl<'a> Codegen<'a> {
                                 TypeKind::Enum => Ty::Enum(cn.clone()),
                                 TypeKind::Struct => Ty::Struct(cn.clone()),
                                 TypeKind::Newtype => Ty::Newtype(cn.clone()),
+                                TypeKind::Opaque => Ty::Opaque(cn.clone()),
                             };
                         }
                         // Fallback search all modules
@@ -463,6 +1332,7 @@ impl<'a> Codegen<'a> {
                                     TypeKind::Enum => Ty::Enum(cn.clone()),
                                     TypeKind::Struct => Ty::Struct(cn.clone()),
                                     TypeKind::Newtype => Ty::Newtype(cn.clone()),
+                                    TypeKind::Opaque => Ty::Opaque(cn.clone()),
                                 };
                             }
                         }
@@ -517,6 +1387,10 @@ impl<'a> Codegen<'a> {
                         let cn = format!("{}{}", m.c_prefix, e.name);
                         self.type_lookup.insert((i, e.name.clone()), (cn, TypeKind::Enum));
                     }
+                    Item::OpaqueType(ot) => {
+                        let cn = format!("{}{}", m.c_prefix, ot.name);
+                        self.type_lookup.insert((i, ot.name.clone()), (cn, TypeKind::Opaque));
+                    }
                     Item::TypeAlias(ta) => {
                         let cn = format!("{}{}", m.c_prefix, ta.name);
                         self.type_lookup.insert((i, ta.name.clone()), (cn, TypeKind::Newtype));
@@ -530,7 +1404,7 @@ impl<'a> Codegen<'a> {
                         self.fn_lookup.insert((i, f.name.clone()), cn);
                     }
                     Item::ExternFn(ef) => {
-                        self.fn_lookup.insert((i, ef.name.clone()), ef.c_name.clone());
+                        self.fn_lookup.insert((i, ef.name.clone()), format!("{}{}", m.c_prefix, ef.name));
                     }
                     Item::Capability(c) => {
                         let fq = format!("{}{}", m.c_prefix, c.name);
@@ -569,6 +1443,11 @@ impl<'a> Codegen<'a> {
                                 Item::Enum(e) if e.is_pub => {
                                     if let Some(t) = self.type_lookup.get(&(target_idx, e.name.clone())).cloned() {
                                         self.type_lookup.entry((i, e.name.clone())).or_insert(t);
+                                    }
+                                }
+                                Item::OpaqueType(ot) if ot.is_pub => {
+                                    if let Some(t) = self.type_lookup.get(&(target_idx, ot.name.clone())).cloned() {
+                                        self.type_lookup.entry((i, ot.name.clone())).or_insert(t);
                                     }
                                 }
                                 Item::TypeAlias(ta) if ta.is_pub => {
@@ -702,6 +1581,7 @@ impl<'a> Codegen<'a> {
                                 ret,
                                 is_fallible,
                                 is_extern: false,
+                                is_unsafe: f.attrs.iter().any(|a| a.name == "unsafe"),
                             },
                         );
                     }
@@ -712,14 +1592,16 @@ impl<'a> Codegen<'a> {
                             .map(|p| (p.name.clone(), self.resolve_type(i, &p.ty), p.is_mut, p.is_inout))
                             .collect();
                         let ret = self.resolve_type(i, &ef.ret_ty);
+                        let key = self.fn_lookup[&(i, ef.name.clone())].clone();
                         self.fns.insert(
-                            ef.c_name.clone(),
+                            key,
                             FnSig {
                                 c_name: ef.c_name.clone(),
                                 params,
                                 ret,
                                 is_fallible: false,
                                 is_extern: true,
+                                is_unsafe: ef.attrs.iter().any(|a| a.name == "unsafe"),
                             },
                         );
                     }
@@ -733,6 +1615,7 @@ impl<'a> Codegen<'a> {
                             TypeKind::Enum => Ty::Enum(target_cn.clone()),
                             TypeKind::Struct => Ty::Struct(target_cn.clone()),
                             TypeKind::Newtype => Ty::Newtype(target_cn.clone()),
+                            TypeKind::Opaque => Ty::Opaque(target_cn.clone()),
                         };
                         for meth in &imp.methods {
                             let cn = format!("{}__{}", target_cn, meth.name);
@@ -761,6 +1644,7 @@ impl<'a> Codegen<'a> {
                                 ret,
                                 is_fallible,
                                 is_extern: false,
+                                is_unsafe: meth.attrs.iter().any(|a| a.name == "unsafe"),
                             };
                             self.methods.insert((target_cn.clone(), meth.name.clone()), sig.clone());
                             self.fns.insert(cn, sig);
@@ -816,6 +1700,9 @@ impl<'a> Codegen<'a> {
                         let cty = self.c_type(&ty);
                         const_defs.push_str(&format!("static {} {};\n", cty, cn));
                         self.scopes.clear();
+                        self.moved.clear();
+                        self.string_loans.clear();
+                        self.string_loan_exprs.clear();
                         self.scopes.push(HashMap::new());
                         self.cleanup_scopes.clear();
                         self.cleanup_scopes.push(CleanupScope {
@@ -860,6 +1747,7 @@ impl<'a> Codegen<'a> {
                             ret: Ty::Unit,
                             is_fallible: false,
                             is_extern: false,
+                            is_unsafe: false,
                         };
                         let (proto, body) = self.emit_fn(&sig, &t.body)?;
                         fn_protos.push_str(&proto);
@@ -1149,8 +2037,12 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
     fn emit_fn(&mut self, sig: &FnSig, body: &Block) -> Result<(String, String), String> {
         let ret_c = self.c_type(&sig.ret);
+        self.needs_stack_probe = self.ownership_kinds_in(&sig.ret, &mut HashSet::new(), false).0;
         let mut param_strs = Vec::new();
         self.scopes.clear();
+        self.moved.clear();
+        self.string_loans.clear();
+        self.string_loan_exprs.clear();
         self.scopes.push(HashMap::new());
         self.cleanup_scopes.clear();
         self.cleanup_scopes.push(CleanupScope {
@@ -1158,11 +2050,23 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             is_loop: false,
         });
 
-        for (pname, pty, is_mut, is_inout) in &sig.params {
+        self.inout_persist.clear();
+        for param in &sig.params {
+            let (pname, pty, is_mut, is_inout) = param;
             let p_ct = self.c_type(pty);
             let c_pname = sanitize_c_ident(pname);
+            if self.readonly_params.contains(&(sig.c_name.clone(), pname.clone())) {
+                self.readonly_bindings.insert(c_pname.clone());
+            } else {
+                self.readonly_bindings.remove(&c_pname);
+            }
             if *is_inout || (*is_mut && pname == "self") {
                 param_strs.push(format!("{} *{}", p_ct, c_pname));
+                if Self::inout_persists(param) {
+                    let flag = format!("__persist_{}", c_pname);
+                    param_strs.push(format!("bool {}", flag));
+                    self.inout_persist.insert(c_pname.clone(), flag);
+                }
                 self.scopes.last_mut().unwrap().insert(
                     pname.clone(),
                     LocalVar {
@@ -1187,6 +2091,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 );
             }
         }
+        self.heap_receiver = Self::has_heap_receiver(sig);
+        if self.heap_receiver { param_strs.push("bool __heap_self".to_string()); }
         let params_c = if param_strs.is_empty() {
             "void".to_string()
         } else {
@@ -1198,10 +2104,12 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
         self.cur_fn_ret = sig.ret.clone();
         self.cur_fn_fallible = sig.is_fallible;
+        self.unsafe_context = sig.is_unsafe;
 
         let (blk_code, tail_expr, tail_ty) = self.emit_block(body, Some(&sig.ret))?;
         self.cleanup_scopes.pop();
         let mut fn_c = format!("{} {{\n", header);
+        if self.needs_stack_probe { fn_c.push_str("keel_stack_probe();\n"); }
         fn_c.push_str(&blk_code);
         if let Some(te) = tail_expr {
             if sig.ret == Ty::Unit {
@@ -1252,7 +2160,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         match expr {
             Expr::Ident(name, _) => {
                 if let Some(lv) = self.lookup_var(name) {
-                    if !lv.drop_skip_var.is_empty() {
+                    if !lv.drop_skip_var.is_empty() && lv.drop_skip_var != "managed" {
                         return format!("{} = true;\n", lv.drop_skip_var);
                     }
                 }
@@ -1289,10 +2197,27 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         self.ty_uses_arena_rec(ty, &mut visited)
     }
 
+    fn heap_can_own(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Str | Ty::Bytes => true,
+            Ty::Struct(cn) => self.structs.get(cn).map(|s|
+                s.fields.iter().all(|f| matches!(f.1, Ty::Str | Ty::Bytes) || !self.ty_uses_arena(&f.1))
+            ).unwrap_or(false),
+            _ => !self.ty_uses_arena(ty),
+        }
+    }
+
+    fn check_heap_element(&self, ty: &Ty) -> Result<(), String> {
+        if !matches!(ty, Ty::Str | Ty::Bytes) && self.ty_uses_arena(ty) {
+            return Err("heap container cannot own nested arena storage".to_string());
+        }
+        Ok(())
+    }
+
     fn ty_uses_arena_rec(&self, ty: &Ty, visited: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Str | Ty::Bytes | Ty::Buf | Ty::List(_) | Ty::Map(_) | Ty::Boxed(_) => true,
-            Ty::Option(inner) | Ty::Result(inner) => self.ty_uses_arena_rec(inner, visited),
+            Ty::Str | Ty::Bytes | Ty::Err | Ty::Buf | Ty::Fn(_, _) | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Boxed(_) | Ty::Result(_) => true,
+            Ty::Option(inner) => self.ty_uses_arena_rec(inner, visited),
             Ty::Newtype(cn) => {
                 let b = self.newtype_base(cn);
                 self.ty_uses_arena_rec(&b, visited)
@@ -1345,11 +2270,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 return self.check_nominal_compat(inner, actual, line);
             }
         }
-        if matches!(expected, Ty::Newtype(_)) || matches!(actual, Ty::Newtype(_)) {
-            return Err(format!(
-                "{}:{}: nominal type mismatch: expected {:?}, got {:?}",
-                self.prog.modules[self.cur_mod].file.path, line, expected, actual
-            ));
+        if (self.has_ownership(expected) || self.has_ownership(actual)) && !matches!((expected, actual), (Ty::Fn(_, _), Ty::Fn(_, _))) || contains_opaque(expected) || contains_opaque(actual) || matches!(expected, Ty::Newtype(_)) || matches!(actual, Ty::Newtype(_)) {
+            let file = &self.prog.modules[self.cur_mod].file.path;
+            let loc = if line == 0 { file.clone() } else { format!("{}:{}", file, line) };
+            return Err(format!("{}: nominal type mismatch: expected {:?}, got {:?}", loc, expected, actual));
         }
         if (*expected == Ty::Bytes && *actual == Ty::Str) || (*expected == Ty::Str && *actual == Ty::Bytes) {
             return Err(format!(
@@ -1373,10 +2297,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 return format!("(({}){{ .is_ok = true, .ok = ({}) }})", rc, expr_c);
             }
         }
-        if let Ty::Option(_) = to {
+        if let Ty::Option(inner) = to {
             if !matches!(from, Ty::Option(_)) {
-                let oc = self.c_type(to);
-                return format!("(({}){{ .is_some = true, .val = ({}) }})", oc, expr_c);
+                return self.option_some(&expr_c, inner);
             }
         }
         expr_c
@@ -1416,7 +2339,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             code.push_str(&self.emit_stmt(stmt)?);
         }
         let (tail_c, tail_ty, moved_c) = if let Some(tail) = &blk.tail {
-            let (pre, e, t) = self.emit_expr(tail, expected)?;
+            let (pre, e, t) = if is_loop { self.emit_expr(tail, expected)? } else { self.emit_owned_expr(tail, expected)? };
+            if !is_loop { self.check_string_escape(tail, self.scopes.len() == 2)?; }
             code.push_str(&pre);
             let mv = if !is_loop && t != Ty::Unit {
                 self.mark_moved_any(tail)
@@ -1460,7 +2384,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 if !moved_c.is_empty() {
                     code.push_str(&moved_c);
                 }
-                code.push_str(&cleanup_c);
+                code.push_str(&self.protect_result(&val_ty, &tmp, cleanup_c));
                 Ok((code, Some(tmp), val_ty))
             }
         } else {
@@ -1480,35 +2404,31 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             } => {
                 let hint = ty.as_ref().map(|t| self.resolve_type(self.cur_mod, t));
                 let (pre, val_c, val_ty) = self.emit_expr(value, hint.as_ref())?;
+                let borrowed = self.borrow_affine_projection(value, &val_ty);
+                let (pre, val_c, val_ty) = if borrowed { (pre, val_c, val_ty) }
+                    else { self.take_expression(value, pre, val_c, val_ty)? };
                 if let Some(ref h) = hint {
                     self.check_nominal_compat(h, &val_ty, *line)?;
                 }
                 let moved_c = self.mark_moved_any(value);
                 let final_ty = hint.unwrap_or(val_ty.clone());
+                self.check_wrapper(&final_ty)?;
                 let final_val = self.coerce_ret(val_c, &val_ty, &final_ty);
                 let ct = self.c_type(&final_ty);
                 let cname = format!("v_{}_{}", sanitize_c_ident(name), self.next_tmp());
-                let mut drop_skip = String::new();
                 let mut drop_decl = String::new();
-                if let Ty::Struct(ref scn) = final_ty {
-                    if let Some(dsig) = self.methods.get(&(scn.clone(), "drop".to_string())).cloned() {
-                        drop_skip = format!("__ds_{}", self.next_tmp());
-                        drop_decl = format!("bool {} = false;\n", drop_skip);
-                        let takes_ptr = dsig.params.first().map(|p| p.2 || p.3).unwrap_or(true);
-                        let call = if takes_ptr {
-                            format!("if (!{}) {}(&{});\n", drop_skip, dsig.c_name, cname)
-                        } else {
-                            format!("if (!{}) {}({});\n", drop_skip, dsig.c_name, cname)
-                        };
-                        if let Some(cs) = self.cleanup_scopes.last_mut() {
-                            cs.cleanups.push(call);
-                        }
-                    }
+                let (binding, drop_skip) = if borrowed { (cname.clone(), String::new()) }
+                    else { self.bind_local(&cname, &final_ty, &mut drop_decl) };
+                if self.readonly_receiver(value) { self.readonly_bindings.insert(binding.clone()); }
+                if !*is_mut && matches!(final_ty, Ty::Fn(..)) && self.worker_callback(value) {
+                    self.worker_callbacks.insert(binding.clone());
                 }
+                let sources = self.string_loan_sources(value);
+                if !sources.is_empty() { self.string_loans.insert(binding.clone(), sources); }
                 self.scopes.last_mut().unwrap().insert(
                     name.clone(),
                     LocalVar {
-                        c_name: cname.clone(),
+                        c_name: binding,
                         ty: final_ty,
                         is_mut: *is_mut,
                         is_ptr: false,
@@ -1518,7 +2438,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 Ok(format!("{}{} {} = {};\n{}{}", pre, ct, cname, final_val, moved_c, drop_decl))
             }
             Stmt::LetTuple { names, value, .. } => {
-                let (pre, val_c, val_ty) = self.emit_expr(value, None)?;
+                let (pre, val_c, val_ty) = self.emit_owned_expr(value, None)?;
                 let moved_c = self.mark_moved_any(value);
                 let ct = self.c_type(&val_ty);
                 let tv = format!("__tup_{}", self.next_tmp());
@@ -1527,30 +2447,20 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Ty::Tuple(es) => es.clone(),
                     _ => vec![],
                 };
+                let loans = self.string_loan_sources(value);
                 for (idx, name) in names.iter().enumerate() {
+                    let ety = elem_tys.get(idx).cloned().unwrap_or(Ty::Int);
                     if name == "_" {
+                        out.push_str(&self.ownership_code(&format!("{}.f{}", tv, idx), &ety, "drop"));
                         continue;
                     }
-                    let ety = elem_tys.get(idx).cloned().unwrap_or(Ty::Int);
                     let ect = self.c_type(&ety);
                     let cname = format!("v_{}_{}", sanitize_c_ident(name), self.next_tmp());
-                    out.push_str(&format!("{} {} = {}.f{};\n", ect, cname, tv, idx));
-                    let mut drop_skip = String::new();
-                    if let Ty::Struct(ref scn) = ety {
-                        if let Some(dsig) = self.methods.get(&(scn.clone(), "drop".to_string())).cloned() {
-                            drop_skip = format!("__ds_{}", self.next_tmp());
-                            out.push_str(&format!("bool {} = false;\n", drop_skip));
-                            let takes_ptr = dsig.params.first().map(|p| p.2 || p.3).unwrap_or(true);
-                            let call = if takes_ptr {
-                                format!("if (!{}) {}(&{});\n", drop_skip, dsig.c_name, cname)
-                            } else {
-                                format!("if (!{}) {}({});\n", drop_skip, dsig.c_name, cname)
-                            };
-                            if let Some(cs) = self.cleanup_scopes.last_mut() {
-                                cs.cleanups.push(call);
-                            }
-                        }
+                    if !loans.is_empty() && self.type_carries_string(&ety, &mut HashSet::new()) {
+                        self.string_loans.insert(cname.clone(), loans.clone());
                     }
+                    out.push_str(&format!("{} {} = {}.f{};\n", ect, cname, tv, idx));
+                    let (cname, drop_skip) = self.bind_local(&cname, &ety, &mut out);
                     self.scopes.last_mut().unwrap().insert(
                         name.clone(),
                         LocalVar {
@@ -1567,15 +2477,24 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             Stmt::Assign {
                 target, op, value, ..
             } => {
+                self.check_writable(target)?;
                 if let Expr::Field { obj, field, .. } = target {
                     let (po, oc, ot) = self.emit_expr(obj, None)?;
+                    if matches!(ot, Ty::Protected(Protection::Frozen | Protection::RwReadGuard, _)) {
+                        return Err("cannot mutate a read-only projection".into());
+                    }
+                    let is_guard = matches!(ot, Ty::Protected(k, _) if k.guard());
+                    let (po, oc, ot) = self.project_protected(po, oc, ot);
                     let mut fty = Ty::Unknown;
+                    let mut c_field = field.clone();
                     let mut is_ptr_obj = false;
-                    let mut is_shared_obj = false;
+                    let mut is_heap_obj = is_guard || self.heap_place(obj);
+                    let mut dynamic_heap = !is_heap_obj && self.heap_receiver && Self::place_root(obj) == Some("self");
                     match &ot {
-                        Ty::Shared(inner) | Ty::Boxed(inner) => {
+                        Ty::Shared(inner) | Ty::Own(inner) | Ty::Boxed(inner) => {
                             is_ptr_obj = true;
-                            is_shared_obj = matches!(&ot, Ty::Shared(_));
+                            is_heap_obj |= matches!(&ot, Ty::Shared(_) | Ty::Own(_));
+                            if is_heap_obj { dynamic_heap = false; }
                             if let Ty::Struct(scn) = inner.as_ref() {
                                 fty = self
                                     .structs
@@ -1593,29 +2512,66 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 .map(|(_, t, _, _)| t.clone())
                                 .unwrap_or(Ty::Unknown);
                         }
+                        Ty::Tuple(elems) => {
+                            if let Ok(i) = field.parse::<usize>() {
+                                if let Some(ty) = elems.get(i) {
+                                    fty = ty.clone();
+                                    c_field = format!("f{}", i);
+                                }
+                            }
+                        }
                         _ => {}
                     }
-                    let (pre_v, v_c, v_ty) = self.emit_expr(value, Some(&fty))?;
+                    if *op != AssignOp::Set && matches!(fty, Ty::Opaque(_)) {
+                        return Err(format!("compound assignment is not supported on {:?}", fty));
+                    }
+                    let (pre_v, v_c, v_ty) = self.emit_owned_expr(value, Some(&fty))?;
                     let v_coerced = self.coerce_ret(v_c, &v_ty, &fty);
-                    if is_shared_obj && fty == Ty::Str {
+                    if *op == AssignOp::Set && !is_heap_obj && !dynamic_heap { self.bind_string_loan(target, value)?; }
+                    if is_heap_obj && !is_ptr_obj && matches!(fty, Ty::Str | Ty::Bytes) {
+                        let acc = format!("({}).{}", oc, c_field);
+                        let rhs = if *op == AssignOp::Add { format!("keel_str_concat({}, {})", acc, v_coerced) } else { v_coerced };
+                        return Ok(format!("{}{}keel_str_replace_persist(&{}, {});\n", po, pre_v, acc, rhs));
+                    }
+                    if is_heap_obj && matches!(fty, Ty::Str | Ty::Bytes) {
                         let shv = format!("__shs_{}", self.next_tmp());
                         let ct = self.c_type(&ot);
                         if *op == AssignOp::Add {
                             return Ok(format!(
                                 "{}{}{} {} = {};\nkeel_str_replace_persist(&({}->{}), keel_str_concat({}->{}, {}));\n",
-                                po, pre_v, ct, shv, oc, shv, field, shv, field, v_coerced
+                                po, pre_v, ct, shv, oc, shv, c_field, shv, c_field, v_coerced
                             ));
                         }
                         return Ok(format!(
                             "{}{}{} {} = {};\nkeel_str_replace_persist(&({}->{}), {});\n",
-                            po, pre_v, ct, shv, oc, shv, field, v_coerced
+                            po, pre_v, ct, shv, oc, shv, c_field, v_coerced
                         ));
                     }
                     let acc = if is_ptr_obj {
-                        format!("({})->{}", oc, field)
+                        format!("({})->{}", oc, c_field)
                     } else {
-                        format!("({}).{}", oc, field)
+                        format!("({}).{}", oc, c_field)
                     };
+                    if dynamic_heap && matches!(fty, Ty::Str | Ty::Bytes) && matches!(op, AssignOp::Set | AssignOp::Add) {
+                        let rhs = if *op == AssignOp::Add { format!("keel_str_concat({}, {})", acc, v_coerced) } else { v_coerced };
+                        return Ok(format!("{}{}if (__heap_self) {{ keel_str_replace_persist(&{}, {}); }} else {{ {} = {}; }}\n", po, pre_v, acc, rhs, acc, rhs));
+                    }
+                    if *op == AssignOp::Set && (is_heap_obj || dynamic_heap || self.has_ownership(&fty)) {
+                        let ct = self.c_type(&fty);
+                        let tmp = format!("__asgn_{}", self.next_tmp());
+                        let slot = format!("__slot_{}", self.next_tmp());
+                        let mut persist = if is_heap_obj || dynamic_heap { self.ownership_code(&tmp, &fty, "persist") } else { String::new() };
+                        let place = format!("(*{})", slot);
+                        let mut drop = self.ownership_code(&place, &fty, if is_heap_obj { "heap_drop" } else { "drop" });
+                        if dynamic_heap {
+                            if !persist.is_empty() { persist = format!("if (__heap_self) {{\n{}}}\n", persist); }
+                            let heap_drop = self.ownership_code(&place, &fty, "heap_drop");
+                            if heap_drop != drop { drop = format!("if (__heap_self) {{\n{}}} else {{\n{}}}\n", heap_drop, drop); }
+                        }
+                        if !persist.is_empty() || !drop.is_empty() {
+                            return Ok(format!("{}{}{} {} = {};\n{}{} *{} = &{};\n{}*{} = {};\n", po, pre_v, ct, tmp, v_coerced, persist, ct, slot, acc, drop, slot, tmp));
+                        }
+                    }
                     if fty == Ty::Str && *op == AssignOp::Add {
                         return Ok(format!(
                             "{}{}{} = keel_str_concat({}, {});\n",
@@ -1633,10 +2589,18 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
                 if let Expr::Index { obj, idx, .. } = target {
                     let (po, oc, ot) = self.emit_expr(obj, None)?;
+                    if matches!(ot, Ty::Protected(Protection::Frozen | Protection::RwReadGuard, _)) {
+                        return Err("cannot mutate a read-only projection".into());
+                    }
+                    let (po, oc, ot) = self.project_protected(po, oc, ot);
                     let (pi, ic, _) = self.emit_expr(idx, Some(&Ty::Int))?;
                     if let Ty::List(elem_t) = ot {
-                        let (pre_v, v_c, v_ty) = self.emit_expr(value, Some(&elem_t))?;
+                        if *op != AssignOp::Set && matches!(*elem_t, Ty::Opaque(_)) {
+                            return Err(format!("compound assignment is not supported on {:?}", elem_t));
+                        }
+                        let (pre_v, v_c, v_ty) = self.emit_owned_expr(value, Some(&elem_t))?;
                         let v_coerced = self.coerce_ret(v_c, &v_ty, &elem_t);
+                        if *op == AssignOp::Set { self.bind_string_loan(target, value)?; }
                         let ect = self.c_type(&elem_t);
                         let tmp = format!("__lv_{}", self.next_tmp());
                         if *op == AssignOp::Set {
@@ -1667,10 +2631,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             po, pi, pre_v, iv, ic, ect, tmp, rhs, oc, iv, tmp, ect
                         ));
                     }
-                    if let Ty::SharedVec(elem_t) = ot {
-                        let (pre_v, v_c, v_ty) = self.emit_expr(value, Some(&elem_t))?;
+                    if let Ty::Vec(elem_t) = ot {
+                        self.check_heap_element(&elem_t)?;
+                        if *op != AssignOp::Set && matches!(*elem_t, Ty::Opaque(_)) {
+                            return Err(format!("compound assignment is not supported on {:?}", elem_t));
+                        }
+                        let (mut pre_v, v_c, v_ty) = self.emit_owned_expr(value, Some(&elem_t))?;
                         let v_coerced = self.coerce_ret(v_c, &v_ty, &elem_t);
-                        if *elem_t == Ty::Str {
+                        if matches!(elem_t.as_ref(), Ty::Str | Ty::Bytes) {
                             if *op == AssignOp::Set {
                                 return Ok(format!(
                                     "{}{}{}keel_strvec_set({}, {}, {});\n",
@@ -1684,7 +2652,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             ));
                         }
                         if *op == AssignOp::Set {
-                            let packed = self.pack_shared_i64(&v_coerced, &elem_t);
+                            let packed = self.heap_element_pack(&mut pre_v, &v_coerced, &elem_t);
                             return Ok(format!(
                                 "{}{}{}keel_intvec_set({}, {}, {});\n",
                                 po, pi, pre_v, oc, ic, packed
@@ -1708,9 +2676,43 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         ));
                     }
                 }
+                let rebound = if *op == AssignOp::Set {
+                    if let Expr::Ident(name, _) = target { self.lookup_var(name) } else { None }
+                } else { None };
+                let moved_target = rebound.as_ref().map(|lv| self.moved.remove(&lv.c_name)).unwrap_or(false);
                 let (pre_t, t_c, t_ty) = self.emit_expr(target, None)?;
-                let (pre_v, v_c, v_ty) = self.emit_expr(value, Some(&t_ty))?;
+                if moved_target { self.moved.insert(rebound.as_ref().unwrap().c_name.clone()); }
+                if *op != AssignOp::Set && matches!(t_ty, Ty::Opaque(_)) {
+                    return Err(format!("compound assignment is not supported on {:?}", t_ty));
+                }
+                let (pre_v, v_c, v_ty) = self.emit_owned_expr(value, Some(&t_ty))?;
                 let v_coerced = self.coerce_ret(v_c, &v_ty, &t_ty);
+                if *op == AssignOp::Set { self.bind_string_loan(target, value)?; }
+                if matches!(t_ty, Ty::Str | Ty::Bytes) && matches!(op, AssignOp::Set | AssignOp::Add) {
+                    let flag = self.persisted_place(target);
+                    if flag != "false" {
+                        let rhs = if *op == AssignOp::Add { format!("keel_str_concat({}, {})", t_c, v_coerced) } else { v_coerced };
+                        return Ok(format!("{}{}if ({}) {{ keel_str_replace_persist(&{}, {}); }} else {{ {} = {}; }}\n", pre_t, pre_v, flag, t_c, rhs, t_c, rhs));
+                    }
+                }
+                if *op == AssignOp::Set && self.has_ownership(&t_ty) {
+                    let mut bind = String::new();
+                    let mut live = "true".to_string();
+                    if let Some(lv) = rebound {
+                        if self.ownership_kinds(&t_ty).1 && !lv.is_ptr && lv.drop_skip_var != "managed" {
+                            return Err("cannot replace borrowed affine value".to_string());
+                        }
+                        if let Some(slot) = self.cleanup_slots.get(&lv.c_name) {
+                            live = format!("!{}->moved", slot);
+                            bind = format!("{}->moved = false;\n", slot);
+                        }
+                        self.moved.remove(&lv.c_name);
+                    }
+                    let ct = self.c_type(&t_ty);
+                    let tmp = format!("__asgn_{}", self.next_tmp());
+                    let drop = self.ownership_code("__old", &t_ty, "drop");
+                    return Ok(format!("{pre_t}{pre_v}{ct} {tmp} = {v_coerced};\n{{ {ct} __old = {t_c}; bool __live = {live}; {t_c} = {tmp}; {bind}if (__live) {{ {drop} }} }}\n"));
+                }
                 if *op == AssignOp::Set {
                     if let Expr::Ident(name, _) = target {
                         if let Some(lv) = self.lookup_var(name) {
@@ -1720,12 +2722,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                         let moved_c = self.mark_moved_any(value);
                                         let ct = self.c_type(&t_ty);
                                         let tmp = format!("__asgn_{}", self.next_tmp());
-                                        let takes_ptr = dsig.params.first().map(|p| p.2 || p.3).unwrap_or(true);
-                                        let drop_call = if takes_ptr {
-                                            format!("if (!{}) {}(&{});\n", lv.drop_skip_var, dsig.c_name, lv.c_name)
-                                        } else {
-                                            format!("if (!{}) {}({});\n", lv.drop_skip_var, dsig.c_name, lv.c_name)
-                                        };
+                                        let drop_call = format!("if (!{}) {}", lv.drop_skip_var, Self::drop_call(&dsig, &lv.c_name, false));
                                         return Ok(format!(
                                             "{}{}{} {} = {};\n{}{}{} = {};\n{} = false;\n",
                                             pre_t, pre_v, ct, tmp, v_coerced, moved_c, drop_call, t_c, tmp, lv.drop_skip_var
@@ -1752,7 +2749,13 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 Ok(format!("{}{}{} {} {};\n", pre_t, pre_v, t_c, op_s, v_coerced))
             }
             Stmt::Expr(e) => {
-                let (pre, ec, _) = self.emit_expr(e, None)?;
+                let (pre, ec, ty) = self.emit_expr(e, None)?;
+                if self.has_ownership(&ty) && !self.expr_is_borrow(e) {
+                    let ct = self.c_type(&ty);
+                    let tmp = format!("__discard_{}", self.next_tmp());
+                    let drop = self.ownership_code(&tmp, &ty, "drop");
+                    return Ok(format!("{}{} {} = {};\n{}", pre, ct, tmp, ec, drop));
+                }
                 if ec.is_empty() || ec == "0" {
                     Ok(pre)
                 } else {
@@ -1764,14 +2767,15 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let fn_ret = self.cur_fn_ret.clone();
                 let rc = self.c_type(&fn_ret);
                 if let Some(e) = opt_e {
-                    let (pre, ec, et) = self.emit_expr(e, Some(&fn_ret))?;
+                    let (pre, ec, et) = self.emit_owned_expr(e, Some(&fn_ret))?;
+                    self.check_string_escape(e, true)?;
                     let final_v = self.coerce_ret(ec, &et, &fn_ret);
                     let moved_c = self.mark_moved_any(e);
                     if !cleanups.is_empty() {
                         let rv = format!("__rv_{}", self.next_tmp());
                         Ok(format!(
                             "{}{} {} = {};\n{}{}return {};\n",
-                            pre, rc, rv, final_v, moved_c, cleanups, rv
+                            pre, rc, rv, final_v, moved_c, self.protect_result(&fn_ret, &rv, cleanups), rv
                         ))
                     } else {
                         Ok(format!("{}{}return {};\n", pre, moved_c, final_v))
@@ -1781,6 +2785,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         "{}return ({}){{ .is_ok = true, .ok = 0 }};\n",
                         cleanups, rc
                     ))
+                } else if contains_opaque(&fn_ret) {
+                    Err(format!("bare return cannot return {:?}", fn_ret))
                 } else {
                     Ok(format!("{}return 0;\n", cleanups))
                 }
@@ -1811,19 +2817,21 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 body,
                 ..
             } => {
-                let (ps, sc, st) = self.emit_expr(scrutinee, None)?;
+                let (ps, sc, st, borrowed) = self.emit_pattern_scrutinee(scrutinee)?;
                 let sct = self.c_type(&st);
                 let sv = format!("__wls_{}", self.next_tmp());
+                let mut pre = format!("{ps}{sct} {sv} = {sc};\n");
+                let (sv, drop) = self.bind_scrutinee(sv, &st, borrowed, &mut pre);
                 self.scopes.push(HashMap::new());
-                let (cond, bind_code) = self.emit_pattern_match(&sv, &st, pat)?;
-                let (mut bc, btail, _) = self.emit_block_ex(body, None, true, Vec::new())?;
+                let (cond, bind_code, cleanups) = self.emit_owned_pattern(&sv, &st, pat, &drop)?;
+                self.bind_pattern_string_loans(scrutinee);
+                let (mut bc, btail, _) = self.emit_block_ex(body, None, true, cleanups)?;
                 if let Some(t) = btail {
                     if !t.is_empty() && t != "0" { bc.push_str(&format!("(void)({});\n", t)); }
                 }
                 self.scopes.pop();
                 Ok(format!(
-                    "for (;;) {{\n{}{} {} = {};\nif (!({})) break;\n{}{}}}\n",
-                    ps, sct, sv, sc, cond, bind_code, bc
+                    "for (;;) {{\n{pre}if (!({cond})) {{ {drop}break; }}\n{bind_code}{bc}}}\n"
                 ))
             }
             Stmt::ForRange {
@@ -1868,8 +2876,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 ..
             } => {
                 let (pi, ic, it) = self.emit_expr(iter, None)?;
+                let (pi, ic, cleanup) = self.stage_protected(iter, pi, ic, &it);
+                let protected = matches!(it, Ty::Protected(k, _) if k.projects()) || self.protected_origin(iter);
+                let (pi, ic, it) = self.project_protected(pi, ic, it);
                 let elem_ty = match &it {
-                    Ty::List(e) | Ty::SharedVec(e) => (**e).clone(),
+                    Ty::List(e) | Ty::Vec(e) => (**e).clone(),
                     Ty::Str | Ty::Bytes => Ty::Byte,
                     _ => Ty::Int,
                 };
@@ -1919,17 +2930,26 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         },
                     );
                 }
-                let (mut bc, btail, _) = self.emit_block_ex(body, None, true, Vec::new())?;
+                let mut item_cleanups = Vec::new();
+                if protected && !self.ownership_kinds(&elem_ty).1 {
+                    let copy = self.snapshot_code(&iv, &elem_ty, "thaw");
+                    let drop = self.ownership_code(&iv, &elem_ty, "drop");
+                    tuple_bind_c = format!("{}{}", copy, tuple_bind_c);
+                    if !drop.is_empty() { item_cleanups.push(drop); }
+                }
+                self.cleanup_scopes.push(CleanupScope { cleanups: vec![cleanup.clone()], is_loop: false });
+                let (mut bc, btail, _) = self.emit_block_ex(body, None, true, item_cleanups)?;
+                self.cleanup_scopes.pop();
                 if let Some(t) = btail {
                     if !t.is_empty() && t != "0" { bc.push_str(&format!("(void)({});\n", t)); }
                 }
                 self.scopes.pop();
-                if matches!(it, Ty::Str | Ty::Bytes) {
+                let code = (|| -> Result<String, String> { if matches!(it, Ty::Str | Ty::Bytes) {
                     Ok(format!(
                         "{}KeelStr {} = {};\nfor (int64_t {} = 0; {} < {}.len; {}++) {{\nuint8_t {} = (uint8_t){}.ptr[{}];\n{}{}}}\n",
                         pi, lv, ic, idxv, idxv, lv, idxv, iv, lv, idxv, tuple_bind_c, bc
                     ))
-                } else if matches!(it, Ty::SharedVec(_)) {
+                } else if matches!(it, Ty::Vec(_)) {
                     let lenv = format!("__len_{}", self.next_tmp());
                     if elem_ty == Ty::Str || elem_ty == Ty::Bytes {
                         Ok(format!(
@@ -1949,29 +2969,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         "{}KeelList {} = {};\nfor (int64_t {} = 0; {} < keel_list_len({}); {}++) {{\n{} {} = *({} *)keel_list_get_ptr_sized({}, {}, (int32_t)sizeof({}));\n{}{}}}\n",
                         pi, lv, ic, idxv, idxv, lv, idxv, ect, iv, ect, lv, idxv, ect, tuple_bind_c, bc
                     ))
-                }
+                } })()?;
+                Ok(format!("{}{}", code, cleanup))
             }
             Stmt::Defer { body, .. } => {
-                // Lexical zero-cost defer: emit inline C into current scope's cleanup list
-                self.cleanup_scopes.push(CleanupScope {
-                    cleanups: Vec::new(),
-                    is_loop: false,
-                });
-                let (pre_b, eb, _) = self.emit_expr(body, None)?;
-                let inner_cs = self.cleanup_scopes.pop().unwrap();
-                let mut snippet = String::from("{\n");
-                snippet.push_str(&pre_b);
-                if !eb.is_empty() && eb != "0" {
-                    snippet.push_str(&format!("(void)({});\n", eb));
-                }
-                for c in inner_cs.cleanups.iter().rev() {
-                    snippet.push_str(c);
-                }
-                snippet.push_str("}\n");
-                if let Some(cs) = self.cleanup_scopes.last_mut() {
-                    cs.cleanups.push(snippet);
-                }
-                Ok(String::new())
+                let signature = Ty::Fn(Vec::new(), Box::new(Ty::Unit));
+                let (pre, slot, _) = self.emit_lambda(&[], body, Some(&signature), true)?;
+                self.cleanup_scopes.last_mut().unwrap().cleanups.push(format!("keel_cleanup_run_slot({slot});\n"));
+                Ok(pre)
             }
         }
     }
@@ -1992,8 +2997,60 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
     }
 
     fn emit_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<(String, String, Ty), String> {
+        let addr = expr as *const Expr as usize;
+        self.string_loan_exprs.remove(&addr);
+        self.owned_projections.remove(&addr);
+        let result = self.emit_expr_inner(expr, expected)?;
+        if let Expr::Call { callee, .. } = expr {
+            if let Expr::Field { obj, field, .. } = callee.as_ref() {
+                if self.protected_origin(obj) && matches!(field.as_str(), "get" | "get_or" | "get_copy") &&
+                    !self.ownership_kinds(&result.2).1 {
+                    self.owned_projections.insert(addr);
+                }
+            }
+        }
+        let tracks_guard = !matches!(result.2, Ty::Int | Ty::Byte | Ty::Bool | Ty::Float | Ty::Unit |
+            Ty::Shared(_) | Ty::Weak(_) | Ty::Protected(Protection::Frozen, _));
+        let mut sources = if tracks_guard || self.type_carries_string(&result.2, &mut HashSet::new()) {
+            self.string_loan_sources(expr)
+        } else { HashSet::new() };
+        if tracks_guard {
+            if Self::guard_resource(&result.2) {
+                if let Expr::Call { callee, .. } = expr {
+                    if let Expr::Field { obj, .. } = callee.as_ref() { sources.extend(self.string_loan_sources(obj)); }
+                }
+            }
+            let projection = match expr {
+                Expr::Field { obj, .. } | Expr::Index { obj, .. } => Some(obj.as_ref()),
+                Expr::Call { callee, .. } => match callee.as_ref() {
+                    Expr::Field { obj, field, .. } if matches!(field.as_str(), "get" | "lock" | "read" | "write") => Some(obj.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(obj) = projection {
+                if matches!(self.place_type(obj), Ty::Protected(_, _)) {
+                    if let Some(v) = Self::place_root(obj).and_then(|n| self.lookup_var(n)) {
+                        sources.insert(v.c_name);
+                    }
+                }
+            }
+        }
+        self.string_loan_exprs.insert(addr, sources);
+        if let Some(expected) = expected {
+            if self.has_ownership(expected) || self.has_ownership(&result.2) || contains_opaque(expected) || contains_opaque(&result.2) {
+                // Statement-position control flow does not coerce its discarded tail to Unit.
+                if *expected != Ty::Unit || result.2 == Ty::Unit {
+                    self.check_nominal_compat(expected, &result.2, 0)?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn emit_expr_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<(String, String, Ty), String> {
         match expr {
-            Expr::Int(v) => Ok((String::new(), format!("{}LL", v), Ty::Int)),
+            Expr::Int(v) => Ok((String::new(), int_literal(*v), Ty::Int)),
             Expr::Float(v) => {
                 let s = if v.fract() == 0.0 {
                     format!("{:.1}", v)
@@ -2043,10 +3100,15 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         },
                         _ => Ty::Option(Box::new(Ty::Int)),
                     };
-                    let oc = self.c_type(&opt_ty);
-                    return Ok((String::new(), format!("(({}){{ .is_some = false }})", oc), opt_ty));
+                    return Ok((String::new(), self.option_none(&opt_ty), opt_ty));
                 }
                 if let Some(lv) = self.lookup_var(name) {
+                    if self.string_loans.get(&lv.c_name).is_some_and(|origins| origins.iter().any(|o| self.moved.contains(o))) {
+                        return Err(format!("borrowed view '{}' used after its owner was moved or unlocked", name));
+                    }
+                    if self.moved.contains(&lv.c_name) {
+                        return Err(format!("use of moved affine value '{}'", name));
+                    }
                     let expr_s = if lv.is_ptr {
                         format!("(*{})", lv.c_name)
                     } else {
@@ -2077,6 +3139,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
             Expr::Unary { op, expr: inner, .. } => {
                 let (pre, ec, et) = self.emit_expr(inner, expected)?;
+                if matches!(et, Ty::Opaque(_)) {
+                    return Err(format!("unary operator is not supported on {:?}", et));
+                }
                 match op {
                     UnaryOp::Neg => Ok((pre, format!("(-({}))", ec), et)),
                     UnaryOp::Not => Ok((pre, format!("(!({}))", ec), Ty::Bool)),
@@ -2085,8 +3150,23 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
             Expr::Binary { op, left, right, line } => {
                 let (pl, lc, lt) = self.emit_expr(left, None)?;
+                let entry = if matches!(op, BinOp::And | BinOp::Or) { Some(self.moved.clone()) } else { None };
                 let (pr, rc, rt) = self.emit_expr(right, Some(&lt))?;
+                if let Some(entry) = entry { self.moved.extend(entry); }
+                if !pr.is_empty() && matches!(op, BinOp::And | BinOp::Or) {
+                    let result = format!("__short_{}", self.next_tmp());
+                    let guard = if *op == BinOp::And { "" } else { "!" };
+                    let pre = format!("{}bool {} = ({});\nif ({}{}) {{\n{}{} = ({});\n}}\n", pl, result, lc, guard, result, pr, result, rc);
+                    return Ok((pre, result, Ty::Bool));
+                }
                 let pre = format!("{}{}", pl, pr);
+                if matches!(lt, Ty::Opaque(_)) || matches!(rt, Ty::Opaque(_)) {
+                    if lt == rt && matches!(op, BinOp::Eq | BinOp::Ne) {
+                        let op = if *op == BinOp::Eq { "==" } else { "!=" };
+                        return Ok((pre, format!("(({}) {} ({}))", lc, op, rc), Ty::Bool));
+                    }
+                    return Err(format!("operator requires compatible operands, got {:?} and {:?}", lt, rt));
+                }
                 // Enforce nominal type safety on binary ops
                 if matches!(lt, Ty::Newtype(_)) || matches!(rt, Ty::Newtype(_)) {
                     if lt != rt {
@@ -2164,6 +3244,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             }
 
             Expr::Inout { expr: inner, .. } => {
+                self.check_writable(inner)?;
                 if let Expr::Ident(name, _) = inner.as_ref() {
                     if let Some(lv) = self.lookup_var(name) {
                         if lv.is_ptr {
@@ -2171,13 +3252,25 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         }
                     }
                 }
-                let (pre, ic, it) = self.emit_expr(inner, expected)?;
+                let saved = std::mem::replace(&mut self.inout_place, true);
+                let result = self.emit_expr(inner, expected);
+                self.inout_place = saved;
+                let (pre, ic, it) = result?;
+                if matches!(it, Ty::Str | Ty::Bytes) && self.heap_place(inner) && !self.guard_place(inner) {
+                    return Err("cannot pass a heap-owned string field as inout".into());
+                }
+                if self.guard_place(inner) { self.invalidate_guard_views(inner); }
                 Ok((pre, format!("(&({}))", ic), it))
             }
 
             Expr::Cast { expr: inner, ty, .. } => {
                 let target_ty = self.resolve_type(self.cur_mod, ty);
                 let (pre, ec, et) = self.emit_expr(inner, None)?;
+                if contains_opaque(&et) || contains_opaque(&target_ty) ||
+                    self.ownership_kinds_in(&et, &mut HashSet::new(), false).0 ||
+                    self.ownership_kinds_in(&target_ty, &mut HashSet::new(), false).0 {
+                    return Err(format!("illegal cast from {:?} to {:?}", et, target_ty));
+                }
                 if let Ty::Newtype(ref cn) = et {
                     let base = self.newtype_base(cn);
                     if target_ty == base {
@@ -2244,7 +3337,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
 
                 let (po, oc, ot) = self.emit_expr(obj, None)?;
-                match &ot {
+                let (po, oc, cleanup) = self.stage_protected(obj, po, oc, &ot);
+                let is_protected = matches!(ot, Ty::Protected(k, _) if k.projects());
+                let (po, oc, ot) = self.project_protected(po, oc, ot);
+                let result: Result<_, String> = match &ot {
                     Ty::Struct(scn) => {
                         let fty = self
                             .structs
@@ -2257,11 +3353,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Ty::Tuple(elems) => {
                         if let Ok(idx) = field.parse::<usize>() {
                             let fty = elems.get(idx).cloned().unwrap_or(Ty::Unknown);
-                            return Ok((po, format!("({}).f{}", oc, idx), fty));
-                        }
-                        Ok((po, format!("({}).{}", oc, field), Ty::Unknown))
+                            Ok((po, format!("({}).f{}", oc, idx), fty))
+                        } else { Ok((po, format!("({}).{}", oc, field), Ty::Unknown)) }
                     }
-                    Ty::Boxed(inner) | Ty::Shared(inner) => {
+                    Ty::Boxed(inner) | Ty::Own(inner) | Ty::Shared(inner) => {
                         if let Ty::Struct(scn) = inner.as_ref() {
                             let fty = self
                                 .structs
@@ -2269,7 +3364,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 .and_then(|s| s.fields.iter().find(|(n, _, _, _)| n == field))
                                 .map(|(_, t, _, _)| t.clone())
                                 .unwrap_or(Ty::Unknown);
-                            return Ok((po, format!("({})->{}", oc, field), fty));
+                            let value = format!("({})->{}", oc, field);
+                            let value = if !self.inout_place && matches!(ot, Ty::Shared(_)) && matches!(fty, Ty::Str | Ty::Bytes) {
+                                format!("keel_str_copy({})", value)
+                            } else { value };
+                            return Ok((po, value, fty));
                         }
                         Ok((po, format!("({})->{}", oc, field), Ty::Unknown))
                     }
@@ -2282,14 +3381,24 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     }
                     Ty::Str | Ty::Bytes if field == "len" => Ok((po, format!("({}).len", oc), Ty::Int)),
                     _ => Ok((po, format!("({}).{}", oc, field), Ty::Unknown)),
-                }
+                };
+                let result = result?;
+                if self.inout_place && !cleanup.is_empty() { return Err("cannot pass a temporary protected owner as inout".into()); }
+                let copy = !self.inout_place && (!cleanup.is_empty() || is_protected && matches!(result.2, Ty::Str | Ty::Bytes));
+                if copy { self.owned_projections.insert(expr as *const Expr as usize); }
+                self.finish_protected(result, &cleanup, copy)
             }
 
             Expr::Index { obj, idx, .. } => {
                 let (po, oc, ot) = self.emit_expr(obj, None)?;
+                let (po, oc, cleanup) = self.stage_protected(obj, po, oc, &ot);
+                let is_protected = matches!(ot, Ty::Protected(k, _) if k.projects());
+                let (po, oc, ot) = self.project_protected(po, oc, ot);
+                self.cleanup_scopes.push(CleanupScope { cleanups: vec![cleanup.clone()], is_loop: false });
                 let (pi, ic, _) = self.emit_expr(idx, Some(&Ty::Int))?;
+                self.cleanup_scopes.pop();
                 let pre = format!("{}{}", po, pi);
-                match ot {
+                let result: Result<_, String> = match ot {
                     Ty::List(elem_t) => {
                         let ect = self.c_type(&elem_t);
                         Ok((
@@ -2298,20 +3407,27 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             *elem_t,
                         ))
                     }
-                    Ty::SharedVec(elem_t) => {
-                        if *elem_t == Ty::Str {
+                    Ty::Vec(elem_t) => {
+                        if self.inout_place && *elem_t == Ty::Int {
+                            Ok((pre, format!("(*keel_intvec_get_ptr_mut({}, {}))", oc, ic), Ty::Int))
+                        } else if *elem_t == Ty::Str {
                             Ok((pre, format!("keel_strvec_get({}, {})", oc, ic), Ty::Str))
                         } else if *elem_t == Ty::Bytes {
                             Ok((pre, format!("keel_strvec_get({}, {})", oc, ic), Ty::Bytes))
                         } else {
                             let raw = format!("keel_intvec_get({}, {})", oc, ic);
-                            let unpacked = self.unpack_shared_i64(&raw, &elem_t);
+                            let unpacked = self.heap_element_unpack(&raw, &elem_t);
                             Ok((pre, unpacked, *elem_t))
                         }
                     }
                     Ty::Str | Ty::Bytes => Ok((pre, format!("keel_str_byte_at({}, {})", oc, ic), Ty::Byte)),
                     _ => Ok((pre, format!("({})[{}]", oc, ic), Ty::Unknown)),
-                }
+                };
+                let result = result?;
+                if self.inout_place && !cleanup.is_empty() { return Err("cannot pass a temporary protected owner as inout".into()); }
+                let copy = !self.inout_place && (!cleanup.is_empty() || is_protected && matches!(result.2, Ty::Str | Ty::Bytes));
+                if copy { self.owned_projections.insert(expr as *const Expr as usize); }
+                self.finish_protected(result, &cleanup, copy)
             }
 
             Expr::TupleLit { elems, .. } => {
@@ -2319,6 +3435,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Some(Ty::Tuple(es)) => Some(es.clone()),
                     _ => None,
                 };
+                self.begin_call();
+                let mut transfers = String::new();
                 let mut pre = String::new();
                 let mut elem_cs = Vec::new();
                 let mut elem_tys = Vec::new();
@@ -2327,13 +3445,19 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         .as_ref()
                         .and_then(|es| es.get(idx))
                         .filter(|t| **t != Ty::Unknown);
-                    let (pe, ec, et) = self.emit_expr(e, hint)?;
+                    let (pe, ec, et) = self.emit_owned_expr(e, hint)?;
                     pre.push_str(&pe);
                     let final_ty = hint.cloned().unwrap_or(et.clone());
                     let coerced = self.coerce_ret(ec, &et, &final_ty);
-                    elem_cs.push(format!(".f{} = ({})", idx, coerced));
+                    let temp = format!("__field_{}", self.next_tmp());
+                    let ct = self.c_type(&final_ty);
+                    pre.push_str(&format!("{ct} {temp} = {coerced};\n"));
+                    if idx + 1 < elems.len() { self.stage_field(&mut pre, &mut transfers, &final_ty, &temp); }
+                    elem_cs.push(format!(".f{idx} = {temp}"));
                     elem_tys.push(final_ty);
                 }
+                self.cleanup_scopes.pop();
+                pre.push_str(&transfers);
                 let tup_ty = Ty::Tuple(elem_tys);
                 let ct = self.c_type(&tup_ty);
                 Ok((pre, format!("(({}){{ {} }})", ct, elem_cs.join(", ")), tup_ty))
@@ -2344,6 +3468,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let si = self.structs.get(&scn).cloned().ok_or_else(|| format!("unknown struct '{}'", name))?;
                 let sv = format!("__st_{}", self.next_tmp());
                 let mut pre = format!("{} {};\nmemset(&{}, 0, sizeof({}));\n", scn, sv, sv, sv);
+                self.begin_call();
+                let mut transfers = String::new();
                 let mut provided = HashSet::new();
                 for (fname, fexpr) in fields {
                     provided.insert(fname.clone());
@@ -2352,26 +3478,34 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         .iter()
                         .find(|(n, _, _, _)| n == fname)
                         .map(|(_, t, _, _)| t.clone());
-                    let (pf, fc, ft) = self.emit_expr(fexpr, fty.as_ref())?;
+                    let (pf, fc, ft) = self.emit_owned_expr(fexpr, fty.as_ref())?;
                     pre.push_str(&pf);
                     let coerced = if let Some(ref target) = fty {
                         self.coerce_ret(fc, &ft, target)
                     } else {
                         fc
                     };
-                    pre.push_str(&format!("{}.{} = {};\n", sv, fname, coerced));
+                    let place = format!("{sv}.{fname}");
+                    pre.push_str(&format!("{place} = {coerced};\n"));
+                    self.stage_field(&mut pre, &mut transfers, &ft, &place);
                 }
                 // Apply default values for omitted struct fields
                 for (fname, fty, _, def) in &si.fields {
                     if !provided.contains(fname) {
                         if let Some(de) = def {
-                            let (pd, dc, dt) = self.emit_expr(de, Some(fty))?;
+                            let (pd, dc, dt) = self.emit_owned_expr(de, Some(fty))?;
                             pre.push_str(&pd);
                             let coerced = self.coerce_ret(dc, &dt, fty);
-                            pre.push_str(&format!("{}.{} = {};\n", sv, fname, coerced));
+                            let place = format!("{sv}.{fname}");
+                            pre.push_str(&format!("{place} = {coerced};\n"));
+                            self.stage_field(&mut pre, &mut transfers, fty, &place);
+                        } else if self.requires_initializer(fty, &mut HashSet::new()) {
+                            return Err(format!("missing initializer for managed field '{}.{}'; use Option to allow absence", name, fname));
                         }
                     }
                 }
+                self.cleanup_scopes.pop();
+                pre.push_str(&transfers);
                 Ok((pre, sv, Ty::Struct(scn)))
             }
 
@@ -2380,41 +3514,43 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Some(Ty::List(e)) if **e != Ty::Unknown => Some((**e).clone()),
                     _ => None,
                 };
+                self.begin_call();
                 let mut emitted = Vec::new();
                 let mut inferred_elem = elem_hint.clone();
                 let mut pre = String::new();
+                let mut transfers = String::new();
                 for e in elems {
-                    let (pe, ec, et) = self.emit_expr(e, inferred_elem.as_ref())?;
-                    pre.push_str(&pe);
-                    if inferred_elem.is_none() && et != Ty::Unknown {
-                        inferred_elem = Some(et.clone());
-                    }
-                    emitted.push((ec, et));
+                    let (pe, ec, et) = self.emit_owned_expr(e, inferred_elem.as_ref())?;
+                    if inferred_elem.is_none() && et != Ty::Unknown { inferred_elem = Some(et.clone()); }
+                    let ty = inferred_elem.as_ref().unwrap_or(&et);
+                    let tmp = format!("__le_{}", self.next_tmp());
+                    let coerced = self.coerce_ret(ec, &et, ty);
+                    pre.push_str(&format!("{pe}{} {tmp} = {coerced};\n", self.c_type(ty)));
+                    self.stage_field(&mut pre, &mut transfers, ty, &tmp);
+                    emitted.push(tmp);
                 }
+                self.cleanup_scopes.pop();
                 let ety = inferred_elem.unwrap_or(Ty::Int);
                 let ect = self.c_type(&ety);
                 let lv = format!("__ll_{}", self.next_tmp());
-                pre.push_str(&format!(
-                    "KeelList {} = keel_list_new((int32_t)sizeof({}), {});\n",
-                    lv,
-                    ect,
-                    emitted.len().max(4)
-                ));
-                for (ec, et) in emitted {
-                    let coerced = self.coerce_ret(ec, &et, &ety);
-                    let ev = format!("__le_{}", self.next_tmp());
-                    pre.push_str(&format!(
-                        "{} {} = {};\nkeel_list_push_sized(&{}, &{}, (int32_t)sizeof({}));\n",
-                        ect, ev, coerced, lv, ev, ect
-                    ));
+                let alloc = format!("keel_list_new((int32_t)sizeof({ect}), {})", emitted.len().max(4));
+                let ctor = self.track_list(alloc, &ety);
+                pre.push_str(&format!("KeelList {lv} = {ctor};\n"));
+                for ev in emitted {
+                    pre.push_str(&format!("keel_list_push_sized(&{lv}, &{ev}, (int32_t)sizeof({ect}));\n"));
                 }
+                pre.push_str(&transfers);
                 Ok((pre, lv, Ty::List(Box::new(ety))))
             }
 
             Expr::Call { callee, args, line } => self.emit_call(callee, args, expected, *line),
 
-            Expr::Block(blk) => {
-                let (code, tail, ty) = self.emit_block(blk, expected)?;
+            Expr::Block(blk) | Expr::Unsafe(blk) => {
+                let old_unsafe = self.unsafe_context;
+                self.unsafe_context |= matches!(expr, Expr::Unsafe(_));
+                let result = self.emit_block(blk, expected);
+                self.unsafe_context = old_unsafe;
+                let (code, tail, ty) = result?;
                 if let Some(te) = tail {
                     let tv = format!("__blk_{}", self.next_tmp());
                     let ct = self.c_type(&ty);
@@ -2435,10 +3571,15 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 ..
             } => {
                 let (pc, cc, _) = self.emit_expr(cond, Some(&Ty::Bool))?;
+                let entry = self.moved.clone();
                 let (tc, ttail, tty) = self.emit_block(then_blk, expected)?;
+                let then_moved = std::mem::replace(&mut self.moved, entry.clone());
+                if !Self::block_exits(then_blk) && else_blk.is_none() { self.moved.extend(then_moved.clone()); }
                 if let Some(eb) = else_blk {
                     let exp_else = expected.or(if ttail.is_some() { Some(&tty) } else { None });
                     let (ec, etail, ety) = self.emit_block(eb, exp_else)?;
+                    if Self::block_exits(eb) { self.moved = entry; }
+                    if !Self::block_exits(then_blk) { self.moved.extend(then_moved); }
                     match (ttail, etail) {
                         (Some(tt), Some(et)) => {
                             let res_ty = if tty != Ty::Unknown && tty != Ty::Unit {
@@ -2495,14 +3636,19 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 else_blk,
                 ..
             } => {
-                let (ps, sc, st) = self.emit_expr(scrutinee, None)?;
+                let (ps, sc, st, borrowed) = self.emit_pattern_scrutinee(scrutinee)?;
                 let sct = self.c_type(&st);
                 let sv = format!("__ils_{}", self.next_tmp());
-                let pre_hdr = format!("{}{} {} = {};\n", ps, sct, sv, sc);
+                let mut pre_hdr = format!("{}{} {} = {};\n", ps, sct, sv, sc);
+                let (sv, drop) = self.bind_scrutinee(sv, &st, borrowed, &mut pre_hdr);
 
                 self.scopes.push(HashMap::new());
-                let (cond, bind_code) = self.emit_pattern_match(&sv, &st, pat)?;
-                let (tc, ttail, tty) = self.emit_block(then_blk, expected)?;
+                let (cond, bind_code, cleanups) = self.emit_owned_pattern(&sv, &st, pat, &drop)?;
+                self.bind_pattern_string_loans(scrutinee);
+                let entry = self.moved.clone();
+                let (tc, ttail, tty) = self.emit_block_ex(then_blk, expected, false, cleanups)?;
+                let then_moved = std::mem::replace(&mut self.moved, entry.clone());
+                if !Self::block_exits(then_blk) && else_blk.is_none() { self.moved.extend(then_moved.clone()); }
                 self.scopes.pop();
                 let tc_full = format!("{}{}", bind_code, tc);
 
@@ -2512,7 +3658,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     } else {
                         None
                     });
-                    let (ec, etail, ety) = self.emit_block(eb, exp_else)?;
+                    let cleanups = if drop.is_empty() { Vec::new() } else { vec![drop.clone()] };
+                    let (ec, etail, ety) = self.emit_block_ex(eb, exp_else, false, cleanups)?;
+                    if Self::block_exits(eb) { self.moved = entry; }
+                    if !Self::block_exits(then_blk) { self.moved.extend(then_moved); }
                     match (ttail, etail) {
                         (Some(tt), Some(et))
                             if tty != Ty::Unit
@@ -2561,7 +3710,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         if !t.is_empty() && t != "0" { tc2.push_str(&format!("(void)({});\n", t)); }
                     }
                     Ok((
-                        format!("{}if ({}) {{\n{}}}\n", pre_hdr, cond, tc2),
+                        format!("{}if ({}) {{\n{}}} else {{\n{}}}\n", pre_hdr, cond, tc2, drop),
                         "0".to_string(),
                         Ty::Unit,
                     ))
@@ -2592,11 +3741,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
             Expr::Match { scrutinee, arms, .. } => self.emit_match(scrutinee, arms, expected),
 
-            Expr::Try { expr: inner, .. } => {
-                let (pi, ic, it) = self.emit_expr(inner, None)?;
+            Expr::Try { expr: inner, line } => {
+                let (pi, ic, it) = self.emit_owned_expr(inner, None)?;
                 let ok_ty = match it {
                     Ty::Result(ok) => *ok,
-                    other => other,
+                    _ => return Err(format!(
+                        "{}:{}: '?' requires a Result operand",
+                        self.prog.modules[self.cur_mod].file.path, line
+                    )),
                 };
                 let rct = self.c_type(&Ty::Result(Box::new(ok_ty.clone())));
                 let fn_ret_c = self.c_type(&self.cur_fn_ret.clone());
@@ -2615,7 +3767,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 body,
                 ..
             } => {
-                let (pi, ic, it) = self.emit_expr(inner, None)?;
+                let (pi, ic, it) = self.emit_owned_expr(inner, None)?;
                 let ok_ty = match it {
                     Ty::Result(ok) => *ok,
                     other => other,
@@ -2653,20 +3805,20 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             }
 
             Expr::Coalesce { left, right, .. } => {
-                let (pl, lc, lt) = self.emit_expr(left, None)?;
+                let (pl, lc, lt) = self.emit_owned_expr(left, None)?;
                 let inner_ty = match lt {
                     Ty::Option(i) => *i,
                     other => other,
                 };
-                let (pr, rc, rt) = self.emit_expr(right, Some(&inner_ty))?;
+                let (pr, rc, rt) = self.emit_owned_expr(right, Some(&inner_ty))?;
                 let oct = self.c_type(&Ty::Option(Box::new(inner_ty.clone())));
                 let ict = self.c_type(&inner_ty);
                 let ov = format!("__opt_{}", self.next_tmp());
                 let outv = format!("__coal_{}", self.next_tmp());
                 let rc_c = self.coerce_ret(rc, &rt, &inner_ty);
                 let pre = format!(
-                    "{}{} {} = {};\n{} {};\nif ({}.is_some) {{ {} = {}.val; }} else {{ {}{} = {}; }}\n",
-                    pl, oct, ov, lc, ict, outv, ov, outv, ov, pr, outv, rc_c
+                    "{}{} {} = {};\n{} {};\nif ({}) {{ {} = {}; }} else {{ {}{} = {}; }}\n",
+                    pl, oct, ov, lc, ict, outv, Self::option_test(&ov, &inner_ty), outv, Self::option_value(&ov, &inner_ty), pr, outv, rc_c
                 );
                 Ok((pre, outv, inner_ty))
             }
@@ -2691,13 +3843,13 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     }
                     let vc_coerced = self.coerce_ret(vc, &vt, &cap_info.ty);
                     let boxed = match &cap_info.ty {
-                        Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) | Ty::Unit => {
+                        Ty::Int | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) | Ty::Unit => {
                             format!("(int64_t)({})", vc_coerced)
                         }
                         Ty::Bool => format!("(int64_t)(({}) ? 1 : 0)", vc_coerced),
                         Ty::Byte => format!("(int64_t)({})", vc_coerced),
                         Ty::Float => format!("keel_float_to_bits({})", vc_coerced),
-                        Ty::Shared(_) | Ty::Boxed(_) => {
+                        Ty::Shared(_) | Ty::Own(_) | Ty::Weak(_) | Ty::Boxed(_) => {
                             format!("(int64_t)(intptr_t)({})", vc_coerced)
                         }
                         _ => {
@@ -2727,7 +3879,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
             }
 
-            Expr::Lambda { params, body, .. } => self.emit_lambda(params, body, expected),
+            Expr::Lambda { params, body, .. } => self.emit_lambda(params, body, expected, false),
 
             Expr::MapLit { entries, .. } => {
                 let mv = format!("__ml_{}", self.next_tmp());
@@ -2742,30 +3894,37 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     let packed = self.pack_map_val(&mut pre, &vc, &vt);
                     pre.push_str(&format!("keel_map_set(&{}, {}, {});\n", mv, kc, packed));
                 }
-                Ok((pre, mv, Ty::Map(Box::new(val_ty))))
+                Ok((pre, mv, Ty::Map(Box::new(val_ty), false)))
             }
         }
     }
 
     fn emit_fn_as_closure(&mut self, fn_cn: &str) -> Result<(String, String, Ty), String> {
+        if matches!(fn_cn, "m_std_http__serve" | "m_std_net__serve") {
+            return Err("worker callback API must be called directly".into());
+        }
         let sig = match self.fns.get(fn_cn).cloned() {
             Some(s) => s,
             None => return Ok((String::new(), "((KeelClosure){0})".to_string(), Ty::Fn(vec![], Box::new(Ty::Unit)))),
         };
+        if sig.is_unsafe {
+            return Err(format!("@unsafe function '{}' cannot be used as a safe function value", fn_cn));
+        }
         let wrap_name = format!("__fnwrap_{}", fn_cn);
         let param_tys: Vec<Ty> = sig.params.iter().map(|(_, t, _, _)| t.clone()).collect();
         if self.needed_helpers.insert(wrap_name.clone()) {
             let ret_c = self.c_type(&sig.ret);
             let mut pdecls = vec!["void *__env_raw".to_string()];
             let mut pargs = Vec::new();
-            for (i, (_, pty, _, _)) in sig.params.iter().enumerate() {
-                let pct = self.c_type(pty);
+            for (i, param) in sig.params.iter().enumerate() {
+                let pct = self.c_type(&param.1);
                 pdecls.push(format!("{} __a{}", pct, i));
                 pargs.push(format!("__a{}", i));
+                if !sig.is_extern && Self::inout_persists(param) { pargs.push("false".into()); }
             }
             let hdr = format!("static {} {}({})", ret_c, wrap_name, pdecls.join(", "));
             self.lifted_decls.push_str(&format!("{};\n", hdr));
-            let call_s = format!("{}({})", fn_cn, pargs.join(", "));
+            let call_s = format!("{}({})", sig.c_name, pargs.join(", "));
             if sig.is_extern && sig.ret == Ty::Unit {
                 self.lifted_defs.push_str(&format!(
                     "{} {{\n    (void)__env_raw;\n    {};\n    return 0;\n}}\n\n",
@@ -2857,7 +4016,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     self.collect_free_idents_block(eb, bound, out, seen);
                 }
             }
-            Expr::Arena { body, .. } | Expr::Block(body) => {
+            Expr::Arena { body, .. } | Expr::Block(body) | Expr::Unsafe(body) => {
                 self.collect_free_idents_block(body, bound, out, seen);
             }
             Expr::Match { scrutinee, arms, .. } => {
@@ -2985,7 +4144,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         params: &[(String, Option<TypeExpr>)],
         body: &Expr,
         expected: Option<&Ty>,
+        deferred: bool,
     ) -> Result<(String, String, Ty), String> {
+        let outer_probe = std::mem::take(&mut self.needs_stack_probe);
         let exp_ps: Vec<Ty> = match expected {
             Some(Ty::Fn(ps, _)) => ps.clone(),
             _ => vec![],
@@ -3013,10 +4174,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         let mut captures: Vec<(String, LocalVar, bool)> = Vec::new();
         for name in free_names {
             if let Some(lv) = self.lookup_var(&name) {
-                let by_ptr = lv.is_mut || lv.is_ptr;
+                let by_ptr = deferred || lv.is_mut || lv.is_ptr;
                 captures.push((name, lv, by_ptr));
             }
         }
+
+        let managed_env = !deferred && captures.iter().any(|(_, local, _)| self.has_ownership(&local.ty) || self.ty_uses_arena(&local.ty))
+            && captures.iter().all(|(_, local, by_ptr)| !*by_ptr && !self.ownership_kinds(&local.ty).1 &&
+                (self.concurrency_safe(&local.ty, Concurrency::Syncable) || !self.ty_uses_arena(&local.ty)));
 
         let cl_id = self.next_tmp();
         let cl_name = format!("__cl_{}", cl_id);
@@ -3038,6 +4203,10 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         format!("&{}", lv.c_name)
                     };
                     init_parts.push(format!(".{} = {}", field, init_expr));
+                    if let Some(flag) = self.inout_persist.get(&lv.c_name) {
+                        struct_def.push_str(&format!("bool persist_{}; ", field));
+                        init_parts.push(format!(".persist_{} = {}", field, flag));
+                    }
                 } else {
                     struct_def.push_str(&format!("{} {}; ", ct, field));
                     init_parts.push(format!(".{} = {}", field, lv.c_name));
@@ -3046,15 +4215,40 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             struct_def.push_str(&format!("}} {};\n", env_type));
             self.lifted_decls.push_str(&struct_def);
             let ev_var = format!("__ev_{}", cl_id);
-            pre.push_str(&format!("{} {} = {{ {} }};\n", env_type, ev_var, init_parts.join(", ")));
-            format!("&{}", ev_var)
+            if managed_env {
+                let drop = format!("__cl_drop_{}", cl_id);
+                self.lifted_decls.push_str(&format!("static void {}(void *);\n", drop));
+                let mut drops = String::new();
+                for (name, local, _) in captures.iter().rev() {
+                    let field = format!("env->c_{}", sanitize_c_ident(name));
+                    drops.push_str(&self.ownership_code(&field, &local.ty, "capture_drop"));
+                }
+                self.lifted_defs.push_str(&format!("static void {}(void *raw) {{ {} *env = raw;\n{}}}\n", drop, env_type, drops));
+                pre.push_str(&format!("{} *{} = keel_shared_alloc_drop(sizeof({}), {});\n*{} = ({}){{ {} }};\n",
+                    env_type, ev_var, env_type, drop, ev_var, env_type, init_parts.join(", ")));
+                for (name, local, _) in &captures {
+                    let field = format!("{}->c_{}", ev_var, sanitize_c_ident(name));
+                    pre.push_str(&self.ownership_code(&field, &local.ty, "retain"));
+                    pre.push_str(&self.ownership_code(&field, &local.ty, "persist"));
+                }
+                ev_var
+            } else {
+                pre.push_str(&format!("{} {} = {{ {} }};\n", env_type, ev_var, init_parts.join(", ")));
+                format!("&{}", ev_var)
+            }
         };
 
         // Save enclosing function state and emit closure body
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_moved = std::mem::take(&mut self.moved);
+        let saved_loans = std::mem::take(&mut self.string_loans);
+        let saved_loan_exprs = std::mem::take(&mut self.string_loan_exprs);
         let saved_cleanups = std::mem::take(&mut self.cleanup_scopes);
         let saved_ret = std::mem::replace(&mut self.cur_fn_ret, exp_ret.clone().unwrap_or(Ty::Unknown));
         let saved_fallible = std::mem::replace(&mut self.cur_fn_fallible, false);
+        let saved_unsafe = std::mem::replace(&mut self.unsafe_context, false);
+        let saved_heap_receiver = std::mem::replace(&mut self.heap_receiver, false);
+        let saved_inout_persist = std::mem::take(&mut self.inout_persist);
 
         self.scopes.push(HashMap::new());
         self.cleanup_scopes.push(CleanupScope {
@@ -3063,6 +4257,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         });
         for (name, lv, by_ptr) in &captures {
             let field = format!("__env->c_{}", sanitize_c_ident(name));
+            if saved_inout_persist.contains_key(&lv.c_name) {
+                self.inout_persist.insert(field.clone(), format!("__env->persist_c_{}", sanitize_c_ident(name)));
+            }
             self.scopes.last_mut().unwrap().insert(
                 name.clone(),
                 LocalVar {
@@ -3091,21 +4288,27 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             );
         }
 
-        let body_res = self.emit_expr(body, exp_ret.as_ref());
+        let body_res = self.emit_owned_expr(body, exp_ret.as_ref());
         let cl_cleanups = self.cleanup_scopes.pop().unwrap();
 
         // Restore enclosing state before handling potential error
         self.scopes = saved_scopes;
+        self.moved = saved_moved;
+        self.string_loans = saved_loans;
+        self.string_loan_exprs = saved_loan_exprs;
         self.cleanup_scopes = saved_cleanups;
         self.cur_fn_ret = saved_ret;
         self.cur_fn_fallible = saved_fallible;
+        self.unsafe_context = saved_unsafe;
+        self.heap_receiver = saved_heap_receiver;
+        self.inout_persist = saved_inout_persist;
 
         let (b_pre, b_val, b_ty) = body_res?;
         let ret_ty = exp_ret.unwrap_or_else(|| {
             if b_ty == Ty::Unknown { Ty::Unit } else { b_ty.clone() }
         });
         let ret_c = self.c_type(&ret_ty);
-        let hdr = format!("static {} {}({})", ret_c, cl_name, pdecls.join(", "));
+        let hdr = format!("static {} {}({})", if deferred { "void" } else { &ret_c }, cl_name, pdecls.join(", "));
         self.lifted_decls.push_str(&format!("{};\n", hdr));
 
         let mut def = format!("{} {{\n", hdr);
@@ -3114,6 +4317,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         } else {
             def.push_str(&format!("    {} *__env = ({} *)__env_raw;\n", env_type, env_type));
         }
+        if self.needs_stack_probe || self.ownership_kinds_in(&ret_ty, &mut HashSet::new(), false).0 { def.push_str("keel_stack_probe();\n"); }
         def.push_str(&b_pre);
         let mut cleanup_c = String::new();
         for c in cl_cleanups.cleanups.iter().rev() {
@@ -3124,21 +4328,27 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 def.push_str(&format!("    (void)({});\n", b_val));
             }
             def.push_str(&cleanup_c);
-            def.push_str("    return 0;\n");
+            if !deferred { def.push_str("    return 0;\n"); }
         } else {
             let final_v = self.coerce_ret(b_val, &b_ty, &ret_ty);
             if cleanup_c.is_empty() {
                 def.push_str(&format!("    return {};\n", final_v));
             } else {
-                def.push_str(&format!("    {} __clr = {};\n{}    return __clr;\n", ret_c, final_v, cleanup_c));
+                def.push_str(&format!("    {} __clr = {};\n{}    return __clr;\n", ret_c, final_v, self.protect_result(&ret_ty, "__clr", cleanup_c)));
             }
         }
         def.push_str("}\n\n");
         self.lifted_defs.push_str(&def);
+        self.needs_stack_probe = outer_probe || deferred || managed_env;
 
+        if deferred {
+            let slot = format!("{cl_name}_slot");
+            pre.push_str(&format!("KeelCleanupNode *{slot} = keel_cleanup_register({cl_name}, {env_arg}, true);\n"));
+            return Ok((pre, slot, Ty::Unit));
+        }
         Ok((
             pre,
-            format!("((KeelClosure){{ .fn = (void *){}, .env = {} }})", cl_name, env_arg),
+            format!("((KeelClosure){{ .fn = (void *){}, .env = {}, .managed_env = {} }})", cl_name, env_arg, managed_env),
             Ty::Fn(param_tys, Box::new(ret_ty)),
         ))
     }
@@ -3151,6 +4361,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         ret_ty: &Ty,
         args: &[CallArg],
         line: usize,
+        owned_callee: bool,
     ) -> Result<(String, String, Ty), String> {
         let cv = format!("__cv_{}", self.next_tmp());
         let mut pre = format!("{}KeelClosure {} = {};\n", pre_callee, cv, callee_c);
@@ -3176,6 +4387,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             cv,
             arg_cs.join(", ")
         );
+        if owned_callee {
+            let value = format!("__closure_ret_{}", self.next_tmp());
+            pre.push_str(&format!("{} {} = {};\nkeel_closure_release({});\n", ret_c, value, call_expr, cv));
+            return Ok((pre, value, ret_ty.clone()));
+        }
         Ok((pre, call_expr, ret_ty.clone()))
     }
 
@@ -3199,12 +4415,16 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     ("List", Ty::List(a)) if !args.is_empty() => {
                         self.unify_type_expr(&args[0], a, type_params, bindings);
                     }
-                    ("Map", Ty::Map(a)) => {
+                    ("Map", Ty::Map(a, int)) => {
                         if args.len() >= 2 {
+                            self.unify_type_expr(&args[0], &Self::map_key_type(*int), type_params, bindings);
                             self.unify_type_expr(&args[1], a, type_params, bindings);
                         } else if args.len() == 1 {
                             self.unify_type_expr(&args[0], a, type_params, bindings);
                         }
+                    }
+                    ("Set", Ty::Set(int)) if !args.is_empty() => {
+                        self.unify_type_expr(&args[0], &Self::map_key_type(*int), type_params, bindings);
                     }
                     ("Option", Ty::Option(a)) if !args.is_empty() => {
                         self.unify_type_expr(&args[0], a, type_params, bindings);
@@ -3212,14 +4432,17 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     ("Box", Ty::Boxed(a)) if !args.is_empty() => {
                         self.unify_type_expr(&args[0], a, type_params, bindings);
                     }
+                    ("Own", Ty::Own(a)) | ("Weak", Ty::Weak(a)) if !args.is_empty() => {
+                        self.unify_type_expr(&args[0], a, type_params, bindings);
+                    }
                     ("Shared", Ty::Shared(a)) if !args.is_empty() => {
                         self.unify_type_expr(&args[0], a, type_params, bindings);
                     }
-                    ("SharedVec", Ty::SharedVec(a)) if !args.is_empty() => {
+                    ("Vec", Ty::Vec(a)) | ("HeapSet", Ty::HeapSet(a)) if !args.is_empty() => {
                         self.unify_type_expr(&args[0], a, type_params, bindings);
                     }
-                    ("SharedMap", Ty::SharedMap(a)) if !args.is_empty() => {
-                        self.unify_type_expr(&args[0], a, type_params, bindings);
+                    ("HeapMap", Ty::HeapMap(a, _)) if !args.is_empty() => {
+                        self.unify_type_expr(args.last().unwrap(), a, type_params, bindings);
                     }
                     _ => {}
                 }
@@ -3270,27 +4493,44 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     return bindings.get(n).cloned().unwrap_or(Ty::Unknown);
                 }
                 match n.as_str() {
+                    n if Protection::from_name(n).is_some() => Ty::Protected(Protection::from_name(n).unwrap(), Box::new(args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown))),
                     "List" => Ty::List(Box::new(
                         args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
                     )),
-                    "Map" => Ty::Map(Box::new(
-                        args.get(1).or(args.first()).map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
-                    )),
+                    "Map" => {
+                        let key = if args.len() > 1 {
+                            self.resolve_type_partial(mod_idx, &args[0], type_params, bindings)
+                        } else { Ty::Str };
+                        let value = args.last().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown);
+                        if key == Ty::Unknown || value == Ty::Unknown { Ty::Unknown }
+                        else { Ty::Map(Box::new(value), key == Ty::Int) }
+                    }
+                    "Set" => match args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)) {
+                        Some(Ty::Unknown) => Ty::Unknown,
+                        key => Ty::Set(key == Some(Ty::Int)),
+                    },
                     "Option" => Ty::Option(Box::new(
                         args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
                     )),
                     "Box" => Ty::Boxed(Box::new(
                         args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
                     )),
+                    "Own" => Ty::Own(Box::new(
+                        args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
+                    )),
+                    "Weak" => Ty::Weak(Box::new(
+                        args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
+                    )),
                     "Shared" => Ty::Shared(Box::new(
                         args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
                     )),
-                    "SharedVec" => Ty::SharedVec(Box::new(
+                    "Vec" => Ty::Vec(Box::new(
                         args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
                     )),
-                    "SharedMap" => Ty::SharedMap(Box::new(
-                        args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown)
-                    )),
+                    "HeapMap" => Ty::HeapMap(Box::new(
+                        args.last().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Unknown),
+                    ), args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings) == Ty::Int).unwrap_or(false)),
+                    "HeapSet" => Ty::HeapSet(Box::new(args.first().map(|a| self.resolve_type_partial(mod_idx, a, type_params, bindings)).unwrap_or(Ty::Str))),
                     _ => self.resolve_type(mod_idx, te),
                 }
             }
@@ -3380,21 +4620,34 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             ret: ret.clone(),
             is_fallible,
             is_extern: false,
+            is_unsafe: fdecl.attrs.iter().any(|a| a.name == "unsafe"),
         };
 
         // Monomorphize function body once per concrete type instantiation
         if self.monomorphized.insert(spec_cn.clone()) {
             let saved_scopes = std::mem::take(&mut self.scopes);
+            let saved_moved = std::mem::take(&mut self.moved);
+            let saved_loans = std::mem::take(&mut self.string_loans);
+            let saved_loan_exprs = std::mem::take(&mut self.string_loan_exprs);
             let saved_cleanups = std::mem::take(&mut self.cleanup_scopes);
             let saved_ret = std::mem::replace(&mut self.cur_fn_ret, spec_sig.ret.clone());
             let saved_fall = std::mem::replace(&mut self.cur_fn_fallible, spec_sig.is_fallible);
+            let saved_unsafe = self.unsafe_context;
+            let saved_heap_receiver = self.heap_receiver;
+            let saved_inout_persist = std::mem::take(&mut self.inout_persist);
 
             let fn_res = self.emit_fn(&spec_sig, &fdecl.body);
 
             self.scopes = saved_scopes;
+            self.moved = saved_moved;
+            self.string_loans = saved_loans;
+            self.string_loan_exprs = saved_loan_exprs;
             self.cleanup_scopes = saved_cleanups;
             self.cur_fn_ret = saved_ret;
             self.cur_fn_fallible = saved_fall;
+            self.unsafe_context = saved_unsafe;
+            self.heap_receiver = saved_heap_receiver;
+            self.inout_persist = saved_inout_persist;
             self.type_env = saved_env;
             self.cur_mod = saved_mod;
 
@@ -3406,6 +4659,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             self.cur_mod = saved_mod;
         }
 
+        self.check_unsafe_call(&spec_sig, line)?;
         let mut pre = String::new();
         let mut c_args = Vec::new();
         for (i, item) in emitted.into_iter().enumerate() {
@@ -3440,7 +4694,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         },
                     };
                     let (pa, ac, at) = if let Some(a) = args.first() {
-                        self.emit_expr(&a.value, inner_hint.as_ref())?
+                        self.emit_owned_expr(&a.value, inner_hint.as_ref())?
                     } else {
                         (String::new(), "0".to_string(), Ty::Unit)
                     };
@@ -3482,14 +4736,13 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         },
                         _ => None,
                     };
-                    let (pa, ac, at) = self.emit_expr(&args[0].value, inner_hint.as_ref())?;
+                    let (pa, ac, at) = self.emit_owned_expr(&args[0].value, inner_hint.as_ref())?;
                     let target_inner = inner_hint.unwrap_or(at.clone());
                     let opt_ty = Ty::Option(Box::new(target_inner.clone()));
-                    let oct = self.c_type(&opt_ty);
                     let ac_c = self.coerce_ret(ac, &at, &target_inner);
                     return Ok((
                         pa,
-                        format!("(({}){{ .is_some = true, .val = ({}) }})", oct, ac_c),
+                        self.option_some(&ac_c, &target_inner),
                         opt_ty,
                     ));
                 }
@@ -3578,7 +4831,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             if let Some(lv) = self.lookup_var(name) {
                 if let Ty::Fn(ps, ret) = lv.ty.clone() {
                     let callee_c = if lv.is_ptr { format!("(*{})", lv.c_name) } else { lv.c_name };
-                    return self.emit_closure_call(String::new(), callee_c, &ps, &ret, args, line);
+                    return self.emit_closure_call(String::new(), callee_c, &ps, &ret, args, line, false);
                 }
             }
 
@@ -3614,7 +4867,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let ect = self.c_type(&ety);
                         return Ok((
                             String::new(),
-                            format!("keel_list_new((int32_t)sizeof({}), 8)", ect),
+                            self.track_list(format!("keel_list_new((int32_t)sizeof({}), 8)", ect), &ety),
                             Ty::List(Box::new(ety)),
                         ));
                     }
@@ -3627,7 +4880,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let (pa, ac, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
                         return Ok((
                             pa,
-                            format!("keel_list_new((int32_t)sizeof({}), {})", ect, ac),
+                            self.track_list(format!("keel_list_new((int32_t)sizeof({}), {})", ect, ac), &ety),
                             Ty::List(Box::new(ety)),
                         ));
                     }
@@ -3642,25 +4895,39 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let ect = self.c_type(&ety);
                         let coerced = self.coerce_ret(c2, &t2, &ety);
                         let fv = format!("__fill_{}", self.next_tmp());
-                        let pre = format!("{}{}{} {} = {};\n", p1, p2, ect, fv, coerced);
-                        return Ok((
-                            pre,
-                            format!("keel_list_filled((int32_t)sizeof({}), {}, &{})", ect, c1, fv),
-                            Ty::List(Box::new(ety)),
-                        ));
+                        let mut pre = format!("{}{}{} {} = {};\n", p1, p2, ect, fv, coerced);
+                        let alloc = self.track_list(format!("keel_list_filled((int32_t)sizeof({}), {}, &{})", ect, c1, fv), &ety);
+                        if self.ownership_kinds(&ety).1 { return Err("cannot fill List with an affine value".to_string()); }
+                        if self.has_ownership(&ety) && !self.expr_is_borrow(&args[1].value) {
+                            let out = format!("__fill_list_{}", self.next_tmp());
+                            let drop = self.ownership_code(&fv, &ety, "drop");
+                            pre.push_str(&format!("KeelList {} = {};\n{}", out, alloc, drop));
+                            return Ok((pre, out, Ty::List(Box::new(ety))));
+                        }
+                        return Ok((pre, alloc, Ty::List(Box::new(ety))));
                     }
                     ("Map", "new") => {
-                        let vty = match expected {
-                            Some(Ty::Map(v)) => (**v).clone(),
-                            _ => Ty::Str,
+                        let (vty, int) = match expected {
+                            Some(Ty::Map(v, int)) => ((**v).clone(), *int),
+                            _ => (Ty::Str, false),
                         };
-                        return Ok((String::new(), "keel_map_new(16)".to_string(), Ty::Map(Box::new(vty))));
+                        let prefix = Self::map_prefix(int);
+                        let alloc = format!("{}new(16)", prefix);
+                        let alloc = if self.has_ownership(&vty) { format!("{}own_values({})", prefix, alloc) } else { alloc };
+                        return Ok((String::new(), alloc, Ty::Map(Box::new(vty), int)));
+                    }
+                    ("Set", "new") => {
+                        let int = matches!(expected, Some(Ty::Set(true)));
+                        return Ok((String::new(), format!("{}new(16)", Self::map_prefix(int)), Ty::Set(int)));
                     }
                     ("Buf", "new") => {
                         return Ok((String::new(), "keel_buf_new(128)".to_string(), Ty::Buf));
                     }
                     ("Box", "new") => {
                         let (pa, ac, at) = self.emit_expr(&args[0].value, None)?;
+                        if self.ownership_kinds_in(&at, &mut HashSet::new(), false).0 {
+                            return Err("Box cannot contain a managed value; use Own instead".to_string());
+                        }
                         let ct = self.c_type(&at);
                         let bv = format!("__box_{}", self.next_tmp());
                         let pre = format!(
@@ -3669,134 +4936,125 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         );
                         return Ok((pre, bv, Ty::Boxed(Box::new(at))));
                     }
-                    ("Shared", "new") => {
-                        let (pa, ac, at) = self.emit_expr(&args[0].value, None)?;
-                        let moved_c = self.mark_moved_any(&args[0].value);
-                        let ct = self.c_type(&at);
-                        let sv = format!("__sh_{}", self.next_tmp());
-                        let mut pre = format!(
-                            "{}{} *{} = ({} *)keel_shared_alloc(sizeof({}));\n*{} = {};\n{}",
-                            pa, ct, sv, ct, ct, sv, ac, moved_c
-                        );
-                        if at == Ty::Str || at == Ty::Bytes {
-                            pre.push_str(&format!("*{} = keel_str_persist(*{});\n", sv, sv));
-                        } else if let Ty::Struct(ref scn) = at {
-                            if let Some(si) = self.structs.get(scn).cloned() {
-                                for (fname, fty, _, _) in &si.fields {
-                                    if *fty == Ty::Str || *fty == Ty::Bytes {
-                                        let sfn = sanitize_c_ident(fname);
-                                        pre.push_str(&format!(
-                                            "{}->{} = keel_str_persist({}->{});\n",
-                                            sv, sfn, sv, sfn
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        return Ok((pre, sv, Ty::Shared(Box::new(at))));
-                    }
-                    ("Shared", "null") => {
-                        let inner = match expected {
-                            Some(Ty::Shared(t)) => (**t).clone(),
-                            _ => Ty::Int,
-                        };
-                        let ct = self.c_type(&inner);
-                        return Ok((
-                            String::new(),
-                            format!("(({} *)NULL)", ct),
-                            Ty::Shared(Box::new(inner)),
-                        ));
-                    }
-                    ("Shared", "from_handle") => {
-                        let inner = match expected {
-                            Some(Ty::Shared(t)) => (**t).clone(),
-                            _ => Ty::Int,
-                        };
-                        let ct = self.c_type(&inner);
-                        let (pa, ac, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
-                        return Ok((
-                            pa,
-                            format!("(({} *)(intptr_t)({}))", ct, ac),
-                            Ty::Shared(Box::new(inner)),
-                        ));
-                    }
-                    ("SharedVec", "new") => {
-                        let inner = match expected {
-                            Some(Ty::SharedVec(t)) => (**t).clone(),
-                            _ => Ty::Int,
-                        };
-                        let ctor = if inner == Ty::Str || inner == Ty::Bytes { "keel_strvec_new()" } else { "keel_intvec_new()" };
-                        return Ok((
-                            String::new(),
-                            ctor.to_string(),
-                            Ty::SharedVec(Box::new(inner)),
-                        ));
-                    }
-                    ("SharedVec", "with_cap") => {
-                        let inner = match expected {
-                            Some(Ty::SharedVec(t)) => (**t).clone(),
-                            _ => Ty::Int,
-                        };
-                        let (pa, ac, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
-                        let ctor = if inner == Ty::Str || inner == Ty::Bytes {
-                            format!("keel_strvec_new_cap({})", ac)
+                    ("Mutex" | "RwLock" | "Frozen", "new") => {
+                        if args.len() != 1 { return Err(format!("{}.new expects a value", base)); }
+                        let kind = Protection::from_name(base).unwrap();
+                        let hint = match expected { Some(Ty::Protected(k, t)) if *k == kind => Some(t.as_ref()), _ => None };
+                        let (mut pre, value, ty) = self.emit_owned_expr(&args[0].value, hint)?;
+                        let result_ty = Ty::Protected(kind, Box::new(ty.clone()));
+                        self.check_wrapper(&result_ty)?;
+                        if kind != Protection::Frozen { self.check_persisted_transfer(&args[0].value, &ty)?; }
+                        let ct = self.c_type(&ty);
+                        let tmp = format!("__protected_{}", self.next_tmp());
+                        let source = format!("__source_{}", self.next_tmp());
+                        pre.push_str(&format!("{} {} = {};\n", ct, source, value));
+                        pre.push_str(&self.mark_moved_any(&args[0].value));
+                        if kind == Protection::Frozen {
+                            let hook = self.ownership_hook(&ty, "snapshot_drop");
+                            pre.push_str(&format!("{} *{} = keel_shared_alloc_drop(sizeof({}), {});\n*{} = {};\n", ct, tmp, ct, hook, tmp, source));
+                            pre.push_str(&self.snapshot_code(&format!("(*{})", tmp), &ty, "freeze"));
+                            pre.push_str(&self.ownership_code(&source, &ty, "drop"));
                         } else {
-                            format!("keel_intvec_new_cap({})", ac)
-                        };
-                        return Ok((pa, ctor, Ty::SharedVec(Box::new(inner))));
+                            let hook = self.ownership_hook(&ty, "heap_drop");
+                            pre.push_str(&format!("KeelProtect *{} = keel_protect_new({}, sizeof({}), {});\n*({} *)keel_protect_value({}) = {};\n", tmp, kind == Protection::RwLock, ct, hook, ct, tmp, source));
+                            pre.push_str(&self.ownership_code(&format!("(*({} *)keel_protect_value({}))", ct, tmp), &ty, "persist"));
+                        }
+                        return Ok((pre, tmp, result_ty));
                     }
-                    ("SharedVec", "filled") => {
-                        let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
-                        let val_hint = match expected {
-                            Some(Ty::SharedVec(t)) => Some(t.as_ref()),
+                    ("Shared" | "Own", "new") => {
+                        if args.len() != 1 { return Err(format!("{}.new expects a value", base)); }
+                        let hint = match expected {
+                            Some(Ty::Shared(t) | Ty::Own(t)) => Some(t.as_ref()),
                             _ => None,
                         };
-                        let (p2, c2, t2) = self.emit_expr(&args[1].value, val_hint)?;
-                        let inner = match expected {
-                            Some(Ty::SharedVec(t)) => (**t).clone(),
-                            _ => t2.clone(),
-                        };
-                        let pre = format!("{}{}", p1, p2);
-                        let ctor = if inner == Ty::Str || inner == Ty::Bytes {
-                            format!("keel_strvec_filled({}, {})", c1, c2)
+                        let (mut pa, ac, at) = self.emit_owned_expr(&args[0].value, hint)?;
+                        self.check_persisted_transfer(&args[0].value, &at)?;
+                        if base == "Shared" { self.check_wrapper(&Ty::Shared(Box::new(at.clone())))?; }
+                        else if !self.heap_can_own(&at) { return Err(format!("{} cannot own nested arena storage", base)); }
+                        pa.push_str(&self.mark_moved_any(&args[0].value));
+                        let ct = self.c_type(&at);
+                        let sv = format!("__heap_{}", self.next_tmp());
+                        let alloc = if base == "Shared" {
+                            let hook = self.ownership_hook(&at, "heap_drop");
+                            format!("keel_shared_alloc_drop(sizeof({}), {})", ct, hook)
                         } else {
-                            let packed = self.pack_shared_i64(&c2, &inner);
-                            format!("keel_intvec_filled({}, {})", c1, packed)
+                            format!("calloc(1, sizeof({}))", ct)
                         };
-                        return Ok((pre, ctor, Ty::SharedVec(Box::new(inner))));
+                        let persist = self.ownership_code(&format!("(*{})", sv), &at, "persist");
+                        let pre = format!("{}{} *{} = {};\nif (!{}) abort();\n*{} = {};\n{}", pa, ct, sv, alloc, sv, sv, ac, persist);
+                        let ty = if base == "Shared" { Ty::Shared(Box::new(at)) } else { Ty::Own(Box::new(at)) };
+                        return Ok((pre, sv, ty));
                     }
-                    ("SharedVec", "null") => {
-                        let inner = match expected {
-                            Some(Ty::SharedVec(t)) => (**t).clone(),
-                            _ => Ty::Int,
+                    ("SharedVec" | "SharedMap" | "SharedIntMap" | "SharedSet", _) =>
+                        return Err(format!("{} has been replaced by Vec, HeapMap, or HeapSet", base)),
+                    ("Shared" | "Own" | "Weak" | "Vec" | "HeapMap" | "HeapSet", "null" | "from_handle") =>
+                        return Err(format!("{}.{} is unavailable; use Option for absence", base, field)),
+                    ("Vec", "new" | "with_cap" | "filled") => {
+                        let arity = match field.as_str() { "new" => 0, "filled" => 2, _ => 1 };
+                        if args.len() != arity { return Err(format!("Vec.{} expects {} argument(s)", field, arity)); }
+                        let hint = match expected { Some(Ty::Vec(t)) => Some(t.as_ref()), _ => None };
+                        let mut pre = String::new();
+                        let count = if field != "new" {
+                            let (p, c, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                            pre.push_str(&p);
+                            Some(c)
+                        } else { None };
+                        let item = if field == "filled" {
+                            let (p, c, t) = self.emit_expr(&args[1].value, hint)?;
+                            pre.push_str(&p);
+                            Some((c, t))
+                        } else { None };
+                        let inner = hint.cloned().or_else(|| item.as_ref().map(|(_, t)| t.clone())).unwrap_or(Ty::Int);
+                        if field == "filled" { self.check_heap_element(&inner)?; }
+                        let ty = Ty::Vec(Box::new(inner.clone()));
+                        let string = matches!(inner, Ty::Str | Ty::Bytes);
+                        let prefix = if string { "strvec" } else { "intvec" };
+                        let alloc = match (&count, &item) {
+                            (Some(n), Some((v, _))) if string => format!("keel_strvec_filled({}, {})", n, v),
+                            (Some(n), Some((v, _))) if !self.has_ownership(&inner) && !self.heap_element_boxed(&inner) =>
+                                format!("keel_intvec_filled({}, {})", n, self.pack_shared_i64(v, &inner)),
+                            (Some(n), _) => format!("keel_{}_new_cap({})", prefix, n),
+                            _ => format!("keel_{}_new()", prefix),
                         };
-                        return Ok((
-                            String::new(),
-                            "0LL".to_string(),
-                            Ty::SharedVec(Box::new(inner)),
-                        ));
+                        let ctor = if string { alloc } else { self.heap_element_track(&alloc, prefix, &inner) };
+                        if let (Some(n), Some((v, _))) = (count, item) {
+                            if !string && (self.has_ownership(&inner) || self.heap_element_boxed(&inner)) {
+                                if self.ownership_kinds(&inner).1 { return Err("cannot fill Vec with an affine value".to_string()); }
+                                let ct = self.c_type(&inner);
+                                let vname = format!("__fill_v_{}", self.next_tmp());
+                                let len = format!("__fill_n_{}", self.next_tmp());
+                                let tmp = format!("__fill_{}", self.next_tmp());
+                                let ix = format!("__fill_i_{}", self.next_tmp());
+                                pre.push_str(&format!("{} {} = {};\nint64_t {} = {};\nint64_t {} = {};\nfor (int64_t {} = 0; {} < {}; ++{}) {{\n", ct, vname, v, len, n, tmp, ctor, ix, ix, len, ix));
+                                pre.push_str(&self.ownership_code(&vname, &inner, "retain"));
+                                let packed = self.heap_element_pack(&mut pre, &vname, &inner);
+                                pre.push_str(&format!("keel_intvec_push({}, {});\n}}\n", tmp, packed));
+                                if !self.expr_is_borrow(&args[1].value) {
+                                    pre.push_str(&self.ownership_code(&vname, &inner, "drop"));
+                                }
+                                return Ok((pre, tmp, ty));
+                            }
+                        }
+                        return Ok((pre, ctor, ty));
                     }
-                    ("SharedMap", "new") => {
-                        let inner = match expected {
-                            Some(Ty::SharedMap(t)) => (**t).clone(),
-                            _ => Ty::Int,
+                    ("HeapMap", "new") => {
+                        let (inner, int) = match expected {
+                            Some(Ty::HeapMap(t, int)) => ((**t).clone(), *int),
+                            _ => (Ty::Int, false),
                         };
-                        return Ok((
-                            String::new(),
-                            "keel_strmap_new()".to_string(),
-                            Ty::SharedMap(Box::new(inner)),
-                        ));
+                        let kind = if int { "hintmap" } else { "strmap" };
+                        let alloc = format!("keel_{}_new()", kind);
+                        let ctor = if matches!(inner, Ty::Str | Ty::Bytes) { alloc } else { self.heap_element_track(&alloc, kind, &inner) };
+                        return Ok((String::new(), ctor, Ty::HeapMap(Box::new(inner), int)));
                     }
-                    ("SharedMap", "null") => {
-                        let inner = match expected {
-                            Some(Ty::SharedMap(t)) => (**t).clone(),
-                            _ => Ty::Int,
-                        };
-                        return Ok((
-                            String::new(),
-                            "0LL".to_string(),
-                            Ty::SharedMap(Box::new(inner)),
-                        ));
+                    ("HeapSet", "new") => {
+                        if !args.is_empty() { return Err("HeapSet.new expects no arguments".to_string()); }
+                        let hint = match expected { Some(Ty::Option(t)) => Some(t.as_ref()), other => other };
+                        let inner = match hint { Some(Ty::HeapSet(t)) => (**t).clone(), _ => Ty::Str };
+                        let kind = Self::heap_set_key_kind(&inner)?;
+                        let ctor = format!("keel_{}_new()", kind);
+                        let ctor = if Self::heap_set_managed_key(&inner) { self.heap_element_track(&ctor, kind, &inner) } else { ctor };
+                        return Ok((String::new(), ctor, Ty::HeapSet(Box::new(inner))));
                     }
                     _ => {}
                 }
@@ -3867,7 +5125,77 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             }
 
             // Instance method call or calling closure field on struct/tuple
-            let (po, oc, ot) = self.emit_expr(obj, None)?;
+            let (mut po, mut oc, mut ot) = self.emit_expr(obj, None)?;
+            if field == "unlock" && matches!(ot, Ty::Protected(k, _) if k.guard()) {
+                self.check_guard_resources(obj)?;
+                if !args.is_empty() { return Err("unlock expects zero arguments".into()); }
+                let (pre, value, _) = self.take_expression(obj, po, oc, ot)?;
+                return Ok((format!("{}keel_protect_unlock({});\n", pre, value), "0".to_string(), Ty::Unit));
+            }
+            if Self::guard_resource(&ot) && matches!(field.as_str(), "commit" | "abort" | "close" | "rollback" | "finalize") {
+                if let Expr::Ident(n, _) = obj.as_ref() {
+                    if let Some(v) = self.lookup_var(n) { self.string_loans.remove(&v.c_name); }
+                }
+            }
+            let protected = match &ot { Ty::Protected(k, _) if k.projects() => Some(*k), _ => None };
+            let cleanup;
+            (po, oc, cleanup) = self.stage_protected(obj, po, oc, &ot);
+            if let Ty::Protected(k, inner) = &ot {
+                if k.projects() && !(field == "get" && args.is_empty() || field == "set" && args.len() == 1 || field == "clone" && *k == Protection::Frozen) {
+                    (po, oc, ot) = self.project_protected(po, oc, ot);
+                } else if field == "get" && args.is_empty() && k.projects() {
+                    let projection = self.project_protected(po, oc, ot);
+                    return self.finish_protected(projection, &cleanup, true);
+                } else if field == "set" && args.len() == 1 && matches!(k, Protection::MutexGuard | Protection::RwWriteGuard) {
+                    let inner = (**inner).clone();
+                    let ptr = self.protected_pointer(*k, &inner, &oc);
+                    self.cleanup_scopes.push(CleanupScope { cleanups: vec![cleanup.clone()], is_loop: false });
+                    let (p, value, ty) = self.emit_owned_expr(&args[0].value, Some(&inner))?;
+                    self.cleanup_scopes.pop();
+                    let ct = self.c_type(&inner);
+                    let slot = format!("__locked_slot_{}", self.next_tmp());
+                    let new = format!("__locked_new_{}", self.next_tmp());
+                    let value = self.coerce_ret(value, &ty, &inner);
+                    po.push_str(&format!("{} *{} = {};\n{}{} {} = {};\n", ct, slot, ptr, p, ct, new, value));
+                    po.push_str(&self.mark_moved_any(&args[0].value));
+                    po.push_str(&self.ownership_code(&new, &inner, "persist"));
+                    po.push_str(&self.ownership_code(&format!("(*{})", slot), &inner, "heap_drop"));
+                    self.check_persisted_transfer(&args[0].value, &inner)?;
+                    self.invalidate_guard_views(obj);
+                    po.push_str(&format!("*{} = {};\n", slot, new));
+                    po.push_str(&cleanup);
+                    return Ok((po, "0".into(), Ty::Unit));
+                }
+            }
+            if matches!(ot, Ty::List(_) | Ty::Map(..)) && matches!(field.as_str(), "push" | "set") {
+                if let Some(arg) = args.last() { self.bind_string_loan(obj, &arg.value)?; }
+            }
+            if matches!(ot, Ty::Map(_, false)) && field == "set" ||
+                matches!(ot, Ty::Set(false)) && matches!(field.as_str(), "add" | "insert") {
+                if let Some(arg) = args.first() { self.bind_string_loan(obj, &arg.value)?; }
+            }
+            let heap = if protected.is_some() || self.heap_place(obj) { "true" }
+                else if self.heap_receiver && Self::place_root(obj) == Some("self") { "__heap_self" }
+                else { "false" };
+            if matches!(protected, Some(Protection::Frozen | Protection::RwReadGuard)) || self.readonly_receiver(obj) {
+                let payload = match &ot {
+                    Ty::Shared(t) | Ty::Protected(Protection::RwReadGuard | Protection::Frozen, t) => t.as_ref(),
+                    other => other,
+                };
+                let mutates = match payload {
+                    Ty::Struct(n) | Ty::Enum(n) | Ty::Newtype(n) => {
+                        if let Some(sig) = self.methods.get(&(n.clone(), field.clone())) {
+                            self.readonly_params.insert((sig.c_name.clone(), "self".into()));
+                            Self::has_heap_receiver(sig)
+                        } else { false }
+                    }
+                    Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) =>
+                        matches!(field.as_str(), "push" | "pop" | "set" | "del" | "add" | "insert" | "clear" |
+                            "sort_by" | "remove_val" | "remove_swap" | "remove" | "reserve" | "extend"),
+                    _ => false,
+                };
+                if mutates { return Err(format!("line {}: .{}() mutates a read-only projection", line, field)); }
+            }
             // Check if field is a Ty::Fn on a struct or tuple
             let field_fn_ty: Option<(String, Vec<Ty>, Ty)> = match &ot {
                 Ty::Struct(scn) => self.structs.get(scn).and_then(|s| {
@@ -3889,15 +5217,52 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 _ => None,
             };
             if let Some((fexpr, ps, r)) = field_fn_ty {
-                return self.emit_closure_call(po, fexpr, &ps, &r, args, line);
+                return self.emit_closure_call(po, fexpr, &ps, &r, args, line, false);
             }
-            return self.emit_method_call(po, oc, ot, field, args, expected, line);
+            if field == "unwrap" && self.owns_unwrap_receiver(obj) {
+                let (pre, value, ty) = self.take_expression(obj, po, oc, ot)?;
+                return self.emit_method_call(pre, value, ty, field, args, expected, line, heap);
+            }
+            let is_read = matches!(field.as_str(), "get" | "get_or" | "get_copy" | "keys" | "values" | "to_list");
+            if protected.is_some() || self.protected_origin(obj) {
+                self.cleanup_scopes.push(CleanupScope { cleanups: vec![cleanup.clone()], is_loop: false });
+                let result = self.emit_method_call(po, oc, ot, field, args, expected, line, heap)?;
+                self.cleanup_scopes.pop();
+                let copy = is_read && (!self.ownership_kinds(&result.2).1 || !cleanup.is_empty());
+                return self.finish_protected(result, &cleanup, copy);
+            }
+            if self.has_ownership(&ot) && !self.expr_is_borrow(obj) &&
+                !matches!(field.as_str(), "unwrap" | "unwrap_or") {
+                let ct = self.c_type(&ot);
+                let temp = format!("__receiver_{}", self.next_tmp());
+                let drop = self.ownership_code(&temp, &ot, "drop");
+                let recv = format!("{}{} {} = {};\n", po, ct, temp, oc);
+                let (mut pre, code, ty) = self.emit_method_call(recv, temp, ot, field, args, expected, line, heap)?;
+                if code == "0" {
+                    pre.push_str(&drop);
+                    return Ok((pre, code, ty));
+                }
+                let rct = self.c_type(&ty);
+                let result = format!("__method_{}", self.next_tmp());
+                let mut value = code;
+                if is_read && self.ownership_kinds(&ty).1 {
+                    return Err("cannot borrow an affine value from a temporary owner".to_string());
+                }
+                if is_read && matches!(ty, Ty::Str | Ty::Bytes) {
+                    value = format!("keel_str_copy({})", value);
+                }
+                pre.push_str(&format!("{} {} = {};\n", rct, result, value));
+                if is_read { pre.push_str(&self.ownership_code(&result, &ty, "retain")); }
+                pre.push_str(&drop);
+                return Ok((pre, result, ty));
+            }
+            return self.emit_method_call(po, oc, ot, field, args, expected, line, heap);
         }
 
         // General fallback: calling any expression yielding Ty::Fn (e.g., (get_cb())(x))
         let (pc, cc, ct) = self.emit_expr(callee, None)?;
         if let Ty::Fn(ps, ret) = ct {
-            return self.emit_closure_call(pc, cc, &ps, &ret, args, line);
+            return self.emit_closure_call(pc, cc, &ps, &ret, args, line, !self.expr_is_borrow(callee));
         }
 
         Err(format!(
@@ -3918,11 +5283,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let cname = escape_c_str(&cap.display_name);
                 let raw = format!("keel_cap_get_checked({}, \"{}\")", cap.id, cname);
                 let expr = match &cap.ty {
-                    Ty::Int | Ty::SharedVec(_) | Ty::SharedMap(_) | Ty::Unit => raw,
+                    Ty::Int | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) | Ty::Unit => raw,
                     Ty::Bool => format!("({} != 0)", raw),
                     Ty::Byte => format!("((uint8_t){})", raw),
                     Ty::Float => format!("keel_bits_to_float({})", raw),
-                    Ty::Shared(_) | Ty::Boxed(_) => {
+                    Ty::Shared(_) | Ty::Own(_) | Ty::Weak(_) | Ty::Boxed(_) => {
                         let ct = self.c_type(&cap.ty);
                         format!("(({})(intptr_t){})", ct, raw)
                     }
@@ -3948,6 +5313,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
     ) -> Result<(String, String, Ty), String> {
         let ev = format!("__en_{}", self.next_tmp());
         let mut pre = format!("{} {};\nmemset(&{}, 0, sizeof({}));\n{}.tag = {};\n", ei.c_name, ev, ev, ev, ev, v.tag);
+        self.begin_call();
+        let mut transfers = String::new();
         for (i, a) in args.iter().enumerate() {
             let (fname, fty) = if let Some(ref an) = a.name {
                 v.fields
@@ -3961,37 +5328,215 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     .map(|(n, t, _)| (n.clone(), t.clone()))
                     .unwrap_or_else(|| (format!("_{}", i), Ty::Int))
             };
-            let (pa, ac, at) = self.emit_expr(&a.value, Some(&fty))?;
+            let (pa, ac, at) = self.emit_owned_expr(&a.value, Some(&fty))?;
             pre.push_str(&pa);
             let coerced = self.coerce_ret(ac, &at, &fty);
-            pre.push_str(&format!("{}.data.v_{}.{} = {};\n", ev, v.name, fname, coerced));
+            let place = format!("{ev}.data.v_{}.{fname}", v.name);
+            pre.push_str(&format!("{place} = {coerced};\n"));
+            if i + 1 < args.len() { self.stage_field(&mut pre, &mut transfers, &fty, &place); }
         }
+        self.cleanup_scopes.pop();
+        pre.push_str(&transfers);
         Ok((pre, ev, Ty::Enum(ei.c_name.clone())))
     }
 
+    fn check_unsafe_call(&self, sig: &FnSig, line: usize) -> Result<(), String> {
+        if sig.is_unsafe && !self.unsafe_context {
+            return Err(format!(
+                "{}:{}: call to @unsafe function '{}' requires unsafe block",
+                self.prog.modules[self.cur_mod].file.path, line, sig.c_name
+            ));
+        }
+        Ok(())
+    }
+
+    fn simple_arg(expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(..) | Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) |
+            Expr::Str(_) | Expr::Unit => true,
+            Expr::Field { obj, .. } | Expr::Inout { expr: obj, .. } => Self::simple_arg(obj),
+            Expr::Index { obj, idx, .. } | Expr::Binary { left: obj, right: idx, .. } =>
+                Self::simple_arg(obj) && Self::simple_arg(idx),
+            _ => false,
+        }
+    }
+
+    fn call_may_invalidate(params: &[(String, Ty, bool, bool)], args: &[CallArg]) -> bool {
+        params.iter().any(|(_, ty, _, inout)| *inout || matches!(ty, Ty::Fn(..))) ||
+            args.iter().any(|arg| matches!(arg.value, Expr::Inout { .. } | Expr::Lambda { .. }))
+    }
+
+    fn protect_result(&mut self, ty: &Ty, temp: &str, cleanups: String) -> String {
+        if cleanups.is_empty() || !self.ownership_kinds_in(ty, &mut HashSet::new(), false).0 { return cleanups; }
+        let hook = self.ownership_hook(ty, "drop");
+        let size = Self::cleanup_size(ty, temp);
+        format!("KeelCleanupNode *{temp}_slot = keel_cleanup_bind({hook}, NULL, &{temp}, {size});\n{cleanups}keel_cleanup_cancel({temp}_slot);\n")
+    }
+
+    fn stage_field(&mut self, pre: &mut String, transfers: &mut String, ty: &Ty, place: &str) {
+        if !self.ownership_kinds_in(ty, &mut HashSet::new(), false).0 { return; }
+        self.needs_stack_probe = true;
+        let slot = format!("__field_slot_{}", self.next_tmp());
+        let hook = self.ownership_hook(ty, "drop");
+        let size = Self::cleanup_size(ty, place);
+        pre.push_str(&format!("KeelCleanupNode *{slot} = keel_cleanup_bind({hook}, NULL, &({place}), {size});\n"));
+        let cancel = format!("keel_cleanup_cancel({slot});\n");
+        let drop = self.ownership_code(place, ty, "drop");
+        self.cleanup_scopes.last_mut().unwrap().cleanups.push(format!("{cancel}{drop}"));
+        transfers.push_str(&cancel);
+    }
+
+    fn begin_call(&mut self) {
+        self.cleanup_scopes.push(CleanupScope { cleanups: Vec::new(), is_loop: false });
+    }
+
+    fn call_value(
+        &mut self, pre: &mut String, value: String, ty: &Ty, borrowed: bool,
+        spill: bool, pin_borrow: bool,
+    ) -> String {
+        let (managed, affine) = self.ownership_kinds(ty);
+        let pin = managed && !affine && borrowed && pin_borrow;
+        let drop = managed && !borrowed;
+        if !spill && !pin && !drop { return value; }
+
+        let ct = self.c_type(ty);
+        let temp = format!("__arg_{}", self.next_tmp());
+        pre.push_str(&format!("{} {} = {};\n", ct, temp, value));
+        if pin { pre.push_str(&self.ownership_code(&temp, ty, "retain")); }
+        if pin || drop {
+            return self.bind_local(&temp, ty, pre).0;
+        }
+        temp
+    }
+
+    fn emit_call_args(
+        &mut self, params: &[(String, Ty, bool, bool)], args: &[CallArg],
+        pre: &mut String, c_args: &mut Vec<String>, line: usize, may_invalidate: bool, supports_persist: bool,
+    ) -> Result<(), String> {
+        let last_effect = args.iter().rposition(|arg| !Self::simple_arg(&arg.value));
+        for (i, a) in args.iter().enumerate() {
+            let expected = params.get(i).map(|(_, t, _, _)| t);
+            let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
+            if let Some(exp) = expected { self.check_nominal_compat(exp, &at, line)?; }
+            pre.push_str(&pa);
+            let ty = expected.unwrap_or(&at);
+            let coerced = self.coerce_ret(ac, &at, ty);
+            let inout = matches!(a.value, Expr::Inout { .. }) || params.get(i).map(|p| p.3).unwrap_or(false);
+            let snapshot = last_effect.map(|n| i < n).unwrap_or(false);
+            let spill = snapshot || i + 1 < args.len() && !Self::simple_arg(&a.value);
+            if inout {
+                if spill {
+                    let ct = self.c_type(ty);
+                    let temp = format!("__arg_ptr_{}", self.next_tmp());
+                    pre.push_str(&format!("{} *{} = {};\n", ct, temp, coerced));
+                    c_args.push(temp);
+                } else {
+                    c_args.push(coerced);
+                }
+                if params.get(i).is_some_and(Self::inout_persists) {
+                    let flag = self.persisted_place(&a.value);
+                    if supports_persist { c_args.push(flag); }
+                    else if flag != "false" { return Err("cannot pass persisted storage as inout to a foreign function".into()); }
+                }
+                continue;
+            }
+            let borrowed = self.expr_is_borrow(&a.value);
+            c_args.push(self.call_value(pre, coerced, ty, borrowed, spill, snapshot || may_invalidate));
+        }
+        Ok(())
+    }
+
+    fn finish_call(&mut self, mut pre: String, call: String, ty: &Ty, void: bool) -> (String, String, Ty) {
+        let cleanup = self.cleanup_scopes.pop().unwrap().cleanups;
+        if cleanup.is_empty() && !void { return (pre, call, ty.clone()); }
+        let value = if *ty == Ty::Unit {
+            pre.push_str(&format!("(void)({});\n", call));
+            "0".to_string()
+        } else {
+            let ct = self.c_type(ty);
+            let name = format!("__call_{}", self.next_tmp());
+            pre.push_str(&format!("{} {} = {};\n", ct, name, call));
+            name
+        };
+        for drop in cleanup.iter().rev() { pre.push_str(drop); }
+        (pre, value, ty.clone())
+    }
+
+    fn worker_callback(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(n, _) => self.lookup_var(n).map(|v| self.worker_callbacks.contains(&v.c_name))
+                .unwrap_or_else(|| self.fn_lookup.contains_key(&(self.cur_mod, n.clone()))),
+            Expr::Field { obj, field, .. } => matches!(obj.as_ref(), Expr::Ident(n, _) if
+                self.mod_alias_lookup.get(&(self.cur_mod, n.clone())).is_some_and(|idx|
+                    self.fn_lookup.contains_key(&(*idx, field.clone())))),
+            Expr::Lambda { params, body, .. } => {
+                let bound = params.iter().map(|(name, _)| name.clone()).collect();
+                let mut names = Vec::new();
+                self.collect_free_idents_expr(body, &bound, &mut names, &mut HashSet::new());
+                names.iter().filter_map(|n| self.lookup_var(n)).all(|v|
+                    !v.is_mut && !v.is_ptr && (self.concurrency_safe(&v.ty, Concurrency::Syncable) ||
+                    self.worker_callbacks.contains(&v.c_name)))
+            }
+            _ => false,
+        }
+    }
+
+    fn record_readonly_args(&mut self, sig: &FnSig, args: &[CallArg], skip: usize) {
+        for (arg, (name, ty, _, _)) in args.iter().zip(sig.params.iter().skip(skip)) {
+            if !matches!(ty, Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) | Ty::Own(_) | Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum(_)) {
+                continue;
+            }
+            if self.readonly_receiver(&arg.value) {
+                self.readonly_params.insert((sig.c_name.clone(), name.clone()));
+            }
+        }
+    }
+
     fn emit_direct_call(&mut self, sig: &FnSig, args: &[CallArg], line: usize) -> Result<(String, String, Ty), String> {
+        self.check_unsafe_call(sig, line)?;
+        self.record_readonly_args(sig, args, 0);
+        if matches!(sig.c_name.as_str(), "m_std_http__serve" | "m_std_net__serve")
+            && !args.get(3).is_some_and(|a| self.worker_callback(&a.value)) {
+            return Err(format!("line {}: worker handler requires immutable Syncable captures", line));
+        }
         let mut pre = String::new();
         let mut c_args = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let expected = sig.params.get(i).map(|(_, t, _, _)| t);
-            let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
-            if let Some(exp) = expected {
-                self.check_nominal_compat(exp, &at, line)?;
-            }
-            pre.push_str(&pa);
-            let coerced = if let Some(exp) = expected {
-                self.coerce_ret(ac, &at, exp)
-            } else {
-                ac
-            };
-            c_args.push(coerced);
-        }
-        let call_c = format!("{}({})", sig.c_name, c_args.join(", "));
-        if sig.is_extern && sig.ret == Ty::Unit {
-            pre.push_str(&format!("    {};\n", call_c));
-            return Ok((pre, "0".to_string(), Ty::Unit));
-        }
-        Ok((pre, call_c, sig.ret.clone()))
+        self.begin_call();
+        let invalidate = Self::call_may_invalidate(&sig.params, args);
+        self.emit_call_args(&sig.params, args, &mut pre, &mut c_args, line, invalidate, !sig.is_extern)?;
+        if Self::has_heap_receiver(sig) { c_args.push("false".to_string()); }
+        let call = format!("{}({})", sig.c_name, c_args.join(", "));
+        Ok(self.finish_call(pre, call, &sig.ret, sig.is_extern && sig.ret == Ty::Unit))
+    }
+
+    fn emit_user_method(
+        &mut self, sig: &FnSig, mut pre: String, receiver: String, receiver_ty: &Ty,
+        args: &[CallArg], line: usize, heap: bool, persisted: &str,
+    ) -> Result<(String, String, Ty), String> {
+        self.check_unsafe_call(sig, line)?;
+        self.record_readonly_args(sig, args, 1);
+        self.begin_call();
+        let mutable = Self::has_heap_receiver(sig);
+        let effect = args.iter().any(|a| !Self::simple_arg(&a.value));
+        let invalidate = Self::call_may_invalidate(&sig.params, args);
+        let self_arg = if heap {
+            let receiver = self.call_value(&mut pre, receiver, receiver_ty, true, effect, effect || invalidate);
+            if mutable { receiver } else { format!("(*({}))", receiver) }
+        } else if mutable {
+            if effect {
+                let ct = self.c_type(receiver_ty);
+                let temp = format!("__self_{}", self.next_tmp());
+                pre.push_str(&format!("{} *{} = &({});\n", ct, temp, receiver));
+                temp
+            } else { format!("&({})", receiver) }
+        } else {
+            self.call_value(&mut pre, receiver, receiver_ty, true, effect, effect || invalidate)
+        };
+        let mut c_args = vec![self_arg];
+        self.emit_call_args(sig.params.get(1..).unwrap_or(&[]), args, &mut pre, &mut c_args, line, invalidate || mutable, !sig.is_extern)?;
+        if mutable { c_args.push(persisted.to_string()); }
+        let call = format!("{}({})", sig.c_name, c_args.join(", "));
+        Ok(self.finish_call(pre, call, &sig.ret, false))
     }
 
     fn emit_method_call(
@@ -4003,36 +5548,37 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         args: &[CallArg],
         _expected: Option<&Ty>,
         line: usize,
+        heap_receiver: &str,
     ) -> Result<(String, String, Ty), String> {
+        if Self::has_niche(&ot) && matches!(method, "handle" | "free" | "retain" | "release" | "is_null") {
+            return Err(format!("manual .{}() is not available on managed values", method));
+        }
         // User impl methods (struct, enum, or nominal newtype)
-        if let Ty::Struct(ref cn) | Ty::Enum(ref cn) | Ty::Newtype(ref cn) = ot {
+        if let Ty::Struct(ref cn) | Ty::Enum(ref cn) | Ty::Newtype(ref cn) | Ty::Opaque(ref cn) = ot {
             if let Some(sig) = self.methods.get(&(cn.clone(), method.to_string())).cloned() {
-                let mut c_args = Vec::new();
-                let self_is_mut = sig.params.first().map(|(_, _, m, _)| *m).unwrap_or(false);
-                if self_is_mut {
-                    c_args.push(format!("&({})", oc));
-                } else {
-                    c_args.push(oc);
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let expected = sig.params.get(i + 1).map(|(_, t, _, _)| t);
-                    let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
-                    if let Some(exp) = expected {
-                        self.check_nominal_compat(exp, &at, line)?;
-                    }
-                    pre.push_str(&pa);
-                    let coerced = if let Some(exp) = expected {
-                        self.coerce_ret(ac, &at, exp)
-                    } else {
-                        ac
-                    };
-                    c_args.push(coerced);
-                }
-                return Ok((pre, format!("{}({})", sig.c_name, c_args.join(", ")), sig.ret.clone()));
+                return self.emit_user_method(&sig, pre, oc, &ot, args, line, false, heap_receiver);
             }
         }
 
         // Built-in methods by receiver type
+        if let Ty::Protected(k, inner) = &ot {
+            let guard = match (*k, method) {
+                (Protection::Mutex, "lock") => Some(Protection::MutexGuard),
+                (Protection::RwLock, "read") => Some(Protection::RwReadGuard),
+                (Protection::RwLock, "write") => Some(Protection::RwWriteGuard),
+                _ => None,
+            };
+            if let Some(kind) = guard {
+                if !args.is_empty() { return Err(format!("{} expects zero arguments", method)); }
+                return Ok((pre, format!("keel_protect_lock({}, {})", oc, kind != Protection::RwReadGuard), Ty::Protected(kind, inner.clone())));
+            }
+            if *k == Protection::Frozen && method == "clone" {
+                let ct = self.c_type(&ot);
+                let tmp = format!("__frozen_copy_{}", self.next_tmp());
+                pre.push_str(&format!("{} {} = {};\nkeel_shared_retain({});\n", ct, tmp, oc, tmp));
+                return Ok((pre, tmp, ot));
+            }
+        }
         match ot {
             Ty::Newtype(ref cn) => match method {
                 "raw" => Ok((pre, oc, self.newtype_base(cn))),
@@ -4044,6 +5590,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 "len" => Ok((pre, format!("({}).len", oc), Ty::Int)),
                 "is_empty" => Ok((pre, format!("(({}).len == 0)", oc), Ty::Bool)),
                 "as_bytes" => Ok((pre, oc, Ty::Bytes)),
+                "copy" => Ok((pre, format!("keel_str_copy({})", oc), Ty::Str)),
                 "cmp" => {
                     let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
                     self.check_nominal_compat(&Ty::Str, &t1, line)?;
@@ -4141,6 +5688,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 "len" => Ok((pre, format!("({}).len", oc), Ty::Int)),
                 "is_empty" => Ok((pre, format!("(({}).len == 0)", oc), Ty::Bool)),
                 "as_str" => Ok((pre, oc, Ty::Str)),
+                "copy" => Ok((pre, format!("keel_str_copy({})", oc), Ty::Bytes)),
                 "slice" => {
                     let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
                     let (p2, c2, _) = self.emit_expr(&args[1].value, Some(&Ty::Int))?;
@@ -4226,16 +5774,19 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 "len" => Ok((pre, format!("keel_list_len({})", oc), Ty::Int)),
                 "is_empty" => Ok((pre, format!("(keel_list_len({}) == 0)", oc), Ty::Bool)),
                 "push" => {
-                    let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&elem_ty))?;
+                    let (p1, c1, t1) = self.emit_owned_expr(&args[0].value, Some(&elem_ty))?;
                     self.check_nominal_compat(&elem_ty, &t1, line)?;
                     pre.push_str(&p1);
                     let ect = self.c_type(&elem_ty);
                     let ev = format!("__pe_{}", self.next_tmp());
                     let coerced = self.coerce_ret(c1, &t1, &elem_ty);
-                    pre.push_str(&format!(
-                        "{} {} = {};\nkeel_list_push_sized(&{}, &{}, (int32_t)sizeof({}));\n",
-                        ect, ev, coerced, oc, ev, ect
-                    ));
+                    if self.has_ownership(&elem_ty) {
+                        let retain = self.ownership_hook(&elem_ty, "retain");
+                        let drop = self.ownership_hook(&elem_ty, "drop");
+                        pre.push_str(&format!("{} {} = {};\nkeel_list_push_tracked(&{}, &{}, (int32_t)sizeof({}), {}, {});\n", ect, ev, coerced, oc, ev, ect, retain, drop));
+                    } else {
+                        pre.push_str(&format!("{} {} = {};\nkeel_list_push_sized(&{}, &{}, (int32_t)sizeof({}));\n", ect, ev, coerced, oc, ev, ect));
+                    }
                     Ok((pre, "0".to_string(), Ty::Unit))
                 }
                 "get" => {
@@ -4250,7 +5801,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
                 "set" => {
                     let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
-                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&elem_ty))?;
+                    let (p2, c2, t2) = self.emit_owned_expr(&args[1].value, Some(&elem_ty))?;
                     self.check_nominal_compat(&elem_ty, &t2, line)?;
                     pre.push_str(&p1);
                     pre.push_str(&p2);
@@ -4287,7 +5838,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let def = format!(
                             "static void {}(KeelList *xs, KeelClosure cmp) {{\n\
     if (!xs || !xs->hdr || xs->hdr->len <= 1) return;\n\
-    if (xs->hdr->rc > 1) {{ *xs = keel_list_clone_shallow(*xs); }}\n\
+    keel_list_make_unique(xs);\n\
     {t} *a = ({t} *)xs->hdr->data;\n\
     int64_t n = xs->hdr->len;\n\
     int64_t (*cfn)(void *, {t}, {t}) = (int64_t (*)(void *, {t}, {t}))cmp.fn;\n\
@@ -4336,64 +5887,99 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         );
                         self.lifted_defs.push_str(&def);
                     }
-                    pre.push_str(&format!("{}(&({}), {});\n", helper, oc, c1));
+                    if self.expr_is_borrow(&args[0].value) {
+                        pre.push_str(&format!("{}(&({}), {});\n", helper, oc, c1));
+                    } else {
+                        let temp = format!("__cmp_{}", self.next_tmp());
+                        pre.push_str(&format!("KeelClosure {} = {};\n{}(&({}), {});\nkeel_closure_release({});\n", temp, c1, helper, oc, temp, temp));
+                    }
                     Ok((pre, "0".to_string(), Ty::Unit))
                 }
                 _ => Err(format!("unknown List method '{}'", method)),
             },
 
-            Ty::Map(val_ty) => match method {
-                "len" => Ok((pre, format!("keel_map_len({})", oc), Ty::Int)),
-                "has" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    Ok((pre, format!("keel_map_has({}, {})", oc, c1), Ty::Bool))
+            Ty::Map(val_ty, int) => {
+                let prefix = Self::map_prefix(int);
+                let key_ty = Self::map_key_type(int);
+                match method {
+                    "len" => Ok((pre, format!("{}len({})", prefix, oc), Ty::Int)),
+                    "is_empty" => Ok((pre, format!("({}len({}) == 0)", prefix, oc), Ty::Bool)),
+                    "has" => {
+                        let (p1, c1) = self.emit_map_key(args, &key_ty)?;
+                        pre.push_str(&p1);
+                        Ok((pre, format!("{}has({}, {})", prefix, oc, c1), Ty::Bool))
+                    }
+                    "set" => {
+                        let (p1, c1) = self.emit_map_key(args, &key_ty)?;
+                        let (p2, c2, t2) = self.emit_owned_expr(&args[1].value, Some(&val_ty))?;
+                        pre.push_str(&p1);
+                        pre.push_str(&p2);
+                        let coerced = self.coerce_ret(c2, &t2, &val_ty);
+                        let packed = self.pack_map_val(&mut pre, &coerced, &val_ty);
+                        let f = if self.has_ownership(&val_ty) { "set_owned" } else { "set" };
+                        pre.push_str(&format!("{}{}(&{}, {}, {});\n", prefix, f, oc, c1, packed));
+                        Ok((pre, "0".to_string(), Ty::Unit))
+                    }
+                    "get" => {
+                        let (p1, c1) = self.emit_map_key(args, &key_ty)?;
+                        pre.push_str(&p1);
+                        let opt_ty = Ty::Option(val_ty.clone());
+                        let oct = self.c_type(&opt_ty);
+                        let rawv = format!("__mr_{}", self.next_tmp());
+                        let fv = format!("__mf_{}", self.next_tmp());
+                        let outv = format!("__mo_{}", self.next_tmp());
+                        let unpacked = self.unpack_map_val(&rawv, &val_ty);
+                        let some = self.option_some(&unpacked, &val_ty);
+                        let none = self.option_none(&opt_ty);
+                        pre.push_str(&format!(
+                            "int64_t {} = 0;\nbool {} = {}get({}, {}, &{});\n{} {} = {} ? {} : {};\n",
+                            rawv, fv, prefix, oc, c1, rawv, oct, outv, fv, some, none
+                        ));
+                        Ok((pre, outv, opt_ty))
+                    }
+                    "remove" => {
+                        let (p1, c1) = self.emit_map_key(args, &key_ty)?;
+                        pre.push_str(&p1);
+                        Ok((pre, format!("{}remove(&{}, {})", prefix, oc, c1), Ty::Bool))
+                    }
+                    "keys" => Ok((pre, format!("{}keys({})", prefix, oc), Ty::List(Box::new(key_ty)))),
+                    _ => Err(format!("unknown Map method '{}'", method)),
                 }
-                "set" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&val_ty))?;
-                    pre.push_str(&p1);
-                    pre.push_str(&p2);
-                    let coerced = self.coerce_ret(c2, &t2, &val_ty);
-                    let packed = self.pack_map_val(&mut pre, &coerced, &val_ty);
-                    pre.push_str(&format!("keel_map_set(&{}, {}, {});\n", oc, c1, packed));
-                    Ok((pre, "0".to_string(), Ty::Unit))
+            },
+            Ty::Set(int) => {
+                let prefix = Self::map_prefix(int);
+                let key_ty = Self::map_key_type(int);
+                match method {
+                    "len" => Ok((pre, format!("{}len({})", prefix, oc), Ty::Int)),
+                    "is_empty" => Ok((pre, format!("({}len({}) == 0)", prefix, oc), Ty::Bool)),
+                    "values" | "to_list" => Ok((pre, format!("{}keys({})", prefix, oc), Ty::List(Box::new(key_ty)))),
+                    "has" | "remove" | "add" | "insert" => {
+                        let (p1, c1) = self.emit_map_key(args, &key_ty)?;
+                        pre.push_str(&p1);
+                        match method {
+                            "has" => Ok((pre, format!("{}has({}, {})", prefix, oc, c1), Ty::Bool)),
+                            "remove" => Ok((pre, format!("{}remove(&{}, {})", prefix, oc, c1), Ty::Bool)),
+                            _ => {
+                                pre.push_str(&format!("{}set(&{}, {}, 1);\n", prefix, oc, c1));
+                                Ok((pre, "0".into(), Ty::Unit))
+                            }
+                        }
+                    }
+                    _ => Err(format!("unknown Set method '{}'", method)),
                 }
-                "get" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    let opt_ty = Ty::Option(val_ty.clone());
-                    let oct = self.c_type(&opt_ty);
-                    let rawv = format!("__mr_{}", self.next_tmp());
-                    let fv = format!("__mf_{}", self.next_tmp());
-                    let outv = format!("__mo_{}", self.next_tmp());
-                    let unpacked = self.unpack_map_val(&rawv, &val_ty);
-                    pre.push_str(&format!(
-                        "int64_t {} = 0;\nbool {} = keel_map_get({}, {}, &{});\n{} {};\nif ({}) {{ {}.is_some = true; {}.val = {}; }} else {{ {}.is_some = false; }}\n",
-                        rawv, fv, oc, c1, rawv, oct, outv, fv, outv, outv, unpacked, outv
-                    ));
-                    Ok((pre, outv, opt_ty))
-                }
-                "remove" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    Ok((pre, format!("keel_map_remove(&{}, {})", oc, c1), Ty::Bool))
-                }
-                "keys" => Ok((pre, format!("keel_map_keys({})", oc), Ty::List(Box::new(Ty::Str)))),
-                _ => Err(format!("unknown Map method '{}'", method)),
             },
 
             Ty::Option(inner) => match method {
-                "is_some" => Ok((pre, format!("({}).is_some", oc), Ty::Bool)),
-                "is_none" => Ok((pre, format!("(!({}).is_some)", oc), Ty::Bool)),
+                "is_some" => Ok((pre, Self::option_test(&oc, &inner), Ty::Bool)),
+                "is_none" => Ok((pre, format!("(!{})", Self::option_test(&oc, &inner)), Ty::Bool)),
                 "unwrap" => {
                     let ov = format!("__ou_{}", self.next_tmp());
                     let oct = self.c_type(&Ty::Option(inner.clone()));
                     pre.push_str(&format!(
-                        "{} {} = {};\nif (!{}.is_some) keel_trap(\"unwrap on None\");\n",
-                        oct, ov, oc, ov
+                        "{} {} = {};\nif (!{}) keel_trap(\"unwrap on None\");\n",
+                        oct, ov, oc, Self::option_test(&ov, &inner)
                     ));
-                    Ok((pre, format!("{}.val", ov), *inner))
+                    Ok((pre, Self::option_value(&ov, &inner), *inner))
                 }
                 "unwrap_or" => {
                     let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&inner))?;
@@ -4401,7 +5987,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     let ov = format!("__ouo_{}", self.next_tmp());
                     let oct = self.c_type(&Ty::Option(inner.clone()));
                     pre.push_str(&format!("{} {} = {};\n", oct, ov, oc));
-                    Ok((pre, format!("({}.is_some ? {}.val : ({}))", ov, ov, c1), *inner))
+                    Ok((pre, format!("({} ? {} : ({}))", Self::option_test(&ov, &inner), Self::option_value(&ov, &inner), c1), *inner))
                 }
                 _ => Err(format!("unknown Option method '{}'", method)),
             },
@@ -4427,61 +6013,52 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 _ => Err(format!("unknown Box method '{}'", method)),
             },
 
-            Ty::Shared(inner) => match method {
-                "handle" => Ok((pre, format!("((int64_t)(intptr_t)({}))", oc), Ty::Int)),
-                "is_null" => Ok((pre, format!("(({}) == NULL)", oc), Ty::Bool)),
-                "get" => Ok((pre, format!("(*({}))", oc), *inner)),
-                "retain" => {
-                    pre.push_str(&format!("keel_shared_retain({});\n", oc));
-                    Ok((pre, "0".to_string(), Ty::Unit))
-                }
-                "free" | "release" => {
-                    let fv = format!("__sf_{}", self.next_tmp());
+            Ty::Weak(inner) => match method {
+                "upgrade" => {
                     let ct = self.c_type(&inner);
-                    if method == "release" {
-                        pre.push_str(&format!("{} *{} = {};\nif (keel_shared_dec({})) {{\n", ct, fv, oc, fv));
-                    } else {
-                        pre.push_str(&format!("{} *{} = {};\nif ({} != NULL) {{\n", ct, fv, oc, fv));
-                    }
-                    self.emit_shared_owned_cleanup(&fv, &inner, &mut pre);
-                    pre.push_str(&format!("    keel_shared_free_raw({});\n}}\n", fv));
-                    Ok((pre, "0".to_string(), Ty::Unit))
+                    Ok((pre, format!("(({} *)keel_weak_upgrade({}))", ct, oc), Ty::Option(Box::new(Ty::Shared(inner)))))
+                }
+                "clone" => {
+                    let ct = self.c_type(&inner);
+                    let tmp = format!("__weak_{}", self.next_tmp());
+                    pre.push_str(&format!("{} *{} = {};\nkeel_weak_retain({});\n", ct, tmp, oc, tmp));
+                    Ok((pre, tmp, Ty::Weak(inner)))
+                }
+                _ => Err(format!("unknown Weak method '{}'", method)),
+            },
+
+            Ty::Shared(ref inner) | Ty::Own(ref inner) => match method {
+                "get" => {
+                    let value = format!("(*({}))", oc);
+                    let value = if matches!(ot, Ty::Shared(_)) && matches!(inner.as_ref(), Ty::Str | Ty::Bytes) {
+                        format!("keel_str_copy({})", value)
+                    } else { value };
+                    Ok((pre, value, (**inner).clone()))
+                },
+                "clone" if matches!(ot, Ty::Shared(_)) => {
+                    let ct = self.c_type(inner);
+                    let tmp = format!("__shared_{}", self.next_tmp());
+                    pre.push_str(&format!("{} *{} = {};\nkeel_shared_retain({});\n", ct, tmp, oc, tmp));
+                    Ok((pre, tmp, ot))
+                }
+                "downgrade" if matches!(ot, Ty::Shared(_)) => {
+                    let ct = self.c_type(inner);
+                    Ok((pre, format!("(({} *)keel_weak_downgrade({}))", ct, oc), Ty::Weak(inner.clone())))
                 }
                 _ => {
-                    if let Ty::Struct(ref cn) | Ty::Enum(ref cn) | Ty::Newtype(ref cn) = inner.as_ref() {
+                    if let Ty::Struct(ref cn) | Ty::Enum(ref cn) | Ty::Newtype(ref cn) | Ty::Opaque(ref cn) = inner.as_ref() {
                         if let Some(sig) = self.methods.get(&(cn.clone(), method.to_string())).cloned() {
-                            let mut c_args = Vec::new();
-                            let self_is_mut = sig.params.first().map(|(_, _, m, _)| *m).unwrap_or(false);
-                            if self_is_mut {
-                                c_args.push(oc);
-                            } else {
-                                c_args.push(format!("(*({}))", oc));
-                            }
-                            for (i, a) in args.iter().enumerate() {
-                                let expected = sig.params.get(i + 1).map(|(_, t, _, _)| t);
-                                let (pa, ac, at) = self.emit_expr(&a.value, expected)?;
-                                if let Some(exp) = expected {
-                                    self.check_nominal_compat(exp, &at, line)?;
-                                }
-                                pre.push_str(&pa);
-                                let coerced = if let Some(exp) = expected {
-                                    self.coerce_ret(ac, &at, exp)
-                                } else {
-                                    ac
-                                };
-                                c_args.push(coerced);
-                            }
-                            return Ok((pre, format!("{}({})", sig.c_name, c_args.join(", ")), sig.ret.clone()));
+                            return self.emit_user_method(&sig, pre, oc, &ot, args, line, true, "true");
                         }
                     }
-                    Err(format!("unknown Shared method '{}'", method))
+                    Err(format!("unknown heap object method '{}'", method))
                 }
             },
 
-            Ty::SharedVec(inner) => {
+            Ty::Vec(inner) => {
                 let is_str = *inner == Ty::Str || *inner == Ty::Bytes;
+                if matches!(method, "set" | "push") { self.check_heap_element(&inner)?; }
                 match method {
-                    "is_null" => Ok((pre, format!("(({}) == 0)", oc), Ty::Bool)),
                     "is_empty" => {
                         let f = if is_str { "keel_strvec_len" } else { "keel_intvec_len" };
                         Ok((pre, format!("({}({}) == 0)", f, oc), Ty::Bool))
@@ -4497,7 +6074,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             Ok((pre, format!("keel_strvec_get({}, {})", oc, c1), *inner))
                         } else {
                             let raw = format!("keel_intvec_get({}, {})", oc, c1);
-                            let unpacked = self.unpack_shared_i64(&raw, &inner);
+                            let unpacked = self.heap_element_unpack(&raw, &inner);
                             Ok((pre, unpacked, *inner))
                         }
                     }
@@ -4508,30 +6085,30 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             Ok((pre, format!("keel_strvec_get_copy({}, {})", oc, c1), *inner))
                         } else {
                             let raw = format!("keel_intvec_get({}, {})", oc, c1);
-                            let unpacked = self.unpack_shared_i64(&raw, &inner);
+                            let unpacked = self.heap_element_unpack(&raw, &inner);
                             Ok((pre, unpacked, *inner))
                         }
                     }
                     "set" => {
                         let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
-                        let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
+                        let (p2, c2, t2) = self.emit_owned_expr(&args[1].value, Some(&inner))?;
                         pre.push_str(&p1);
                         pre.push_str(&p2);
                         if is_str {
                             pre.push_str(&format!("keel_strvec_set({}, {}, {});\n", oc, c1, c2));
                         } else {
-                            let packed = self.pack_shared_i64(&c2, &t2);
+                            let packed = self.heap_element_pack(&mut pre, &c2, &t2);
                             pre.push_str(&format!("keel_intvec_set({}, {}, {});\n", oc, c1, packed));
                         }
                         Ok((pre, "0".to_string(), Ty::Unit))
                     }
                     "push" => {
-                        let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&inner))?;
+                        let (p1, c1, t1) = self.emit_owned_expr(&args[0].value, Some(&inner))?;
                         pre.push_str(&p1);
                         if is_str {
                             pre.push_str(&format!("keel_strvec_push({}, {});\n", oc, c1));
                         } else {
-                            let packed = self.pack_shared_i64(&c1, &t1);
+                            let packed = self.heap_element_pack(&mut pre, &c1, &t1);
                             pre.push_str(&format!("keel_intvec_push({}, {});\n", oc, packed));
                         }
                         Ok((pre, "0".to_string(), Ty::Unit))
@@ -4554,74 +6131,154 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         pre.push_str(&format!("{}({});\n", f, oc));
                         Ok((pre, "0".to_string(), Ty::Unit))
                     }
-                    "free" => {
-                        let f = if is_str { "keel_strvec_free" } else { "keel_intvec_free" };
-                        pre.push_str(&format!("{}({});\n", f, oc));
-                        Ok((pre, "0".to_string(), Ty::Unit))
-                    }
-                    _ => Err(format!("unknown SharedVec method '{}'", method)),
+                    _ => Err(format!("unknown Vec method '{}'", method)),
                 }
             }
 
-            Ty::SharedMap(inner) => match method {
-                "is_null" => Ok((pre, format!("(({}) == 0)", oc), Ty::Bool)),
-                "is_empty" => Ok((pre, format!("(keel_strmap_len({}) == 0)", oc), Ty::Bool)),
-                "len" => Ok((pre, format!("keel_strmap_len({})", oc), Ty::Int)),
-                "has" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    Ok((pre, format!("keel_strmap_has({}, {})", oc, c1), Ty::Bool))
+            Ty::HeapMap(inner, int) => {
+                let kind = if int { "hintmap" } else { "strmap" };
+                let key_ty = if int { Ty::Int } else { Ty::Str };
+                let string = matches!(inner.as_ref(), Ty::Str | Ty::Bytes);
+                let suffix = if string { "_str" } else { "" };
+                if matches!(method, "set" | "push") { self.check_heap_element(&inner)?; }
+                match method {
+                    "is_empty" => Ok((pre, format!("(keel_{}_len({}) == 0)", kind, oc), Ty::Bool)),
+                    "len" => Ok((pre, format!("keel_{}_len({})", kind, oc), Ty::Int)),
+                    "has" | "del" => {
+                        let (p, key, _) = self.emit_expr(&args[0].value, Some(&key_ty))?;
+                        pre.push_str(&p);
+                        if method == "del" {
+                            pre.push_str(&format!("keel_{}_del{}({}, {});\n", kind, suffix, oc, key));
+                            Ok((pre, "0".to_string(), Ty::Unit))
+                        } else {
+                            Ok((pre, format!("keel_{}_has({}, {})", kind, oc, key), Ty::Bool))
+                        }
+                    }
+                    "get" | "get_or" => {
+                        let (p, key, _) = self.emit_expr(&args[0].value, Some(&key_ty))?;
+                        pre.push_str(&p);
+                        if method == "get" && Self::has_niche(&inner) {
+                            let raw = format!("keel_{}_get({}, {}, 0LL)", kind, oc, key);
+                            let value = self.heap_element_unpack(&raw, &inner);
+                            return Ok((pre, value, Ty::Option(inner)));
+                        }
+                        let key_ct = self.c_type(&key_ty);
+                        let tmp_key = format!("__heap_key_{}", self.next_tmp());
+                        pre.push_str(&format!("{} {} = {};\n", key_ct, tmp_key, key));
+                        let key = tmp_key;
+                        let tmp = format!("__heap_get_{}", self.next_tmp());
+                        let ct = self.c_type(&inner);
+                        let (p_default, default) = if method == "get_or" {
+                            let (p, value, _) = self.emit_expr(&args[1].value, Some(&inner))?;
+                            (p, value)
+                        } else { (String::new(), format!("({}){{0}}", ct)) };
+                        let found = if string {
+                            format!("keel_{}_get_str({}, {}, (KeelStr){{0}})", kind, oc, key)
+                        } else {
+                            self.heap_element_unpack(&format!("keel_{}_get({}, {}, 0LL)", kind, oc, key), &inner)
+                        };
+                        pre.push_str(&format!("{} {};\nif (keel_{}_has({}, {})) {{\n{} = {};\n}} else {{\n{}{} = {};\n}}\n", ct, tmp, kind, oc, key, tmp, found, p_default, tmp, default));
+                        Ok((pre, tmp, *inner))
+                    }
+                    "set" => {
+                        let (p, key, _) = self.emit_expr(&args[0].value, Some(&key_ty))?;
+                        let (pv, val, t) = self.emit_owned_expr(&args[1].value, Some(&inner))?;
+                        pre.push_str(&p);
+                        pre.push_str(&pv);
+                        let storage = if string { val } else { self.heap_element_pack(&mut pre, &val, &t) };
+                        pre.push_str(&format!("keel_{}_set{}({}, {}, {});\n", kind, suffix, oc, key, storage));
+                        Ok((pre, "0".to_string(), Ty::Unit))
+                    }
+                    "keys" => Ok((pre, format!("keel_{}_keys({})", kind, oc), Ty::List(Box::new(key_ty)))),
+                    "clear" => {
+                        pre.push_str(&format!("keel_{}_clear{}({});\n", kind, suffix, oc));
+                        Ok((pre, "0".to_string(), Ty::Unit))
+                    }
+                    _ => Err(format!("unknown HeapMap method '{}'", method)),
                 }
-                "get" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    let raw = format!("keel_strmap_get({}, {}, 0LL)", oc, c1);
-                    let unpacked = self.unpack_shared_i64(&raw, &inner);
-                    Ok((pre, unpacked, *inner))
+            }
+
+            Ty::HeapSet(key_ty) => {
+                let kind = Self::heap_set_key_kind(&key_ty)?;
+                let managed = Self::heap_set_managed_key(&key_ty);
+                match method {
+                    "len" => Ok((pre, format!("keel_{}_len({})", kind, oc), Ty::Int)),
+                    "is_empty" => Ok((pre, format!("(keel_{}_len({}) == 0)", kind, oc), Ty::Bool)),
+                    "keys" | "values" | "to_list" => {
+                        if managed { return Err("managed HeapSet elements cannot be enumerated".to_string()); }
+                        Ok((pre, format!("keel_{}_keys({})", kind, oc), Ty::List(key_ty)))
+                    }
+                    "clear" => {
+                        pre.push_str(&format!("keel_{}_clear({});\n", kind, oc));
+                        Ok((pre, "0".to_string(), Ty::Unit))
+                    }
+                    "has" | "contains" | "insert" | "add" | "remove" | "del" => {
+                        if args.len() != 1 { return Err(format!("HeapSet.{} expects one argument", method)); }
+                        let arg = &args[0].value;
+                        let insert = matches!(method, "insert" | "add");
+                        let (p, key, ty) = if managed && insert {
+                            self.emit_owned_expr(arg, Some(&key_ty))?
+                        } else {
+                            self.emit_expr(arg, Some(&key_ty))?
+                        };
+                        self.check_nominal_compat(&key_ty, &ty, line)?;
+                        pre.push_str(&p);
+                        let key = self.coerce_ret(key, &ty, &key_ty);
+                        let mut after = String::new();
+                        let key = if managed {
+                            let ct = self.c_type(&key_ty);
+                            let value = format!("__set_key_{}", self.next_tmp());
+                            pre.push_str(&format!("{} {} = {};\n", ct, value, key));
+                            if !insert && !self.expr_is_borrow(arg) { after = self.ownership_code(&value, &key_ty, "drop"); }
+                            self.pack_shared_i64(&value, &key_ty)
+                        } else { key };
+                        match method {
+                            "insert" | "add" => {
+                                let stored = if managed { key.as_str() } else { "1LL" };
+                                pre.push_str(&format!("keel_{}_set({}, {}, {});\n", kind, oc, key, stored));
+                                Ok((pre, "0".to_string(), Ty::Unit))
+                            }
+                            "remove" | "del" => {
+                                pre.push_str(&format!("keel_{}_del({}, {});\n{}", kind, oc, key, after));
+                                Ok((pre, "0".to_string(), Ty::Unit))
+                            }
+                            _ => {
+                                let test = format!("keel_{}_has({}, {})", kind, oc, key);
+                                if after.is_empty() { return Ok((pre, test, Ty::Bool)); }
+                                let found = format!("__set_has_{}", self.next_tmp());
+                                pre.push_str(&format!("bool {} = {};\n{}", found, test, after));
+                                Ok((pre, found, Ty::Bool))
+                            }
+                        }
+                    }
+                    _ => Err(format!("unknown HeapSet method '{}'", method)),
                 }
-                "get_or" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
-                    pre.push_str(&p1);
-                    pre.push_str(&p2);
-                    let def_packed = self.pack_shared_i64(&c2, &t2);
-                    let raw = format!("keel_strmap_get({}, {}, {})", oc, c1, def_packed);
-                    let unpacked = self.unpack_shared_i64(&raw, &inner);
-                    Ok((pre, unpacked, *inner))
+            }
+
+            Ty::Int if matches!(method, "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg") => {
+                let arity = usize::from(method != "wrapping_neg");
+                if args.len() != arity {
+                    return Err(format!("line {}: Int.{} expects {} argument(s)", line, method, arity));
                 }
-                "set" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&inner))?;
-                    pre.push_str(&p1);
-                    pre.push_str(&p2);
-                    let packed = self.pack_shared_i64(&c2, &t2);
-                    pre.push_str(&format!("keel_strmap_set({}, {}, {});\n", oc, c1, packed));
-                    Ok((pre, "0".to_string(), Ty::Unit))
+                let mut operands = oc;
+                if let Some(arg) = args.first() {
+                    let (pa, ac, at) = self.emit_expr(&arg.value, Some(&Ty::Int))?;
+                    if at != Ty::Int {
+                        return Err(format!("line {}: Int.{} expects an Int argument", line, method));
+                    }
+                    pre.push_str(&pa);
+                    operands.push_str(", ");
+                    operands.push_str(&ac);
                 }
-                "del" => {
-                    let (p1, c1, _) = self.emit_expr(&args[0].value, Some(&Ty::Str))?;
-                    pre.push_str(&p1);
-                    pre.push_str(&format!("keel_strmap_del({}, {});\n", oc, c1));
-                    Ok((pre, "0".to_string(), Ty::Unit))
-                }
-                "keys" => Ok((pre, format!("keel_strmap_keys({})", oc), Ty::List(Box::new(Ty::Str)))),
-                "clear" => {
-                    pre.push_str(&format!("keel_strmap_clear({});\n", oc));
-                    Ok((pre, "0".to_string(), Ty::Unit))
-                }
-                "free" => {
-                    pre.push_str(&format!("keel_strmap_free({});\n", oc));
-                    Ok((pre, "0".to_string(), Ty::Unit))
-                }
-                _ => Err(format!("unknown SharedMap method '{}'", method)),
-            },
+                Ok((pre, format!("keel_{}_i64({})", method, operands), Ty::Int))
+            }
 
             Ty::Int | Ty::Float | Ty::Bool | Ty::Byte => match method {
                 "to_string" => Ok((pre, self.val_to_str_expr(&oc, &ot), Ty::Str)),
                 _ => Err(format!("unknown primitive method '{}'", method)),
             },
 
-            _ => Err(format!("unknown method '{}' on type {:?}", method, ot)),
+            _ => Err(format!("{}:{}: unknown method '{}' on type {:?}", self.prog.modules[self.cur_mod].logical_name, line, method, ot)),
         }
     }
 
@@ -4631,52 +6288,131 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         arms: &[MatchArm],
         expected: Option<&Ty>,
     ) -> Result<(String, String, Ty), String> {
-        let (ps, sc, st) = self.emit_expr(scrutinee, None)?;
+        let (ps, sc, st, borrowed) = self.emit_pattern_scrutinee(scrutinee)?;
         let sct = self.c_type(&st);
         let sv = format!("__ms_{}", self.next_tmp());
         let mut pre = format!("{}{} {} = {};\n", ps, sct, sv, sc);
 
+        let (sv, drop) = self.bind_scrutinee(sv, &st, borrowed, &mut pre);
         let mut arm_codes = Vec::new();
         let mut res_ty = expected.cloned().unwrap_or(Ty::Unit);
         let mut has_value = false;
 
+        let entry = self.moved.clone();
+        let mut joined = HashSet::new();
         for arm in arms {
+            self.moved = entry.clone();
             self.scopes.push(HashMap::new());
-            let (cond, bind_code) = self.emit_pattern_match(&sv, &st, &arm.pat)?;
-            let (pa, ac, at) = self.emit_expr(&arm.body, expected)?;
+            let (cond, bind_code, cleanups) = self.emit_owned_pattern(&sv, &st, &arm.pat, &drop)?;
+            self.bind_pattern_string_loans(scrutinee);
+            self.cleanup_scopes.push(CleanupScope { cleanups, is_loop: false });
+            let (pa, ac, at) = self.emit_owned_expr(&arm.body, expected)?;
+            let cleanups = self.cleanup_scopes.pop().unwrap().cleanups.into_iter().rev().collect::<String>();
             self.scopes.pop();
+            if !matches!(&arm.body, Expr::Block(b) | Expr::Unsafe(b) if Self::block_exits(b)) {
+                joined.extend(self.moved.iter().cloned());
+            }
             if at != Ty::Unit && at != Ty::Unknown {
                 if !has_value && expected.is_none() {
                     res_ty = at.clone();
                 }
                 has_value = true;
             }
-            arm_codes.push((cond, bind_code, pa, ac, at));
+            arm_codes.push((cond, bind_code, pa, ac, at, cleanups));
         }
 
+        self.moved = joined;
         if has_value || expected.map(|e| *e != Ty::Unit).unwrap_or(false) {
             let rct = self.c_type(&res_ty);
             let mv = format!("__mr_{}", self.next_tmp());
             pre.push_str(&format!("{} {};\nmemset(&{}, 0, sizeof({}));\n", rct, mv, mv, mv));
-            for (idx, (cond, bind, pa, ac, at)) in arm_codes.into_iter().enumerate() {
+            for (idx, (cond, bind, pa, ac, at, cleanups)) in arm_codes.into_iter().enumerate() {
                 let kw = if idx == 0 { "if" } else { "else if" };
+                if contains_opaque(&res_ty) || contains_opaque(&at) {
+                    self.check_nominal_compat(&res_ty, &at, 0)?;
+                }
                 let val_c = self.coerce_ret(ac, &at, &res_ty);
                 pre.push_str(&format!(
-                    "{} ({}) {{\n{}{}{} = {};\n}}\n",
-                    kw, cond, bind, pa, mv, val_c
+                    "{} ({}) {{\n{}{}{} = {};\n{}}}\n",
+                    kw, cond, bind, pa, mv, val_c, cleanups
                 ));
             }
             Ok((pre, mv, res_ty))
         } else {
-            for (idx, (cond, bind, pa, ac, _)) in arm_codes.into_iter().enumerate() {
+            for (idx, (cond, bind, pa, ac, _, cleanups)) in arm_codes.into_iter().enumerate() {
                 let kw = if idx == 0 { "if" } else { "else if" };
                 pre.push_str(&format!(
-                    "{} ({}) {{\n{}{}(void)({});\n}}\n",
-                    kw, cond, bind, pa, ac
+                    "{} ({}) {{\n{}{}(void)({});\n{}}}\n",
+                    kw, cond, bind, pa, ac, cleanups
                 ));
             }
             Ok((pre, "0".to_string(), Ty::Unit))
         }
+    }
+
+    fn bind_scrutinee(&mut self, name: String, ty: &Ty, borrowed: bool, pre: &mut String) -> (String, String) {
+        if borrowed { return (name, String::new()); }
+        self.begin_call();
+        let (binding, _) = self.bind_local(&name, ty, pre);
+        (binding, self.cleanup_scopes.pop().unwrap().cleanups.concat())
+    }
+
+    fn emit_pattern_scrutinee(&mut self, expr: &Expr) -> Result<(String, String, Ty, bool), String> {
+        let (pre, value, ty) = self.emit_expr(expr, None)?;
+        let borrowed = self.borrow_affine_projection(expr, &ty) ||
+            (self.ownership_kinds(&ty).1 && matches!(expr, Expr::Ident(name, _) if matches!(self.lookup_var(name), Some(l) if l.drop_skip_var != "managed")));
+        if borrowed { return Ok((pre, value, ty, true)); }
+        let (pre, value, ty) = self.take_expression(expr, pre, value, ty)?;
+        Ok((pre, value, ty, false))
+    }
+
+    fn bind_pattern_string_loans(&mut self, scrutinee: &Expr) {
+        let sources = self.string_loan_sources(scrutinee);
+        if sources.is_empty() { return; }
+        let names: Vec<_> = self.scopes.last().unwrap().values()
+            .filter(|v| self.type_carries_string(&v.ty, &mut HashSet::new()))
+            .map(|v| v.c_name.clone()).collect();
+        for name in names { self.string_loans.insert(name, sources.clone()); }
+    }
+
+    fn emit_owned_pattern(&mut self, sv: &str, st: &Ty, pat: &Pattern, drop: &str) -> Result<(String, String, Vec<String>), String> {
+        let (cond, mut binds) = self.emit_pattern_match(sv, st, pat)?;
+        let mut cleanups = if drop.is_empty() { Vec::new() } else { vec![drop.to_string()] };
+        if !drop.is_empty() && self.ownership_kinds(st).1 {
+            let fields: Vec<(String, String, Ty)> = match (pat, st) {
+                (Pattern::Ident(name), _) => vec![(name.clone(), sv.into(), st.clone())],
+                (Pattern::Some(name), Ty::Option(t)) => vec![(name.clone(), Self::option_value(sv, t), *t.clone())],
+                (Pattern::Ok(name), Ty::Result(t)) => vec![(name.clone(), format!("{sv}.ok"), *t.clone())],
+                (Pattern::Enum { variant, bindings, .. }, Ty::Enum(cn)) =>
+                    self.enums[cn].variants.iter().find(|v| v.name == *variant).unwrap().fields.iter()
+                        .enumerate().map(|(i, (field, ty, _))| (
+                            bindings.get(i).cloned().unwrap_or_else(|| "_".into()),
+                            format!("{sv}.data.v_{variant}.{field}"), ty.clone())).collect(),
+                _ => Vec::new(),
+            };
+            if !fields.is_empty() {
+                let slot = &self.cleanup_slots[sv];
+                binds.push_str(&format!("{slot}->moved = true;\n"));
+            }
+            for (name, place, ty) in fields {
+                if !self.has_ownership(&ty) { continue; }
+                let local = self.scopes.last().unwrap().get(&name).cloned();
+                let cname = if let Some(v) = &local { v.c_name.clone() } else {
+                    let tmp = format!("__ignored_{}", self.next_tmp());
+                    binds.push_str(&format!("{} {tmp} = {place};\n", self.c_type(&ty)));
+                    tmp
+                };
+                self.begin_call();
+                let (binding, flag) = self.bind_local(&cname, &ty, &mut binds);
+                cleanups.extend(self.cleanup_scopes.pop().unwrap().cleanups);
+                if local.is_some() {
+                    let v = self.scopes.last_mut().unwrap().get_mut(&name).unwrap();
+                    v.c_name = binding;
+                    v.drop_skip_var = flag;
+                }
+            }
+        }
+        Ok((cond, binds, cleanups))
     }
 
     fn emit_pattern_match(
@@ -4687,7 +6423,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
     ) -> Result<(String, String), String> {
         match pat {
             Pattern::Wildcard => Ok(("true".to_string(), String::new())),
-            Pattern::Int(v) => Ok((format!("({} == {}LL)", sv, v), String::new())),
+            Pattern::Int(_) if matches!(st, Ty::Opaque(_)) => Err(format!("integer pattern cannot match {:?}", st)),
+            Pattern::Int(v) => Ok((format!("({} == {})", sv, int_literal(*v)), String::new())),
             Pattern::Bool(b) => Ok((format!("({} == {})", sv, b), String::new())),
             Pattern::Str(s) => Ok((
                 format!("keel_str_eq({}, KEEL_STR(\"{}\"))", sv, escape_c_str(s)),
@@ -4714,7 +6451,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     _ => Ty::Int,
                 };
                 if b == "_" {
-                    return Ok((format!("{}.is_some", sv), String::new()));
+                    return Ok((Self::option_test(sv, &inner), String::new()));
                 }
                 let vn = format!("v_{}_{}", sanitize_c_ident(b), self.next_tmp());
                 let ct = self.c_type(&inner);
@@ -4722,15 +6459,18 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     b.clone(),
                     LocalVar {
                         c_name: vn.clone(),
-                        ty: inner,
+                        ty: inner.clone(),
                         is_mut: false,
                         is_ptr: false,
                         drop_skip_var: String::new(),
                     },
                 );
-                Ok((format!("{}.is_some", sv), format!("{} {} = {}.val;\n", ct, vn, sv)))
+                Ok((Self::option_test(sv, &inner), format!("{} {} = {};\n", ct, vn, Self::option_value(sv, &inner))))
             }
-            Pattern::None => Ok((format!("(!{}.is_some)", sv), String::new())),
+            Pattern::None => match st {
+                Ty::Option(inner) => Ok((format!("(!{})", Self::option_test(sv, inner)), String::new())),
+                _ => Err("None pattern requires an Option".to_string()),
+            },
             Pattern::Ok(b) => {
                 let inner = match st {
                     Ty::Result(i) => (**i).clone(),
@@ -4876,16 +6616,24 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         }
     }
 
+    fn emit_map_key(&mut self, args: &[CallArg], key_ty: &Ty) -> Result<(String, String), String> {
+        let arg = args.first().ok_or("missing collection key")?;
+        let (pre, value, ty) = self.emit_expr(&arg.value, Some(key_ty))?;
+        if ty != *key_ty { return Err(format!("expected collection key {:?}, got {:?}", key_ty, ty)); }
+        Ok((pre, value))
+    }
+
     fn pack_map_val(&mut self, pre: &mut String, vc: &str, vt: &Ty) -> String {
         match vt {
             Ty::Int | Ty::Bool | Ty::Byte | Ty::Unit => format!("(int64_t)({})", vc),
             _ => {
                 let ct = self.c_type(vt);
                 let bv = format!("__mb_{}", self.next_tmp());
-                pre.push_str(&format!(
-                    "{} *{} = ({} *)keel_alloc(sizeof({}));\n*{} = {};\n",
-                    ct, bv, ct, ct, bv, vc
-                ));
+                let alloc = if self.has_ownership(vt) {
+                    let hook = self.ownership_hook(vt, "drop");
+                    format!("keel_map_value_alloc(sizeof({}), {})", ct, hook)
+                } else { format!("keel_alloc(sizeof({}))", ct) };
+                pre.push_str(&format!("{} *{} = {};\n*{} = {};\n", ct, bv, alloc, bv, vc));
                 format!("(int64_t)(intptr_t){}", bv)
             }
         }
@@ -4901,6 +6649,25 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 format!("(*({} *)(intptr_t){})", ct, raw_var)
             }
         }
+    }
+}
+
+fn contains_opaque(ty: &Ty) -> bool {
+    match ty {
+        Ty::Opaque(_) => true,
+        Ty::List(t) | Ty::Map(t, _) | Ty::Option(t) | Ty::Result(t) | Ty::Boxed(t)
+        | Ty::Protected(_, t) | Ty::Shared(t) | Ty::Own(t) | Ty::Weak(t) | Ty::Vec(t) | Ty::HeapMap(t, _) | Ty::HeapSet(t) => contains_opaque(t),
+        Ty::Tuple(ts) => ts.iter().any(contains_opaque),
+        Ty::Fn(ps, ret) => ps.iter().any(contains_opaque) || contains_opaque(ret),
+        _ => false,
+    }
+}
+
+fn int_literal(value: i64) -> String {
+    if value == i64::MIN {
+        "INT64_MIN".to_string()
+    } else {
+        format!("{}LL", value)
     }
 }
 

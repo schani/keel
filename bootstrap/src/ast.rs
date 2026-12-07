@@ -20,6 +20,7 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     TypeAlias(TypeAliasDecl),
+    OpaqueType(OpaqueTypeDecl),
     Capability(CapDecl),
     Impl(ImplDecl),
     ExternFn(ExternFnDecl),
@@ -36,6 +37,12 @@ pub struct TypeAliasDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct OpaqueTypeDecl {
+    pub is_pub: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConstDecl {
     pub is_pub: bool,
     pub name: String,
@@ -47,6 +54,7 @@ pub struct ConstDecl {
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub is_pub: bool,
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
@@ -59,6 +67,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone)]
 pub struct ExternFnDecl {
     pub is_pub: bool,
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub c_name: String,
     pub params: Vec<Param>,
@@ -289,6 +298,7 @@ pub enum Expr {
         line: usize,
     },
     Block(Block),
+    Unsafe(Block),
     Try {
         expr: Box<Expr>,
         line: usize,

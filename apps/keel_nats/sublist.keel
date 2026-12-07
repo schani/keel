@@ -3,288 +3,219 @@ module sublist
 import protocol
 import types
 
-// High-performance NATS subject routing table in pure Keel:
-// - O(1) hash map fast path for exact subjects with pre-indexed normal + queue buckets
-// - Recursive token trie for wildcard subscriptions ('*' and '>')
-
 pub struct ExactBucket {
-    normal: SharedVec[Shared[types.Sub]]
-    qmap: SharedMap[String, SharedVec[Shared[types.Sub]]]
-    qvecs: SharedVec[SharedVec[Shared[types.Sub]]]
+    subject: String
+    normal: Vec[Shared[types.Sub]]
+    qmap: HeapMap[String, Int]
+    qvecs: Vec[Vec[Shared[types.Sub]]]
 }
 
 pub struct TrieNode {
-    children: SharedMap[String, Shared[TrieNode]]
-    star: Option[Shared[TrieNode]]
-    pwc_subs: SharedVec[Shared[types.Sub]]
-    subs: SharedVec[Shared[types.Sub]]
+    children: Option[HeapMap[String, Int]]
+    star: Int
+    pwc_subs: Option[Vec[Shared[types.Sub]]]
+    subs: Option[Vec[Shared[types.Sub]]]
 }
 
 pub struct Sublist {
-    exact_map: SharedMap[String, Shared[ExactBucket]]
+    exact_map: HeapMap[String, Int]
+    buckets: Vec[Own[ExactBucket]]
     wild_count: Int
-    root: Shared[TrieNode]
+    nodes: Vec[Option[Own[TrieNode]]]
+    vacant: Vec[Int]
 }
 
-fn new_trie_node() -> Shared[TrieNode] {
-    Shared.new(TrieNode {
-        children: SharedMap.null(),
-        star: None,
-        pwc_subs: SharedVec.null(),
-        subs: SharedVec.null()
-    })
+fn new_trie_node() -> Own[TrieNode] {
+    Own.new(TrieNode { children: None, star: -1, pwc_subs: None, subs: None })
 }
 
-pub fn new_sublist() -> Shared[Sublist] {
-    Shared.new(Sublist {
-        exact_map: SharedMap.new(),
-        wild_count: 0,
-        root: new_trie_node()
-    })
+pub fn new_sublist() -> Sublist {
+    let nodes: Vec[Option[Own[TrieNode]]] = Vec.new()
+    nodes.push(Some(new_trie_node()))
+    Sublist {
+        exact_map: HeapMap.new(), buckets: Vec.new(), wild_count: 0, nodes: nodes, vacant: Vec.new()
+    }
 }
 
 impl Sublist {
-    pub fn has_wildcards(mut self) -> Bool {
-        self.wild_count > 0
-    }
+    pub fn has_wildcards(self) -> Bool { self.wild_count > 0 }
 
-    pub fn exact_bucket(mut self, subject: String) -> Option[Shared[ExactBucket]] {
-        self.exact_map.get(subject)
+    pub fn bucket_index(self, subject: String) -> Int {
+        self.exact_map.get_or(subject, -1)
     }
 
     pub fn insert(mut self, sub: Shared[types.Sub]) {
         let subject = sub.subject
-        let queue = sub.queue
-        if !protocol.has_wildcard(subject) {
-            let bkt = if let Some(b) = self.exact_map.get(subject) {
-                b
-            } else {
-                let nb = Shared.new(ExactBucket {
-                    normal: SharedVec.new(),
-                    qmap: SharedMap.new(),
-                    qvecs: SharedVec.new()
-                })
-                self.exact_map.set(subject, nb)
-                nb
-            }
-            if queue.len() == 0 {
-                bkt.normal.push(sub)
-            } else {
-                let mut qv = bkt.qmap.get(queue)
-                if qv.is_null() {
-                    qv = SharedVec.new()
-                    bkt.qmap.set(queue, qv)
-                    bkt.qvecs.push(qv)
-                }
-                qv.push(sub)
-            }
+        if protocol.has_wildcard(subject) {
+            self.insert_trie(subject.split("."), sub)
+            self.wild_count += 1
             return
         }
 
-        // Wildcard insert into token trie
-        let mut node = self.root
-        for tok in subject.split(".") {
-            if tok == ">" {
-                if node.pwc_subs.is_null() {
-                    node.pwc_subs = SharedVec.new()
-                }
-                node.pwc_subs.push(sub)
-                self.wild_count += 1
-                return
-            } else if tok == "*" {
-                node = if let Some(st) = node.star {
-                    st
-                } else {
-                    let nt = new_trie_node()
-                    node.star = Some(nt)
-                    nt
-                }
-            } else {
-                if node.children.is_null() {
-                    node.children = SharedMap.new()
-                }
-                node = if let Some(ch) = node.children.get(tok) {
-                    ch
-                } else {
-                    let nt = new_trie_node()
-                    node.children.set(tok, nt)
-                    nt
-                }
+        let mut i = self.bucket_index(subject)
+        if i < 0 {
+            i = self.buckets.len()
+            self.buckets.push(Own.new(ExactBucket {
+                subject: subject, normal: Vec.new(), qmap: HeapMap.new(), qvecs: Vec.new()
+            }))
+            self.exact_map.set(subject, i)
+        }
+        let bkt = self.buckets[i]
+        if sub.queue.len() == 0 {
+            bkt.normal.push(sub)
+        } else {
+            let mut q = bkt.qmap.get_or(sub.queue, -1)
+            if q < 0 {
+                q = bkt.qvecs.len()
+                bkt.qmap.set(sub.queue, q)
+                bkt.qvecs.push(Vec.new())
             }
+            bkt.qvecs[q].push(sub)
         }
-        if node.subs.is_null() {
-            node.subs = SharedVec.new()
-        }
-        node.subs.push(sub)
-        self.wild_count += 1
     }
 
     pub fn remove(mut self, sub: Shared[types.Sub]) {
         let subject = sub.subject
-        let queue = sub.queue
-        if !protocol.has_wildcard(subject) {
-            if let Some(bkt) = self.exact_map.get(subject) {
-                if queue.len() == 0 {
-                    let _ = bkt.normal.remove_val(sub)
-                } else {
-                    let qv = bkt.qmap.get(queue)
-                    if !qv.is_null() {
-                        let _ = qv.remove_val(sub)
-                        if qv.is_empty() {
-                            bkt.qmap.del(queue)
-                            let _ = bkt.qvecs.remove_val(qv)
-                            qv.free()
-                        }
-                    }
-                }
-                if bkt.normal.is_empty() && bkt.qvecs.is_empty() {
-                    self.exact_map.del(subject)
-                    bkt.free()
-                }
-            }
+        if protocol.has_wildcard(subject) {
+            if self.remove_trie(subject.split("."), sub) { self.wild_count -= 1 }
             return
         }
 
-        let tokens = subject.split(".")
-        if remove_trie_iter(self.root, tokens, sub) && self.wild_count > 0 {
-            self.wild_count -= 1
-        }
-    }
-}
-
-fn trie_node_is_empty(node: Shared[TrieNode]) -> Bool {
-    if node.star.is_some() { return false }
-    if !node.subs.is_null() && !node.subs.is_empty() { return false }
-    if !node.pwc_subs.is_null() && !node.pwc_subs.is_empty() { return false }
-    if !node.children.is_null() && node.children.len() > 0 { return false }
-    true
-}
-
-fn remove_trie_iter(root: Shared[TrieNode], tokens: List[String], sub: Shared[types.Sub]) -> Bool {
-    let n = tokens.len()
-    let mut parents: List[Shared[TrieNode]] = List.new()
-    let mut edge_toks: List[String] = List.new()
-    let mut children: List[Shared[TrieNode]] = List.new()
-
-    let mut node = root
-    let mut removed = false
-    let mut i = 0
-    while i < n {
-        let tok = tokens.get(i)
-        if tok == ">" {
-            if !node.pwc_subs.is_null() {
-                removed = node.pwc_subs.remove_val(sub)
-                if removed && node.pwc_subs.is_empty() {
-                    node.pwc_subs.free()
-                    node.pwc_subs = SharedVec.null()
+        let i = self.bucket_index(subject)
+        if i < 0 { return }
+        let bkt = self.buckets[i]
+        if sub.queue.len() == 0 {
+            let _ = bkt.normal.remove_val(sub)
+        } else {
+            let q = bkt.qmap.get_or(sub.queue, -1)
+            if q >= 0 {
+                let members = bkt.qvecs[q]
+                let _ = members.remove_val(sub)
+                if members.is_empty() {
+                    let last = bkt.qvecs.len() - 1
+                    if last != q { bkt.qmap.set(bkt.qvecs[last][0].queue, q) }
+                    bkt.qmap.del(sub.queue)
+                    bkt.qvecs.remove_swap(q)
                 }
             }
-            break
         }
-        let next_opt: Option[Shared[TrieNode]] = if tok == "*" {
-            node.star
-        } else if !node.children.is_null() {
-            node.children.get(tok)
-        } else {
-            None
-        }
-        if let Some(next) = next_opt {
-            parents.push(node)
-            edge_toks.push(tok)
-            children.push(next)
-            node = next
-            i += 1
-        } else {
-            return false
+        if bkt.normal.is_empty() && bkt.qvecs.is_empty() {
+            let last = self.buckets.len() - 1
+            if last != i { self.exact_map.set(self.buckets[last].subject, i) }
+            self.exact_map.del(subject)
+            self.buckets.remove_swap(i)
         }
     }
-    if i == n {
-        if !node.subs.is_null() {
-            removed = node.subs.remove_val(sub)
-            if removed && node.subs.is_empty() {
-                node.subs.free()
-                node.subs = SharedVec.null()
-            }
-        }
-    }
-    if !removed {
-        return false
-    }
-    let mut k = parents.len() - 1
-    while k >= 0 {
-        let child = children.get(k)
-        if !trie_node_is_empty(child) {
-            break
-        }
-        let mut parent = parents.get(k)
-        let tok = edge_toks.get(k)
-        if tok == "*" {
-            parent.star = None
-            child.free()
-        } else {
-            parent.children.del(tok)
-            child.free()
-            if parent.children.len() == 0 {
-                parent.children.free()
-                parent.children = SharedMap.null()
-            }
-        }
-        k -= 1
-    }
-    true
-}
 
-fn match_trie_iter(root: Shared[TrieNode], tokens: List[String],
-                   inout out: List[Shared[types.Sub]]) {
-    let n = tokens.len()
-    let mut stack_nodes: List[Shared[TrieNode]] = List.new()
-    let mut stack_idx: List[Int] = List.new()
-    stack_nodes.push(root)
-    stack_idx.push(0)
-    while stack_nodes.len() > 0 {
-        let top = stack_nodes.len() - 1
-        let node = stack_nodes.get(top)
-        let idx = stack_idx.get(top)
-        let _ = stack_nodes.pop()
-        let _ = stack_idx.pop()
+    fn alloc_node(mut self) -> Int {
+        if self.vacant.is_empty() {
+            let slot = self.nodes.len()
+            self.nodes.push(Some(new_trie_node()))
+            return slot
+        }
+        let last = self.vacant.len() - 1
+        let slot = self.vacant[last]
+        self.vacant.remove_swap(last)
+        self.nodes.set(slot, Some(new_trie_node()))
+        slot
+    }
 
-        if idx >= n {
-            for sub in node.subs {
-                out.push(sub)
+    fn insert_trie(mut self, tokens: List[String], sub: Shared[types.Sub]) {
+        let mut slot = 0
+        for tok in tokens {
+            let node = self.nodes[slot].unwrap()
+            if tok == ">" {
+                if node.pwc_subs.is_none() { node.pwc_subs = Some(Vec.new()) }
+                node.pwc_subs.unwrap().push(sub)
+                return
             }
-            continue
-        }
-        for sub in node.pwc_subs {
-            out.push(sub)
-        }
-        if !node.children.is_null() {
-            if let Some(next) = node.children.get(tokens.get(idx)) {
-                stack_nodes.push(next)
-                stack_idx.push(idx + 1)
+            let mut child = node.star
+            if tok != "*" {
+                if node.children.is_none() { node.children = Some(HeapMap.new()) }
+                child = node.children.unwrap().get_or(tok, -1)
             }
+            if child < 0 {
+                child = self.alloc_node()
+                let parent = self.nodes[slot].unwrap()
+                if tok == "*" { parent.star = child } else { parent.children.unwrap().set(tok, child) }
+            }
+            slot = child
         }
-        if let Some(st) = node.star {
-            stack_nodes.push(st)
-            stack_idx.push(idx + 1)
-        }
+        let leaf = self.nodes[slot].unwrap()
+        if leaf.subs.is_none() { leaf.subs = Some(Vec.new()) }
+        leaf.subs.unwrap().push(sub)
     }
-}
 
-pub fn match_all(sl: Shared[Sublist], subject: String) -> List[Shared[types.Sub]] {
-    let mut out: List[Shared[types.Sub]] = List.new()
-    if let Some(bkt) = sl.exact_bucket(subject) {
-        for sub in bkt.normal {
-            out.push(sub)
+    fn remove_trie(mut self, tokens: List[String], sub: Shared[types.Sub]) -> Bool {
+        let mut path = [0]
+        let mut slot = 0
+        let mut wildcard = false
+        for tok in tokens {
+            if tok == ">" { wildcard = true; break }
+            let node = self.nodes[slot].unwrap()
+            slot = if tok == "*" { node.star } else if let Some(children) = node.children {
+                children.get_or(tok, -1)
+            } else { -1 }
+            if slot < 0 { return false }
+            path.push(slot)
         }
-        for qv in bkt.qvecs {
-            for sub in qv {
-                out.push(sub)
+        let leaf = self.nodes[slot].unwrap()
+        if wildcard {
+            if let Some(subs) = leaf.pwc_subs {
+                if !subs.remove_val(sub) { return false }
+                if subs.is_empty() { leaf.pwc_subs = None }
+            } else { return false }
+        } else {
+            if let Some(subs) = leaf.subs {
+                if !subs.remove_val(sub) { return false }
+                if subs.is_empty() { leaf.subs = None }
+            } else { return false }
+        }
+        let mut i = path.len() - 1
+        while i > 0 {
+            let child = self.nodes[path[i]].unwrap()
+            if child.star >= 0 || child.children.is_some() || child.subs.is_some() || child.pwc_subs.is_some() { break }
+            let parent = self.nodes[path[i - 1]].unwrap()
+            let tok = tokens[i - 1]
+            if tok == "*" { parent.star = -1 } else {
+                let children = parent.children.unwrap()
+                children.del(tok)
+                if children.is_empty() { parent.children = None }
             }
+            self.nodes.set(path[i], None)
+            self.vacant.push(path[i])
+            i -= 1
+        }
+        true
+    }
+
+    pub fn match_trie(self, tokens: List[String], inout out: List[Shared[types.Sub]]) {
+        let mut stack = [(0, 0)]
+        while stack.len() > 0 {
+            let (slot, i) = stack.pop()
+            let node = self.nodes[slot].unwrap()
+            if i == tokens.len() {
+                if let Some(subs) = node.subs { for sub in subs { out.push(sub) } }
+                continue
+            }
+            if let Some(subs) = node.pwc_subs { for sub in subs { out.push(sub) } }
+            if let Some(children) = node.children {
+                let child = children.get_or(tokens[i], -1)
+                if child >= 0 { stack.push((child, i + 1)) }
+            }
+            if node.star >= 0 { stack.push((node.star, i + 1)) }
         }
     }
-    if sl.has_wildcards() {
-        let tokens = subject.split(".")
-        match_trie_iter(sl.root, tokens, inout out)
+
+    pub fn match_all(self, subject: String) -> List[Shared[types.Sub]] {
+        let mut out: List[Shared[types.Sub]] = List.new()
+        let i = self.bucket_index(subject)
+        if i >= 0 {
+            let bkt = self.buckets[i]
+            for sub in bkt.normal { out.push(sub) }
+            for qv in bkt.qvecs { for sub in qv { out.push(sub) } }
+        }
+        if self.has_wildcards() { self.match_trie(subject.split("."), inout out) }
+        out
     }
-    out
 }

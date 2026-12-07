@@ -157,22 +157,29 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> Result<Item, String> {
-        let is_pub = self.eat(&TokenKind::Pub);
+        let (is_pub, attrs) = self.parse_item_prefix()?;
         let t = self.peek().clone();
         match &t.kind {
-            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(is_pub)?)),
+            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(is_pub, attrs)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(is_pub)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(is_pub)?)),
             TokenKind::Capability => Ok(Item::Capability(self.parse_capability(is_pub)?)),
             TokenKind::Impl => Ok(Item::Impl(self.parse_impl()?)),
-            TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn(is_pub)?)),
+            TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn(is_pub, attrs)?)),
             TokenKind::Test => Ok(Item::Test(self.parse_test()?)),
             TokenKind::Let => Ok(Item::Const(self.parse_const(is_pub)?)),
             TokenKind::Ident(s) if s == "const" => {
                 self.bump();
                 Ok(Item::Const(self.parse_const_after_kw(is_pub, t.line)?))
             }
-            TokenKind::Ident(s) if s == "type" => {
+            TokenKind::Opaque => {
+                self.bump();
+                self.expect(&TokenKind::Type, "'type'")?;
+                let name = self.expect_ident()?;
+                self.skip_semis();
+                Ok(Item::OpaqueType(OpaqueTypeDecl { is_pub, name }))
+            }
+            TokenKind::Type => {
                 self.bump();
                 let name = self.expect_ident()?;
                 self.expect(&TokenKind::Eq, "'='")?;
@@ -214,7 +221,7 @@ impl Parser {
         })
     }
 
-    fn parse_extern_fn(&mut self, is_pub: bool) -> Result<ExternFnDecl, String> {
+    fn parse_extern_fn(&mut self, is_pub: bool, attrs: Vec<Attr>) -> Result<ExternFnDecl, String> {
         let line = self.peek().line;
         self.expect(&TokenKind::Extern, "'extern'")?;
         let abi = match self.peek().kind.clone() {
@@ -244,6 +251,7 @@ impl Parser {
         self.skip_semis();
         Ok(ExternFnDecl {
             is_pub,
+            attrs,
             name,
             c_name,
             params,
@@ -252,7 +260,7 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
+    fn parse_fn(&mut self, is_pub: bool, attrs: Vec<Attr>) -> Result<FnDecl, String> {
         let line = self.peek().line;
         self.expect(&TokenKind::Fn, "'fn'")?;
         let name = self.expect_ident()?;
@@ -280,6 +288,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(FnDecl {
             is_pub,
+            attrs,
             name,
             type_params,
             params,
@@ -329,10 +338,23 @@ impl Parser {
         Ok(params)
     }
 
+    fn parse_item_prefix(&mut self) -> Result<(bool, Vec<Attr>), String> {
+        let mut attrs = self.parse_attrs()?;
+        let is_pub = self.eat(&TokenKind::Pub);
+        if is_pub {
+            attrs.extend(self.parse_attrs()?);
+        }
+        Ok((is_pub, attrs))
+    }
+
     fn parse_attrs(&mut self) -> Result<Vec<Attr>, String> {
         let mut attrs = Vec::new();
         while self.eat(&TokenKind::At) {
-            let name = self.expect_ident()?;
+            let name = if self.eat(&TokenKind::Unsafe) {
+                "unsafe".to_string()
+            } else {
+                self.expect_ident()?
+            };
             let mut args = Vec::new();
             if self.eat(&TokenKind::LParen) {
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -475,8 +497,8 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let is_pub = self.eat(&TokenKind::Pub);
-            methods.push(self.parse_fn(is_pub)?);
+            let (is_pub, attrs) = self.parse_item_prefix()?;
+            methods.push(self.parse_fn(is_pub, attrs)?);
             self.skip_semis();
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
@@ -558,6 +580,9 @@ impl Parser {
             self.expect(&TokenKind::RBracket, "']'")?;
         }
 
+        if matches!(name.as_str(), "SharedVec" | "SharedMap" | "SharedIntMap" | "SharedSet") {
+            return Err(format!("{} has been replaced by Vec, HeapMap, or HeapSet", name));
+        }
         let mut ty = if name == "Unit" {
             TypeExpr::Unit
         } else if name == "Option" && args.len() == 1 {
@@ -1021,7 +1046,7 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         let line = self.peek().line;
-        if self.eat(&TokenKind::Minus) {
+        if !matches!(self.peek_at(1).kind, TokenKind::IntMinMagnitude) && self.eat(&TokenKind::Minus) {
             let e = self.parse_unary()?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
@@ -1158,6 +1183,12 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let t = self.peek().clone();
         match t.kind {
+            TokenKind::Minus if matches!(self.peek_at(1).kind, TokenKind::IntMinMagnitude) => {
+                self.bump();
+                self.bump();
+                Ok(Expr::Int(i64::MIN))
+            }
+            TokenKind::IntMinMagnitude => Err(format!("{}:{}: integer literal out of range", t.line, t.col)),
             TokenKind::Int(v) => {
                 self.bump();
                 Ok(Expr::Int(v))
@@ -1239,6 +1270,10 @@ impl Parser {
                 })
             }
             TokenKind::LBrace => Ok(Expr::Block(self.parse_block()?)),
+            TokenKind::Unsafe => {
+                self.bump();
+                Ok(Expr::Unsafe(self.parse_block()?))
+            }
             TokenKind::If => self.parse_if(),
             TokenKind::Match => self.parse_match(),
             TokenKind::With => self.parse_with(),
@@ -1378,12 +1413,13 @@ impl Parser {
             }
             TokenKind::Minus => {
                 self.bump();
-                if let TokenKind::Int(v) = self.bump().kind {
-                    Ok(Pattern::Int(-v))
-                } else {
-                    Err(format!("{}: expected integer after '-' in pattern", t.line))
+                match self.bump().kind {
+                    TokenKind::Int(v) => Ok(Pattern::Int(-v)),
+                    TokenKind::IntMinMagnitude => Ok(Pattern::Int(i64::MIN)),
+                    _ => Err(format!("{}: expected integer after '-' in pattern", t.line)),
                 }
             }
+            TokenKind::IntMinMagnitude => Err(format!("{}:{}: integer literal out of range", t.line, t.col)),
             TokenKind::True => {
                 self.bump();
                 Ok(Pattern::Bool(true))

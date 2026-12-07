@@ -8,10 +8,12 @@ import std.cli
 import std.net
 import std.lmdb
 import obkv
+import roaring
 import text
 import docjson
 import filter
 import index
+import lmdb_write
 import engine
 
 // Keel Meilisearch v1.x Search Server — pure Keel, multi-core kqueue fibers,
@@ -223,8 +225,9 @@ fn handle_sub_setting(eng: Shared[engine.Engine], uid: String, method: String,
     }
 
     let val_json = if method == "DELETE" { reset_val } else { body.trim() }
-    let wrapped = "{" + json.escape(key) + ":" + val_json + "}"
-    let task_info = engine.apply_settings_json(eng, uid, wrapped)
+    let mut wrapped = json.ObjBuilder.new()
+    wrapped.raw_field(key, val_json)
+    let task_info = engine.apply_settings_json(eng, uid, wrapped.finish())
     http.json_resp(202, task_info)
 }
 
@@ -253,18 +256,17 @@ fn handle_multi_search(eng: Shared[engine.Engine], body: String) -> http.Respons
             return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         }
         let idx = idx_opt.unwrap()
-        let sp = parse_search_params_json(qv, body)
-        let sr = index.search_json(idx, sp)
+        let sr = index.search_json(idx, parse_search_params_json(qv, body))
         if sr.is_err() {
             let e = sr.error()
             return meili_err_resp(400, e.code, e.public_msg, "invalid_request")
         }
         let res_s = sr.unwrap()
         // Inject "indexUid":"<uid>" into each result object
-        if emitted > 0 { out.push_byte(b',' as Int) }
+        if emitted > 0 { out.push_byte(b',') }
         out.push("{\"indexUid\":")
         out.push(json.escape(uid))
-        out.push_byte(b',' as Int)
+        out.push_byte(b',')
         out.push(res_s.slice(1, res_s.len()))
         emitted += 1
     }
@@ -303,20 +305,20 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     }
 
     if method == "GET" && path == "/stats" {
-        eng.rw.rlock()
-        let keys = eng.indexes.keys()
+        let indexes = eng.indexes.read()
+        let keys = indexes.keys()
         let mut idx_buf = Buf.new(256)
-        idx_buf.push_byte(b'{' as Int)
+        idx_buf.push_byte(b'{')
         for i in 0..keys.len() {
             let k = keys.get(i)
-            let idx = eng.indexes.get(k)
-            if i > 0 { idx_buf.push_byte(b',' as Int) }
+            let idx = indexes.get(k).unwrap()
+            if i > 0 { idx_buf.push_byte(b',') }
             idx_buf.push(json.escape(k))
-            idx_buf.push_byte(b':' as Int)
+            idx_buf.push_byte(b':')
             idx_buf.push(engine.index_stats_json(idx))
         }
-        idx_buf.push_byte(b'}' as Int)
-        eng.rw.runlock()
+        idx_buf.push_byte(b'}')
+        indexes.unlock()
         let db_sz = engine.total_db_size_bytes(eng)
         let mut ob = json.ObjBuilder.new()
         ob.int_field("databaseSize", db_sz)
@@ -326,25 +328,25 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     }
 
     if method == "POST" && path == "/multi-search" {
-        return handle_multi_search(eng, req.body)
+        return handle_multi_search(eng, req.body.copy())
     }
 
     // Tasks API: GET /tasks and GET /tasks/:uid
     if method == "GET" && path == "/tasks" {
-        eng.rw.rlock()
-        let total = eng.tasks.len()
+        let tasks = eng.tasks.lock()
+        let total = tasks.records.len()
         let mut out = Buf.new(1024)
         out.push("{\"results\":[")
         let limit = (req.query_param("limit") ?? "20").to_int() ?? 20
         let mut emitted = 0
         let mut i = total - 1
         while i >= 0 && emitted < limit {
-            if emitted > 0 { out.push_byte(b',' as Int) }
-            out.push(engine.task_to_json(eng.tasks[i]))
+            if emitted > 0 { out.push_byte(b',') }
+            out.push(engine.task_to_json(tasks.records[i]))
             emitted += 1
             i -= 1
         }
-        eng.rw.runlock()
+        tasks.unlock()
         out.push("],\"total\":")
         out.push_int(total)
         out.push(",\"limit\":")
@@ -368,18 +370,19 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     // Indexes collection: GET /indexes, POST /indexes
     if path == "/indexes" {
         if method == "GET" {
-            eng.rw.rlock()
-            let keys = eng.indexes.keys()
+            let indexes = eng.indexes.read()
+            let keys = indexes.keys()
             let mut out = Buf.new(512)
             out.push("{\"results\":[")
             for i in 0..keys.len() {
-                if i > 0 { out.push_byte(b',' as Int) }
-                out.push(engine.index_meta_json(eng.indexes.get(keys.get(i))))
+                if i > 0 { out.push_byte(b',') }
+                out.push(engine.index_meta_json(indexes.get(keys.get(i)).unwrap()))
             }
-            eng.rw.runlock()
+            let total = keys.len()
+            indexes.unlock()
             out.push("],\"offset\":0,\"limit\":20,\"total\":")
-            out.push_int(keys.len())
-            out.push_byte(b'}' as Int)
+            out.push_int(total)
+            out.push_byte(b'}')
             return http.ok_json(out.finish())
         }
         if method == "POST" {
@@ -437,21 +440,22 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
                 return meili_err_resp(404, "index_not_found", "Index `" + uid + "` not found.", "invalid_request")
             }
             let idx = idx_opt.unwrap()
-            let mut sp = index.default_search_params()
-            if method == "POST" {
+            let sr = index.search_json(idx, if method == "POST" {
                 if req.body.trim().len() > 0 {
-                    let pr = json.parse(req.body)
+                    let query = req.body.copy()
+                    let pr = json.parse(query)
                     if pr.is_err() {
                         return meili_err_resp(400, "malformed_payload", "invalid search JSON", "invalid_request")
                     }
-                    sp = parse_search_params_json(pr.unwrap(), req.body)
+                    parse_search_params_json(pr.unwrap(), query)
+                } else {
+                    index.default_search_params()
                 }
             } else if method == "GET" {
-                sp = parse_search_params_query(req)
+                parse_search_params_query(http.ParsedFrame { raw_query: req.raw_query.copy() })
             } else {
                 return meili_err_resp(405, "method_not_allowed", "method not allowed", "invalid_request")
-            }
-            let sr = index.search_json(idx, sp)
+            })
             if sr.is_err() {
                 let e = sr.error()
                 return meili_err_resp(400, e.code, e.public_msg, "invalid_request")
@@ -543,7 +547,7 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
                 return http.ok_json(engine.settings_to_json(idx))
             }
             if method == "PATCH" {
-                return http.json_resp(202, engine.apply_settings_json(eng, uid, req.body))
+                return http.json_resp(202, engine.apply_settings_json(eng, uid, req.body.copy()))
             }
             if method == "DELETE" {
                 return http.json_resp(202, engine.reset_settings(eng, uid))
@@ -560,22 +564,27 @@ fn dispatch(eng: Shared[engine.Engine], req: http.ParsedFrame) -> http.Response 
     meili_err_resp(404, "not_found", "route not found", "invalid_request")
 }
 
-// Per-connection HTTP/1.1 keep-alive fiber with O(1) arena reset after every request.
+// HTTP/1.1 keep-alive with per-request scratch space.
 fn handle_conn(eng: Shared[engine.Engine], fd: Int) {
+    let pending = net.bytesbuf(8192)
     while true {
-        let mut raised_limit = false
-        let req_opt = http.read_frame(fd, inout raised_limit)
-        match req_opt {
-            None => { break }
-            Some(req) => {
-                let ka = req.keep_alive
-                let resp = dispatch(eng, req)
-                if !http.write_response(fd, resp, ka) {
-                    break
+        arena {
+            let layout = http.read_layout(fd, pending)
+            if layout.end <= 0 { break }
+            if layout.large { os.arena_set_limit(0) }
+            let req_opt = http.parse_buffered_frame(pending.view(), layout)
+            match req_opt {
+                None => { break }
+                Some(req) => {
+                    let ka = req.keep_alive
+                    let resp = dispatch(eng, req)
+                    if !http.write_response(fd, resp, ka) {
+                        break
+                    }
+                    os.arena_set_limit(32 * 1024 * 1024)
+                    if !ka { break }
+                    pending.consume(layout.end)
                 }
-                os.arena_reset_current()
-                os.arena_set_limit(32 * 1024 * 1024)
-                if !ka { break }
             }
         }
     }
@@ -686,6 +695,18 @@ test "end-to-end indexing, typo search, prefix, filter, sort, and facets" {
     assert(r3.contains("\"facetDistribution\""))
 }
 
+test "deleted index handles stay closed after recreating the UID" {
+    let eng = engine.new_engine(":memory:", "", 0)
+    let old = engine.ensure_index_internal(eng, "books", "id")
+    let _ = engine.delete_index(eng, "books")
+    assert(engine.get_index(eng, "books").is_none())
+    let replacement = engine.ensure_index_internal(eng, "books", "id")
+    assert(old.uuid_bytes != replacement.uuid_bytes)
+    assert(index.search_json(old, index.default_search_params()).is_err())
+    assert(lmdb_write.update_primary_key(old, "title").is_err())
+    assert(index.search_json(replacement, index.default_search_params()).is_ok())
+}
+
 test "QueryGraph: phrases, word splitting, concatenation, attributesToSearchOn, rankingScore" {
     let eng = engine.new_engine(":memory:", "", 0)
     let _ = engine.create_index(eng, "films", "id")
@@ -756,19 +777,37 @@ test "QueryGraph: phrases, word splitting, concatenation, attributesToSearchOn, 
     assert(rrt.contains("\"hits\":[]"))
 }
 
+test "small CBO postings initialize and extend a sparse bitset" {
+    let mut words: List[Int] = List.new()
+    roaring.cbo_or_into_list_bitset(roaring.encode_cbo([31944, 32009]), inout words)
+    roaring.cbo_or_into_list_bitset(roaring.encode_cbo_one(7), inout words)
+    roaring.cbo_or_into_list_bitset(roaring.encode_cbo_one(65537), inout words)
+    let ids = roaring.list_bitset_to_ids(words)
+    assert_eq(ids.len(), 4)
+    assert_eq(ids.get(0), 7)
+    assert_eq(ids.get(1), 31944)
+    assert_eq(ids.get(2), 32009)
+    assert_eq(ids.get(3), 65537)
+    let dense = roaring.dense_bitset_from_sorted([0, 63, 64, 65, 129, 131], 129)
+    assert_eq(dense.words.len(), 3)
+    assert_eq(dense.words[0], 1 | (1 << 63))
+    assert_eq(dense.words[1], 3)
+    assert_eq(dense.words[2], 2)
+}
+
 test "out-of-core spill-to-disk external merge-sort and update_files crash recovery" {
     let dir = "/tmp/keel_meili_test_spill_" + os.clock_unix_ns().to_string()
-    // Tiny 1024-byte memory cap across 300 docs forces multiple sorted spill runs on disk + external k-way merge!
-    let eng1 = engine.new_engine(dir, "", 1024)
+    // Enough distinct keys to cross a 4096-key merge batch boundary.
+    let eng1 = engine.new_engine(dir, "", 65536)
     let _ = engine.create_index(eng1, "books", "id")
     let mut batch = Buf.new(32768)
     batch.push("[")
-    for i in 0..300 {
+    for i in 0..4200 {
         if i > 0 { batch.push(",") }
         batch.push("{\"id\":")
-        batch.push_int(i + 1)
+        batch.push_int(i + 10001)
         batch.push(",\"title\":\"Chronicles of Adventure Volume ")
-        batch.push_int(i + 1)
+        batch.push_int(i + 10001)
         batch.push("\",\"overview\":\"Explorers discover ancient ruins across distant galaxies and forgotten stars\"}")
     }
     batch.push("]")
@@ -776,7 +815,10 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
 
     // Verify spill runs ACTUALLY fired and were cleaned up, and search works identically!
     let idx1 = engine.get_index(eng1, "books").unwrap()
-    assert(idx1.last_spill_runs > 0)
+    {
+        let write_state = idx1.write_mu.lock()
+        assert(write_state.last_spill_runs > 0)
+    }
     let leftovers = os.fs_list_dir(dir + "/update_files")
     for lf in leftovers {
         assert(!lf.starts_with("spill_"))
@@ -785,7 +827,9 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
     sp.q = "ancient ruins"
     let sr = index.search_json(idx1, sp).unwrap()
     assert(sr.contains("Chronicles of Adventure"))
-    assert(sr.contains("\"estimatedTotalHits\":300"))
+    assert(sr.contains("\"estimatedTotalHits\":1000"))
+    sp.q = "\"volume 14200\""
+    assert(index.search_json(idx1, sp).unwrap().contains("\"id\":14200"))
 
     // Plant:
     //  1) An orphan update_files/*.pending with NO matching enqueued task in tasks/all-tasks -> MUST be deleted, NOT replayed!
@@ -794,12 +838,14 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
     let orphan_payload = "T:9999\nbooks\nid\n0\n[{\"id\":888,\"title\":\"Orphan Ghost\",\"overview\":\"Must never be replayed\"}]"
     assert(os.fs_write_sync(dir + "/update_files/orphan_9999.pending", orphan_payload))
 
-    let mut ptxn = eng1.tasks_env.begin_rw().unwrap()
+    let tasks = eng1.tasks.lock()
+    let mut ptxn = tasks.env.begin_rw().unwrap()
     let t2_j = "{\"uid\":2,\"status\":\"enqueued\",\"enqueuedAt\":\"2026-01-01T00:00:00Z\",\"startedAt\":null,\"finishedAt\":null,\"error\":null,\"kind\":{\"documentAdditionOrUpdate\":{\"index_uid\":\"books\"}}}"
     let t10_j = "{\"uid\":10,\"status\":\"enqueued\",\"enqueuedAt\":\"2026-01-01T00:00:01Z\",\"startedAt\":null,\"finishedAt\":null,\"error\":null,\"kind\":{\"documentAdditionOrUpdate\":{\"index_uid\":\"books\"}}}"
     assert_eq(ptxn.put(eng1.db_all_tasks, obkv.key_u32_be(2), t2_j), 0)
     assert_eq(ptxn.put(eng1.db_all_tasks, obkv.key_u32_be(10), t10_j), 0)
     assert_eq(ptxn.commit(), 0)
+    tasks.unlock()
 
     let p2_payload = "T:2\nbooks\nid\n0\n[{\"id\":999,\"title\":\"Early Phoenix\",\"overview\":\"First version\"}]"
     let p10_payload = "T:10\nbooks\nid\n0\n[{\"id\":999,\"title\":\"Crash Recovered Phoenix\",\"overview\":\"Second version wins\"}]"
@@ -808,7 +854,10 @@ test "out-of-core spill-to-disk external merge-sort and update_files crash recov
 
     let eng2 = engine.new_engine(dir, "", 0)
     // Task history reloaded with true max_uid tracking (next_task_uid == 11)!
-    assert_eq(eng2.next_task_uid, 11)
+    {
+        let tasks = eng2.tasks.lock()
+        assert_eq(tasks.next_uid, 11)
+    }
     let t10_rec_opt = engine.get_task_by_uid(eng2, 10)
     assert(t10_rec_opt.is_some())
     let t10_rec = t10_rec_opt.unwrap()

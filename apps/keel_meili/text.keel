@@ -34,7 +34,7 @@ pub fn to_lower_ascii_unchecked(s: String) -> String {
     let n = s.len()
     let mut b = Buf.new(n)
     for i in 0..n {
-        b.push_byte(ascii_lower_byte(s[i]))
+        b.push_byte(ascii_lower_byte(s[i]) as Byte)
     }
     b.finish()
 }
@@ -91,19 +91,19 @@ fn utf8_next(s: String, pos: Int, n: Int) -> Utf8Step {
 
 fn push_utf8_cp(inout b: Buf, cp: Int) {
     if cp < 128 {
-        b.push_byte(cp)
+        b.push_byte(cp as Byte)
     } else if cp < 2048 {
-        b.push_byte(192 | (cp >> 6))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((192 | (cp >> 6)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else if cp < 65536 {
-        b.push_byte(224 | (cp >> 12))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((224 | (cp >> 12)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     } else {
-        b.push_byte(240 | (cp >> 18))
-        b.push_byte(128 | ((cp >> 12) & 63))
-        b.push_byte(128 | ((cp >> 6) & 63))
-        b.push_byte(128 | (cp & 63))
+        b.push_byte((240 | (cp >> 18)) as Byte)
+        b.push_byte((128 | ((cp >> 12) & 63)) as Byte)
+        b.push_byte((128 | ((cp >> 6) & 63)) as Byte)
+        b.push_byte((128 | (cp & 63)) as Byte)
     }
 }
 
@@ -191,7 +191,7 @@ pub fn classify_cp(cp: Int) -> Int {
 fn push_norm_cp(inout b: Buf, cp: Int) {
     // ASCII fast path
     if cp < 128 {
-        if cp >= 65 && cp <= 90 { b.push_byte(cp + 32) } else { b.push_byte(cp) }
+        if cp >= 65 && cp <= 90 { b.push_byte((cp + 32) as Byte) } else { b.push_byte(cp as Byte) }
         return
     }
     // Combining marks -> strip
@@ -278,9 +278,9 @@ fn push_norm_cp(inout b: Buf, cp: Int) {
         return
     }
     // Fullwidth ASCII letters & digits
-    if cp >= 65296 && cp <= 65305 { b.push_byte(cp - 65248); return }                          // ０..９ -> 0..9
-    if cp >= 65313 && cp <= 65338 { b.push_byte(cp - 65216); return }                          // Ａ..Ｚ -> a..z
-    if cp >= 65345 && cp <= 65370 { b.push_byte(cp - 65248); return }                          // ａ..ｚ -> a..z
+    if cp >= 65296 && cp <= 65305 { b.push_byte((cp - 65248) as Byte); return }                          // ０..９ -> 0..9
+    if cp >= 65313 && cp <= 65338 { b.push_byte((cp - 65216) as Byte); return }                          // Ａ..Ｚ -> a..z
+    if cp >= 65345 && cp <= 65370 { b.push_byte((cp - 65248) as Byte); return }                          // ａ..ｚ -> a..z
 
     push_utf8_cp(inout b, cp)
 }
@@ -317,7 +317,7 @@ pub fn normalize_str(s: String) -> String {
     while i < n {
         let ch = (s[i] as Int) & 255
         if ch < 128 {
-            if ch >= 65 && ch <= 90 { b.push_byte(ch + 32) } else { b.push_byte(ch) }
+            if ch >= 65 && ch <= 90 { b.push_byte((ch + 32) as Byte) } else { b.push_byte(ch as Byte) }
             i += 1
         } else {
             let st = utf8_next(s, i, n)
@@ -367,13 +367,13 @@ pub fn tokenize(s: String) -> List[Token] {
             // Mixed ASCII + Unicode word (e.g. "Amélie", "Pokémon", "Léon")
             let mut wb = Buf.new(32)
             for k in start..i {
-                wb.push_byte(ascii_lower_byte(s[k]))
+                wb.push_byte(ascii_lower_byte(s[k]) as Byte)
             }
             while i < n {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if !is_ascii_word_byte(s[i]) { break }
-                    wb.push_byte(ascii_lower_byte(s[i]))
+                    wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                     i += 1
                 } else {
                     let st = utf8_next(s, i, n)
@@ -415,7 +415,7 @@ pub fn tokenize(s: String) -> List[Token] {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
-                        wb.push_byte(ascii_lower_byte(s[i]))
+                        wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                         i += 1
                     } else {
                         break
@@ -474,13 +474,13 @@ pub fn tokenize_words(s: String) -> List[String] {
             }
             let mut wb = Buf.new(32)
             for k in start..i {
-                wb.push_byte(ascii_lower_byte(s[k]))
+                wb.push_byte(ascii_lower_byte(s[k]) as Byte)
             }
             while i < n {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if !is_ascii_word_byte(s[i]) { break }
-                    wb.push_byte(ascii_lower_byte(s[i]))
+                    wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                     i += 1
                 } else {
                     let st = utf8_next(s, i, n)
@@ -516,7 +516,7 @@ pub fn tokenize_words(s: String) -> List[String] {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
-                        wb.push_byte(ascii_lower_byte(s[i]))
+                        wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                         i += 1
                     } else {
                         break
@@ -600,12 +600,12 @@ pub fn tokenize_for_indexing(s: String) -> List[String] {
                 continue
             }
             let mut wb = Buf.new(32)
-            for k in start..i { wb.push_byte(ascii_lower_byte(s[k])) }
+            for k in start..i { wb.push_byte(ascii_lower_byte(s[k]) as Byte) }
             while i < n {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if !is_ascii_word_byte(s[i]) { break }
-                    wb.push_byte(ascii_lower_byte(s[i]))
+                    wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                     i += 1
                 } else {
                     let st = utf8_next(s, i, n)
@@ -647,7 +647,7 @@ pub fn tokenize_for_indexing(s: String) -> List[String] {
                 let ch = (s[i] as Int) & 255
                 if ch < 128 {
                     if cat0 == CAT_LATIN && is_ascii_word_byte(s[i]) {
-                        wb.push_byte(ascii_lower_byte(s[i]))
+                        wb.push_byte(ascii_lower_byte(s[i]) as Byte)
                         i += 1
                     } else {
                         break

@@ -222,7 +222,7 @@ pub fn scan_object(s: String, n: Int, inout pos: Int) -> ParsedDoc ! Err {
             } else if arr_items.len() > 1 {
                 let mut text_buf = Buf.new(48)
                 for ai in 0..arr_items.len() {
-                    if ai > 0 { text_buf.push_byte(b' ' as Int) }
+                    if ai > 0 { text_buf.push_byte(b' ') }
                     text_buf.push(arr_items.get(ai))
                 }
                 arr_text = text_buf.finish()
@@ -334,16 +334,16 @@ pub fn scan_documents(raw: String) -> List[ParsedDoc] ! Err {
 // Rebuild canonical JSON from a list of ParsedFields (used for PUT partial document merges).
 pub fn build_doc_json(fields: List[ParsedField]) -> String {
     let mut b = Buf.new(256)
-    b.push_byte(b'{' as Int)
+    b.push_byte(b'{')
     let n = fields.len()
     for i in 0..n {
-        if i > 0 { b.push_byte(b',' as Int) }
+        if i > 0 { b.push_byte(b',') }
         let f = fields.get(i)
         b.push(json.escape(f.name))
-        b.push_byte(b':' as Int)
+        b.push_byte(b':')
         b.push(f.raw_val)
     }
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }
 
@@ -423,7 +423,7 @@ fn format_ranking_score(score: Float) -> String {
     let mut div = 1
     for _ in 1..digits { div = div * 10 }
     while div > 0 {
-        b.push_byte(48 + ((frac / div) % 10))
+        b.push_byte((48 + ((frac / div) % 10)) as Byte)
         div = div / 10
     }
     b.finish()
@@ -452,10 +452,10 @@ pub fn append_hit_json(out: Buf, raw_json: String,
         let rlen = raw_json.len()
         if rlen >= 2 && raw_json[rlen - 1] == b'}' {
             out.push(raw_json.slice(0, rlen - 1))
-            if rlen > 2 { out.push_byte(b',' as Int) }
+            if rlen > 2 { out.push_byte(b',') }
             out.push("\"_rankingScore\":")
             out.push(format_ranking_score(ranking_score))
-            out.push_byte(b'}' as Int)
+            out.push_byte(b'}')
             return
         }
     }
@@ -469,31 +469,31 @@ pub fn append_hit_json(out: Buf, raw_json: String,
     let hl_all = list_contains(highlight_attrs, "*")
     let crop_all = list_contains(crop_attrs, "*")
 
-    out.push_byte(b'{' as Int)
+    out.push_byte(b'{')
     let mut emitted = 0
     for f in doc.fields {
         let allow_disp = display_all || list_contains(displayed_attrs, f.name)
         let allow_ret = retrieve_all || list_contains(retrieve_attrs, f.name)
         if allow_disp && allow_ret {
-            if emitted > 0 { out.push_byte(b',' as Int) }
+            if emitted > 0 { out.push_byte(b',') }
             out.push(json.escape(f.name))
-            out.push_byte(b':' as Int)
+            out.push_byte(b':')
             out.push(f.raw_val)
             emitted += 1
         }
     }
 
     if want_hl || want_crop {
-        if emitted > 0 { out.push_byte(b',' as Int) }
+        if emitted > 0 { out.push_byte(b',') }
         out.push("\"_formatted\":{")
         let mut fem = 0
         for f in doc.fields {
             let allow_disp = display_all || list_contains(displayed_attrs, f.name)
             let allow_ret = retrieve_all || list_contains(retrieve_attrs, f.name)
             if !allow_disp || !allow_ret { continue }
-            if fem > 0 { out.push_byte(b',' as Int) }
+            if fem > 0 { out.push_byte(b',') }
             out.push(json.escape(f.name))
-            out.push_byte(b':' as Int)
+            out.push_byte(b':')
             let do_h = want_hl && (hl_all || list_contains(highlight_attrs, f.name))
             let do_c = want_crop && (crop_all || list_contains(crop_attrs, f.name))
             if f.kind == KIND_STR {
@@ -503,17 +503,17 @@ pub fn append_hit_json(out: Buf, raw_json: String,
                 )
                 out.push(json.escape(s))
             } else if f.kind == KIND_ARR {
-                out.push_byte(b'[' as Int)
+                out.push_byte(b'[')
                 let an = f.arr_items.len()
                 for ai in 0..an {
-                    if ai > 0 { out.push_byte(b',' as Int) }
+                    if ai > 0 { out.push_byte(b',') }
                     let s = text.highlight_and_crop(
                         f.arr_items.get(ai), q_words, do_h, pre_tag, post_tag,
                         do_c, crop_len, crop_marker, typo_enabled, one_typo, two_typos
                     )
                     out.push(json.escape(s))
                 }
-                out.push_byte(b']' as Int)
+                out.push_byte(b']')
             } else if f.kind == KIND_NUM || f.kind == KIND_BOOL {
                 out.push(json.escape(f.text))
             } else {
@@ -521,12 +521,12 @@ pub fn append_hit_json(out: Buf, raw_json: String,
             }
             fem += 1
         }
-        out.push_byte(b'}' as Int)
+        out.push_byte(b'}')
         emitted += 1
     }
 
     if show_positions {
-        if emitted > 0 { out.push_byte(b',' as Int) }
+        if emitted > 0 { out.push_byte(b',') }
         out.push("\"_matchesPosition\":{")
         let mut pem = 0
         for f in doc.fields {
@@ -535,32 +535,32 @@ pub fn append_hit_json(out: Buf, raw_json: String,
             if f.kind == KIND_STR {
                 let spans = text.find_matches(f.text, q_words, typo_enabled, one_typo, two_typos)
                 if spans.len() > 0 {
-                    if pem > 0 { out.push_byte(b',' as Int) }
+                    if pem > 0 { out.push_byte(b',') }
                     out.push(json.escape(f.name))
                     out.push(":[")
                     for si in 0..spans.len() {
-                        if si > 0 { out.push_byte(b',' as Int) }
+                        if si > 0 { out.push_byte(b',') }
                         let sp = spans.get(si)
                         out.push("{\"start\":")
                         out.push_int(sp.start)
                         out.push(",\"length\":")
                         out.push_int(sp.len)
-                        out.push_byte(b'}' as Int)
+                        out.push_byte(b'}')
                     }
-                    out.push_byte(b']' as Int)
+                    out.push_byte(b']')
                     pem += 1
                 }
             }
         }
-        out.push_byte(b'}' as Int)
+        out.push_byte(b'}')
         emitted += 1
     }
 
     if show_ranking_score {
-        if emitted > 0 { out.push_byte(b',' as Int) }
+        if emitted > 0 { out.push_byte(b',') }
         out.push("\"_rankingScore\":")
         out.push(format_ranking_score(ranking_score))
     }
 
-    out.push_byte(b'}' as Int)
+    out.push_byte(b'}')
 }

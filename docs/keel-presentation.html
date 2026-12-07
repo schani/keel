@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Keel — The Backend Language Without Compromises</title>
+<title>Keel — The Safe Backend Language Without Compromises</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -25,7 +25,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
     background: var(--card, #141821);
     border: 1px solid var(--border, #262c3a);
@@ -35,14 +35,15 @@
   .brand {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     font-weight: 700;
-    font-size: 13px;
+    font-size: 12.5px;
     letter-spacing: 0.02em;
+    white-space: nowrap;
   }
   .brand-mark {
-    width: 22px;
-    height: 22px;
+    width: 21px;
+    height: 21px;
     border-radius: 6px;
     background: var(--chart-1, #4f8cff);
     color: #0b0e14;
@@ -51,12 +52,12 @@
     justify-content: center;
     font-family: var(--font-mono, ui-monospace, monospace);
     font-weight: 800;
-    font-size: 13px;
+    font-size: 12px;
   }
   .pills {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     flex-wrap: wrap;
   }
   .pill {
@@ -65,10 +66,10 @@
     background: var(--secondary, #1c2230);
     color: var(--muted-foreground, #9aa4b8);
     font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
-    padding: 4px 8px;
-    border-radius: 6px;
+    padding: 3px 6px;
+    border-radius: 5px;
     cursor: pointer;
     transition: all 0.15s ease;
   }
@@ -81,22 +82,27 @@
     color: #0b0e14;
     border-color: var(--chart-1, #4f8cff);
   }
+  .pill.safety-pill:not(.active) {
+    border-color: rgba(52, 211, 153, 0.35);
+    color: var(--success, #34d399);
+  }
   .nav-controls {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
   .btn {
     appearance: none;
     border: 1px solid var(--border, #262c3a);
     background: var(--secondary, #1c2230);
     color: var(--foreground, #eef1f6);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
-    padding: 5px 11px;
+    padding: 4px 8px;
     border-radius: 6px;
     cursor: pointer;
     transition: all 0.15s ease;
+    white-space: nowrap;
   }
   .btn:hover:not(:disabled) {
     border-color: var(--chart-1, #4f8cff);
@@ -119,7 +125,7 @@
   .progress-fill {
     height: 100%;
     background: var(--chart-1, #4f8cff);
-    width: 11.1%;
+    width: 8.3%;
     transition: width 0.2s ease;
   }
 
@@ -154,6 +160,9 @@
     color: var(--chart-1, #4f8cff);
     margin-bottom: 6px;
   }
+  .slide-kicker.safety-kicker {
+    color: var(--success, #34d399);
+  }
   .slide-num {
     color: var(--muted-foreground, #9aa4b8);
   }
@@ -162,11 +171,11 @@
     line-height: 1.22;
     letter-spacing: -0.015em;
   }
-  h1 { font-size: 24px; font-weight: 800; }
-  h2 { font-size: 19px; font-weight: 700; }
+  h1 { font-size: 23px; font-weight: 800; }
+  h2 { font-size: 18.5px; font-weight: 700; }
   .lead {
-    margin: 0 0 16px 0;
-    font-size: 13.5px;
+    margin: 0 0 14px 0;
+    font-size: 13px;
     color: var(--muted-foreground, #9aa4b8);
   }
 
@@ -194,7 +203,7 @@
     background: var(--secondary, #1c2230);
     border: 1px solid var(--border, #262c3a);
     border-radius: 8px;
-    padding: 13px;
+    padding: 12px;
   }
   .panel-title {
     font-size: 12.5px;
@@ -222,6 +231,7 @@
     background: var(--card, #141821);
     border: 1px solid var(--border, #262c3a);
     color: var(--chart-1, #4f8cff);
+    white-space: nowrap;
   }
   .tag.good { color: var(--success, #34d399); }
   .tag.warn { color: var(--warning, #fbbf24); }
@@ -231,14 +241,15 @@
     background: var(--secondary, #1c2230);
     border: 1px solid var(--border, #262c3a);
     border-radius: 8px;
-    padding: 11px 12px;
+    padding: 10px 11px;
   }
   .stat-val {
     font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 800;
     color: var(--chart-1, #4f8cff);
   }
+  .stat-val.good { color: var(--success, #34d399); }
   .stat-lbl {
     font-size: 11px;
     color: var(--muted-foreground, #9aa4b8);
@@ -248,28 +259,33 @@
   /* Code blocks */
   pre {
     margin: 0;
-    padding: 12px;
+    padding: 11px;
     background: var(--code-background, #0d1017);
     border: 1px solid var(--border, #262c3a);
     border-radius: 8px;
     overflow-x: auto;
     font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 11.5px;
-    line-height: 1.5;
+    font-size: 11px;
+    line-height: 1.48;
     color: var(--foreground, #eef1f6);
+  }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.92em;
   }
   .kw { color: var(--chart-1, #60a5fa); font-weight: 600; }
   .ty { color: var(--chart-2, #34d399); }
   .st { color: var(--chart-3, #fbbf24); }
   .cm { color: var(--muted-foreground, #7c879d); }
   .at { color: var(--chart-4, #c084fc); font-weight: 600; }
+  .er { color: var(--destructive, #f87171); font-weight: 600; }
 
   /* Flow diagram */
   .flow {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
-    margin: 12px 0;
+    margin: 10px 0 12px 0;
   }
   @media (max-width: 580px) {
     .flow { grid-template-columns: 1fr; }
@@ -279,7 +295,6 @@
     border: 1px solid var(--border, #262c3a);
     border-radius: 8px;
     padding: 10px;
-    position: relative;
   }
   .flow-step .step-n {
     font-family: var(--font-mono, ui-monospace, monospace);
@@ -298,6 +313,65 @@
     color: var(--muted-foreground, #9aa4b8);
   }
 
+  /* Safety tier cards */
+  .tier-card {
+    background: var(--code-background, #0d1017);
+    border: 1px solid var(--border, #262c3a);
+    border-top: 2px solid var(--chart-1, #4f8cff);
+    border-radius: 8px;
+    padding: 11px;
+  }
+  .tier-card.t2 { border-top-color: var(--chart-2, #34d399); }
+  .tier-card.t3 { border-top-color: var(--chart-4, #c084fc); }
+  .tier-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 5px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .tier-types {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.5px;
+    color: var(--chart-2, #34d399);
+    margin-bottom: 6px;
+  }
+  .tier-card p {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--muted-foreground, #9aa4b8);
+  }
+
+  /* Rule list / compile-reject boxes */
+  .rule-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .rule-item {
+    background: var(--code-background, #0d1017);
+    border: 1px solid var(--border, #262c3a);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-size: 11.5px;
+  }
+  .rule-item strong {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    color: var(--foreground, #eef1f6);
+    margin-bottom: 2px;
+    font-size: 11.5px;
+  }
+  .rule-item span.desc {
+    color: var(--muted-foreground, #9aa4b8);
+    display: block;
+    font-size: 11px;
+  }
+
   /* Comparison tables */
   table {
     width: 100%;
@@ -308,12 +382,12 @@
     text-align: left;
     font-weight: 700;
     color: var(--muted-foreground, #9aa4b8);
-    padding: 7px 8px;
+    padding: 6px 8px;
     border-bottom: 1px solid var(--border, #262c3a);
     white-space: nowrap;
   }
   td {
-    padding: 7px 8px;
+    padding: 6px 8px;
     border-bottom: 1px solid var(--border, #262c3a);
     vertical-align: top;
   }
@@ -328,25 +402,25 @@
   .bad-txt { color: var(--destructive, #f87171); }
 
   /* Benchmark bars */
-  .bar-group { margin-bottom: 10px; }
+  .bar-group { margin-bottom: 9px; }
   .bar-group:last-child { margin-bottom: 0; }
   .bar-head {
     display: flex;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
-    margin-bottom: 4px;
+    margin-bottom: 3px;
   }
   .bar-row {
     display: grid;
-    grid-template-columns: 88px 1fr 74px;
+    grid-template-columns: 86px 1fr 72px;
     align-items: center;
     gap: 8px;
     margin-bottom: 3px;
-    font-size: 11px;
+    font-size: 10.5px;
   }
   .bar-track {
-    height: 10px;
+    height: 9px;
     background: var(--code-background, #0d1017);
     border-radius: 4px;
     overflow: hidden;
@@ -362,16 +436,16 @@
   .bullets {
     margin: 0;
     padding-left: 16px;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--muted-foreground, #9aa4b8);
   }
-  .bullets li { margin-bottom: 6px; }
+  .bullets li { margin-bottom: 5px; }
   .bullets li:last-child { margin-bottom: 0; }
   .bullets strong { color: var(--foreground, #eef1f6); }
 
   .callout {
     margin-top: 12px;
-    padding: 11px 13px;
+    padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid var(--border, #262c3a);
     background: var(--code-background, #0d1017);
@@ -379,6 +453,24 @@
     color: var(--foreground, #eef1f6);
   }
   .callout strong { color: var(--chart-1, #60a5fa); }
+  .callout.good-callout strong { color: var(--success, #34d399); }
+
+  .badge-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .badge {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--secondary, #1c2230);
+    border: 1px solid var(--border, #262c3a);
+    color: var(--success, #34d399);
+  }
 
   .footer-hint {
     display: flex;
@@ -396,7 +488,7 @@
   <div class="nav-bar">
     <div class="brand">
       <span class="brand-mark">K</span>
-      <span>Keel Language Deck</span>
+      <span>Keel Deck</span>
     </div>
     <div class="pills" id="pills" aria-label="Slides"></div>
     <div class="nav-controls">
@@ -408,105 +500,253 @@
   <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
 
   <div class="slides" id="slides">
-    <!-- SLIDE 1: TITLE & THESIS -->
+    <!-- SLIDE 1: OVERVIEW -->
     <section class="slide active" data-title="Overview">
-      <div class="slide-kicker"><span>01 · The Problem &amp; Thesis</span><span class="slide-num">1 / 9</span></div>
-      <h1>Keel: The Backend Language Without Compromises</h1>
-      <p class="lead">Every mainstream backend language forces an ugly trade-off between throughput, tail latency, memory, compile speed, and clarity. Keel eliminates the trade-off by designing specifically for network services.</p>
+      <div class="slide-kicker"><span>01 · The Problem &amp; Thesis</span><span class="slide-num">1 / 12</span></div>
+      <h1>Keel: Memory-Safe, Race-Free Backends Without Compromises</h1>
+      <p class="lead">Mainstream backend languages force an ugly trade-off between native speed, static safety, memory footprint, compile time, and readability. Keel proves you can have full memory + concurrency safety at native speed — with zero GC and zero <code>'a</code> lifetimes.</p>
 
       <div class="grid-3" style="margin-bottom: 12px;">
         <div class="panel">
-          <div class="panel-title"><span>Go</span><span class="tag warn">GC &amp; Boilerplate</span></div>
-          <p>Simple &amp; fast builds, but GC pauses spike p99, nil panics &amp; <code>if err != nil</code> noise, reflection ORMs, 8–20 MB binaries.</p>
+          <div class="panel-title"><span>Go</span><span class="tag warn">GC &amp; Data Races</span></div>
+          <p>Simple &amp; fast builds, but GC pauses spike p99, unprotected shared state allows races, nil panics &amp; <code>if err != nil</code> noise, 8–20 MB binaries.</p>
         </div>
         <div class="panel">
-          <div class="panel-title"><span>Rust</span><span class="tag warn">Async &amp; Build Tax</span></div>
-          <p>Peak speed &amp; safety, but colored <code>async</code>, lifetime friction, 13–40s compiles, and 69–200+ crates for basic HTTP + SQL.</p>
+          <div class="panel-title"><span>Rust</span><span class="tag warn">Async &amp; Lifetime Tax</span></div>
+          <p>Peak speed &amp; safety, but colored <code>async</code>, <code>&lt;'a&gt;</code> &amp; <code>Pin</code> friction, 13–40s compiles, and 69–200+ crates for basic HTTP + SQL.</p>
         </div>
         <div class="panel">
           <div class="panel-title"><span>Node / Python / JVM</span><span class="tag bad">Runtime Overhead</span></div>
-          <p>High productivity, but 10–100× lower throughput, 100–400 MB RSS, runtime schema/SQL failures, and heavy frameworks.</p>
+          <p>High velocity, but 10–100× lower throughput, 100–400 MB RSS, runtime schema/SQL errors, and heavy frameworks.</p>
         </div>
       </div>
 
       <div class="grid-4">
         <div class="stat-card">
-          <div class="stat-val">2.14M/s</div>
+          <div class="stat-val">2.50M/s</div>
           <div class="stat-lbl">Pipelined HTTP/1.1 on M2 Max</div>
         </div>
         <div class="stat-card">
-          <div class="stat-val">0.19 s</div>
-          <div class="stat-lbl">Release compile (71× vs Rust)</div>
+          <div class="stat-val good">0 Races</div>
+          <div class="stat-lbl">0 leaks · ASan/UBSan/TSan clean</div>
         </div>
         <div class="stat-card">
-          <div class="stat-val">96–146 KB</div>
-          <div class="stat-lbl">Native zero-dep binaries</div>
+          <div class="stat-val">6.44M/s</div>
+          <div class="stat-lbl">NATS fanout (3.8× Go nats-server)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-val">7.7–12 MB</div>
-          <div class="stat-lbl">Peak RSS under 64-conn load</div>
+          <div class="stat-val">246 KB–1 MB</div>
+          <div class="stat-lbl">Self-contained native binaries</div>
         </div>
       </div>
 
       <div class="callout">
-        <strong>Design principle:</strong> Steal the single best idea from Rust (native speed &amp; safety), Go (direct-style simplicity), Erlang (per-request fault isolation), and TypeScript/SQL (declarative schemas &amp; checked queries) — leave their baggage behind.
+        <strong>Design principle:</strong> Combine <strong>Rust-grade static safety &amp; speed</strong>, <strong>Go-grade direct-style clarity</strong>, and <strong>Erlang-grade per-task fault isolation</strong> — verified end-to-end across a full NATS 2.x broker and a Meilisearch-compatible LMDB search engine.
       </div>
     </section>
 
-    <!-- SLIDE 2: PER-REQUEST ARENA MEMORY -->
+    <!-- SLIDE 2: MEMORY MODEL & LEXICAL ARENAS -->
     <section class="slide" data-title="Arenas">
-      <div class="slide-kicker"><span>02 · Memory Model</span><span class="slide-num">2 / 9</span></div>
-      <h2>Per-Request Bump Arenas: Zero GC, Zero Borrow Fighting</h2>
-      <p class="lead">Backend servers have a unique allocation pattern: 99% of objects die when the HTTP response is flushed. Keel makes that pattern a first-class runtime primitive.</p>
+      <div class="slide-kicker"><span>02 · Memory Model</span><span class="slide-num">2 / 12</span></div>
+      <h2>Lexical Bump Arenas: Zero GC, Zero Dangling References</h2>
+      <p class="lead">99% of backend allocations die when the response flushes. Keel makes bump arenas a first-class, compiler-checked lexical construct — replacing manual arena resets with static region escape analysis.</p>
 
       <div class="flow">
         <div class="flow-step">
           <div class="step-n">STEP 1</div>
           <div class="step-t">Connection Fiber</div>
-          <div class="step-d">Each connection runs on a lightweight ARM64 fiber with a dedicated bump arena.</div>
+          <div class="step-d">Each connection runs on a lightweight ARM64 fiber with a dedicated bump arena and guard page.</div>
         </div>
         <div class="flow-step">
           <div class="step-n">STEP 2</div>
           <div class="step-t">~2 ns Allocation</div>
-          <div class="step-d">Parsed HTTP headers, JSON ASTs, SQL rows &amp; HTML buffers allocate via pointer bump.</div>
+          <div class="step-d">HTTP headers, JSON ASTs, CoW <code>List</code>/<code>Map</code>, and HTML buffers allocate via pointer bump.</div>
         </div>
         <div class="flow-step">
           <div class="step-n">STEP 3</div>
-          <div class="step-t">Flush Response</div>
-          <div class="step-d">Batched HTTP/1.1 write flushes straight to non-blocking socket via kqueue.</div>
+          <div class="step-t">Scoped <code>arena { }</code></div>
+          <div class="step-d">Compiler tracks lexical region depth — arena values cannot escape to outer scopes or return.</div>
         </div>
         <div class="flow-step">
           <div class="step-n">STEP 4</div>
-          <div class="step-t">O(1) Arena Reset</div>
-          <div class="step-d"><code>os.arena_reset_current()</code> frees all request memory in a single pointer rewind.</div>
+          <div class="step-t">O(1) Rewind</div>
+          <div class="step-d">Leaving <code>arena { }</code> runs inner RAII cleanups first, then rewinds the arena pointer in O(1).</div>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="panel">
-          <div class="panel-title"><span>vs Go, Java, Node, Python</span><span class="tag good">Zero GC Pauses</span></div>
+          <div class="panel-title"><span>Safe Zero-Copy Views &amp; CoW</span><span class="tag good">Compile-Checked</span></div>
           <ul class="bullets">
-            <li><strong>No stop-the-world pauses</strong> or heap-scanning CPU burn under load.</li>
-            <li><strong>3×–5.5× lower RSS:</strong> RealWorld API holds steady at <strong>12.3 MB</strong> vs Go Gin's <strong>68.0 MB</strong>.</li>
-            <li><strong>Flat p99 latency:</strong> <code>0.66 ms</code> p99 on <code>/json</code> vs Go's <code>2.77–5.77 ms</code>.</li>
+            <li><strong>Scoped views without <code>'a</code>:</strong> Zero-copy slices from <code>lmdb.Txn</code>, <code>Vec[String].get()</code>, and <code>BytesBuf</code> are tracked to their source binding and rejected if they outlive a mutation, close, or scope.</li>
+            <li><strong>Real Copy-on-Write:</strong> <code>List</code>, <code>Map</code>, and <code>IntMap</code> share buffers cheaply and detach on mutation so aliasing never corrupts snapshots.</li>
           </ul>
         </div>
         <div class="panel">
-          <div class="panel-title"><span>vs Rust</span><span class="tag good">No Lifetime Tax</span></div>
+          <div class="panel-title"><span>Zero GC Pauses, Zero Lifetime Noise</span><span class="tag good">Flat Tail Latency</span></div>
           <ul class="bullets">
-            <li>No <code>&lt;'a&gt;</code> lifetime gymnastics, <code>Pin&lt;Box&lt;dyn Future&gt;&gt;</code>, or <code>Arc&lt;RwLock&lt;T&gt;&gt;</code> wrappers.</li>
-            <li>No per-object <code>malloc/free</code> allocator churn across JSON &amp; HTML rendering.</li>
-            <li><strong>3.1× lower RSS</strong> than Rust <code>miniserve</code> (7.7 MB vs 24.0 MB).</li>
+            <li><strong>No stop-the-world GC</strong> or heap-scanning CPU burn under load.</li>
+            <li><strong>3×–6× lower RSS</strong> than Go and official Rust Meilisearch (422 MB vs 2.71 GB indexing RSS).</li>
+            <li>Raw <code>os.arena_reset_current()</code> is quarantined in <code>@unsafe</code> — safe code only uses lexical <code>arena { }</code>.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- SLIDE 3: FIBERS & STRUCTURED CONCURRENCY -->
+    <!-- SLIDE 3: SAFETY DEEP DIVE 1 — MEMORY & OWNERSHIP -->
+    <section class="slide" data-title="Memory Safety" data-safety="1">
+      <div class="slide-kicker safety-kicker"><span>03 · How Safety Works (1/3) · Memory &amp; Ownership</span><span class="slide-num">3 / 12</span></div>
+      <h2>Three-Tier Memory Safety — Without Rust <code>&lt;'a&gt;</code> Lifetimes</h2>
+      <p class="lead">Instead of making every developer prove arbitrary pointer lifetimes, Keel separates memory into three explicit tiers — each checked statically before C11 code generation.</p>
+
+      <div class="grid-3" style="margin-bottom: 12px;">
+        <div class="tier-card">
+          <div class="tier-head"><span>1. Lexical Arena</span><span class="tag">~2 ns · O(1) free</span></div>
+          <div class="tier-types">String · Bytes · List · Map · Set · Buf</div>
+          <p>Request-local values with CoW semantics. Compiler enforces lexical depth rules so nothing allocated inside <code>arena { }</code> can escape past the rewind.</p>
+        </div>
+        <div class="tier-card t2">
+          <div class="tier-head"><span>2. Affine Heap</span><span class="tag good">Single Owner</span></div>
+          <div class="tier-types">Own[T] · Vec · HeapMap · HeapSet · BytesBuf</div>
+          <p>Cross-reset heap ownership with compile-time move tracking (rejects use-after-move), null-niche <code>Option[Own[T]]</code>, and automatic <code>fn drop</code>.</p>
+        </div>
+        <div class="tier-card t3">
+          <div class="tier-head"><span>3. Borrow-Elided ARC</span><span class="tag">Shared + Weak</span></div>
+          <div class="tier-types">Shared[T] · Weak[T] · Frozen[T]</div>
+          <p>Compiler-managed reference counting with <code>Weak[T]</code> to break cycles. Borrowed parameters emit <strong>zero</strong> atomic retain/release traffic.</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <pre><span class="cm">// Valid: cross-reset heap ownership + cycle-free Weak</span>
+<span class="kw">let</span> bucket = <span class="ty">Own</span>.new(<span class="ty">ExactBucket</span> { subs: <span class="ty">Vec</span>.new() })
+table.set(subj, bucket)  <span class="cm">// Ownership moves cleanly</span>
+
+<span class="kw">let</span> client = <span class="ty">Shared</span>.new(new_client())
+<span class="kw">let</span> weak: <span class="ty">Weak</span>[<span class="ty">Client</span>] = client.downgrade()
+<span class="kw">if let</span> <span class="ty">Some</span>(live) = weak.upgrade() { deliver(live) }
+
+<span class="cm">// Compile-time REJECTIONS (zero runtime overhead):</span>
+<span class="er">✗</span> <span class="kw">let</span> leaked = <span class="kw">arena</span> { <span class="st">"a"</span> + <span class="st">"b"</span> }       <span class="cm">// arena escape</span>
+<span class="er">✗</span> bucket.subs.len()                      <span class="cm">// use after move</span>
+<span class="er">✗</span> <span class="kw">let</span> s = vec.get(<span class="st">0</span>); vec.push(<span class="st">"x"</span>); use(s) <span class="cm">// stale view</span></pre>
+        </div>
+        <div class="panel">
+          <div class="panel-title"><span>Why Borrow-Elided ARC Stays Fast</span><span class="tag good">Zero Hot-Path RC</span></div>
+          <ul class="bullets">
+            <li><strong>Borrowed by default:</strong> Passing <code>Shared[T]</code> or <code>Frozen[T]</code> to a function borrows the caller's reference — no atomic <code>fetch_add</code> / <code>fetch_sub</code> unless the callee stores or returns it.</li>
+            <li><strong>Zero unsafe hatches:</strong> Legacy <code>Shared.from_handle</code>, <code>Shared.null</code>, and manual <code>.retain()</code> / <code>.release()</code> / <code>.free()</code> are deleted from safe Keel.</li>
+            <li><strong>Null-niche options:</strong> <code>Option[Own[T]]</code>, <code>Option[Shared[T]]</code>, and <code>Option[Weak[T]]</code> compile to a single nullable pointer — zero tag byte overhead.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 4: SAFETY DEEP DIVE 2 — CONCURRENCY & DATA-RACE FREEDOM -->
+    <section class="slide" data-title="Race Freedom" data-safety="1">
+      <div class="slide-kicker safety-kicker"><span>04 · How Safety Works (2/3) · Compile-Time Race Freedom</span><span class="slide-num">4 / 12</span></div>
+      <h2>Static Data-Race Freedom: <code>Syncable</code>, <code>RwLock[T]</code> &amp; <code>Frozen[T]</code></h2>
+      <p class="lead">Keel automatically derives <code>Sendable</code> and <code>Syncable</code> structurally from types — eliminating data races across multi-worker event loops without manual trait boilerplate.</p>
+
+      <div class="grid-2">
+        <div>
+          <pre><span class="cm">// Shared across all worker threads: compiler verifies Syncable!</span>
+<span class="kw">pub struct</span> <span class="ty">Broker</span> {
+    cfg:    <span class="ty">Frozen</span>[<span class="ty">BrokerConfig</span>]   <span class="cm">// deeply immutable, lock-free</span>
+    state:  <span class="ty">RwLock</span>[<span class="ty">BrokerState</span>]    <span class="cm">// data-owning lock</span>
+    in_msg: sync.<span class="ty">AtomicInt</span>         <span class="cm">// lock-free counter</span>
+}
+
+<span class="kw">fn</span> route(b: <span class="ty">Shared</span>[<span class="ty">Broker</span>], subj: <span class="ty">String</span>) {
+    <span class="kw">let</span> g = b.state.read()         <span class="cm">// stack-only RwReadGuard</span>
+    <span class="kw">let</span> sub = g.sl.lookup(subj)    <span class="cm">// scoped view tied to `g`</span>
+    <span class="cm">// `g` unlocks automatically on exit, return, `?`, or trap!</span>
+}
+
+<span class="cm">// Compile-time REJECTIONS in typecheck.keel:</span>
+<span class="er">✗</span> <span class="ty">Shared</span>.new(<span class="ty">Bad</span> { xs: <span class="ty">Vec</span>.new() }) <span class="cm">// Vec is !Syncable</span>
+<span class="er">✗</span> g.sl.insert(s)                    <span class="cm">// mutate via RwReadGuard</span>
+<span class="er">✗</span> <span class="kw">let</span> v = g.sl; g.unlock(); use(v)  <span class="cm">// view outlives guard</span>
+<span class="er">✗</span> http.serve(..., |fd| use(arena_list)) <span class="cm">// !Syncable capture</span></pre>
+        </div>
+        <div class="rule-list">
+          <div class="rule-item">
+            <strong><span>Auto-Derived <code>Sendable</code> / <code>Syncable</code></span><span class="tag good">Zero Annotations</span></strong>
+            <span class="desc">Primitives, <code>AtomicInt</code>, <code>Mutex[T]</code>, <code>RwLock[T]</code>, <code>Frozen[T]</code>, <code>net.OutBuf</code>, <code>lmdb.Env</code>, and <code>sql.Db</code> are <code>Syncable</code>. Naked mutable containers (<code>Vec</code>, <code>HeapMap</code>, <code>List</code>, <code>Own</code>) are not.</span>
+          </div>
+          <div class="rule-item">
+            <strong><span>Read-Only <code>Shared[T]</code> + Worker Boundary</span><span class="tag good">Enforced</span></strong>
+            <span class="desc">Direct field writes or <code>mut self</code> calls through <code>Shared[T]</code> are rejected. Worker closures passed to <code>http.serve</code> / <code>net.serve</code> may only capture immutable <code>Syncable</code> values.</span>
+          </div>
+          <div class="rule-item">
+            <strong><span>Data-Owning <code>Mutex[T]</code> &amp; <code>RwLock[T]</code></span><span class="tag good">0 Alloc Lock</span></strong>
+            <span class="desc">Locks own their payload; bare unprotected mutexes are retired. Stack guards enforce read-only access on <code>RwReadGuard</code> and prevent borrowed views from escaping <code>unlock()</code>.</span>
+          </div>
+          <div class="rule-item">
+            <strong><span>Deeply Immutable <code>Frozen[T]</code></span><span class="tag good">Lock-Free</span></strong>
+            <span class="desc"><code>Frozen.new(val)</code> recursively persists arena <code>List</code>/<code>Map</code>/<code>String</code> to immutable ARC memory for O(1) lock-free reads across all workers.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 5: SAFETY DEEP DIVE 3 — ARITHMETIC, FFI & LEAK-FREE TRAPS -->
+    <section class="slide" data-title="Traps & FFI" data-safety="1">
+      <div class="slide-kicker safety-kicker"><span>05 · How Safety Works (3/3) · Arithmetic, FFI &amp; Unwinding</span><span class="slide-num">5 / 12</span></div>
+      <h2>UB-Free Math, <code>@unsafe</code> Quarantine &amp; Leak-Free Trap Unwinding</h2>
+      <p class="lead">Memory and race safety mean little if integer overflow causes C UB, FFI lets anyone forge raw pointers, or panics leak locks and heap allocations. Keel closes all three.</p>
+
+      <div class="grid-3" style="margin-bottom: 11px;">
+        <div class="panel">
+          <div class="panel-title"><span>Trapping Integer Math</span><span class="tag good">UB-Free C11</span></div>
+          <p><code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, and unary <code>-</code> trap on signed overflow or div-by-zero via <code>static inline</code> helpers. Shifts mask counts; modular hashes opt in with <code>.wrapping_sub()</code>.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-title"><span><code>@unsafe</code> + <code>opaque type</code></span><span class="tag good">Quarantined</span></div>
+          <p>Every <code>extern "C"</code> call requires <code>@unsafe</code> / <code>unsafe { }</code>. Raw OS, LMDB, and SQLite handles are nominal <code>opaque type</code>s that cannot be forged from integers or mutated in safe code.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-title"><span>LIFO Trap Unwinding</span><span class="tag good">~4.4 ns/pair</span></div>
+          <p>Inline 64-slot per-task cleanup stack (0 ns on pure arena code!) unwinds <code>defer</code>, <code>Own</code>, <code>Vec</code>, <code>Shared</code>, <code>Frozen</code>, guards, files &amp; DB txns in LIFO order before arena reset.</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <pre><span class="cm">// Even if a handler panics, overflows, or hits guard-page stack overflow:</span>
+<span class="kw">fn</span> handle(state: <span class="ty">Shared</span>[<span class="ty">State</span>], fd: <span class="ty">Int</span>) {
+    <span class="kw">let</span> g = state.lock.lock()         <span class="cm">// auto-unlocked on trap</span>
+    <span class="kw">let</span> tx = db.begin().unwrap()       <span class="cm">// auto-rolled-back on trap</span>
+    <span class="kw">let</span> items = <span class="ty">Vec</span>.filled(<span class="st">16</span>, <span class="st">0</span>)      <span class="cm">// auto-freed on trap</span>
+    <span class="kw">defer</span> state.active.add(<span class="st">-1</span>)         <span class="cm">// runs LIFO before rewind</span>
+    process(fd, items)                 <span class="cm">// traps here? 0 leaks, 0 deadlocks!</span>
+}</pre>
+        </div>
+        <div class="panel">
+          <div class="panel-title"><span>Verified Across All Sanitizers</span><span class="tag good">Zero Diagnostics</span></div>
+          <ul class="bullets">
+            <li><strong>Guard-page stack overflow:</strong> Each fiber stack has an <code>mprotect</code> guard page + <code>sigaltstack</code> handler that catches infinite recursion, frees stack-independent handles &amp; locks, and keeps sibling connections alive.</li>
+            <li><strong>LSan + ASan + UBSan:</strong> Repeated panics, nested traps inside <code>defer</code>/<code>drop</code>, and stack overflows report <strong>0 leaked bytes</strong>.</li>
+            <li><strong>TSan fiber annotations:</strong> Full NATS (11/11) &amp; Meili (14/14) conformance suites run under ThreadSanitizer with <strong>0 data races</strong>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="badge-strip">
+        <span class="badge">✓ Stage 1 == Stage 2 (1.85 MB identical C11)</span>
+        <span class="badge">✓ 67/67 Keel Unit Tests</span>
+        <span class="badge">✓ 25/25 Go Conformance Tests</span>
+        <span class="badge">✓ Phase 1–6 Safety Rejection Suite</span>
+        <span class="badge">✓ ASan + UBSan + LSan + TSan Clean</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 6: FIBERS & STRUCTURED CONCURRENCY -->
     <section class="slide" data-title="Concurrency">
-      <div class="slide-kicker"><span>03 · Concurrency Without Function Coloring</span><span class="slide-num">3 / 9</span></div>
+      <div class="slide-kicker"><span>06 · Concurrency Without Function Coloring</span><span class="slide-num">6 / 12</span></div>
       <h2>Direct-Style Fibers &amp; Structured <code>scope</code></h2>
-      <p class="lead">Write plain synchronous-looking code that scales across all CPU cores on persistent edge-triggered <code>kqueue</code> — with compiler-enforced task lifetimes.</p>
+      <p class="lead">Write plain synchronous-looking code that scales across all CPU cores on persistent edge-triggered <code>kqueue</code> — with compiler-enforced task lifetimes and <code>Syncable</code> worker boundaries.</p>
 
       <div class="grid-2">
         <div>
@@ -529,23 +769,23 @@
         <div class="panel">
           <div class="panel-title"><span>How Keel improves on every model</span><span class="tag good">Uncolored</span></div>
           <ul class="bullets">
-            <li><strong>vs Rust / TS / Python <code>async</code>:</strong> Zero function coloring. No sync-vs-async ecosystem split, no <code>Send + 'static</code> errors, no blocking-the-executor footguns.</li>
-            <li><strong>vs Go goroutines:</strong> <code>scope</code> prevents fire-and-forget goroutine leaks — child fibers cannot outlive the request that spawned them.</li>
-            <li><strong>Native kqueue + pipelining:</strong> Persistent <code>EV_ADD | EV_CLEAR</code> registration eliminates per-request syscall re-arming and hits <strong>2.14M req/s</strong>.</li>
+            <li><strong>vs Rust / TS / Python <code>async</code>:</strong> Zero function coloring. No sync-vs-async ecosystem split, no <code>Pin&lt;Box&lt;dyn Future&gt;&gt;</code>, no blocking-the-executor footguns.</li>
+            <li><strong>vs Go goroutines:</strong> <code>scope</code> prevents fire-and-forget goroutine leaks — and <code>Syncable</code> checking prevents shared-state data races at compile time.</li>
+            <li><strong>Native kqueue + pipelining:</strong> Persistent <code>EV_ADD | EV_CLEAR</code> registration eliminates per-request syscall re-arming and hits <strong>2.50M req/s</strong>.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- SLIDE 4: FAULT ISOLATION & CAPABILITIES -->
+    <!-- SLIDE 7: FAULT ISOLATION & CAPABILITIES -->
     <section class="slide" data-title="Isolation">
-      <div class="slide-kicker"><span>04 · Reliability &amp; Testability</span><span class="slide-num">4 / 9</span></div>
+      <div class="slide-kicker"><span>07 · Reliability &amp; Testability</span><span class="slide-num">7 / 12</span></div>
       <h2>Erlang-Grade Fault Isolation + Zero-DI Capabilities</h2>
-      <p class="lead">Contain crashes and memory spikes at the request boundary, and swap databases or clocks in tests without Spring DI containers or mock libraries.</p>
+      <p class="lead">Contain traps, stack overflows, and memory spikes at the connection or request boundary — and swap databases or clocks in tests without DI containers or mock frameworks.</p>
 
       <div class="grid-2">
         <div>
-          <pre><span class="cm">// Per-request panic &amp; 4 MB memory budget sandbox</span>
+          <pre><span class="cm">// Per-request trap &amp; 4 MB memory budget sandbox</span>
 <span class="kw">let</span> resp = <span class="kw">try_task</span>(<span class="st">4</span>) {
     handle_request(req)
 } <span class="kw">catch</span> {
@@ -563,7 +803,7 @@
         <div class="panel">
           <div class="panel-title"><span>Why this beats traditional stacks</span><span class="tag good">Production-First</span></div>
           <ul class="bullets">
-            <li><strong><code>try_task(mb)</code> vs Go/Rust/Node:</strong> A rogue request hitting a panic or allocating past its MB cap is trapped cleanly and its arena freed — the server keeps serving other traffic with zero leaks.</li>
+            <li><strong>Leak-free isolation vs Go/Rust/Node:</strong> A faulting request hitting overflow, bounds check, OOM, or recursion overflow unwinds every held lock, file, DB txn, and heap object in LIFO order — sibling traffic never notices.</li>
             <li><strong>vs Elixir/BEAM:</strong> Gives you Erlang's fault-isolation semantics at <strong>10×–30× higher native CPU speed</strong> with static typing.</li>
             <li><strong><code>with</code> vs Java Spring / Go <code>context.Context</code>:</strong> Lexically scoped capabilities replace reflection DI containers and untyped <code>c.MustGet("user").(User)</code> casts.</li>
           </ul>
@@ -571,18 +811,17 @@
       </div>
     </section>
 
-    <!-- SLIDE 5: COMPILE-TIME SQL -->
+    <!-- SLIDE 8: COMPILE-TIME SQL -->
     <section class="slide" data-title="Checked SQL">
-      <div class="slide-kicker"><span>05 · Database Layer</span><span class="slide-num">5 / 9</span></div>
+      <div class="slide-kicker"><span>08 · Database Layer</span><span class="slide-num">8 / 12</span></div>
       <h2>Compile-Time Checked <code>sql"""..."""</code> &amp; Safe Transactions</h2>
-      <p class="lead">Your compiler reads <code>migrations/*.sql</code> directly — catching schema typos at build time, binding every parameter safely, and caching prepared statements per worker.</p>
+      <p class="lead">Your compiler reads <code>migrations/*.sql</code> directly — catching schema typos at build time, binding every parameter safely, and rolling back uncommitted transactions even across runtime traps.</p>
 
       <div class="grid-2">
         <div>
-          <pre><span class="cm">// Verified against migrations/001_realworld.sql at compile time</span>
-<span class="cm">// Automatically parameterized — SQL injection is impossible</span>
+          <pre><span class="cm">// Automatically parameterized — SQL injection is impossible</span>
 <span class="kw">let</span> <span class="kw">mut</span> tx = db.begin()?
-<span class="kw">defer</span> tx.rollback_if_open()
+<span class="kw">defer</span> tx.rollback_if_open()  <span class="cm">// runs on return, `?`, OR trap!</span>
 
 tx.exec_cached(<span class="kw">sql</span><span class="st">"""
     INSERT INTO articles (slug, title, body, author_id)
@@ -599,21 +838,21 @@ tx.commit()?
 """</span>)?</pre>
         </div>
         <div class="panel">
-          <div class="panel-title"><span>Real-world impact vs ORMs</span><span class="tag good">28.2× vs GORM</span></div>
+          <div class="panel-title"><span>Real-world impact vs ORMs</span><span class="tag good">Zero Reflection</span></div>
           <ul class="bullets">
-            <li><strong>vs Go GORM / JPA / Prisma:</strong> Zero runtime reflection, zero N+1 hidden queries. On RealWorld <code>GET /api/articles?limit=20</code>, Keel hit <strong>88,694 req/s</strong> vs Go Gin+GORM's <strong>3,149 req/s</strong>.</li>
-            <li><strong>vs Rust <code>sqlx</code>:</strong> No live database required during <code>cargo build</code> and no slow proc-macro compile tax — checks against local migration SQL in milliseconds.</li>
+            <li><strong>vs Go GORM / JPA / Prisma:</strong> Zero runtime reflection, zero N+1 hidden queries. Plus safe <code>std.lmdb</code> with scoped zero-copy <code>Txn</code>/<code>Cursor</code> views powering <code>keel-meili</code>.</li>
+            <li><strong>vs Rust <code>sqlx</code>:</strong> No live database required during build and no proc-macro compile tax — checks against local migration SQL in milliseconds.</li>
             <li><strong>Built-in WAL write mutex:</strong> Serializes concurrent SQLite writers in ~2 µs instead of 100 ms <code>SQLITE_BUSY</code> backoffs, winning TechEmpower <code>/updates20</code>.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- SLIDE 6: SCHEMAS, DECIMAL & SECRETS -->
-    <section class="slide" data-title="Type Safety">
-      <div class="slide-kicker"><span>06 · Built-In Backend Types</span><span class="slide-num">6 / 9</span></div>
+    <!-- SLIDE 9: SCHEMAS, DECIMAL & SECRETS -->
+    <section class="slide" data-title="Backend Types">
+      <div class="slide-kicker"><span>09 · Built-In Backend Types</span><span class="slide-num">9 / 12</span></div>
       <h2>Declarative <code>schema</code>, Exact <code>Decimal</code> &amp; <code>Secret[T]</code></h2>
-      <p class="lead">The three most common production bugs in APIs — bad validation, floating-point money drift, and leaked credentials — are solved directly in the language.</p>
+      <p class="lead">The most common API bugs — bad input validation, floating-point money drift, and leaked credentials — are addressed directly in the language and zero-dep standard library.</p>
 
       <div class="grid-2">
         <div>
@@ -635,21 +874,21 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
 <span class="kw">let</span> raw = req.payment_token.expose()</pre>
         </div>
         <div class="panel">
-          <div class="panel-title"><span>What this replaces in Go / Rust / TS</span><span class="tag good">Zero Deps</span></div>
+          <div class="panel-title"><span>Batteries-Included Pure-Keel Stdlib</span><span class="tag good">Zero Deps</span></div>
           <ul class="bullets">
-            <li><strong>Replaces 4 Go files with 1 block:</strong> Upstream <code>golang-gin-realworld</code> splits every resource across <code>models.go</code>, <code>validators.go</code>, <code>serializers.go</code>, and <code>nullable.go</code> (2,125 LOC across 17 files vs Keel's 491 LOC in 1 file).</li>
             <li><strong>Safe error boundaries:</strong> <code>http_err(500, "DB_ERR", "public", internal_msg)</code> logs internal diagnostics while guaranteeing clients never see raw SQL or stack traces.</li>
             <li><strong>Built-in pure-Keel crypto:</strong> SHA-256, HMAC-SHA256, constant-time compare, and HS256 JWT in <code>std.crypto</code> with zero external packages.</li>
+            <li><strong>Full production stack:</strong> <code>std.http</code>, <code>std.net</code>, <code>std.sql</code>, <code>std.lmdb</code>, <code>std.json</code>, <code>std.fs</code>, <code>std.sync</code>, <code>std.utf8</code>, <code>std.bytes</code>, <code>std.uuid</code>, <code>std.cli</code> — ~2.7K LOC total.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- SLIDE 7: COMPARISON MATRIX -->
+    <!-- SLIDE 10: COMPARISON MATRIX -->
     <section class="slide" data-title="vs All Languages">
-      <div class="slide-kicker"><span>07 · Ecosystem Comparison</span><span class="slide-num">7 / 9</span></div>
+      <div class="slide-kicker"><span>10 · Ecosystem Comparison</span><span class="slide-num">10 / 12</span></div>
       <h2>How Keel Compares to Every Major Backend Language</h2>
-      <p class="lead">Keel doesn't just beat one language on one axis — it closes the historical gap across performance, safety, memory, and developer velocity simultaneously.</p>
+      <p class="lead">Keel closes the historical gap across memory safety, race freedom, tail latency, binary size, and developer velocity simultaneously.</p>
 
       <div style="overflow-x: auto;">
         <table>
@@ -666,13 +905,31 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
           </thead>
           <tbody>
             <tr>
-              <td><strong>Memory Model</strong></td>
-              <td class="col-keel">Per-req Arena</td>
-              <td>Borrow checker</td>
+              <td><strong>Memory Safety</strong></td>
+              <td class="col-keel">Arena + Own + ARC (no <code>'a</code>)</td>
+              <td class="good-txt">Borrow checker (<code>'a</code>)</td>
               <td class="warn-txt">Tracing GC</td>
               <td class="bad-txt">V8 GC</td>
               <td class="warn-txt">JVM GC</td>
               <td class="good-txt">Per-proc GC</td>
+            </tr>
+            <tr>
+              <td><strong>Data-Race Safety</strong></td>
+              <td class="col-keel">Auto <code>Syncable</code> + <code>RwLock[T]</code></td>
+              <td class="good-txt"><code>Send</code>/<code>Sync</code> + <code>Mutex&lt;T&gt;</code></td>
+              <td class="bad-txt">Runtime <code>-race</code> only</td>
+              <td class="good-txt">Single-thread</td>
+              <td class="bad-txt">Unchecked shared</td>
+              <td class="good-txt">Immutable msgs</td>
+            </tr>
+            <tr>
+              <td><strong>Integer Overflow</strong></td>
+              <td class="col-keel">Traps by default (UB-free)</td>
+              <td class="warn-txt">Wraps in <code>--release</code></td>
+              <td class="warn-txt">Silent wrap</td>
+              <td class="warn-txt">Float53</td>
+              <td class="warn-txt">Silent wrap</td>
+              <td class="good-txt">BigInt</td>
             </tr>
             <tr>
               <td><strong>Concurrency</strong></td>
@@ -685,7 +942,7 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
             </tr>
             <tr>
               <td><strong>Fault Isolation</strong></td>
-              <td class="col-keel"><code>try_task(mb)</code></td>
+              <td class="col-keel">Leak-free traps + guard page</td>
               <td class="warn-txt"><code>catch_unwind</code></td>
               <td class="warn-txt">Manual <code>recover</code></td>
               <td class="bad-txt">Shared heap</td>
@@ -693,40 +950,13 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
               <td class="good-txt">Supervisors</td>
             </tr>
             <tr>
-              <td><strong>Checked SQL</strong></td>
-              <td class="col-keel">Built-in (migrations)</td>
-              <td>External (<code>sqlx</code>)</td>
-              <td class="bad-txt">Runtime strings</td>
-              <td class="bad-txt">ORM codegen</td>
-              <td class="bad-txt">Runtime JPA</td>
-              <td class="warn-txt">Ecto DSL</td>
-            </tr>
-            <tr>
-              <td><strong>Secret / Schema</strong></td>
-              <td class="col-keel">First-class types</td>
-              <td>Crate ecosystem</td>
-              <td>Struct tags</td>
-              <td>Zod / runtime</td>
-              <td>Annotations</td>
-              <td>Changesets</td>
-            </tr>
-            <tr>
-              <td><strong>Release Build</strong></td>
-              <td class="col-keel">0.14–0.33 s</td>
-              <td class="bad-txt">13–40 s</td>
-              <td class="good-txt">1–22 s (cgo)</td>
-              <td class="good-txt">Interpreted</td>
-              <td class="warn-txt">5–30 s</td>
-              <td class="good-txt">2–8 s</td>
-            </tr>
-            <tr>
-              <td><strong>Binary / RSS</strong></td>
-              <td class="col-keel">~112 KB / ~10 MB</td>
-              <td>1.4–5.6 MB / 15–24 MB</td>
-              <td>8–20 MB / 34–68 MB</td>
-              <td class="bad-txt">90+ MB / 80+ MB</td>
-              <td class="bad-txt">JVM / 150+ MB</td>
-              <td class="warn-txt">BEAM / 50+ MB</td>
+              <td><strong>Binary Size</strong></td>
+              <td class="col-keel">246 KB – 1.0 MB</td>
+              <td>1.4 – 332 MB</td>
+              <td>8 – 20 MB</td>
+              <td class="bad-txt">90+ MB</td>
+              <td class="bad-txt">JVM + JARs</td>
+              <td class="warn-txt">BEAM release</td>
             </tr>
             <tr>
               <td><strong>HTTP+SQL+JWT Deps</strong></td>
@@ -742,92 +972,97 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
       </div>
     </section>
 
-    <!-- SLIDE 8: REAL MEASURED BENCHMARKS -->
+    <!-- SLIDE 11: REAL MEASURED BENCHMARKS + ZERO-REGRESSION PROOF -->
     <section class="slide" data-title="Benchmarks">
-      <div class="slide-kicker"><span>08 · Verified Evidence</span><span class="slide-num">8 / 9</span></div>
-      <h2>Real Measured Benchmarks (Apple M2 Max · <code>wrk 4.2.0</code>)</h2>
-      <p class="lead">Every number below was measured head-to-head on this machine (4 threads, 64 connections, 0 errors) against real upstream Rust and Go production binaries.</p>
+      <div class="slide-kicker"><span>11 · Verified Evidence</span><span class="slide-num">11 / 12</span></div>
+      <h2>Real Production Benchmarks &amp; Zero-Regression Safety Gate</h2>
+      <p class="lead">Measured head-to-head on Apple M2 Max against official upstream Rust and Go production binaries — and verified with matched pairs across all 6 safety phases.</p>
 
       <div class="grid-2">
         <div class="panel">
-          <div class="panel-title"><span>TechEmpower R23 Highlights</span><span class="tag good">Top-10 Tier</span></div>
+          <div class="panel-title"><span>Keel NATS 2.x vs Go <code>nats-server</code></span><span class="tag good">11/11 Conformant</span></div>
           <div class="bar-group">
-            <div class="bar-head"><span>/plaintext (pipelined ×16)</span><span class="good-txt mono">2.14M/s</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:97.6%"></div></div><span class="mono right"><strong>2,138k</strong></span></div>
-            <div class="bar-row"><span>Rust Axum</span><div class="bar-track"><div class="bar-fill f-rust" style="width:50%"></div></div><span class="mono right">1,095k</span></div>
-            <div class="bar-row"><span>Go fasthttp</span><div class="bar-track"><div class="bar-fill f-go" style="width:100%"></div></div><span class="mono right">2,191k</span></div>
-            <div class="bar-row"><span>Go net/http</span><div class="bar-track"><div class="bar-fill f-gonet" style="width:13.4%"></div></div><span class="mono right">294k</span></div>
+            <div class="bar-head"><span>1P → 64S Fanout (128B)</span><span class="good-txt mono">3.77× Go</span></div>
+            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>6.44M/s</strong></span></div>
+            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:26.5%"></div></div><span class="mono right">1.71M/s</span></div>
           </div>
           <div class="bar-group">
-            <div class="bar-head"><span>/fortunes (SQL + sort + XSS)</span><span class="good-txt mono">2.35× Go</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:96.6%"></div></div><span class="mono right"><strong>132.4k</strong></span></div>
-            <div class="bar-row"><span>Rust Axum</span><div class="bar-track"><div class="bar-fill f-rust" style="width:100%"></div></div><span class="mono right">137.1k</span></div>
-            <div class="bar-row"><span>Go fasthttp</span><div class="bar-track"><div class="bar-fill f-go" style="width:41.1%"></div></div><span class="mono right">56.4k</span></div>
+            <div class="bar-head"><span>1P → 1S Pub/Sub (128B)</span><span class="good-txt mono">1.49× Go</span></div>
+            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>2.57M/s</strong></span></div>
+            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:67%"></div></div><span class="mono right">1.72M/s</span></div>
           </div>
           <div class="bar-group">
-            <div class="bar-head"><span>/updates?queries=20 (WAL tx)</span><span class="good-txt mono">Keel #1</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>8,186</strong></span></div>
-            <div class="bar-row"><span>Go fasthttp</span><div class="bar-track"><div class="bar-fill f-go" style="width:98%"></div></div><span class="mono right">8,021</span></div>
-            <div class="bar-row"><span>Rust Axum</span><div class="bar-track"><div class="bar-fill f-rust" style="width:81.3%"></div></div><span class="mono right">6,652</span></div>
+            <div class="bar-head"><span>Wildcard 1P → 4S (128B)</span><span class="good-txt mono">1.80× Go</span></div>
+            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>3.62M/s</strong></span></div>
+            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:55.5%"></div></div><span class="mono right">2.01M/s</span></div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-head"><span>TechEmpower /plaintext (×16)</span><span class="good-txt mono">2.50M/s</span></div>
+            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>2,508k</strong></span></div>
+            <div class="bar-row"><span>Rust Axum</span><div class="bar-track"><div class="bar-fill f-rust" style="width:43.7%"></div></div><span class="mono right">1,095k</span></div>
           </div>
         </div>
 
         <div class="panel">
-          <div class="panel-title"><span>Real Upstream Projects Reimplemented</span><span class="tag good">Apples-to-Apples</span></div>
+          <div class="panel-title"><span>Keel Meili vs Rust Meilisearch 1.59</span><span class="tag good">14/14 Conformant</span></div>
           <div class="bar-group">
-            <div class="bar-head"><span>Rust miniserve v0.35 · / (Dir HTML)</span><span class="good-txt mono">+62%</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>16,212/s</strong></span></div>
-            <div class="bar-row"><span>miniserve</span><div class="bar-track"><div class="bar-fill f-rust" style="width:61.7%"></div></div><span class="mono right">9,997/s</span></div>
+            <div class="bar-head"><span>Exact Search QPS (32K movies)</span><span class="good-txt mono">5.62× Rust</span></div>
+            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>7,630/s</strong></span></div>
+            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:17.8%"></div></div><span class="mono right">1,358/s</span></div>
           </div>
           <div class="bar-group">
-            <div class="bar-head"><span>Rust miniserve · 1 KB Static File</span><span class="good-txt mono">+33%</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>66,201/s</strong></span></div>
-            <div class="bar-row"><span>miniserve</span><div class="bar-track"><div class="bar-fill f-rust" style="width:75.3%"></div></div><span class="mono right">49,832/s</span></div>
+            <div class="bar-head"><span>Filter + Sort Search QPS</span><span class="good-txt mono">4.90× Rust</span></div>
+            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>3,422/s</strong></span></div>
+            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:20.4%"></div></div><span class="mono right">698/s</span></div>
           </div>
           <div class="bar-group">
-            <div class="bar-head"><span>Go Gin RealWorld · /api/articles</span><span class="good-txt mono">28.2×</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>88,694/s</strong></span></div>
-            <div class="bar-row"><span>Go Gin+GORM</span><div class="bar-track"><div class="bar-fill f-gonet" style="width:3.6%"></div></div><span class="mono right">3,149/s</span></div>
+            <div class="bar-head"><span>Bulk Index 31,944 Movies (LMDB)</span><span class="good-txt mono">1.90× faster</span></div>
+            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>27.6k/s</strong></span></div>
+            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:52.6%"></div></div><span class="mono right">14.5k/s</span></div>
           </div>
           <div class="bar-group">
-            <div class="bar-head"><span>Go Gin RealWorld · /api/user (JWT)</span><span class="good-txt mono">2.87×</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>111,999/s</strong></span></div>
-            <div class="bar-row"><span>Go Gin+GORM</span><div class="bar-track"><div class="bar-fill f-gonet" style="width:34.9%"></div></div><span class="mono right">39,040/s</span></div>
+            <div class="bar-head"><span>Binary Size &amp; Cold Restart</span><span class="good-txt mono">330× smaller</span></div>
+            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:5%"></div></div><span class="mono right"><strong>1 MB · 6ms</strong></span></div>
+            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:100%"></div></div><span class="mono right">333 MB · 190ms</span></div>
           </div>
         </div>
       </div>
+
+      <div class="callout good-callout">
+        <strong>Zero-Regression Safety Proof (Phase 6 Matched Pairs, 21/21 Workloads):</strong> Turning on full static type/region/ownership/race checks, trapping integer math, and leak-free LIFO trap unwinding stayed flat across every single benchmark — TechEmpower <strong>−0.67% to +0.87%</strong>, Meili <strong>−0.22% to +0.15%</strong>, NATS <strong>−1.53% to +0.58%</strong>.
+      </div>
     </section>
 
-    <!-- SLIDE 9: SELF-HOSTED ARCHITECTURE & TAKEAWAY -->
+    <!-- SLIDE 12: SELF-HOSTED ARCHITECTURE & TAKEAWAY -->
     <section class="slide" data-title="Summary">
-      <div class="slide-kicker"><span>09 · Architecture &amp; Conclusion</span><span class="slide-num">9 / 9</span></div>
-      <h2>Self-Hosted, Batteries-Included, Zero Bloat</h2>
-      <p class="lead">Keel isn't a paper design — its self-hosted compiler bootstraps bit-for-bit identically (<code>Stage 1 == Stage 2</code>) and ships a pure-Keel backend standard library today.</p>
+      <div class="slide-kicker"><span>12 · Architecture &amp; Conclusion</span><span class="slide-num">12 / 12</span></div>
+      <h2>Self-Hosted, Proven Safe, Zero Bloat</h2>
+      <p class="lead">Keel isn't a paper design — its self-hosted compiler bootstraps bit-for-bit identically (<code>Stage 1 == Stage 2</code>) and powers production-grade HTTP, NATS, and LMDB search servers today.</p>
 
       <div class="grid-3" style="margin-bottom: 12px;">
         <div class="panel">
-          <div class="panel-title"><span>Self-Hosted Compiler</span><span class="tag good">Verified</span></div>
-          <p>Written in Keel (<code>compiler/*.keel</code>), compiling itself in <strong>2.3s</strong> and user services in <strong>136–333 ms</strong> to native ARM64 binaries via C11.</p>
+          <div class="panel-title"><span>Self-Hosted Compiler</span><span class="tag good">Bit-Identical</span></div>
+          <p><strong>11.6K LOC</strong> in <code>compiler/*.keel</code> (including full static type, region, ownership &amp; race checker) bootstrapping identical 1.85 MB C11 in ~6.8s.</p>
         </div>
         <div class="panel">
           <div class="panel-title"><span>Pure-Keel Stdlib</span><span class="tag good">0 Deps</span></div>
-          <p><code>std.http</code> (pipelined server &amp; client), <code>std.sql</code> (WAL + stmt cache), <code>std.json</code>, <code>std.crypto</code> (SHA-256 / HMAC / HS256 JWT), <code>std.uuid</code>, <code>std.time</code>, <code>std.log</code>.</p>
+          <p><strong>2.7K LOC</strong> across <code>std.http</code>, <code>std.net</code>, <code>std.sql</code>, <code>std.lmdb</code>, <code>std.sync</code>, <code>std.json</code>, <code>std.crypto</code>, <code>std.fs</code>, <code>std.uuid</code>, <code>std.utf8</code>, and <code>std.bytes</code>.</p>
         </div>
         <div class="panel">
-          <div class="panel-title"><span>ARM64 Fiber Runtime</span><span class="tag good">2.17 MB</span></div>
-          <p>Minimal <code>libkeel_rt.a</code> with assembly context switching, persistent edge-triggered <code>kqueue</code>, per-task bump arenas, and sandboxed memory budgets.</p>
+          <div class="panel-title"><span>ARM64 Fiber Runtime</span><span class="tag good">Sanitizer-Clean</span></div>
+          <p>Minimal <code>libkeel_rt.a</code> with assembly context switching, persistent <code>kqueue</code>, guard-page stack recovery, LIFO cleanup unwinding, and TSan fiber hooks.</p>
         </div>
       </div>
 
       <div class="callout">
-        <strong>The Bottom Line:</strong> Keel gives backend teams <strong>Rust-class throughput</strong>, <strong>Go-class readability</strong> (with 4× fewer files), <strong>Erlang-class fault isolation</strong>, and <strong>compile-time SQL + schema + secret safety</strong> — in a <strong>~112 KB</strong> binary that compiles in under <strong>200 ms</strong>.
+        <strong>The Bottom Line:</strong> Keel gives backend teams <strong>Rust-class throughput &amp; compile-time memory/race safety</strong> (with zero <code>'a</code> lifetimes), <strong>Go-class direct-style readability</strong>, and <strong>Erlang-class leak-free fault isolation</strong> — verified with zero ASan/UBSan/LSan/TSan findings and zero performance tax.
       </div>
     </section>
   </div>
 
   <div class="footer-hint">
-    <span id="slideStatus">Slide 1 of 9 · Overview</span>
-    <span>Click slide numbers, Next/Prev, or use ← / → keys</span>
+    <span id="slideStatus">Slide 1 of 12 · Overview</span>
+    <span>Click slide numbers (green = Safety deep dive), Next/Prev, or use ← / → keys</span>
   </div>
 </div>
 
@@ -847,7 +1082,7 @@ log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
 
     slides.forEach((s, i) => {
       const btn = document.createElement("button");
-      btn.className = "pill" + (i === 0 ? " active" : "");
+      btn.className = "pill" + (i === 0 ? " active" : "") + (s.dataset.safety ? " safety-pill" : "");
       btn.textContent = String(i + 1);
       btn.title = s.dataset.title || ("Slide " + (i + 1));
       btn.addEventListener("click", () => {

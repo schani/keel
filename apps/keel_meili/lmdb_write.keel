@@ -1,9 +1,9 @@
 module lmdb_write
 
 import std.os
+import std.net
 import std.fs
 import std.utf8
-import std.sync
 import std.json
 import std.lmdb
 import text
@@ -30,6 +30,21 @@ pub const DEFAULT_MAX_PREFIX_COUNT: Int = 10000
 pub const DEFAULT_MAX_INDEXING_MEMORY: Int = 1073741824 // 1 GiB default adaptive spill threshold
 pub const DEFAULT_MAP_SIZE: Int = 4294967296 // 4 GiB sparse mmap (only written pages use disk)
 
+pub struct IndexEnvState {
+    pub env: lmdb.Env
+    pub deleted: Bool
+}
+
+impl IndexEnvState {
+    fn drop(mut self) {
+        if !self.deleted { unsafe { self.env.close() } }
+    }
+}
+
+pub struct IndexWriteState {
+    pub last_spill_runs: Int
+}
+
 pub struct Index {
     pub uid: String
     pub uuid_str: String
@@ -37,11 +52,8 @@ pub struct Index {
     pub dir: String
     pub spill_dir: String
     pub max_indexing_memory: Int
-    pub last_spill_runs: Int
-    pub env: lmdb.Env
-    pub close_rw: sync.RwLock
-    pub deleted: Bool
-    pub write_mu: sync.Mutex
+    pub close_rw: RwLock[IndexEnvState]
+    pub write_mu: Mutex[IndexWriteState]
 
     // All 30 official Meilisearch 1.59.0 LMDB sub-database handles
     pub db_main: Int
@@ -128,14 +140,7 @@ pub fn truncate_facet_norm(norm: String) -> String {
 }
 
 pub fn default_ranking_rules() -> List[String] {
-    let mut rr: List[String] = List.new()
-    rr.push("words")
-    rr.push("typo")
-    rr.push("proximity")
-    rr.push("attribute")
-    rr.push("sort")
-    rr.push("exactness")
-    rr
+    ["words", "typo", "proximity", "attribute", "sort", "exactness"]
 }
 
 pub fn field_id_of(meta: IndexMeta, name: String) -> Int {
@@ -143,7 +148,7 @@ pub fn field_id_of(meta: IndexMeta, name: String) -> Int {
     for i in 0..n {
         if meta.id_to_name.get(i) == name { return i }
     }
-    -1
+    return -1
 }
 
 fn json_str_list_val(v: json.JsonVal) -> List[String] {
@@ -211,42 +216,41 @@ pub fn open_index(dir: String, spill_dir: String, max_indexing_memory: Int,
     let db_cellulite_update = txn.open_db("cellulite-update", true)
 
     // Initialize required Meilisearch 1.59.0 metadata if missing
-    let ver_v = txn.get_raw(db_main, "version")
-    if is_new || ver_v.len() < 0 {
+    if is_new || txn.get(db_main, "version").is_none() {
         let now = os.iso8601_now()
         let now_q = json.escape(now)
         check_lmdb(txn.put(db_main, "version", obkv.encode_version_be(MEILI_MAJOR, MEILI_MINOR, MEILI_PATCH)), "init version")?
-        if txn.get_raw(db_main, "created-at").len() < 0 {
+        if txn.get(db_main, "created-at").is_none() {
             check_lmdb(txn.put(db_main, "created-at", now_q), "init created-at")?
         }
-        if txn.get_raw(db_main, "updated-at").len() < 0 {
+        if txn.get(db_main, "updated-at").is_none() {
             check_lmdb(txn.put(db_main, "updated-at", now_q), "init updated-at")?
         }
-        if primary_key.len() > 0 && txn.get_raw(db_main, "primary-key").len() < 0 {
+        if primary_key.len() > 0 && txn.get(db_main, "primary-key").is_none() {
             check_lmdb(txn.put(db_main, "primary-key", primary_key), "init primary-key")?
         }
-        if txn.get_raw(db_main, "documents-ids").len() < 0 {
+        if txn.get(db_main, "documents-ids").is_none() {
             let empty_ids: List[Int] = List.new()
             check_lmdb(txn.put(db_main, "documents-ids", roaring.encode_roaring(empty_ids)), "init documents-ids")?
         }
-        if txn.get_raw(db_main, "fields-ids-map").len() < 0 {
+        if txn.get(db_main, "fields-ids-map").is_none() {
             check_lmdb(txn.put(db_main, "fields-ids-map", "{\"names_ids\":{},\"ids_names\":{},\"next_id\":0}"), "init fields-ids-map")?
         }
-        if txn.get_raw(db_main, "fields-distribution").len() < 0 {
+        if txn.get(db_main, "fields-distribution").is_none() {
             check_lmdb(txn.put(db_main, "fields-distribution", "{}"), "init fields-distribution")?
         }
-        if txn.get_raw(db_main, "fieldids-weights-map").len() < 0 {
+        if txn.get(db_main, "fieldids-weights-map").is_none() {
             check_lmdb(txn.put(db_main, "fieldids-weights-map", "{\"map\":{}}"), "init fieldids-weights-map")?
         }
-        if txn.get_raw(db_main, "documents_stats").len() < 0 {
+        if txn.get(db_main, "documents_stats").is_none() {
             check_lmdb(txn.put(db_main, "documents_stats", "{\"numberOfEntries\":0,\"totalKeySize\":0,\"totalValueSize\":0}"), "init documents_stats")?
         }
         let empty_w: List[String] = List.new()
         let empty_fst = fst.build_set(empty_w)
-        if txn.get_raw(db_main, "words-fst").len() < 0 {
+        if txn.get(db_main, "words-fst").is_none() {
             check_lmdb(txn.put(db_main, "words-fst", empty_fst), "init words-fst")?
         }
-        if txn.get_raw(db_main, "words-prefixes-fst").len() < 0 {
+        if txn.get(db_main, "words-prefixes-fst").is_none() {
             check_lmdb(txn.put(db_main, "words-prefixes-fst", empty_fst), "init words-prefixes-fst")?
         }
         check_lmdb(txn.put(db_main, "disabled_typos_terms", "{\"disableOnNumbers\":false}"), "init disabled_typos_terms")?
@@ -265,7 +269,7 @@ pub fn open_index(dir: String, spill_dir: String, max_indexing_memory: Int,
 
     let rc = txn.commit()
     if rc != 0 {
-        env.close()
+        unsafe { env.close() }
         return err(http_err(500, "internal", "failed to commit initial index lmdb txn"))
     }
 
@@ -276,11 +280,8 @@ pub fn open_index(dir: String, spill_dir: String, max_indexing_memory: Int,
         dir: dir,
         spill_dir: spill_dir,
         max_indexing_memory: if max_indexing_memory > 0 { max_indexing_memory } else { DEFAULT_MAX_INDEXING_MEMORY },
-        last_spill_runs: 0,
-        env: env,
-        close_rw: sync.rwlock(),
-        deleted: false,
-        write_mu: sync.mutex(),
+        close_rw: RwLock.new(IndexEnvState { env: env, deleted: false }),
+        write_mu: Mutex.new(IndexWriteState { last_spill_runs: 0 }),
         db_main: db_main,
         db_documents: db_documents,
         db_external_ids: db_external_ids,
@@ -315,33 +316,30 @@ pub fn open_index(dir: String, spill_dir: String, max_indexing_memory: Int,
 }
 
 // Load IndexMeta directly from LMDB `main` DB inside an active transaction!
-fn clone_arena_str(s: String) -> String {
-    if s.len() <= 0 { return "" }
-    let mut b = Buf.new(s.len())
-    b.push(s)
-    b.finish()
-}
-
 pub fn load_meta(idx: Shared[Index], txn: lmdb.Txn) -> IndexMeta {
-    let pk_raw = txn.get_raw(idx.db_main, "primary-key")
-    let pk = if pk_raw.len() > 0 { clone_arena_str(pk_raw) } else { "" }
+    let pk_raw = txn.get(idx.db_main, "primary-key") ?? ""
+    let pk = if pk_raw.len() > 0 { pk_raw.copy() } else { "" }
 
-    let ca_raw = txn.get_raw(idx.db_main, "created-at")
-    let created_at = if ca_raw.len() >= 0 { parse_json_string_unquote(ca_raw) } else { "" }
+    let created_at = match txn.get(idx.db_main, "created-at") {
+        Some(v) => { parse_json_string_unquote(v).copy() }
+        None => { "" }
+    }
 
-    let ua_raw = txn.get_raw(idx.db_main, "updated-at")
-    let updated_at = if ua_raw.len() >= 0 { parse_json_string_unquote(ua_raw) } else { "" }
+    let updated_at = match txn.get(idx.db_main, "updated-at") {
+        Some(v) => { parse_json_string_unquote(v).copy() }
+        None => { "" }
+    }
 
     // Parse fields-ids-map: {"names_ids":{...},"ids_names":{"0":"id",...},"next_id":N}
     let mut id_to_name: List[String] = List.new()
-    let fim_raw = txn.get_raw(idx.db_main, "fields-ids-map")
+    let fim_raw = txn.get(idx.db_main, "fields-ids-map") ?? ""
     if fim_raw.len() > 2 {
-        let fr = json.parse(fim_raw)
+        let fr = json.parse(fim_raw.copy())
         if fr.is_ok() {
             let fv = fr.unwrap()
             let nid_opt = json.obj_get(fv, "next_id")
             let next_id = if nid_opt.is_some() { json.as_int(nid_opt.unwrap()) ?? 0 } else { 0 }
-            for _ in 0..next_id { id_to_name.push("") }
+            id_to_name = List.filled(next_id, "")
             let inm_opt = json.obj_get(fv, "ids_names")
             if inm_opt.is_some() {
                 match inm_opt.unwrap() {
@@ -363,59 +361,58 @@ pub fn load_meta(idx: Shared[Index], txn: lmdb.Txn) -> IndexMeta {
 
     // searchable-fields (bincode Vec<String>)
     let mut sa: List[String] = List.new()
-    let sa_raw = txn.get_raw(idx.db_main, "user-defined-searchable-fields")
+    let sa_raw = txn.get(idx.db_main, "user-defined-searchable-fields") ?? ""
     if sa_raw.len() >= 8 {
-        sa = obkv.decode_bincode_str_vec(sa_raw)
+        sa = obkv.decode_bincode_str_vec(sa_raw.copy())
     } else {
-        let sa2_raw = txn.get_raw(idx.db_main, "searchable-fields")
+        let sa2_raw = txn.get(idx.db_main, "searchable-fields") ?? ""
         if sa2_raw.len() >= 8 {
-            sa = obkv.decode_bincode_str_vec(sa2_raw)
+            sa = obkv.decode_bincode_str_vec(sa2_raw.copy())
         }
     }
     if sa.len() == 0 { sa.push("*") }
 
     // displayed-fields (bincode Vec<String>): key absent => ["*"], explicit empty vec => [] (hide all!)
     let mut da: List[String] = List.new()
-    let da_raw = txn.get_raw(idx.db_main, "displayed-fields")
+    let da_raw = txn.get(idx.db_main, "displayed-fields") ?? ""
     if da_raw.len() >= 8 {
-        da = obkv.decode_bincode_str_vec(da_raw)
+        da = obkv.decode_bincode_str_vec(da_raw.copy())
     } else {
         da.push("*")
     }
 
-    let fa_raw = txn.get_raw(idx.db_main, "filterable-fields")
-    let fa = if fa_raw.len() >= 2 { parse_json_str_array(fa_raw) } else { List.new() }
+    let fa_raw = txn.get(idx.db_main, "filterable-fields") ?? ""
+    let fa = if fa_raw.len() >= 2 { parse_json_str_array(fa_raw.copy()) } else { List.new() }
 
-    let sort_raw = txn.get_raw(idx.db_main, "sortable-fields")
-    let sort_a = if sort_raw.len() >= 2 { parse_json_str_array(sort_raw) } else { List.new() }
+    let sort_raw = txn.get(idx.db_main, "sortable-fields") ?? ""
+    let sort_a = if sort_raw.len() >= 2 { parse_json_str_array(sort_raw.copy()) } else { List.new() }
 
-    let cr_raw = txn.get_raw(idx.db_main, "criteria")
-    let mut rr = if cr_raw.len() >= 2 { parse_json_str_array(cr_raw) } else { List.new() }
+    let cr_raw = txn.get(idx.db_main, "criteria") ?? ""
+    let mut rr = if cr_raw.len() >= 2 { parse_json_str_array(cr_raw.copy()) } else { List.new() }
     let has_custom_rr = rr.len() > 0
     if !has_custom_rr { rr = default_ranking_rules() }
 
-    let dist_raw = txn.get_raw(idx.db_main, "distinct-field-key")
-    let dist_attr = if dist_raw.len() > 0 { clone_arena_str(dist_raw) } else { "" }
+    let dist_raw = txn.get(idx.db_main, "distinct-field-key") ?? ""
+    let dist_attr = if dist_raw.len() > 0 { dist_raw.copy() } else { "" }
 
-    let at_raw = txn.get_raw(idx.db_main, "authorize-typos")
+    let at_raw = txn.get(idx.db_main, "authorize-typos") ?? ""
     let typo_en = if at_raw.len() >= 1 { ((at_raw[0] as Int) & 255) != 0 } else { true }
 
-    let t1_raw = txn.get_raw(idx.db_main, "one-typo-word-len")
+    let t1_raw = txn.get(idx.db_main, "one-typo-word-len") ?? ""
     let one_t = if t1_raw.len() >= 1 { (t1_raw[0] as Int) & 255 } else { 5 }
 
-    let t2_raw = txn.get_raw(idx.db_main, "two-typos-word-len")
+    let t2_raw = txn.get(idx.db_main, "two-typos-word-len") ?? ""
     let two_t = if t2_raw.len() >= 1 { (t2_raw[0] as Int) & 255 } else { 9 }
 
-    let ea_raw = txn.get_raw(idx.db_main, "exact-attributes")
-    let disable_on_attrs = if ea_raw.len() >= 2 { parse_json_str_array(ea_raw) } else { List.new() }
+    let ea_raw = txn.get(idx.db_main, "exact-attributes") ?? ""
+    let disable_on_attrs = if ea_raw.len() >= 2 { parse_json_str_array(ea_raw.copy()) } else { List.new() }
 
-    let ew_raw = txn.get_raw(idx.db_main, "exact-words")
-    let disable_on_words = if ew_raw.len() >= 36 { fst.fst_all_words(ew_raw) } else { List.new() }
+    let ew_raw = txn.get(idx.db_main, "exact-words") ?? ""
+    let disable_on_words = if ew_raw.len() >= 36 { fst.fst_all_words(ew_raw.copy()) } else { List.new() }
 
     // fieldids-weights-map
-    let mut fid_w: List[Int] = List.new()
-    for _ in 0..id_to_name.len() { fid_w.push(-1) }
-    let fw_raw = txn.get_raw(idx.db_main, "fieldids-weights-map")
+    let mut fid_w: List[Int] = List.filled(id_to_name.len(), -1)
+    let fw_raw = txn.get(idx.db_main, "fieldids-weights-map") ?? ""
     let mut loaded_fw = false
     if fw_raw.len() > 2 {
         let fwr = json.parse(fw_raw)
@@ -443,19 +440,19 @@ pub fn load_meta(idx: Shared[Index], txn: lmdb.Txn) -> IndexMeta {
         for i in 0..fid_w.len() { fid_w.set(i, i) }
     }
 
-    let sw_raw = txn.get_raw(idx.db_main, "stop-words")
-    let sw_fst = if sw_raw.len() >= 36 { clone_arena_str(sw_raw) } else { "" }
+    let sw_raw = txn.get(idx.db_main, "stop-words") ?? ""
+    let sw_fst = if sw_raw.len() >= 36 { sw_raw.copy() } else { "" }
 
     // Synonyms (user-defined-synonyms: bincode BTreeMap<String, Vec<String>>, with legacy JSON fallback)
     let mut syn_keys: List[String] = List.new()
     let mut syn_vals: List[List[String]] = List.new()
-    let syn_raw = txn.get_raw(idx.db_main, "user-defined-synonyms")
+    let syn_raw = txn.get(idx.db_main, "user-defined-synonyms") ?? ""
     if syn_raw.len() >= 8 && syn_raw[0] != b'{' {
-        let (sk, sv) = obkv.decode_bincode_synonyms(syn_raw)
+        let (sk, sv) = obkv.decode_bincode_synonyms(syn_raw.copy())
         syn_keys = sk
         syn_vals = sv
     } else if syn_raw.len() > 2 && syn_raw[0] == b'{' {
-        let sr = json.parse(syn_raw)
+        let sr = json.parse(syn_raw.copy())
         if sr.is_ok() {
             match sr.unwrap() {
                 JsonVal.Obj(ks, vs) => {
@@ -502,9 +499,9 @@ pub fn encode_fields_ids_map(id_to_name: List[String]) -> String {
     for i in 0..n {
         let nm = id_to_name.get(i)
         if nm.len() == 0 { continue }
-        if c > 0 { b.push_byte(b',' as Int) }
+        if c > 0 { b.push_byte(b',') }
         b.push(json.escape(nm))
-        b.push_byte(b':' as Int)
+        b.push_byte(b':')
         b.push_int(i)
         c += 1
     }
@@ -513,8 +510,8 @@ pub fn encode_fields_ids_map(id_to_name: List[String]) -> String {
     for i in 0..n {
         let nm = id_to_name.get(i)
         if nm.len() == 0 { continue }
-        if c > 0 { b.push_byte(b',' as Int) }
-        b.push_byte(b'"' as Int)
+        if c > 0 { b.push_byte(b',') }
+        b.push_byte(b'"')
         b.push_int(i)
         b.push("\":")
         b.push(json.escape(nm))
@@ -522,7 +519,7 @@ pub fn encode_fields_ids_map(id_to_name: List[String]) -> String {
     }
     b.push("},\"next_id\":")
     b.push_int(n)
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }
 
@@ -546,8 +543,8 @@ fn encode_fieldids_weights_map(id_to_name: List[String], searchable: List[String
             }
         }
         if w >= 0 {
-            if c > 0 { b.push_byte(b',' as Int) }
-            b.push_byte(b'"' as Int)
+            if c > 0 { b.push_byte(b',') }
+            b.push_byte(b'"')
             b.push_int(fid)
             b.push("\":")
             b.push_int(w)
@@ -560,12 +557,12 @@ fn encode_fieldids_weights_map(id_to_name: List[String], searchable: List[String
 
 pub fn encode_json_str_array(items: List[String]) -> String {
     let mut b = Buf.new(items.len() * 16 + 8)
-    b.push_byte(b'[' as Int)
+    b.push_byte(b'[')
     for i in 0..items.len() {
-        if i > 0 { b.push_byte(b',' as Int) }
+        if i > 0 { b.push_byte(b',') }
         b.push(json.escape(items.get(i)))
     }
-    b.push_byte(b']' as Int)
+    b.push_byte(b']')
     b.finish()
 }
 
@@ -749,7 +746,7 @@ fn sort_f64_idx_pairs(inout fs: List[Float], inout idxs: List[Int]) {
 fn write_facet_group_val(size: Int, ids: List[Int]) -> String {
     let bm = roaring.encode_cbo(ids)
     let mut b = Buf.new(1 + bm.len())
-    b.push_byte(size & 255)
+    b.push_byte((size & 255) as Byte)
     b.push(bm)
     b.finish()
 }
@@ -896,8 +893,8 @@ struct FacetAccum {
     f64_docs: Vec[Vec[Int]]
 }
 
-fn new_facet_accum(fid: Int) -> Shared[FacetAccum] {
-    Shared.new(FacetAccum {
+fn new_facet_accum(fid: Int) -> Own[FacetAccum] {
+    Own.new(FacetAccum {
         fid: fid,
         exists_docs: Vec.new(),
         null_docs: Vec.new(),
@@ -913,7 +910,7 @@ fn new_facet_accum(fid: Int) -> Shared[FacetAccum] {
     })
 }
 
-fn facet_record_str_variant(fa: Shared[FacetAccum], si: Int, raw_val: String) {
+fn facet_record_str_variant(fa: Own[FacetAccum], si: Int, raw_val: String) {
     let vs = fa.str_origs[si]
     let n = vs.len()
     for i in 0..n {
@@ -957,7 +954,7 @@ fn field_search_weight(searchable: List[String], fname: String, fid: Int) -> Int
         if s == "*" { return fid }
         if attr_matches_rule(s, fname) { return i }
     }
-    -1
+    return -1
 }
 
 fn is_exact_attr(meta: IndexMeta, fname: String) -> Bool {
@@ -1072,7 +1069,7 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
                                ovf_wfid: DeltaTable, ovf_wpos: DeltaTable,
                                ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                                exact_word_dt: DeltaTable,
-                               facet_accums: Vec[Option[Shared[FacetAccum]]],
+                               facet_accums: Vec[Option[Own[FacetAccum]]],
                                txn: lmdb.Txn, idx: Shared[Index]) -> Unit ! Err {
     let fields = docjson.expand_nested_fields(raw_fields)
     let nf = fields.len()
@@ -1125,14 +1122,8 @@ fn index_doc_fields_into_batch(doc_id: Int, raw_fields: List[docjson.ParsedField
             while facet_accums.len() <= fid {
                 facet_accums.push(None)
             }
-            let fa = match facet_accums[fid] {
-                Some(existing) => existing
-                None => {
-                    let created = new_facet_accum(fid)
-                    facet_accums.set(fid, Some(created))
-                    created
-                }
-            }
+            if facet_accums[fid].is_none() { facet_accums.set(fid, Some(new_facet_accum(fid))) }
+            let fa = facet_accums[fid].unwrap()
             push_unique_svec(fa.exists_docs, doc_id)
             if f.kind == docjson.KIND_NULL {
                 push_unique_svec(fa.null_docs, doc_id)
@@ -1317,21 +1308,21 @@ fn encode_doc_obkv(fields: List[docjson.ParsedField], name_to_id: HeapMap[String
 pub fn obkv_to_raw_json(obkv_raw: String, id_to_name: List[String]) -> String {
     let entries = obkv.obkv_decode(obkv_raw)
     let mut b = Buf.new(obkv_raw.len() + entries.len() * 16 + 8)
-    b.push_byte(b'{' as Int)
+    b.push_byte(b'{')
     let mut emitted = 0
     for e in entries {
         if e.fid >= 0 && e.fid < id_to_name.len() {
             let nm = id_to_name.get(e.fid)
             if nm.len() > 0 {
-                if emitted > 0 { b.push_byte(b',' as Int) }
+                if emitted > 0 { b.push_byte(b',') }
                 b.push(json.escape(nm))
-                b.push_byte(b':' as Int)
+                b.push_byte(b':')
                 b.push(e.val)
                 emitted += 1
             }
         }
     }
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }
 
@@ -1371,7 +1362,6 @@ struct SpillState {
     wpos_runs: Vec[String]
     prox_runs: Vec[String]
     fwc_runs: Vec[String]
-    run_seq: Int
     budget_bytes: Int
     spill_dir: String
     tag: String
@@ -1383,9 +1373,8 @@ fn new_spill_state(idx: Shared[Index]) -> SpillState {
         wpos_runs: Vec.new(),
         prox_runs: Vec.new(),
         fwc_runs: Vec.new(),
-        run_seq: 0,
         budget_bytes: idx.max_indexing_memory,
-        spill_dir: idx.spill_dir,
+        spill_dir: idx.spill_dir.copy(),
         tag: idx.uuid_str + "_" + os.clock_unix_ns().to_string()
     }
 }
@@ -1399,32 +1388,31 @@ impl SpillState {
     }
 }
 
-fn flush_write_buf(fd: Int, inout wb: Buf) -> Unit ! Err {
+fn flush_write_buf(f: fs.File, wb: net.BytesBuf) -> Unit ! Err {
     if wb.len() > 0 {
-        let ok_w = os.fs_write_fd(fd, wb.finish())
-        os.arena_restore()
-        os.arena_save()
-        wb = Buf.new(65536)
-        if !ok_w {
+        if !f.write(wb.view()) {
             return err(http_err(500, "internal", "failed writing spill run to disk"))
         }
+        wb.clear()
     }
     ok(())
 }
 
-fn push_spill_rec(fd: Int, inout wb: Buf, key: String, doc_id: Int) -> Unit ! Err {
-    obkv.push_u16_be(inout wb, key.len())
-    wb.push(key)
-    obkv.push_u32_be(inout wb, doc_id)
+fn push_spill_rec(f: fs.File, wb: net.BytesBuf, key: String, doc_id: Int) -> Unit ! Err {
+    let mut rec = Buf.new(key.len() + 6)
+    obkv.push_u16_be(inout rec, key.len())
+    rec.push(key)
+    obkv.push_u32_be(inout rec, doc_id)
+    wb.append(rec.finish())
     if wb.len() >= 65536 {
-        flush_write_buf(fd, inout wb)?
+        flush_write_buf(f, wb)?
     }
     ok(())
 }
 
 // Spill current in-RAM tuple buffers as lexicographically sorted binary run files
 // in `update_files/` and immediately free the in-RAM buffers to bound peak RSS!
-fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
+fn spill_current_tuples(sp: SpillState, inout run_seq: Int, vocab_words: Vec[String],
                         inout wfid_tuples: Vec[Int], inout wpos_tuples: Vec[Int],
                         inout prox_tuples: Vec[Int], inout fwc_tuples: Vec[Int]) -> Unit ! Err {
     let nv = vocab_words.len()
@@ -1434,7 +1422,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
         let mut sorted_words: List[String] = List.with_cap(nv)
         let mut orig_wids: List[Int] = List.with_cap(nv)
         for i in 0..nv {
-            sorted_words.push(vocab_words[i])
+            sorted_words.push(vocab_words.get_copy(i))
             orig_wids.push(i)
         }
         sort_str_idx_pairs(inout sorted_words, inout orig_wids)
@@ -1443,10 +1431,9 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
         for new_i in 0..nv {
             old_to_new[orig_wids.get(new_i)] = new_i
         }
-        // Inner arena save AFTER sorted_words so 64KB chunk flushes keep O(64KB) arena footprint!
         arena {
-            let rid = sp.run_seq
-            sp.run_seq += 1
+            let rid = run_seq
+            run_seq += 1
 
             // 1. Spill wfid_tuples
             let n_wfid = wfid_tuples.len()
@@ -1459,7 +1446,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                 let path = sp.spill_dir + "/spill_wfid_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.wfid_runs.push(path)
-                let mut wb = Buf.new(65536)
+                let wb = net.bytesbuf(65536)
                 let mut prev_v = -1
                 for i in 0..n_wfid {
                     let v = wfid_tuples[i]
@@ -1469,9 +1456,11 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                     let swid = key_hi >> 16
                     let fid = key_hi & 65535
                     let d = v & 4194303
-                    push_spill_rec(f.fd, inout wb, obkv.key_str_u16_be(sorted_words.get(swid), fid), d)?
+                    arena {
+                        push_spill_rec(f, wb, obkv.key_str_u16_be(sorted_words.get(swid), fid), d)?
+                    }
                 }
-                flush_write_buf(f.fd, inout wb)?
+                flush_write_buf(f, wb)?
                 f.close()
                 wfid_tuples = Vec.new()
             }
@@ -1487,7 +1476,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                 let path = sp.spill_dir + "/spill_wpos_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.wpos_runs.push(path)
-                let mut wb = Buf.new(65536)
+                let wb = net.bytesbuf(65536)
                 let mut prev_v = -1
                 for i in 0..n_wpos {
                     let v = wpos_tuples[i]
@@ -1497,9 +1486,11 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                     let swid = key_hi >> 16
                     let bpos = key_hi & 65535
                     let d = v & 4194303
-                    push_spill_rec(f.fd, inout wb, obkv.key_str_u16_be(sorted_words.get(swid), bpos), d)?
+                    arena {
+                        push_spill_rec(f, wb, obkv.key_str_u16_be(sorted_words.get(swid), bpos), d)?
+                    }
                 }
-                flush_write_buf(f.fd, inout wb)?
+                flush_write_buf(f, wb)?
                 f.close()
                 wpos_tuples = Vec.new()
             }
@@ -1519,7 +1510,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                 let path = sp.spill_dir + "/spill_prox_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.prox_runs.push(path)
-                let mut wb = Buf.new(65536)
+                let wb = net.bytesbuf(65536)
                 let mut prev_v = -1
                 for i in 0..n_prox {
                     let v = prox_tuples[i]
@@ -1530,9 +1521,11 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                     let sw1 = (key_hi >> 20) & 1048575
                     let sw2 = key_hi & 1048575
                     let d = v & 1048575
-                    push_spill_rec(f.fd, inout wb, obkv.key_u8_str_str(dist, sorted_words.get(sw1), sorted_words.get(sw2)), d)?
+                    arena {
+                        push_spill_rec(f, wb, obkv.key_u8_str_str(dist, sorted_words.get(sw1), sorted_words.get(sw2)), d)?
+                    }
                 }
-                flush_write_buf(f.fd, inout wb)?
+                flush_write_buf(f, wb)?
                 f.close()
                 prox_tuples = Vec.new()
             }
@@ -1544,7 +1537,7 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                 let path = sp.spill_dir + "/spill_fwc_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.fwc_runs.push(path)
-                let mut wb = Buf.new(65536)
+                let wb = net.bytesbuf(65536)
                 let mut prev_v = -1
                 for i in 0..n_fwc {
                     let v = fwc_tuples[i]
@@ -1554,9 +1547,11 @@ fn spill_current_tuples(inout sp: SpillState, vocab_words: Vec[String],
                     let fid = (key_hi >> 8) & 65535
                     let wc = key_hi & 255
                     let d = v & 4194303
-                    push_spill_rec(f.fd, inout wb, obkv.key_u16_be_u8(fid, wc), d)?
+                    arena {
+                        push_spill_rec(f, wb, obkv.key_u16_be_u8(fid, wc), d)?
+                    }
                 }
-                flush_write_buf(f.fd, inout wb)?
+                flush_write_buf(f, wb)?
                 f.close()
                 fwc_tuples = Vec.new()
             }
@@ -1573,7 +1568,7 @@ fn run_ensure_bytes_local(r_idx: Int, fds: Vec[Int], inout bufs: List[String],
     let avail = cur.len() - pos
     if avail >= need { return true }
     if eofs[r_idx] != 0 { return false }
-    let chunk = os.fs_read_fd(fds[r_idx], 65536)
+    let chunk = unsafe { os.fs_read_fd(fds[r_idx], 65536) }
     if chunk.len() == 0 {
         eofs.set(r_idx, 1)
         return avail >= need
@@ -1660,119 +1655,96 @@ fn merge_heap_sift_down(inout heap: List[Int], start: Int,
     }
 }
 
-// True k-way streaming external merge of sorted binary spill runs straight into LMDB MDB_APPEND!
-// Uses zero-copy arena-local 64KB buffers + O(log k) binary min-heap + periodic arena compaction!
+// Merge sorted spill runs into LMDB and keep only unread bytes and heap state between batches.
 fn merge_spill_runs_to_lmdb(runs: Vec[String], txn: lmdb.Txn, dbi: Int) -> Unit ! Err {
     let k = runs.len()
     if k == 0 { return ok(()) }
     let fds: Vec[Int] = Vec.new()
-    let poss: Vec[Int] = Vec.new()
-    let eofs: Vec[Int] = Vec.new()
-    let cur_docs: Vec[Int] = Vec.new()
+    let poss: Vec[Int] = Vec.filled(k, 0)
+    let eofs: Vec[Int] = Vec.filled(k, 0)
+    let cur_docs: Vec[Int] = Vec.filled(k, 0)
+    let keep_bufs: Vec[String] = Vec.filled(k, "")
+    let keep_keys: Vec[String] = Vec.filled(k, "")
+    let keep_heap: Vec[Int] = Vec.filled(k, 0)
+    let mut keep_heap_len = 0
     defer {
-        for i in 0..fds.len() {
-            if fds[i] >= 0 { os.fs_close_fd(fds[i]) }
-        }
-        for i in 0..k { let _ = os.fs_remove(runs[i]) }
+        for i in 0..fds.len() { unsafe { os.fs_close_fd(fds[i]) } }
+        for i in 0..k { let _ = os.fs_remove(runs.get_copy(i)) }
     }
-
-    os.arena_save()
-    let mut bufs: List[String] = List.new()
-    let mut cur_keys: List[String] = List.new()
-    let mut heap: List[Int] = List.new()
-    let mut io_err = ""
 
     for i in 0..k {
-        let fd = os.fs_open_ro(runs[i])
-        fds.push(fd)
-        bufs.push("")
-        poss.push(0)
-        eofs.push(if fd < 0 { 1 } else { 0 })
-        cur_keys.push("")
-        cur_docs.push(0)
-        if fd < 0 {
-            io_err = "failed to reopen spill run: " + runs[i]
-            break
-        }
-        if run_advance_local(i, fds, inout bufs, poss, eofs, inout cur_keys, cur_docs) {
-            merge_heap_push(inout heap, i, cur_keys, cur_docs)
+        arena {
+            let fd = unsafe { os.fs_open_ro(runs[i]) }
+            if fd < 0 { return err(http_err(500, "internal", "failed to reopen spill run")) }
+            fds.push(fd)
         }
     }
 
-    if io_err.len() > 0 {
-        os.arena_restore()
-        return err(http_err(500, "internal", "failed to reopen spill run"))
-    }
-
-    let mut cur_emit_key = ""
-    let mut emit_ids: List[Int] = List.new()
-    let mut has_emit = false
-    let mut flushed = 0
+    let mut first = true
+    let mut more = true
     let mut lmdb_rc = 0
-
-    while heap.len() > 0 {
-        let best = heap.get(0)
-        let bk = cur_keys.get(best)
-        let bd = cur_docs[best]
-        if !has_emit {
-            cur_emit_key = bk
-            emit_ids.push(bd)
-            has_emit = true
-        } else if bk == cur_emit_key {
-            let en = emit_ids.len()
-            if en == 0 || emit_ids.get(en - 1) != bd {
-                emit_ids.push(bd)
+    while more && lmdb_rc == 0 {
+        arena {
+            let mut bufs: List[String] = List.with_cap(k)
+            let mut cur_keys: List[String] = List.with_cap(k)
+            let mut heap: List[Int] = List.with_cap(k)
+            for i in 0..k {
+                bufs.push(keep_bufs.get_copy(i))
+                cur_keys.push(keep_keys.get_copy(i))
+                if first && run_advance_local(i, fds, inout bufs, poss, eofs, inout cur_keys, cur_docs) {
+                    merge_heap_push(inout heap, i, cur_keys, cur_docs)
+                }
             }
-        } else {
-            lmdb_rc = txn.put_append(dbi, cur_emit_key, roaring.encode_cbo(emit_ids))
-            if lmdb_rc != 0 { break }
-            flushed += 1
-            if (flushed & 4095) == 0 {
-                // Compact arena while preserving only the k live unread buffer tails & keys
-                let keep_bufs: Vec[String] = Vec.new()
-                let keep_keys: Vec[String] = Vec.new()
-                let keep_heap: Vec[Int] = Vec.new()
+            if !first {
+                for hi in 0..keep_heap_len { heap.push(keep_heap[hi]) }
+            }
+            first = false
+
+            let mut cur_emit_key = ""
+            let mut emit_ids: List[Int] = List.new()
+            let mut flushed = 0
+            while heap.len() > 0 {
+                let best = heap.get(0)
+                let bk = cur_keys.get(best)
+                let bd = cur_docs[best]
+                if emit_ids.len() > 0 && bk != cur_emit_key {
+                    lmdb_rc = txn.put_append(dbi, cur_emit_key, roaring.encode_cbo(emit_ids))
+                    if lmdb_rc != 0 { break }
+                    flushed += 1
+                    emit_ids = List.new()
+                    if flushed == 4096 { break }
+                }
+                cur_emit_key = bk
+                if emit_ids.len() == 0 || emit_ids.get(emit_ids.len() - 1) != bd {
+                    emit_ids.push(bd)
+                }
+                if run_advance_local(best, fds, inout bufs, poss, eofs, inout cur_keys, cur_docs) {
+                    merge_heap_sift_down(inout heap, 0, cur_keys, cur_docs)
+                } else {
+                    let last = heap.pop()
+                    if heap.len() > 0 {
+                        heap.set(0, last)
+                        merge_heap_sift_down(inout heap, 0, cur_keys, cur_docs)
+                    }
+                }
+            }
+            if lmdb_rc == 0 && emit_ids.len() > 0 {
+                lmdb_rc = txn.put_append(dbi, cur_emit_key, roaring.encode_cbo(emit_ids))
+            }
+            more = heap.len() > 0
+            if more && lmdb_rc == 0 {
                 for i in 0..k {
                     let b = bufs.get(i)
-                    let p = poss[i]
-                    if p < b.len() { keep_bufs.push(b.slice(p, b.len())) } else { keep_bufs.push("") }
+                    let pos = poss[i]
+                    keep_bufs.set(i, if pos < b.len() { b.slice(pos, b.len()) } else { "" })
+                    keep_keys.set(i, cur_keys.get(i))
                     poss.set(i, 0)
-                    keep_keys.push(cur_keys.get(i))
                 }
-                keep_keys.push(bk)
-                for hi in 0..heap.len() { keep_heap.push(heap.get(hi)) }
-                os.arena_restore()
-                os.arena_save()
-                bufs = List.new()
-                cur_keys = List.new()
-                heap = List.new()
-                for i in 0..k {
-                    bufs.push(keep_bufs.get_copy(i))
-                    cur_keys.push(keep_keys.get_copy(i))
-                }
-                cur_emit_key = keep_keys.get_copy(k)
-                for hi in 0..keep_heap.len() { heap.push(keep_heap[hi]) }
-            } else {
-                cur_emit_key = bk
-            }
-            emit_ids = List.new()
-            emit_ids.push(bd)
-        }
-        if run_advance_local(best, fds, inout bufs, poss, eofs, inout cur_keys, cur_docs) {
-            merge_heap_sift_down(inout heap, 0, cur_keys, cur_docs)
-        } else {
-            let last = heap.pop()
-            if heap.len() > 0 {
-                heap.set(0, last)
-                merge_heap_sift_down(inout heap, 0, cur_keys, cur_docs)
+                keep_heap_len = heap.len()
+                for hi in 0..keep_heap_len { keep_heap.set(hi, heap.get(hi)) }
             }
         }
     }
-
-    if lmdb_rc == 0 && has_emit && emit_ids.len() > 0 {
-        lmdb_rc = txn.put_append(dbi, cur_emit_key, roaring.encode_cbo(emit_ids))
-    }
-    os.arena_restore()
     check_lmdb(lmdb_rc, "merge_spill put_append")
 }
 
@@ -1790,7 +1762,7 @@ fn bpos_to_slot(bpos: Int) -> Int {
     if bpos == 8192 { return 25 }
     if bpos == 16384 { return 26 }
     if bpos == 32768 { return 27 }
-    -1
+    return -1
 }
 
 fn slot_to_bpos(slot: Int) -> Int {
@@ -1809,7 +1781,7 @@ fn bitset_or_into(dst: Vec[Int], src: Vec[Int]) {
     }
 }
 
-fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: List[String],
+fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: Vec[String],
                              pool: Vec[Vec[Int]], dirty: Vec[Int],
                              num_slots: Int, bs_words: Int, is_pos: Bool,
                              txn: lmdb.Txn, out_dbi: Int) -> Int {
@@ -1817,7 +1789,7 @@ fn flush_prefix_depth_tagged(d: Int, p: String, cur_p: List[String],
     let mut anc = -1
     let mut a = d - 1
     while a >= 0 {
-        if cur_p.get(a).len() > 0 {
+        if cur_p[a].len() > 0 {
             anc = a
             break
         }
@@ -1865,86 +1837,72 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
 
     let cur = txn.cursor(src_dbi)
     defer cur.close()
-    os.arena_save()
-    let mut cur_p: List[String] = List.new()
-    for _ in 0..4 { cur_p.push("") }
-    let mut new_p: List[String] = List.new()
-    for _ in 0..4 { new_p.push("") }
-
-    let mut step = 0
+    let cur_p: Vec[String] = Vec.filled(4, "")
     let mut err_rc = 0
     if cur.first() {
         let mut ok_c = true
         while ok_c && err_rc == 0 {
-            let k = cur.key()
-            let kl = k.len()
-            if kl >= 4 && (k[kl - 3] as Int) == 0 {
-                let wl = kl - 3
-                let mut deepest = -1
-                let mut stop_ascii = false
-                for d in 0..4 {
-                    let plen = d + 1
-                    if !stop_ascii && wl >= plen {
-                        let cand = k.slice(0, plen)
-                        if pref_set.has(cand) {
-                            new_p.set(d, cand)
-                            deepest = d
+            arena {
+                let k = cur.key().copy()
+                let v = cur.val().copy()
+                let mut new_p: List[String] = List.with_cap(4)
+                for _ in 0..4 { new_p.push("") }
+                let kl = k.len()
+                if kl >= 4 && (k[kl - 3] as Int) == 0 {
+                    let wl = kl - 3
+                    let mut deepest = -1
+                    let mut stop_ascii = false
+                    for d in 0..4 {
+                        let plen = d + 1
+                        if !stop_ascii && wl >= plen {
+                            let cand = k.slice(0, plen)
+                            if pref_set.has(cand) {
+                                new_p.set(d, cand)
+                                deepest = d
+                            } else {
+                                new_p.set(d, "")
+                                if ((k[plen - 1] as Int) & 128) == 0 {
+                                    stop_ascii = true
+                                }
+                            }
                         } else {
                             new_p.set(d, "")
-                            if ((k[plen - 1] as Int) & 128) == 0 {
-                                stop_ascii = true
+                        }
+                    }
+                    // Close any changed prefixes from deepest (3) down to shallowest (0)
+                    let mut d = 3
+                    while d >= 0 {
+                        let old_s = cur_p[d]
+                        if old_s != new_p.get(d) {
+                            if old_s.len() > 0 {
+                                let rc = flush_prefix_depth_tagged(d, old_s, cur_p, pool, dirty, num_slots, bs_words, is_pos, txn, out_dbi)
+                                if rc != 0 && err_rc == 0 { err_rc = rc }
                             }
+                            cur_p.set(d, "")
                         }
-                    } else {
-                        new_p.set(d, "")
+                        d -= 1
                     }
-                }
-                // Close any changed prefixes from deepest (3) down to shallowest (0)
-                let mut d = 3
-                while d >= 0 {
-                    let old_s = cur_p.get(d)
-                    if old_s != new_p.get(d) {
-                        if old_s.len() > 0 {
-                            let rc = flush_prefix_depth_tagged(d, old_s, cur_p, pool, dirty, num_slots, bs_words, is_pos, txn, out_dbi)
-                            if rc != 0 && err_rc == 0 { err_rc = rc }
+                    // Open newly active prefixes
+                    for od in 0..4 {
+                        let ns = new_p.get(od)
+                        if ns.len() > 0 && cur_p[od].len() == 0 {
+                            cur_p.set(od, ns)
                         }
-                        cur_p.set(d, "")
                     }
-                    d -= 1
-                }
-                // Open newly active prefixes
-                for od in 0..4 {
-                    let ns = new_p.get(od)
-                    if ns.len() > 0 && cur_p.get(od).len() == 0 {
-                        cur_p.set(od, ns)
-                    }
-                }
-                // Decode value AT MOST ONCE into the deepest active prefix!
-                if deepest >= 0 {
-                    let raw_tag = obkv.read_u16_be(k, kl - 2)
-                    let slot = if is_pos { bpos_to_slot(raw_tag) } else { raw_tag }
-                    if slot >= 0 && slot < num_slots {
-                        let idx_s = deepest * num_slots + slot
-                        let dst_bs = pool[idx_s]
-                        if dst_bs.len() == 0 {
-                            for _ in 0..bs_words { dst_bs.push(0) }
+                    // Decode value AT MOST ONCE into the deepest active prefix!
+                    if deepest >= 0 {
+                        let raw_tag = obkv.read_u16_be(k, kl - 2)
+                        let slot = if is_pos { bpos_to_slot(raw_tag) } else { raw_tag }
+                        if slot >= 0 && slot < num_slots {
+                            let idx_s = deepest * num_slots + slot
+                            let dst_bs = pool[idx_s]
+                            if dst_bs.len() == 0 {
+                                for _ in 0..bs_words { dst_bs.push(0) }
+                            }
+                            roaring.cbo_or_into_svec_bitset(v, dst_bs)
+                            dirty.set(idx_s, 1)
                         }
-                        roaring.cbo_or_into_svec_bitset(cur.val(), dst_bs)
-                        dirty.set(idx_s, 1)
                     }
-                }
-            }
-            step += 1
-            if (step & 1023) == 0 {
-                let keep_p: Vec[String] = Vec.new()
-                for pd in 0..4 { keep_p.push(cur_p.get(pd)) }
-                os.arena_restore()
-                os.arena_save()
-                cur_p = List.new()
-                new_p = List.new()
-                for pd in 0..4 {
-                    cur_p.push(keep_p.get_copy(pd))
-                    new_p.push("")
                 }
             }
             ok_c = cur.next()
@@ -1953,15 +1911,16 @@ fn materialize_prefix_tagged_db(txn: lmdb.Txn, src_dbi: Int, out_dbi: Int,
     // Flush any remaining open prefixes from deepest (3) down to 0
     let mut fd = 3
     while fd >= 0 && err_rc == 0 {
-        let old_s = cur_p.get(fd)
-        if old_s.len() > 0 {
-            let rc = flush_prefix_depth_tagged(fd, old_s, cur_p, pool, dirty, num_slots, bs_words, is_pos, txn, out_dbi)
-            if rc != 0 && err_rc == 0 { err_rc = rc }
-            cur_p.set(fd, "")
+        arena {
+            let old_s = cur_p[fd]
+            if old_s.len() > 0 {
+                let rc = flush_prefix_depth_tagged(fd, old_s, cur_p, pool, dirty, num_slots, bs_words, is_pos, txn, out_dbi)
+                if rc != 0 && err_rc == 0 { err_rc = rc }
+                cur_p.set(fd, "")
+            }
         }
         fd -= 1
     }
-    os.arena_restore()
     check_lmdb(err_rc, "materialize_prefix_tagged_db put")
 }
 
@@ -1978,8 +1937,8 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                        ovf_wfid: DeltaTable, ovf_wpos: DeltaTable,
                        ovf_prox: DeltaTable, ovf_fwc: DeltaTable,
                        exact_word_dt: DeltaTable,
-                       inout sp: SpillState,
-                       facet_accums: Vec[Option[Shared[FacetAccum]]]) -> Unit ! Err {
+                       sp: SpillState, inout run_seq: Int,
+                       facet_accums: Vec[Option[Own[FacetAccum]]]) -> Unit ! Err {
     let prof = os.env_get_or("MEILI_PROFILE", "") == "1"
     let t0 = if prof { os.clock_mono_ns() } else { 0 }
     let nv = vocab_words.len()
@@ -1988,7 +1947,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     let mut sorted_words: List[String] = List.with_cap(nv)
     let mut orig_wids: List[Int] = List.with_cap(nv)
     for i in 0..nv {
-        sorted_words.push(vocab_words[i])
+        sorted_words.push(vocab_words.get_copy(i))
         orig_wids.push(i)
     }
     sort_str_idx_pairs(inout sorted_words, inout orig_wids)
@@ -2020,7 +1979,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     let did_spill = sp.wfid_runs.len() > 0 || sp.wpos_runs.len() > 0 ||
                     sp.prox_runs.len() > 0 || sp.fwc_runs.len() > 0
     if did_spill {
-        spill_current_tuples(inout sp, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples)?
+        spill_current_tuples(sp, inout run_seq, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples)?
         merge_spill_runs_to_lmdb(sp.wfid_runs, txn, idx.db_word_fid)?
         merge_spill_runs_to_lmdb(sp.wpos_runs, txn, idx.db_word_pos)?
         merge_spill_runs_to_lmdb(sp.prox_runs, txn, idx.db_word_pair_prox)?
@@ -2456,7 +2415,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                     let mut svals: List[String] = List.with_cap(ns)
                     let mut sidxs: List[Int] = List.with_cap(ns)
                     for i in 0..ns {
-                        svals.push(fa.str_norms[i])
+                        svals.push(fa.str_norms.get_copy(i))
                         sidxs.push(i)
                     }
                     sort_str_idx_pairs(inout svals, inout sidxs)
@@ -2471,16 +2430,16 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                         nk.push(norm)
                         let origs = fa.str_origs[oi]
                         let mut nv_b = Buf.new(norm.len() + 16)
-                        nv_b.push_byte(b'[' as Int)
+                        nv_b.push_byte(b'[')
                         if origs.len() > 0 {
                             for vi in 0..origs.len() {
-                                if vi > 0 { nv_b.push_byte(b',' as Int) }
+                                if vi > 0 { nv_b.push_byte(b',') }
                                 nv_b.push(json.escape(origs[vi]))
                             }
                         } else {
                             nv_b.push(json.escape(norm))
                         }
-                        nv_b.push_byte(b']' as Int)
+                        nv_b.push_byte(b']')
                         check_lmdb(txn.put(idx.db_facet_norm_str, nk.finish(), nv_b.finish()), "put facet_norm_str")?
                     }
                     write_str_facet_tree(txn, idx.db_facet_str, fk_fid, svals, dlists)?
@@ -2509,7 +2468,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
     // 10. Write `main` metadata (documents-ids, documents_stats, fields-ids-map, fields-distribution, fieldids-weights-map, primary-key, updated-at)
     arena {
         let mut names_list: List[String] = List.with_cap(id_to_name.len())
-        for i in 0..id_to_name.len() { names_list.push(id_to_name[i]) }
+        for i in 0..id_to_name.len() { names_list.push(id_to_name.get_copy(i)) }
 
         check_lmdb(txn.put(idx.db_main, "documents-ids", roaring.encode_roaring(all_doc_ids)), "put documents-ids")?
         check_lmdb(txn.put(idx.db_main, "fields-ids-map", encode_fields_ids_map(names_list)), "put fields-ids-map")?
@@ -2520,19 +2479,19 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
 
         // fields-distribution
         let mut fd_b = Buf.new(names_list.len() * 20 + 8)
-        fd_b.push_byte(b'{' as Int)
+        fd_b.push_byte(b'{')
         let mut fc = 0
         for i in 0..names_list.len() {
             let cnt = field_counts[i]
             if cnt > 0 {
-                if fc > 0 { fd_b.push_byte(b',' as Int) }
+                if fc > 0 { fd_b.push_byte(b',') }
                 fd_b.push(json.escape(names_list.get(i)))
-                fd_b.push_byte(b':' as Int)
+                fd_b.push_byte(b':')
                 fd_b.push_int(cnt)
                 fc += 1
             }
         }
-        fd_b.push_byte(b'}' as Int)
+        fd_b.push_byte(b'}')
         check_lmdb(txn.put(idx.db_main, "fields-distribution", fd_b.finish()), "put fields-distribution")?
 
         // documents_stats
@@ -2545,7 +2504,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
         ds_b.push_int(doc_entries * 4)
         ds_b.push(",\"totalValueSize\":")
         ds_b.push_int(doc_bytes)
-        ds_b.push_byte(b'}' as Int)
+        ds_b.push_byte(b'}')
         check_lmdb(txn.put(idx.db_main, "documents_stats", ds_b.finish()), "put documents_stats")?
         check_lmdb(txn.put(idx.db_main, "updated-at", json.escape(os.iso8601_now())), "put updated-at")?
     }
@@ -2597,14 +2556,8 @@ fn infer_primary_key(fields: List[docjson.ParsedField]) -> String {
     ""
 }
 
-fn free_facet_accums(facet_accums: Vec[Option[Shared[FacetAccum]]]) {
-    for i in 0..facet_accums.len() {
-        if let Some(fa) = facet_accums[i] { fa.free() }
-    }
-}
-
 // Rebuild all inverted & facet LMDB tables from existing `documents` OBKV table inside an open `wtxn`!
-pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit ! Err {
+fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Int ! Err {
     let meta = load_meta(idx, txn)
     clear_derived_tables(idx, txn)?
 
@@ -2630,10 +2583,10 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
     let ovf_prox = new_delta_table()
     let ovf_fwc = new_delta_table()
     let exact_word_dt = new_delta_table()
-    let mut sp = new_spill_state(idx)
-    let facet_accums: Vec[Option[Shared[FacetAccum]]] = Vec.new()
+    let sp = new_spill_state(idx)
+    let mut run_seq = 0
+    let facet_accums: Vec[Option[Own[FacetAccum]]] = Vec.new()
     let all_doc_ids_sv: Vec[Int] = Vec.new()
-    defer free_facet_accums(facet_accums)
 
     arena {
         let cur = txn.cursor(idx.db_documents)
@@ -2669,7 +2622,7 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
                 if (processed & check_mask) == 0 && sp.budget_bytes > 0 {
                     let est_mem = (wfid_tuples.len() + wpos_tuples.len() + prox_tuples.len() + fwc_tuples.len()) * 8
                     if est_mem >= sp.budget_bytes {
-                        spill_current_tuples(inout sp, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples)?
+                        spill_current_tuples(sp, inout run_seq, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples)?
                     }
                 }
                 ok_c = cur.next()
@@ -2677,14 +2630,14 @@ pub fn rebuild_from_documents_in_txn(idx: Shared[Index], txn: lmdb.Txn) -> Unit 
         }
     }
 
-    idx.last_spill_runs = sp.run_seq
+    let spill_runs = run_seq
     arena {
         let all_doc_ids = svec_to_sorted_list(all_doc_ids_sv)
         flush_batch_to_lmdb(idx, txn, all_doc_ids, id_to_name, field_counts, meta.searchable_attrs,
             meta.primary_key, vocab_words, word_docs, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples,
-            ovf_wfid, ovf_wpos, ovf_prox, ovf_fwc, exact_word_dt, inout sp, facet_accums)?
+            ovf_wfid, ovf_wpos, ovf_prox, ovf_fwc, exact_word_dt, sp, inout run_seq, facet_accums)?
     }
-    ok(())
+    ok(spill_runs)
 }
 
 // ============================================================================
@@ -2724,7 +2677,7 @@ fn svec_to_sorted_unique(sv: Vec[Int]) -> List[Int] {
 
 fn write_facet_group_cbo(gsz: Int, cbo: String) -> String {
     let mut b = Buf.new(1 + cbo.len())
-    b.push_byte(gsz & 255)
+    b.push_byte((gsz & 255) as Byte)
     b.push(cbo)
     b.finish()
 }
@@ -2744,7 +2697,7 @@ fn lmdb_apply_cbo_delta(txn: lmdb.Txn, dbi: Int, key: String,
         eff_add = roaring.difference_sorted(add_ids, rem_ids)
         if eff_rem.len() == 0 && eff_add.len() == 0 { return ok(0) }
     }
-    let raw = txn.get_raw(dbi, key)
+    let raw = txn.get(dbi, key) ?? ""
     let existed = raw.len() > 0
     let cbo_in = if existed {
         if is_facet_group {
@@ -2841,7 +2794,7 @@ fn del_keys_with_prefix(txn: lmdb.Txn, dbi: Int, prefix: String) -> Unit ! Err {
         while ok_c {
             let k = cur.key()
             if !k.starts_with(prefix) { break }
-            to_del.push(clone_arena_str(k))
+            to_del.push(k.copy())
             ok_c = cur.next()
         }
     }
@@ -3132,7 +3085,7 @@ fn rebuild_str_facet_upper_levels(txn: lmdb.Txn, idx: Shared[Index], fid: Int) -
         while ok_u {
             let k = cur_u.key()
             if k.len() < 3 || obkv.read_u16_be(k, 0) != fid { break }
-            upper_keys.push(clone_arena_str(k))
+            upper_keys.push(k.copy())
             ok_u = cur_u.next()
         }
     }
@@ -3152,7 +3105,7 @@ fn rebuild_str_facet_upper_levels(txn: lmdb.Txn, idx: Shared[Index], fid: Int) -
             let k = cur0.key()
             if k.len() < 3 || obkv.read_u16_be(k, 0) != fid || (k[2] as Int) != 0 { break }
             let v = cur0.val()
-            let norm = clone_arena_str(k.slice(3, k.len()))
+            let norm = k.slice(3, k.len()).copy()
             let ids = if v.len() > 1 { roaring.cbo_to_ids(v.slice(1, v.len())) } else { List.new() }
             if ids.len() > 0 {
                 vals.push(norm)
@@ -3219,7 +3172,7 @@ fn rebuild_f64_facet_upper_levels(txn: lmdb.Txn, idx: Shared[Index], fid: Int) -
             while ok_u {
                 let k = cur_u.key()
                 if k.len() < 3 || obkv.read_u16_be(k, 0) != fid { break }
-                upper_keys.push(clone_arena_str(k))
+                upper_keys.push(k.copy())
                 ok_u = cur_u.next()
             }
         }
@@ -3289,7 +3242,7 @@ fn rebuild_f64_facet_upper_levels(txn: lmdb.Txn, idx: Shared[Index], fid: Int) -
 fn facet_raw_key(fid: Int, lvl: Int, suffix: String) -> String {
     let mut b = Buf.new(3 + suffix.len())
     obkv.push_u16_be(inout b, fid)
-    b.push_byte(lvl & 255)
+    b.push_byte((lvl & 255) as Byte)
     if suffix.len() > 0 { b.push(suffix) }
     b.finish()
 }
@@ -3333,8 +3286,8 @@ fn facet_build_upper_level_full(txn: lmdb.Txn, dbi: Int, fid: Int, src_lvl: Int)
             let k = cur.key()
             if k.len() < 3 || obkv.read_u16_be(k, 0) != fid || ((k[2] as Int) & 255) != src_lvl { break }
             let v = cur.val()
-            keys.push(clone_arena_str(k.slice(3, k.len())))
-            cbos.push(if v.len() > 1 { clone_arena_str(v.slice(1, v.len())) } else { "" })
+            keys.push(k.slice(3, k.len()).copy())
+            cbos.push(if v.len() > 1 { v.slice(1, v.len()).copy() } else { "" })
             ok_c = cur.next()
         }
     }
@@ -3419,7 +3372,7 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
             if cur.set_range(facet_raw_key(fid, lvl, tk)) {
                 let k = cur.key()
                 if k.len() >= 3 && obkv.read_u16_be(k, 0) == fid && ((k[2] as Int) & 255) == lvl {
-                    let ks = clone_arena_str(k.slice(3, k.len()))
+                    let ks = k.slice(3, k.len()).copy()
                     if ks == tk {
                         found = true
                         owner = ks
@@ -3428,7 +3381,7 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
                             let pk = cur.key()
                             if pk.len() >= 3 && obkv.read_u16_be(pk, 0) == fid && ((pk[2] as Int) & 255) == lvl {
                                 found = true
-                                owner = clone_arena_str(pk.slice(3, pk.len()))
+                                owner = pk.slice(3, pk.len()).copy()
                             } else {
                                 // tk precedes the very first group at lvl; first group absorbs it
                                 found = true
@@ -3448,7 +3401,7 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
                     let lk = cur.key()
                     if lk.len() >= 3 && obkv.read_u16_be(lk, 0) == fid && ((lk[2] as Int) & 255) == lvl {
                         found = true
-                        owner = clone_arena_str(lk.slice(3, lk.len()))
+                        owner = lk.slice(3, lk.len()).copy()
                     }
                 }
             }
@@ -3473,7 +3426,7 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
                     let nk = cur.key()
                     if nk.len() >= 3 && obkv.read_u16_be(nk, 0) == fid && ((nk[2] as Int) & 255) == lvl {
                         has_next = true
-                        next_suf = clone_arena_str(nk.slice(3, nk.len()))
+                        next_suf = nk.slice(3, nk.len()).copy()
                     }
                 }
             }
@@ -3505,8 +3458,8 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
                     let csuf = ck.slice(3, ck.len())
                     if has_next && csuf.cmp(g_next) >= 0 { break }
                     let cv = ccur.val()
-                    c_sufs.push(clone_arena_str(csuf))
-                    c_cbos.push(if cv.len() > 1 { clone_arena_str(cv.slice(1, cv.len())) } else { "" })
+                    c_sufs.push(csuf.copy())
+                    c_cbos.push(if cv.len() > 1 { cv.slice(1, cv.len()).copy() } else { "" })
                     ok_c = ccur.next()
                 }
             }
@@ -3578,7 +3531,7 @@ fn update_facet_upper_levels_incremental(txn: lmdb.Txn, dbi: Int, fid: Int, touc
             if cur_r.set_range(facet_raw_key(fid, max_lvl, "")) {
                 let k = cur_r.key()
                 if k.len() >= 3 && obkv.read_u16_be(k, 0) == fid && ((k[2] as Int) & 255) == max_lvl {
-                    root_k = clone_arena_str(k)
+                    root_k = k.copy()
                 }
             }
             cur_r.close()
@@ -3606,7 +3559,7 @@ fn rebuild_str_facet_fst_only(txn: lmdb.Txn, idx: Shared[Index], fid: Int) -> Un
         while ok0 {
             let k = cur0.key()
             if k.len() < 3 || obkv.read_u16_be(k, 0) != fid || ((k[2] as Int) & 255) != 0 { break }
-            vals.push(clone_arena_str(k.slice(3, k.len())))
+            vals.push(k.slice(3, k.len()).copy())
             ok0 = cur0.next()
         }
     }
@@ -3716,11 +3669,11 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
     let prof = os.env_get_or("MEILI_PROFILE", "") == "1"
     let t0 = if prof { os.clock_mono_ns() } else { 0 }
     let meta = load_meta(idx, txn)
-    let pref_fst_raw = txn.get_raw(idx.db_main, "words-prefixes-fst")
-    let pref_fst = if pref_fst_raw.len() >= 36 { clone_arena_str(pref_fst_raw) } else { "" }
+    let pref_fst_raw = txn.get(idx.db_main, "words-prefixes-fst") ?? ""
+    let pref_fst = if pref_fst_raw.len() >= 36 { pref_fst_raw.copy() } else { "" }
 
     let mut names_list: List[String] = List.with_cap(id_to_name.len())
-    for i in 0..id_to_name.len() { names_list.push(id_to_name[i]) }
+    for i in 0..id_to_name.len() { names_list.push(id_to_name.get_copy(i)) }
 
     let old_word = new_delta_table(); let new_word = new_delta_table()
     let old_wfid = new_delta_table(); let new_wfid = new_delta_table()
@@ -3880,7 +3833,8 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
             let fkey = fstr_orig_keys.get_copy(oi)
             if fkey.len() < 3 { continue }
             // Only write if this facet value currently exists in db_facet_str
-            if txn.get_raw(idx.db_facet_str, fkey).len() == 0 { continue }
+            let facet = txn.get(idx.db_facet_str, fkey)
+            if facet.is_some() && facet.unwrap().len() == 0 { continue }
             let fid = obkv.read_u16_be(fkey, 0)
             let norm = fkey.slice(3, fkey.len())
             let mut nk = Buf.new(2 + norm.len())
@@ -3888,7 +3842,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
             nk.push(norm)
             let nks = nk.finish()
             let mut merged_vars: List[String] = List.new()
-            let existing = txn.get_raw(idx.db_facet_norm_str, nks)
+            let existing = txn.get(idx.db_facet_norm_str, nks) ?? ""
             if existing.len() >= 2 {
                 if let Ok(jv) = json.parse(existing) {
                     for ev in json_str_list_val(jv) { merged_vars.push(ev) }
@@ -3971,7 +3925,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
             if cur_w.first() {
                 let mut ok_w = true
                 while ok_w {
-                    all_words.push(clone_arena_str(cur_w.key()))
+                    all_words.push(cur_w.key().copy())
                     ok_w = cur_w.next()
                 }
             }
@@ -4060,7 +4014,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
     // 6. Update `main` metadata incrementally (documents-ids, fields-distribution, weights, stats, updated-at)
     let mut meta_rc = 0
     arena {
-        let existing_raw = txn.get_raw(idx.db_main, "documents-ids")
+        let existing_raw = txn.get(idx.db_main, "documents-ids") ?? ""
         let rem_dids = svec_to_sorted_unique(old_dids)
         let add_dids = svec_to_sorted_unique(new_dids)
         let mut eff_rem = rem_dids
@@ -4087,7 +4041,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
 
         // Update fields-distribution incrementally
         let mut cur_counts: List[Int] = List.filled(names_list.len(), 0)
-        let fd_raw = txn.get_raw(idx.db_main, "fields-distribution")
+        let fd_raw = txn.get(idx.db_main, "fields-distribution") ?? ""
         if fd_raw.len() >= 2 {
             let pr = json.parse(fd_raw)
             if pr.is_ok() {
@@ -4103,20 +4057,20 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
             }
         }
         let mut fd_b = Buf.new(names_list.len() * 20 + 8)
-        fd_b.push_byte(b'{' as Int)
+        fd_b.push_byte(b'{')
         let mut fc = 0
         for fid in 0..names_list.len() {
             let delta_c = if fid < field_delta_counts.len() { field_delta_counts[fid] } else { 0 }
             let cnt = cur_counts.get(fid) + delta_c
             if cnt > 0 {
-                if fc > 0 { fd_b.push_byte(b',' as Int) }
+                if fc > 0 { fd_b.push_byte(b',') }
                 fd_b.push(json.escape(names_list.get(fid)))
-                fd_b.push_byte(b':' as Int)
+                fd_b.push_byte(b':')
                 fd_b.push_int(cnt)
                 fc += 1
             }
         }
-        fd_b.push_byte(b'}' as Int)
+        fd_b.push_byte(b'}')
         let rc4 = txn.put(idx.db_main, "fields-distribution", fd_b.finish())
         if rc4 != 0 && meta_rc == 0 { meta_rc = rc4 }
 
@@ -4129,7 +4083,7 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
         ds_b.push_int(doc_entries * 4)
         ds_b.push(",\"totalValueSize\":")
         ds_b.push_int(doc_bytes)
-        ds_b.push_byte(b'}' as Int)
+        ds_b.push_byte(b'}')
         let rc5 = txn.put(idx.db_main, "documents_stats", ds_b.finish())
         if rc5 != 0 && meta_rc == 0 { meta_rc = rc5 }
         let rc6 = txn.put(idx.db_main, "updated-at", json.escape(os.iso8601_now()))
@@ -4159,14 +4113,12 @@ fn apply_incremental_delta_in_txn(idx: Shared[Index], txn: lmdb.Txn,
 
 // Upsert (POST replace or PUT partial update) documents into LMDB!
 pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_patch: Bool) -> UpsertResult ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
+    let mut write_state = idx.write_mu.lock()
     os.arena_set_limit(0)
-    defer idx.write_mu.unlock()
 
     let n = body.len()
     let p0 = docjson.skip_ws(body, 0, n)
@@ -4178,9 +4130,9 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
         return err(http_err(400, "malformed_payload", "documents payload must be JSON object or array"))
     }
 
-    let mut txn = idx.env.begin_rw()?
+    let mut txn = env_state.env.begin_rw()?
     let meta = load_meta(idx, txn)
-    let existing_dids_raw = txn.get_raw(idx.db_main, "documents-ids")
+    let existing_dids_raw = txn.get(idx.db_main, "documents-ids") ?? ""
     let existing_count = if existing_dids_raw.len() >= 8 { roaring.roaring_cardinality(existing_dids_raw) } else { 0 }
     let was_empty = (existing_count == 0)
 
@@ -4225,8 +4177,9 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     let ovf_prox = new_delta_table()
     let ovf_fwc  = new_delta_table()
     let exact_word_dt = new_delta_table()
-    let mut sp = new_spill_state(idx)
-    let facet_accums: Vec[Option[Shared[FacetAccum]]] = Vec.new()
+    let sp = new_spill_state(idx)
+    let mut run_seq = 0
+    let facet_accums: Vec[Option[Own[FacetAccum]]] = Vec.new()
     let bulk_doc_ids: Vec[Int] = Vec.new()
     // Incremental delta tracking (used when !was_empty!)
     let delta_old_dids: Vec[Int] = Vec.new()
@@ -4237,7 +4190,6 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
     let batch_created_dids: HeapSet[Int] = HeapSet.new()
     let delta_new_idx: HeapMap[Int, Int] = HeapMap.new()
     let err_box: Vec[String] = Vec.new()
-    defer free_facet_accums(facet_accums)
 
     let mut received = 0
     let mut had_overwrite = false
@@ -4308,13 +4260,13 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
             }
 
             // Check if external ID already exists
-            let ex_v = txn.get_raw(idx.db_external_ids, ext_id)
+            let ex_v = txn.get(idx.db_external_ids, ext_id) ?? ""
             let mut did = -1
             let mut final_fields = pd.fields
             if ex_v.len() == 4 {
                 did = obkv.read_u32_be(ex_v, 0)
                 had_overwrite = true
-                let old_obkv = txn.get_raw(idx.db_documents, ex_v)
+                let old_obkv = txn.get(idx.db_documents, ex_v) ?? ""
                 if !was_empty && old_obkv.len() > 0 {
                     // Only record pre-batch on-disk OBKV if this doc existed BEFORE this batch!
                     if !batch_created_dids.has(did) && !delta_old_seen.has(did) {
@@ -4325,7 +4277,7 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
                 }
                 if is_patch && old_obkv.len() > 0 {
                     let mut names_snap: List[String] = List.with_cap(id_to_name.len())
-                    for i in 0..id_to_name.len() { names_snap.push(id_to_name[i]) }
+                    for i in 0..id_to_name.len() { names_snap.push(id_to_name.get_copy(i)) }
                     let old_json = obkv_to_raw_json(old_obkv, names_snap)
                     if let Ok(old_doc) = docjson.parse_single_doc(old_json) {
                         let mut merged: List[docjson.ParsedField] = List.new()
@@ -4366,7 +4318,7 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
                 if (received & check_mask) == 0 && sp.budget_bytes > 0 {
                     let est_mem = (wfid_tuples.len() + wpos_tuples.len() + prox_tuples.len() + fwc_tuples.len()) * 8
                     if est_mem >= sp.budget_bytes {
-                        if spill_current_tuples(inout sp, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples).is_err() {
+                        if spill_current_tuples(sp, inout run_seq, vocab_words, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples).is_err() {
                             spill_err = true
                             break
                         }
@@ -4402,18 +4354,18 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
 
     // Persist updated fields-ids-map & primary-key before any rebuild
     let mut names_list: List[String] = List.with_cap(id_to_name.len())
-    for i in 0..id_to_name.len() { names_list.push(id_to_name[i]) }
+    for i in 0..id_to_name.len() { names_list.push(id_to_name.get_copy(i)) }
     check_lmdb(txn.put(idx.db_main, "fields-ids-map", encode_fields_ids_map(names_list)), "put fields-ids-map")?
     if pk.len() > 0 { check_lmdb(txn.put(idx.db_main, "primary-key", pk), "put primary-key")? }
 
     if was_empty && !had_overwrite {
-        idx.last_spill_runs = sp.run_seq
+        write_state.last_spill_runs = run_seq
         let mut flush_err = false
         arena {
             let dids_list = svec_to_sorted_list(bulk_doc_ids)
             if flush_batch_to_lmdb(idx, txn, dids_list, id_to_name, field_counts, meta.searchable_attrs, pk,
                 vocab_words, word_docs, inout wfid_tuples, inout wpos_tuples, inout prox_tuples, inout fwc_tuples,
-                ovf_wfid, ovf_wpos, ovf_prox, ovf_fwc, exact_word_dt, inout sp, facet_accums).is_err() {
+                ovf_wfid, ovf_wpos, ovf_prox, ovf_fwc, exact_word_dt, sp, inout run_seq, facet_accums).is_err() {
                 flush_err = true
             }
         }
@@ -4421,11 +4373,11 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
             return err(http_err(500, "internal", "lmdb flush failed during bulk document upsert"))
         }
     } else if !was_empty && received <= 2048 && (received <= 256 || received * 4 < existing_count + received) {
-        idx.last_spill_runs = 0
+        write_state.last_spill_runs = 0
         apply_incremental_delta_in_txn(idx, txn, id_to_name, name_to_id, pk,
             delta_old_dids, delta_old_obkvs, delta_new_dids, delta_new_obkvs)?
     } else {
-        rebuild_from_documents_in_txn(idx, txn)?
+        write_state.last_spill_runs = rebuild_from_documents_in_txn(idx, txn)?
     }
 
     let tc0 = if os.env_get_or("MEILI_PROFILE", "") == "1" { os.clock_mono_ns() } else { 0 }
@@ -4440,29 +4392,27 @@ pub fn upsert_documents(idx: Shared[Index], body: String, pk_param: String, is_p
 }
 
 pub fn delete_one_document(idx: Shared[Index], ext_id: String) -> Int ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
+    let mut write_state = idx.write_mu.lock()
     os.arena_set_limit(0)
-    defer idx.write_mu.unlock()
-    let mut txn = idx.env.begin_rw()?
-    let ex_v_raw = txn.get_raw(idx.db_external_ids, ext_id)
+    let mut txn = env_state.env.begin_rw()?
+    let ex_v_raw = txn.get(idx.db_external_ids, ext_id) ?? ""
     if ex_v_raw.len() != 4 {
         return ok(0)
     }
-    let ex_v = clone_arena_str(ex_v_raw)
+    let ex_v = ex_v_raw.copy()
     let did = obkv.read_u32_be(ex_v, 0)
-    let old_obkv_raw = txn.get_raw(idx.db_documents, ex_v)
-    let old_obkv = if old_obkv_raw.len() > 0 { clone_arena_str(old_obkv_raw) } else { "" }
+    let old_obkv_raw = txn.get(idx.db_documents, ex_v) ?? ""
+    let old_obkv = if old_obkv_raw.len() > 0 { old_obkv_raw.copy() } else { "" }
     check_lmdb_del(txn.del(idx.db_documents, ex_v), "del document")?
     check_lmdb_del(txn.del(idx.db_external_ids, ext_id), "del external_id")?
 
     let rem_docs = txn.stat_entries(idx.db_documents)
     if rem_docs == 0 || old_obkv.len() == 0 {
-        rebuild_from_documents_in_txn(idx, txn)?
+        write_state.last_spill_runs = rebuild_from_documents_in_txn(idx, txn)?
     } else {
         let meta = load_meta(idx, txn)
         let id_to_name: Vec[String] = Vec.new()
@@ -4489,15 +4439,13 @@ pub fn delete_one_document(idx: Shared[Index], ext_id: String) -> Int ! Err {
 }
 
 pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
+    let mut write_state = idx.write_mu.lock()
     os.arena_set_limit(0)
-    defer idx.write_mu.unlock()
-    let mut txn = idx.env.begin_rw()?
+    let mut txn = env_state.env.begin_rw()?
     let old_dids: Vec[Int] = Vec.new()
     let old_obkvs: Vec[String] = Vec.new()
     let empty_dids: Vec[Int] = Vec.new()
@@ -4506,11 +4454,11 @@ pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int 
     let mut del_err = 0
     for ext_id in ext_ids {
         arena {
-            let ex_v_raw = txn.get_raw(idx.db_external_ids, ext_id)
+            let ex_v_raw = txn.get(idx.db_external_ids, ext_id) ?? ""
             if ex_v_raw.len() == 4 {
-                let ex_v = clone_arena_str(ex_v_raw)
+                let ex_v = ex_v_raw.copy()
                 let did = obkv.read_u32_be(ex_v, 0)
-                let old_obkv = txn.get_raw(idx.db_documents, ex_v)
+                let old_obkv = txn.get(idx.db_documents, ex_v) ?? ""
                 if old_obkv.len() > 0 && deleted < 2048 {
                     old_dids.push(did)
                     old_obkvs.push(old_obkv)
@@ -4539,7 +4487,7 @@ pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int 
             apply_incremental_delta_in_txn(idx, txn, id_to_name, name_to_id, meta.primary_key,
                 old_dids, old_obkvs, empty_dids, empty_obkvs)?
         } else {
-            rebuild_from_documents_in_txn(idx, txn)?
+            write_state.last_spill_runs = rebuild_from_documents_in_txn(idx, txn)?
         }
     }
     let rc = txn.commit()
@@ -4550,18 +4498,16 @@ pub fn delete_batch_documents(idx: Shared[Index], ext_ids: List[String]) -> Int 
 }
 
 pub fn delete_all_documents(idx: Shared[Index]) -> Int ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
-    defer idx.write_mu.unlock()
-    let mut txn = idx.env.begin_rw()?
+    let mut write_state = idx.write_mu.lock()
+    let mut txn = env_state.env.begin_rw()?
     let prev = txn.stat_entries(idx.db_documents)
     check_lmdb(txn.clear(idx.db_documents), "clear documents")?
     check_lmdb(txn.clear(idx.db_external_ids), "clear external_ids")?
-    rebuild_from_documents_in_txn(idx, txn)?
+    write_state.last_spill_runs = rebuild_from_documents_in_txn(idx, txn)?
     let rc = txn.commit()
     if rc != 0 {
         return err(http_err(500, "internal", "lmdb commit failed with code " + rc.to_string()))
@@ -4570,14 +4516,12 @@ pub fn delete_all_documents(idx: Shared[Index]) -> Int ! Err {
 }
 
 pub fn update_primary_key(idx: Shared[Index], new_pk: String) -> Bool ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
-    defer idx.write_mu.unlock()
-    let mut txn = idx.env.begin_rw()?
+    let _write_state = idx.write_mu.lock()
+    let mut txn = env_state.env.begin_rw()?
     let doc_cnt = txn.stat_entries(idx.db_documents)
     if doc_cnt > 0 {
         return ok(false)
@@ -4597,15 +4541,13 @@ pub fn update_primary_key(idx: Shared[Index], new_pk: String) -> Bool ! Err {
 
 // Apply settings JSON directly to LMDB `main` DB (and rebuild derived tables if docs exist!)
 pub fn apply_settings(idx: Shared[Index], jv: json.JsonVal) -> Unit ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index '" + idx.uid + "' not found."))
     }
-    idx.write_mu.lock()
+    let mut write_state = idx.write_mu.lock()
     os.arena_set_limit(0)
-    defer idx.write_mu.unlock()
-    let mut txn = idx.env.begin_rw()?
+    let mut txn = env_state.env.begin_rw()?
     let mut need_rebuild = false
 
     if let Some(v_disp) = json.obj_get(jv, "displayedAttributes") {
@@ -4731,18 +4673,18 @@ pub fn apply_settings(idx: Shared[Index], jv: json.JsonVal) -> Unit ! Err {
         if let Some(en_v) = json.obj_get(ttv, "enabled") {
             let en = json.as_bool(en_v) ?? true
             let mut bb = Buf.new(1)
-            bb.push_byte(if en { 1 } else { 0 })
+            bb.push_byte((if en { 1 } else { 0 }) as Byte)
             check_lmdb(txn.put(idx.db_main, "authorize-typos", bb.finish()), "put authorize-typos")?
         }
         if let Some(mwv) = json.obj_get(ttv, "minWordSizeForTypos") {
             if let Some(o1) = json.obj_get(mwv, "oneTypo") {
                 let mut b1 = Buf.new(1)
-                b1.push_byte((json.as_int(o1) ?? 5) & 255)
+                b1.push_byte(((json.as_int(o1) ?? 5) & 255) as Byte)
                 check_lmdb(txn.put(idx.db_main, "one-typo-word-len", b1.finish()), "put one-typo-word-len")?
             }
             if let Some(o2) = json.obj_get(mwv, "twoTypos") {
                 let mut b2 = Buf.new(1)
-                b2.push_byte((json.as_int(o2) ?? 9) & 255)
+                b2.push_byte(((json.as_int(o2) ?? 9) & 255) as Byte)
                 check_lmdb(txn.put(idx.db_main, "two-typos-word-len", b2.finish()), "put two-typos-word-len")?
             }
         }
@@ -4771,7 +4713,7 @@ pub fn apply_settings(idx: Shared[Index], jv: json.JsonVal) -> Unit ! Err {
 
     let doc_cnt = txn.stat_entries(idx.db_documents)
     if need_rebuild && doc_cnt > 0 {
-        rebuild_from_documents_in_txn(idx, txn)?
+        write_state.last_spill_runs = rebuild_from_documents_in_txn(idx, txn)?
     } else {
         // Update fieldids-weights-map in case searchableAttributes changed on empty index
         let meta_now = load_meta(idx, txn)
@@ -4790,9 +4732,9 @@ pub fn apply_settings(idx: Shared[Index], jv: json.JsonVal) -> Unit ! Err {
 // Build exact Meilisearch `IndexStats` JSON for `tasks/index-stats`
 pub fn build_tasks_index_stats_json(idx: Shared[Index], txn: lmdb.Txn) -> String {
     let meta = load_meta(idx, txn)
-    let doc_stats_raw = txn.get_raw(idx.db_main, "documents_stats")
+    let doc_stats_raw = txn.get(idx.db_main, "documents_stats") ?? ""
     let doc_stats = if doc_stats_raw.len() > 2 { doc_stats_raw } else { "{\"numberOfEntries\":0,\"totalKeySize\":0,\"totalValueSize\":0}" }
-    let fd_raw = txn.get_raw(idx.db_main, "fields-distribution")
+    let fd_raw = txn.get(idx.db_main, "fields-distribution") ?? ""
     let fd = if fd_raw.len() >= 2 { fd_raw } else { "{}" }
     let db_sz = os.fs_size(idx.dir + "/data.mdb")
     let mut b = Buf.new(512)
@@ -4810,6 +4752,6 @@ pub fn build_tasks_index_stats_json(idx: Shared[Index], txn: lmdb.Txn) -> String
     b.push(json.escape(meta.created_at))
     b.push(",\"updated_at\":")
     b.push(json.escape(meta.updated_at))
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }

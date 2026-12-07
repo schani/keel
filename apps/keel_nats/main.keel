@@ -17,11 +17,6 @@ const DEFAULT_MAX_PENDING: Int = 67108864
 const MAX_CONTROL_LINE: Int = 4096
 const READ_CHUNK_BYTES: Int = 262144
 
-struct ConnCarry {
-    tail: String
-    need_bytes: Int
-}
-
 enum CmdStatus {
     Continue
     NeedMore
@@ -29,7 +24,6 @@ enum CmdStatus {
 }
 
 struct ChunkState {
-    holding_rlock: Bool
     stage: broker.PubStage
     in_msgs: Int
     out_msgs: Int
@@ -39,7 +33,6 @@ struct ChunkState {
 
 fn new_chunk_state(chunk_bytes: Int) -> ChunkState {
     ChunkState {
-        holding_rlock: false,
         stage: broker.new_stage_hint(chunk_bytes),
         in_msgs: 0,
         out_msgs: 0,
@@ -52,16 +45,8 @@ const AUTH_TIMEOUT_MS: Int = 2000
 const PING_INTERVAL_MS: Int = 120000
 const MAX_PINGS_OUT: Int = 2
 
-fn flush_batch(b: Shared[broker.Broker], inout cs: ChunkState,
+fn flush_batch(b: Shared[broker.Broker],
                touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) {
-    if cs.stage.obs.len() > 0 {
-        broker.flush_stage(inout cs.stage, touched)
-    }
-    if cs.holding_rlock {
-        broker.invalidate_cache(inout cs.stage)
-        b.rw.runlock()
-        cs.holding_rlock = false
-    }
     if !touched.is_empty() {
         for ob in touched {
             let _ = ob.flush()
@@ -74,9 +59,9 @@ fn flush_batch(b: Shared[broker.Broker], inout cs: ChunkState,
 }
 
 fn fatal_err(b: Shared[broker.Broker], ob: net.OutBuf, msg: String,
-             inout cs: ChunkState, touched: Vec[net.OutBuf],
+             touched: Vec[net.OutBuf],
              exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
-    flush_batch(b, inout cs, touched, exhausted)
+    flush_batch(b, touched, exhausted)
     let _ = ob.write_now(protocol.err_line(msg))
     CmdStatus.Close
 }
@@ -86,7 +71,7 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
               inout pos: Int, inout need_bytes: Int, inout cs: ChunkState,
               touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     if (flags & protocol.FLAG_AUTHED) == 0 {
-        return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Authorization Violation", touched, exhausted)
     }
 
     let s1 = protocol.skip_spaces(buf, cmd_end, eol)
@@ -94,7 +79,7 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     let s2 = protocol.skip_spaces(buf, e1, eol)
     let e2 = protocol.find_space(buf, s2, eol)
     if s1 >= e1 || s2 >= e2 {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
 
     let s3 = protocol.skip_spaces(buf, e2, eol)
@@ -115,10 +100,10 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     }
 
     if !trailing_ok || nbytes < 0 {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
     if nbytes > b.max_payload {
-        return fatal_err(b, cli.out, "Maximum Payload Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Maximum Payload Violation", touched, exhausted)
     }
 
     let body_start = eol + 2
@@ -128,7 +113,7 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
         return CmdStatus.NeedMore
     }
     if buf[body_start + nbytes] != b'\r' || buf[body_start + nbytes + 1] != b'\n' {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
 
     let subject = buf.slice(s1, e1)
@@ -137,7 +122,6 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     if (flags & protocol.FLAG_PEDANTIC) != 0 {
         if !protocol.is_valid_pub_subject(subject) ||
            (reply.len() > 0 && !protocol.is_valid_pub_subject(reply)) {
-            broker.flush_stage(inout cs.stage, touched)
             if !cli.out.append(protocol.err_line("Invalid Publish Subject")) {
                 return CmdStatus.Close
             }
@@ -146,22 +130,20 @@ fn handle_pub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
         }
     }
 
-    if !cs.holding_rlock {
-        b.rw.rlock()
-        cs.holding_rlock = true
-    }
+    let state = b.state.read()
     let fast_tail = if can_fast_tail { buf.slice(s2, frame_end) } else { "" }
     let payload_and_crlf = buf.slice(body_start, frame_end)
-    let deliv = broker.publish_rlocked(b, cli, flags, subject, reply,
+    let deliv = broker.publish_rlocked(state, cli, flags, subject, reply,
                                        0, fast_tail, payload_and_crlf, nbytes,
                                        touched, exhausted, inout cs.stage)
+    broker.flush_stage(inout cs.stage, touched)
+    state.unlock()
     cs.in_msgs += 1
     cs.in_bytes += nbytes
     cs.out_msgs += deliv
     cs.out_bytes += deliv * nbytes
 
     if (flags & protocol.FLAG_VERBOSE) != 0 {
-        broker.flush_stage(inout cs.stage, touched)
         if !cli.out.append(protocol.OK_LINE) {
             return CmdStatus.Close
         }
@@ -175,10 +157,10 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
                inout pos: Int, inout need_bytes: Int, inout cs: ChunkState,
                touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
     if (flags & protocol.FLAG_AUTHED) == 0 {
-        return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Authorization Violation", touched, exhausted)
     }
     if (flags & protocol.FLAG_HEADERS) == 0 {
-        return fatal_err(b, cli.out, "Headers Not Supported", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Headers Not Supported", touched, exhausted)
     }
 
     let s1 = protocol.skip_spaces(buf, cmd_end, eol)
@@ -188,7 +170,7 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     let s3 = protocol.skip_spaces(buf, e2, eol)
     let e3 = protocol.find_space(buf, s3, eol)
     if s1 >= e1 || s2 >= e2 || s3 >= e3 {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
 
     let s4 = protocol.skip_spaces(buf, e3, eol)
@@ -209,10 +191,10 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     }
 
     if !trailing_ok || hdr_bytes < 0 || total_bytes < hdr_bytes {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
     if total_bytes > b.max_payload {
-        return fatal_err(b, cli.out, "Maximum Payload Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Maximum Payload Violation", touched, exhausted)
     }
 
     let body_start = eol + 2
@@ -222,7 +204,7 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
         return CmdStatus.NeedMore
     }
     if buf[body_start + total_bytes] != b'\r' || buf[body_start + total_bytes + 1] != b'\n' {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
 
     let subject = buf.slice(s1, e1)
@@ -231,7 +213,6 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     if (flags & protocol.FLAG_PEDANTIC) != 0 {
         if !protocol.is_valid_pub_subject(subject) ||
            (reply.len() > 0 && !protocol.is_valid_pub_subject(reply)) {
-            broker.flush_stage(inout cs.stage, touched)
             if !cli.out.append(protocol.err_line("Invalid Publish Subject")) {
                 return CmdStatus.Close
             }
@@ -240,21 +221,19 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
         }
     }
 
-    if !cs.holding_rlock {
-        b.rw.rlock()
-        cs.holding_rlock = true
-    }
+    let state = b.state.read()
     let payload_and_crlf = buf.slice(body_start, frame_end)
-    let deliv = broker.publish_rlocked(b, cli, flags, subject, reply,
+    let deliv = broker.publish_rlocked(state, cli, flags, subject, reply,
                                        hdr_bytes, "", payload_and_crlf, total_bytes,
                                        touched, exhausted, inout cs.stage)
+    broker.flush_stage(inout cs.stage, touched)
+    state.unlock()
     cs.in_msgs += 1
     cs.in_bytes += total_bytes
     cs.out_msgs += deliv
     cs.out_bytes += deliv * total_bytes
 
     if (flags & protocol.FLAG_VERBOSE) != 0 {
-        broker.flush_stage(inout cs.stage, touched)
         if !cli.out.append(protocol.OK_LINE) {
             return CmdStatus.Close
         }
@@ -264,11 +243,11 @@ fn handle_hpub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 }
 
 fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
-              buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
+              buf: String, cmd_end: Int, eol: Int, inout pos: Int,
               touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
-    flush_batch(b, inout cs, touched, exhausted)
+    flush_batch(b, touched, exhausted)
     if (flags & protocol.FLAG_AUTHED) == 0 {
-        return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Authorization Violation", touched, exhausted)
     }
 
     let s1 = protocol.skip_spaces(buf, cmd_end, eol)
@@ -276,7 +255,7 @@ fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     let s2 = protocol.skip_spaces(buf, e1, eol)
     let e2 = protocol.find_space(buf, s2, eol)
     if s1 >= e1 || s2 >= e2 {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
 
     let s3 = protocol.skip_spaces(buf, e2, eol)
@@ -287,7 +266,7 @@ fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
         protocol.skip_spaces(buf, e2, eol) == eol
     }
     if !trailing_ok {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
     let subject = buf.slice(s1, e1)
     let queue = if s3 < e3 { buf.slice(s2, e2) } else { "" }
@@ -311,17 +290,17 @@ fn handle_sub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 }
 
 fn handle_unsub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
-                buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
+                buf: String, cmd_end: Int, eol: Int, inout pos: Int,
                 touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
-    flush_batch(b, inout cs, touched, exhausted)
+    flush_batch(b, touched, exhausted)
     if (flags & protocol.FLAG_AUTHED) == 0 {
-        return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Authorization Violation", touched, exhausted)
     }
 
     let s1 = protocol.skip_spaces(buf, cmd_end, eol)
     let e1 = protocol.find_space(buf, s1, eol)
     if s1 >= e1 {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
     let sid = buf.slice(s1, e1)
     let s2 = protocol.skip_spaces(buf, e1, eol)
@@ -329,11 +308,11 @@ fn handle_unsub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
     let mut max_msgs = 0
     if s2 < e2 {
         if protocol.skip_spaces(buf, e2, eol) != eol {
-            return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+            return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
         }
         max_msgs = protocol.parse_uint(buf, s2, e2)
         if max_msgs < 0 {
-            return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+            return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
         }
     }
 
@@ -349,23 +328,23 @@ fn handle_unsub(b: Shared[broker.Broker], cli: Shared[types.Client], flags: Int,
 
 fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout flags: Int,
                   inout pending_connect_info: Bool,
-                  buf: String, cmd_end: Int, eol: Int, inout pos: Int, inout cs: ChunkState,
+                  buf: String, cmd_end: Int, eol: Int, inout pos: Int,
                   touched: Vec[net.OutBuf], exhausted: Vec[Shared[types.Sub]]) -> CmdStatus {
-    flush_batch(b, inout cs, touched, exhausted)
+    flush_batch(b, touched, exhausted)
     let js = protocol.skip_spaces(buf, cmd_end, eol)
     let opts_r = protocol.parse_connect(buf.slice(js, eol))
     if opts_r.is_err() {
-        return fatal_err(b, cli.out, "Unknown Protocol Operation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unknown Protocol Operation", touched, exhausted)
     }
     let opts = opts_r.unwrap()
     if opts.protocol < 0 || opts.protocol > 1 {
-        return fatal_err(b, cli.out, "Unsupported Protocol Version", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Unsupported Protocol Version", touched, exhausted)
     }
     if opts.no_responders && !opts.headers {
-        return fatal_err(b, cli.out, "no responders requires headers support", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "no responders requires headers support", touched, exhausted)
     }
     if !broker.check_auth(b, opts) {
-        return fatal_err(b, cli.out, "Authorization Violation", inout cs, touched, exhausted)
+        return fatal_err(b, cli.out, "Authorization Violation", touched, exhausted)
     }
 
     let mut nf = protocol.FLAG_AUTHED
@@ -375,7 +354,7 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
     if opts.verbose { nf = nf | protocol.FLAG_VERBOSE }
     if opts.pedantic { nf = nf | protocol.FLAG_PEDANTIC }
     flags = nf
-    broker.set_client_flags(b, cli, flags)
+    broker.set_client_flags(cli, flags)
 
     pos = eol + 2
     if (flags & protocol.FLAG_VERBOSE) != 0 {
@@ -391,17 +370,17 @@ fn handle_connect(b: Shared[broker.Broker], cli: Shared[types.Client], inout fla
 
 fn handle_conn(b: Shared[broker.Broker], cleanup_fn: fn(Int) -> Unit, fd: Int) {
     let cli = broker.register_client(b, fd, DEFAULT_MAX_PENDING)
-    os.task_set_trap_cleanup(cleanup_fn, cli.cid)
+    unsafe { os.task_set_trap_cleanup(cleanup_fn, cli.cid) }
     defer {
-        os.task_clear_trap_cleanup()
+        unsafe { os.task_clear_trap_cleanup() }
         broker.remove_client(b, cli)
     }
 
     let ob = cli.out
-    if ob.handle == 0 {
+    if !ob.is_valid() {
         return
     }
-    let mut flags = cli.flags
+    let mut flags = cli.delivery.flags.load()
     let mut pending_connect_info = false
     let mut pings_out = 0
 
@@ -410,95 +389,23 @@ fn handle_conn(b: Shared[broker.Broker], cleanup_fn: fn(Int) -> Unit, fd: Int) {
         return
     }
 
-    // Heap-owned per-connection scratch state (survives per-chunk arena resets)
-    let carry = Shared.new(ConnCarry { tail: "", need_bytes: 0 })
+    let pending = net.bytesbuf(READ_CHUNK_BYTES)
     let touched: Vec[net.OutBuf] = Vec.new()
     let exhausted: Vec[Shared[types.Sub]] = Vec.new()
-    defer carry.free()
-
-    os.arena_reset_current()
+    let mut need_bytes = 0
 
     while !ob.is_closed() {
         let authed = (flags & protocol.FLAG_AUTHED) != 0
         let timeout_ms = if authed { PING_INTERVAL_MS } else { AUTH_TIMEOUT_MS }
-        let mut buf = ""
+        let target = if need_bytes > pending.len() { need_bytes } else { pending.len() + 1 }
         let mut timed_out = false
-
-        if carry.tail.len() == 0 {
-            buf = net.read_timed(fd, READ_CHUNK_BYTES, timeout_ms)
-            if buf.len() == 0 {
-                if net.last_timed_out() {
-                    timed_out = true
-                } else {
-                    break
-                }
-            }
-        } else {
-            // Fast zero-copy append when the needed frame fits in a single READ_CHUNK_BYTES recv;
-            // falls back to direct recv into a single target-sized Buf with zero extra slab waste.
-            let target = carry.need_bytes
-            let tlen = carry.tail.len()
-            carry.need_bytes = 0
-            if target <= tlen + READ_CHUNK_BYTES && authed {
-                let b1 = net.read_append(fd, carry.tail, READ_CHUNK_BYTES)
-                carry.tail = ""
-                if b1.len() <= tlen { break }
-                if target <= 0 || b1.len() >= target {
-                    buf = b1
-                } else {
-                    let mut rbuf = Buf.new(target + 64)
-                    rbuf.push(b1)
-                    let mut eof = false
-                    while rbuf.len() < target {
-                        let rem = target - rbuf.len()
-                        let want = if rem > READ_CHUNK_BYTES { READ_CHUNK_BYTES } else { rem }
-                        let got = net.read_into_buf(fd, rbuf, want, timeout_ms)
-                        if got == -2 {
-                            timed_out = true
-                            break
-                        }
-                        if got <= 0 {
-                            eof = true
-                            break
-                        }
-                    }
-                    if eof { break }
-                    if timed_out {
-                        carry.tail = rbuf.finish()
-                        carry.need_bytes = target
-                    } else {
-                        buf = rbuf.finish()
-                    }
-                }
-            } else {
-                let init_sz = if target > tlen { target + 64 } else { tlen + READ_CHUNK_BYTES + 64 }
-                let mut rbuf = Buf.new(init_sz)
-                rbuf.push(carry.tail)
-                carry.tail = ""
-                let mut eof = false
-                let want_target = if target > tlen { target } else { tlen + 1 }
-                while rbuf.len() < want_target {
-                    let rem = if target > rbuf.len() { target - rbuf.len() } else { READ_CHUNK_BYTES }
-                    let want = if rem > READ_CHUNK_BYTES { READ_CHUNK_BYTES } else { rem }
-                    let got = net.read_into_buf(fd, rbuf, want, timeout_ms)
-                    if got == -2 {
-                        timed_out = true
-                        break
-                    }
-                    if got <= 0 {
-                        eof = true
-                        break
-                    }
-                }
-                if eof { break }
-                if timed_out {
-                    carry.tail = rbuf.finish()
-                    carry.need_bytes = target
-                } else {
-                    buf = rbuf.finish()
-                }
-            }
+        let mut eof = false
+        while pending.len() < target {
+            let got = pending.read_fd_timed(fd, READ_CHUNK_BYTES, timeout_ms)
+            if got == -2 { timed_out = true; break }
+            if got <= 0 { eof = true; break }
         }
+        if eof { break }
 
         if timed_out {
             if !authed {
@@ -513,149 +420,156 @@ fn handle_conn(b: Shared[broker.Broker], cleanup_fn: fn(Int) -> Unit, fd: Int) {
             if !ob.write_now("PING\r\n") {
                 break
             }
-            os.arena_reset_current()
             continue
         }
 
-        pings_out = 0
-        let blen = buf.len()
-        let mut pos = 0
-        let mut next_need = 0
-        let mut close_conn = false
-        let mut cs = new_chunk_state(blen)
+        arena {
+            pings_out = 0
+            let buf = pending.view()
+            let blen = buf.len()
+            let mut pos = 0
+            let mut next_need = 0
+            let mut close_conn = false
+            let mut cs = new_chunk_state(blen)
 
-        while pos < blen {
-            // Fast path for canonical "PING\r\n" keepalive / RTT probe
-            if blen - pos >= 6 && buf[pos] == b'P' && buf[pos + 1] == b'I' &&
-               buf[pos + 2] == b'N' && buf[pos + 3] == b'G' &&
-               buf[pos + 4] == b'\r' && buf[pos + 5] == b'\n' {
-                if (flags & protocol.FLAG_AUTHED) == 0 {
-                    let _ = fatal_err(b, ob, "Authorization Violation", inout cs, touched, exhausted)
+            while pos < blen {
+                // Fast path for canonical "PING\r\n" keepalive / RTT probe
+                if blen - pos >= 6 && buf[pos] == b'P' && buf[pos + 1] == b'I' &&
+                   buf[pos + 2] == b'N' && buf[pos + 3] == b'G' &&
+                   buf[pos + 4] == b'\r' && buf[pos + 5] == b'\n' {
+                    if (flags & protocol.FLAG_AUTHED) == 0 {
+                        let _ = fatal_err(b, ob, "Authorization Violation", touched, exhausted)
+                        close_conn = true
+                        break
+                    }
+                    if !touched.is_empty() || !exhausted.is_empty() {
+                        flush_batch(b, touched, exhausted)
+                    }
+                    pos += 6
+                    let ok_p = if !pending_connect_info {
+                        ob.write_now(protocol.PONG_LINE)
+                    } else {
+                        pending_connect_info = false
+                        ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
+                    }
+                    if !ok_p { close_conn = true; break }
+                    continue
+                }
+                // Batch consecutive canonical PUB frames under one read guard.
+                if (flags & (protocol.FLAG_AUTHED | protocol.FLAG_PEDANTIC | protocol.FLAG_VERBOSE)) == protocol.FLAG_AUTHED {
+                    let pf = protocol.parse_pub_fast(buf, pos, blen)
+                    if pf.ok && pf.nbytes <= b.max_payload && (pf.body_start - 2 - pos) <= MAX_CONTROL_LINE {
+                        let batch_start = pos
+                        let state = b.state.read()
+                        let mut frame = pf
+                        while frame.ok && frame.nbytes <= b.max_payload && (frame.body_start - 2 - pos) <= MAX_CONTROL_LINE {
+                            let frame_end = frame.body_start + frame.nbytes + 2
+                            if frame_end > blen {
+                                next_need = frame_end - pos
+                                break
+                            }
+                            if buf[frame.body_start + frame.nbytes] != b'\r' ||
+                               buf[frame.body_start + frame.nbytes + 1] != b'\n' {
+                                break
+                            }
+                            let subject = buf.slice(frame.subj_start, frame.subj_end)
+                            let fast_tail = buf.slice(frame.size_start, frame_end)
+                            let payload_and_crlf = buf.slice(frame.body_start, frame_end)
+                            pos = frame_end
+                            let deliv = broker.publish_rlocked(state, cli, flags, subject, "",
+                                                               0, fast_tail, payload_and_crlf, frame.nbytes,
+                                                               touched, exhausted, inout cs.stage)
+                            cs.in_msgs += 1
+                            cs.in_bytes += frame.nbytes
+                            cs.out_msgs += deliv
+                            cs.out_bytes += deliv * frame.nbytes
+                            if pos >= blen { break }
+                            frame = protocol.parse_pub_fast(buf, pos, blen)
+                        }
+                        broker.flush_stage(inout cs.stage, touched)
+                        state.unlock()
+                        if next_need > 0 || pos >= blen { break }
+                        if pos != batch_start { continue }
+                    }
+                }
+
+                let eol = buf.index_of("\r\n", pos)
+                if eol < 0 {
+                    if blen - pos > MAX_CONTROL_LINE {
+                        let _ = fatal_err(b, ob, "Maximum Control Line Exceeded", touched, exhausted)
+                        close_conn = true
+                    }
+                    break
+                }
+                if eol - pos > MAX_CONTROL_LINE {
+                    let _ = fatal_err(b, ob, "Maximum Control Line Exceeded", touched, exhausted)
                     close_conn = true
                     break
                 }
-                if cs.holding_rlock || cs.stage.obs.len() > 0 || !touched.is_empty() || !exhausted.is_empty() {
-                    flush_batch(b, inout cs, touched, exhausted)
-                }
-                pos += 6
-                let ok_p = if !pending_connect_info {
-                    ob.write_now(protocol.PONG_LINE)
-                } else {
-                    pending_connect_info = false
-                    ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
-                }
-                if !ok_p { close_conn = true; break }
-                continue
-            }
-            // Single-pass fast path for canonical "PUB <subject> <bytes>\r\n" frames
-            if (flags & (protocol.FLAG_AUTHED | protocol.FLAG_PEDANTIC | protocol.FLAG_VERBOSE)) == protocol.FLAG_AUTHED {
-                let pf = protocol.parse_pub_fast(buf, pos, blen)
-                if pf.ok && pf.nbytes <= b.max_payload && (pf.body_start - 2 - pos) <= MAX_CONTROL_LINE {
-                    let frame_end = pf.body_start + pf.nbytes + 2
-                    if frame_end > blen {
-                        next_need = frame_end - pos
-                        break
-                    }
-                    if buf[pf.body_start + pf.nbytes] == b'\r' &&
-                       buf[pf.body_start + pf.nbytes + 1] == b'\n' {
-                        let subject = buf.slice(pf.subj_start, pf.subj_end)
-                        let fast_tail = buf.slice(pf.size_start, frame_end)
-                        let payload_and_crlf = buf.slice(pf.body_start, frame_end)
-                        pos = frame_end
-                        if !cs.holding_rlock {
-                            b.rw.rlock()
-                            cs.holding_rlock = true
-                        }
-                        let deliv = broker.publish_rlocked(b, cli, flags, subject, "",
-                                                           0, fast_tail, payload_and_crlf, pf.nbytes,
-                                                           touched, exhausted, inout cs.stage)
-                        cs.in_msgs += 1
-                        cs.in_bytes += pf.nbytes
-                        cs.out_msgs += deliv
-                        cs.out_bytes += deliv * pf.nbytes
-                        continue
-                    }
-                }
-            }
 
-            let eol = buf.index_of("\r\n", pos)
-            if eol < 0 {
-                if blen - pos > MAX_CONTROL_LINE {
-                    let _ = fatal_err(b, ob, "Maximum Control Line Exceeded", inout cs, touched, exhausted)
-                    close_conn = true
-                }
-                break
-            }
-            if eol - pos > MAX_CONTROL_LINE {
-                let _ = fatal_err(b, ob, "Maximum Control Line Exceeded", inout cs, touched, exhausted)
-                close_conn = true
-                break
-            }
-
-            let line_start = protocol.skip_spaces(buf, pos, eol)
-            if line_start >= eol {
-                pos = eol + 2
-                continue
-            }
-
-            let cmd_end = protocol.find_space(buf, line_start, eol)
-            let c0 = protocol.upper_byte(buf[line_start])
-            let mut st = CmdStatus.Close
-
-            if c0 == b'P' {
-                if protocol.cmd_eq(buf, line_start, cmd_end, "PUB") {
-                    st = handle_pub(b, cli, flags, buf, cmd_end, eol, blen, inout pos, inout next_need, inout cs, touched, exhausted)
-                } else if protocol.cmd_eq(buf, line_start, cmd_end, "PING") {
-                    if (flags & protocol.FLAG_AUTHED) == 0 {
-                        st = fatal_err(b, ob, "Authorization Violation", inout cs, touched, exhausted)
-                    } else {
-                        // Flush all subscriber deliveries BEFORE sending PONG (strict Flush() ordering)
-                        flush_batch(b, inout cs, touched, exhausted)
-                        pos = eol + 2
-                        let ok_p = if !pending_connect_info {
-                            ob.write_now(protocol.PONG_LINE)
-                        } else {
-                            pending_connect_info = false
-                            ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
-                        }
-                        st = if ok_p { CmdStatus.Continue } else { CmdStatus.Close }
-                    }
-                } else if protocol.cmd_eq(buf, line_start, cmd_end, "PONG") {
-                    pings_out = 0
+                let line_start = protocol.skip_spaces(buf, pos, eol)
+                if line_start >= eol {
                     pos = eol + 2
-                    st = CmdStatus.Continue
-                } else {
-                    st = fatal_err(b, ob, "Unknown Protocol Operation", inout cs, touched, exhausted)
+                    continue
                 }
-            } else if c0 == b'H' && protocol.cmd_eq(buf, line_start, cmd_end, "HPUB") {
-                st = handle_hpub(b, cli, flags, buf, cmd_end, eol, blen, inout pos, inout next_need, inout cs, touched, exhausted)
-            } else if c0 == b'S' && protocol.cmd_eq(buf, line_start, cmd_end, "SUB") {
-                st = handle_sub(b, cli, flags, buf, cmd_end, eol, inout pos, inout cs, touched, exhausted)
-            } else if c0 == b'U' && protocol.cmd_eq(buf, line_start, cmd_end, "UNSUB") {
-                st = handle_unsub(b, cli, flags, buf, cmd_end, eol, inout pos, inout cs, touched, exhausted)
-            } else if c0 == b'C' && protocol.cmd_eq(buf, line_start, cmd_end, "CONNECT") {
-                st = handle_connect(b, cli, inout flags, inout pending_connect_info, buf, cmd_end, eol, inout pos, inout cs, touched, exhausted)
-            } else {
-                st = fatal_err(b, ob, "Unknown Protocol Operation", inout cs, touched, exhausted)
+
+                let cmd_end = protocol.find_space(buf, line_start, eol)
+                let c0 = protocol.upper_byte(buf[line_start])
+                let mut st = CmdStatus.Close
+
+                if c0 == b'P' {
+                    if protocol.cmd_eq(buf, line_start, cmd_end, "PUB") {
+                        st = handle_pub(b, cli, flags, buf, cmd_end, eol, blen, inout pos, inout next_need, inout cs, touched, exhausted)
+                    } else if protocol.cmd_eq(buf, line_start, cmd_end, "PING") {
+                        if (flags & protocol.FLAG_AUTHED) == 0 {
+                            st = fatal_err(b, ob, "Authorization Violation", touched, exhausted)
+                        } else {
+                            // Flush all subscriber deliveries BEFORE sending PONG (strict Flush() ordering)
+                            flush_batch(b, touched, exhausted)
+                            pos = eol + 2
+                            let ok_p = if !pending_connect_info {
+                                ob.write_now(protocol.PONG_LINE)
+                            } else {
+                                pending_connect_info = false
+                                ob.write_now(protocol.PONG_LINE + broker.info_for_client(b, cli.cid, true))
+                            }
+                            st = if ok_p { CmdStatus.Continue } else { CmdStatus.Close }
+                        }
+                    } else if protocol.cmd_eq(buf, line_start, cmd_end, "PONG") {
+                        pings_out = 0
+                        pos = eol + 2
+                        st = CmdStatus.Continue
+                    } else {
+                        st = fatal_err(b, ob, "Unknown Protocol Operation", touched, exhausted)
+                    }
+                } else if c0 == b'H' && protocol.cmd_eq(buf, line_start, cmd_end, "HPUB") {
+                    st = handle_hpub(b, cli, flags, buf, cmd_end, eol, blen, inout pos, inout next_need, inout cs, touched, exhausted)
+                } else if c0 == b'S' && protocol.cmd_eq(buf, line_start, cmd_end, "SUB") {
+                    st = handle_sub(b, cli, flags, buf, cmd_end, eol, inout pos, touched, exhausted)
+                } else if c0 == b'U' && protocol.cmd_eq(buf, line_start, cmd_end, "UNSUB") {
+                    st = handle_unsub(b, cli, flags, buf, cmd_end, eol, inout pos, touched, exhausted)
+                } else if c0 == b'C' && protocol.cmd_eq(buf, line_start, cmd_end, "CONNECT") {
+                    st = handle_connect(b, cli, inout flags, inout pending_connect_info, buf, cmd_end, eol, inout pos, touched, exhausted)
+                } else {
+                    st = fatal_err(b, ob, "Unknown Protocol Operation", touched, exhausted)
+                }
+
+                match st {
+                    Continue => {}
+                    NeedMore => { break }
+                    Close => { close_conn = true; break }
+                }
             }
 
-            match st {
-                Continue => {}
-                NeedMore => { break }
-                Close => { close_conn = true; break }
+            flush_batch(b, touched, exhausted)
+            if cs.in_msgs > 0 {
+                broker.add_stats(b, cli, cs.in_msgs, cs.out_msgs, cs.in_bytes, cs.out_bytes)
             }
-        }
+            if close_conn { break }
 
-        flush_batch(b, inout cs, touched, exhausted)
-        if cs.in_msgs > 0 {
-            broker.add_stats(b, cli, cs.in_msgs, cs.out_msgs, cs.in_bytes, cs.out_bytes)
+            pending.consume(pos)
+            need_bytes = next_need
         }
-        if close_conn { break }
-
-        carry.tail = if pos < blen { buf.slice(pos, blen) } else { "" }
-        carry.need_bytes = next_need
-        // O(1) bump-arena reset on every recv() chunk keeps RSS rock-flat forever
-        os.arena_reset_current()
     }
 }
 
@@ -697,17 +611,19 @@ fn main() {
 // Built-in Keel Unit Tests (`keel test apps/keel_nats/main.keel`)
 // ============================================================================
 
-fn test_sub(subject: String, queue: String, sid: String) -> Shared[types.Sub] {
+fn test_sub(cli: Shared[types.Client], subject: String, queue: String, sid: String) -> Shared[types.Sub] {
     Shared.new(types.Sub {
-        client: Shared.null(),
-        out: net.outbuf_from_handle(0),
+        client: cli.downgrade(),
+        client_id: cli.cid,
+        delivery: cli.delivery,
+        out: cli.out,
         sid: sid,
         subject: subject,
         queue: queue,
         prefix: "",
         delivered: sync.atomic_int(0),
-        max_msgs: -1,
-        active: true
+        max_msgs: sync.atomic_int(-1),
+        active: sync.atomic_int(1)
     })
 }
 
@@ -761,14 +677,21 @@ test "protocol subject validation, embedded wildcards, and strict CONNECT parsin
 }
 
 test "sublist exact, queue bucket, wildcard routing, and trie pruning" {
-    let sl = sublist.new_sublist()
-    let s1 = test_sub("orders.created", "", "1")
-    let q1 = test_sub("orders.created", "workers", "10")
-    let q2 = test_sub("orders.created", "workers", "11")
-    let w1 = test_sub("orders.*", "", "2")
-    let w2 = test_sub("orders.>", "", "3")
-    let w3 = test_sub("*.created", "", "4")
-    let w4 = test_sub(">", "", "5")
+    let mut sl = sublist.new_sublist()
+    let cli = Shared.new(types.Client {
+        out: net.closed_outbuf(), in_msgs: sync.atomic_int(0), in_bytes: sync.atomic_int(0),
+        delivery: Shared.new(types.Delivery {
+            flags: sync.atomic_int(0), out_msgs: sync.atomic_int(0), out_bytes: sync.atomic_int(0)
+        }),
+        subs: Mutex.new(types.ClientSubs { subs: Vec.new(), by_sid: HeapMap.new() })
+    })
+    let s1 = test_sub(cli, "orders.created", "", "1")
+    let q1 = test_sub(cli, "orders.created", "workers", "10")
+    let q2 = test_sub(cli, "orders.created", "workers", "11")
+    let w1 = test_sub(cli, "orders.*", "", "2")
+    let w2 = test_sub(cli, "orders.>", "", "3")
+    let w3 = test_sub(cli, "*.created", "", "4")
+    let w4 = test_sub(cli, ">", "", "5")
 
     sl.insert(s1)
     sl.insert(q1)
@@ -779,15 +702,15 @@ test "sublist exact, queue bucket, wildcard routing, and trie pruning" {
     sl.insert(w4)
 
     // orders.created matches 1 exact + 2 queue + 4 wild = 7
-    let m1 = sublist.match_all(sl, "orders.created")
+    let m1 = sl.match_all("orders.created")
     assert_eq(m1.len(), 7)
 
     // orders.us.created matches orders.> (3) and > (5)
-    let m2 = sublist.match_all(sl, "orders.us.created")
+    let m2 = sl.match_all("orders.us.created")
     assert_eq(m2.len(), 2)
 
     // orders (1 token) must NOT match orders.> (3)! Only matches > (5)
-    let m3 = sublist.match_all(sl, "orders")
+    let m3 = sl.match_all("orders")
     assert_eq(m3.len(), 1)
     assert_eq(m3.get(0).sid, "5")
 
@@ -797,16 +720,15 @@ test "sublist exact, queue bucket, wildcard routing, and trie pruning" {
     sl.remove(w3)
     sl.remove(w4)
     assert(!sl.has_wildcards())
-    assert(sl.root.star.is_none())
-    assert(sl.root.children.is_null())
-    assert(sl.root.pwc_subs.is_null())
-    assert(sl.root.subs.is_null())
-    let bkt_opt = sl.exact_bucket("orders.created")
-    assert(bkt_opt.is_some())
-    let bkt = bkt_opt.unwrap()
+    let root = sl.nodes[0].unwrap()
+    assert(root.star < 0)
+    assert(root.children.is_none())
+    assert(root.pwc_subs.is_none())
+    assert(root.subs.is_none())
+    let idx = sl.bucket_index("orders.created")
+    assert(idx >= 0)
+    let bkt = sl.buckets[idx]
     assert_eq(bkt.normal.len(), 1)
     assert_eq(bkt.qvecs.len(), 1)
 
-    s1.release(); q1.release(); q2.release()
-    w1.release(); w2.release(); w3.release(); w4.release()
 }

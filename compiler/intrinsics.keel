@@ -1,0 +1,115 @@
+module compiler.intrinsics
+
+import c_runtime_emit
+
+fn sig(params: String, ret: String) -> String {
+    "Fn(" + params + "->" + ret + ")"
+}
+
+pub fn method_sig(ty: String, method: String, nargs: Int) -> String {
+    let inner = ty_inner(ty)
+    if ty == "String" || ty == "Bytes" {
+        if method == "copy" { return sig("", ty) }
+        if method == "len" { return sig("", "Int") }
+        if method == "is_empty" { return sig("", "Bool") }
+        if method == "cmp" { return sig(ty, "Int") }
+        if method == "starts_with" || method == "ends_with" { return sig(ty, "Bool") }
+        if method == "slice" { return sig("Int,Int", ty) }
+        if method == "byte_at" { return sig("Int", "Byte") }
+        if ty == "String" {
+            if method == "as_bytes" { return sig("", "Bytes") }
+            if method == "contains" { return sig("String", "Bool") }
+            if method == "index_of" { return sig(if nargs > 1 { "String,Int" } else { "String" }, "Int") }
+            if method == "trim" || method == "to_lower" || method == "to_upper" { return sig("", "String") }
+            if method == "replace" { return sig("String,String", "String") }
+            if method == "split" { return sig("String", "List:String") }
+            if method == "to_int" { return sig("", "Option:Int") }
+            if method == "to_float" { return sig("", "Option:Float") }
+        } else {
+            if method == "as_str" { return sig("", "String") }
+            if method == "u16_be" || method == "u16_le" || method == "u32_be" || method == "u32_le" || method == "u64_be" || method == "u64_le" {
+                return sig("Int", "Int")
+            }
+        }
+    }
+    if ty == "Buf" {
+        if method == "push" || method == "push_str" { return sig("String", "Unit") }
+        if method == "push_bytes" { return sig("Bytes", "Unit") }
+        if method == "push_byte" { return sig("Byte", "Unit") }
+        if method == "push_int" || method == "put_u16_be" || method == "put_u16_le" || method == "put_u32_be" || method == "put_u32_le" || method == "put_u64_be" || method == "put_u64_le" {
+            return sig("Int", "Unit")
+        }
+        if method == "len" { return sig("", "Int") }
+        if method == "clear" { return sig("", "Unit") }
+        if method == "finish" { return sig("", "String") }
+        if method == "finish_bytes" { return sig("", "Bytes") }
+    }
+    if ty_is_list(ty) || ty_is_vec_like(ty) {
+        if method == "len" { return sig("", "Int") }
+        if method == "is_empty" { return sig("", "Bool") }
+        if method == "push" { return sig(inner, "Unit") }
+        if method == "get" { return sig("Int", inner) }
+        if method == "set" { return sig("Int," + inner, "Unit") }
+        if ty_is_list(ty) {
+            if method == "pop" { return sig("", inner) }
+            if method == "join" && inner == "String" { return sig("String", "String") }
+            if method == "sort_by" { return sig(sig(inner + "," + inner, "Int"), "Unit") }
+        } else {
+            if method == "get_copy" && (inner == "String" || inner == "Bytes") { return sig("Int", inner) }
+            if method == "remove_swap" { return sig("Int", "Unit") }
+            if method == "remove_val" { return sig(inner, "Bool") }
+            if method == "clear" { return sig("", "Unit") }
+        }
+    }
+    if ty_is_map(ty) || ty_is_int_map(ty) || ty_is_hmap_like(ty) {
+        let heap = ty_is_hmap_like(ty)
+        let key = if ty_is_int_map(ty) || ty_is_heap_int_map(ty) { "Int" } else { "String" }
+        if method == "len" { return sig("", "Int") }
+        if method == "is_empty" { return sig("", "Bool") }
+        if method == "has" { return sig(key, "Bool") }
+        if method == "set" { return sig(key + "," + inner, "Unit") }
+        if method == "get" { return sig(key, if !heap || ty_is_opt_handle("Option:" + inner) { "Option:" + inner } else { inner }) }
+        if method == "keys" { return sig("", "List:" + key) }
+        if method == "remove" && !heap { return sig(key, "Bool") }
+        if heap {
+            if method == "get_or" { return sig(key + "," + inner, inner) }
+            if method == "del" { return sig(key, "Unit") }
+            if method == "clear" { return sig("", "Unit") }
+        }
+    }
+    if ty_is_set(ty) || ty_is_hset_like(ty) {
+        let heap = ty_is_hset_like(ty)
+        if method == "len" { return sig("", "Int") }
+        if method == "is_empty" { return sig("", "Bool") }
+        if method == "has" { return sig(inner, "Bool") }
+        if method == "add" || method == "insert" { return sig(inner, "Unit") }
+        if method == "values" || method == "to_list" { return sig("", "List:" + inner) }
+        if method == "remove" { return sig(inner, if heap { "Unit" } else { "Bool" }) }
+        if method == "del" && heap { return sig(inner, "Unit") }
+        if method == "clear" && heap { return sig("", "Unit") }
+    }
+    if ty_is_opt(ty) {
+        if method == "is_some" || method == "is_none" { return sig("", "Bool") }
+        if method == "unwrap" { return sig("", inner) }
+        if method == "unwrap_or" { return sig(inner, inner) }
+    }
+    if ty_is_res(ty) {
+        if method == "is_ok" || method == "is_err" { return sig("", "Bool") }
+        if method == "unwrap" { return sig("", inner) }
+        if method == "error" { return sig("", "Err") }
+    }
+    if ty_is_box(ty) && method == "unbox" { return sig("", inner) }
+    if ty_is_shared(ty) {
+        if method == "get" { return sig("", inner) }
+        if method == "clone" { return sig("", ty) }
+        if method == "downgrade" { return sig("", "Weak:" + inner) }
+    }
+    if ty.starts_with("Own:") && method == "get" { return sig("", inner) }
+    if ty.starts_with("Weak:") && method == "upgrade" { return sig("", "Option:Shared:" + inner) }
+    if ty == "Int" {
+        if method == "popcount" || method == "ctz" || method == "clz" || method == "wrapping_neg" { return sig("", "Int") }
+        if method == "wrapping_add" || method == "wrapping_sub" || method == "wrapping_mul" { return sig("Int", "Int") }
+    }
+    if (ty == "Int" || ty == "Float" || ty == "Bool" || ty == "Byte") && method == "to_string" { return sig("", "String") }
+    ""
+}

@@ -1,0 +1,18 @@
+module compiler.program
+
+import ast
+
+pub struct LoadedMod {
+    pub id: String,           // e.g. "std_json", "main"
+    pub logical_name: String, // e.g. "std.json", "main"
+    pub short_name: String,   // e.g. "json", "main"
+    pub c_prefix: String,     // e.g. "m_std_json__"
+    pub mod_id: Int,          // index into pool.modules
+}
+
+pub struct LoadedProgram {
+    pub pool: AstPool,
+    pub mods: List[LoadedMod],
+    pub entry_idx: Int,
+    pub lambda_types: Map[String, String], // expression ID -> checked function type
+}

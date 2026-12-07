@@ -3,20 +3,8 @@ module compiler.checker
 import std.os
 import ast
 import parser
-
-pub struct LoadedMod {
-    pub id: String,           // e.g. "std_json", "main"
-    pub logical_name: String, // e.g. "std.json", "main"
-    pub short_name: String,   // e.g. "json", "main"
-    pub c_prefix: String,     // e.g. "m_std_json__"
-    pub mod_id: Int,          // index into pool.modules
-}
-
-pub struct LoadedProgram {
-    pub pool: AstPool,
-    pub mods: List[LoadedMod],
-    pub entry_idx: Int,
-}
+import program
+import typecheck
 
 pub fn dirname(p: String) -> String {
     let mut last = -1
@@ -103,7 +91,12 @@ impl Loader {
         }
         self.visiting.set(canon, true)
         let src = os.fs_read(canon)
-        let pr = parser.parse_module_into(self.pool, src, canon)?
+        let parsed = parser.parse_module_into(self.pool, src, canon)
+        if parsed.is_err() {
+            let msg = parsed.error().internal_msg
+            return Err(canon + ":" + (if msg.starts_with("line ") { msg.slice(5, msg.len()) } else { msg }))
+        }
+        let pr = parsed.unwrap()
         self.pool = pr.pool
         let mid = pr.mod_id
         let mnode = self.pool.modules.get(mid)
@@ -155,9 +148,12 @@ pub fn load_and_check(entry_path: String, keel_home: String) -> LoadedProgram ! 
     loader.load_file(norm_entry, "")?
     let entry_idx = loader.mods.len() - 1
 
-    LoadedProgram {
+    let mut prog = LoadedProgram {
         pool: loader.pool,
         mods: loader.mods,
         entry_idx: entry_idx,
+        lambda_types: Map.new(),
     }
+    prog.lambda_types = typecheck.check_program(prog)?
+    prog
 }

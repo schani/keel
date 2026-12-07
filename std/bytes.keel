@@ -8,7 +8,7 @@ pub fn hex_nibble(ch: Byte) -> Int {
     if c >= 48 && c <= 57 { return c - 48 }
     if c >= 97 && c <= 102 { return c - 87 }
     if c >= 65 && c <= 70 { return c - 55 }
-    -1
+    return -1
 }
 
 // Lowercase hexadecimal encoding of raw bytes.
@@ -18,8 +18,8 @@ pub fn hex_encode(b: Bytes) -> String {
     let mut out = Buf.new(n * 2)
     for i in 0..n {
         let v = b[i] as Int
-        out.push_byte(hex[(v >> 4) & 15] as Int)
-        out.push_byte(hex[v & 15] as Int)
+        out.push_byte(hex[(v >> 4) & 15])
+        out.push_byte(hex[v & 15])
     }
     out.finish()
 }
@@ -38,7 +38,7 @@ pub fn hex_decode(s: String) -> Option[Bytes] {
         if hi < 0 || lo < 0 {
             return None
         }
-        out.push_byte((hi << 4) | lo)
+        out.push_byte(((hi << 4) | lo) as Byte)
         i += 2
     }
     Some(out.finish_bytes())
@@ -48,10 +48,10 @@ pub fn hex_decode(s: String) -> Option[Bytes] {
 pub fn put_uvarint(b: Buf, v: Int) {
     let mut x = v
     while x >= 128 {
-        b.push_byte((x & 127) | 128)
+        b.push_byte(((x & 127) | 128) as Byte)
         x = x >> 7
     }
-    b.push_byte(x & 127)
+    b.push_byte((x & 127) as Byte)
 }
 
 // Decode an unsigned LEB128 varint from `b` starting at `off`.

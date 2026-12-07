@@ -2,6 +2,7 @@ module lang_test
 
 import std.os
 import std.time
+import std.sync
 
 enum Status {
     Pending
@@ -83,7 +84,7 @@ test "List.with_cap, List.filled, and compound index assignment" {
 struct SharedNode {
     label: String
     count: Int
-    next: Shared[SharedNode]
+    next: Option[Shared[SharedNode]]
 }
 
 impl SharedNode {
@@ -93,7 +94,8 @@ impl SharedNode {
     }
 }
 
-fn defer_across_reset(counter: Shared[SharedNode]) {
+fn defer_across_reset(lock: Mutex[SharedNode]) {
+    let counter = lock.lock()
     defer {
         counter.count += 10
         counter.label = "cleaned"
@@ -103,47 +105,46 @@ fn defer_across_reset(counter: Shared[SharedNode]) {
         let mut b = Buf.new(512)
         b.push("scratch-payload-" + i.to_string())
         let _ = b.finish()
-        os.arena_reset_current()
+        unsafe { os.arena_reset_current() }
     }
     counter.count += 5
 }
 
 test "Shared[T] heap pointers, string persistence across arena resets, and impl methods" {
     let dynamic_str = "hello-" + (40 + 2).to_string()
-    let child = Shared.new(SharedNode { label: "child", count: 1, next: Shared.null() })
-    let root = Shared.new(SharedNode { label: dynamic_str, count: 10, next: child })
-    assert(!root.is_null())
-    assert(child.next.is_null())
+    let child = Shared.new(SharedNode { label: "child", count: 1, next: None })
+    let root = Shared.new(SharedNode { label: dynamic_str, count: 10, next: Some(child) })
+    assert(root.next.is_some())
+    assert(child.next.is_none())
 
     // Reset task arena and clobber slab 0 to prove Shared strings live on global heap
-    os.arena_reset_current()
+    unsafe { os.arena_reset_current() }
     let mut junk = Buf.new(4096)
     for i in 0..256 { junk.push("XXXXXXXX") }
     let _ = junk.finish()
 
     assert_eq(root.label, "hello-42")
-    assert_eq(root.next.label, "child")
-    assert_eq(root.bump(5), 15)
-    assert_eq(root.count, 15)
+    assert_eq(root.next.unwrap().label, "child")
+    let lock = Mutex.new(SharedNode { label: "mutable", count: 10, next: Some(child) })
+    let guard = lock.lock()
+    assert_eq(guard.bump(5), 15)
+    assert_eq(guard.count, 15)
 
-    // Mutate string field & roundtrip through raw Int handle
-    root.label = "updated-" + root.count.to_string()
-    os.arena_reset_current()
-    let h = root.handle()
-    let alias: Shared[SharedNode] = Shared.from_handle(h)
-    assert_eq(alias.label, "updated-15")
+    guard.label = "updated-" + guard.count.to_string()
+    unsafe { os.arena_reset_current() }
+    let alias = root.clone()
+    assert_eq(guard.label, "updated-15")
+    assert_eq(alias.label, "hello-42")
     assert(alias == root)
 
-    child.free()
-    root.free()
 }
 
 test "defer survives os.arena_reset_current" {
-    let st = Shared.new(SharedNode { label: "init", count: 0, next: Shared.null() })
-    defer_across_reset(st)
+    let lock = Mutex.new(SharedNode { label: "init", count: 0, next: None })
+    defer_across_reset(lock)
+    let st = lock.lock()
     assert_eq(st.count, 15)
     assert_eq(st.label, "cleaned")
-    st.free()
 }
 
 struct InoutCounter {
@@ -173,8 +174,8 @@ struct HandleWrap {
 
 struct SharedBag {
     name: String,
-    items: SharedVec[Shared[SharedNode]],
-    index: SharedMap[String, Shared[SharedNode]],
+    items: Vec[Shared[SharedNode]],
+    index: HeapMap[String, Shared[SharedNode]],
 }
 
 test "byte literals and string indexing" {
@@ -193,8 +194,8 @@ test "inout reference parameters and forwarding" {
     assert_eq(c.tag, "fwd")
 }
 
-test "SharedVec[String] zero-copy borrowed get and explicit get_copy snapshot" {
-    let sv: SharedVec[String] = SharedVec.new()
+test "Vec[String] zero-copy borrowed get and explicit get_copy snapshot" {
+    let sv: Vec[String] = Vec.new()
     sv.push("alpha")
     sv.push("beta-payload")
     assert_eq(sv.len(), 2)
@@ -207,21 +208,19 @@ test "SharedVec[String] zero-copy borrowed get and explicit get_copy snapshot" {
     let snap = sv.get_copy(1)
     sv.set(1, "overwritten")
     assert_eq(sv.get(1), "overwritten")
-    sv.free()
     assert_eq(snap, "beta-payload")
 }
 
-test "SharedVec and SharedMap typed collections and retain/release" {
-    let n1 = Shared.new(SharedNode { label: "alpha", count: 1, next: Shared.null() })
-    let n2 = Shared.new(SharedNode { label: "beta", count: 2, next: Shared.null() })
-    n1.retain()
-    n2.retain()
+test "Vec and HeapMap typed collections share elements" {
+    let n1 = Shared.new(SharedNode { label: "alpha", count: 1, next: None })
+    let n2 = Shared.new(SharedNode { label: "beta", count: 2, next: None })
 
-    let bag = Shared.new(SharedBag {
+    let lock = RwLock.new(SharedBag {
         name: "bag1",
-        items: SharedVec.new(),
-        index: SharedMap.new(),
+        items: Vec.new(),
+        index: HeapMap.new(),
     })
+    let bag = lock.write()
     bag.items.push(n1)
     bag.items.push(n2)
     bag.index.set("a", n1)
@@ -244,30 +243,31 @@ test "SharedVec and SharedMap typed collections and retain/release" {
     assert_eq(bag.items.len(), 1)
     assert_eq(bag.items[0].label, "beta")
 
-    // Single-Int-field wrapper struct in SharedVec
-    let hw: SharedVec[HandleWrap] = SharedVec.new()
+    // Single-Int-field wrapper struct in Vec
+    let hw: Vec[HandleWrap] = Vec.new()
     hw.push(HandleWrap { handle: 99 })
     assert_eq(hw.get(0).handle, 99)
-    hw.free()
 
-    // Release retained refs; bag.release() auto-frees name, items, index
-    n1.release()
     assert_eq(n1.label, "alpha")
-    n1.release()
-    n2.release()
-    n2.release()
-    bag.release()
 }
 
-// --- Milestone 1 tests: lexical defer, fn drop RAII, arena, if let, while let, SharedVec ---
+// --- Milestone 1 tests: lexical defer, fn drop RAII, arena, if let, while let, Vec ---
+
+struct DropLog { items: Mutex[Vec[Int]] }
+
+impl DropLog {
+    fn push(self, n: Int) { let g = self.items.lock(); g.push(n) }
+    fn len(self) -> Int { let g = self.items.lock(); g.len() }
+    fn at(self, i: Int) -> Int { let g = self.items.lock(); g.get(i) }
+}
 
 struct DropGuard {
     id: Int,
-    log: SharedVec[Int],
+    log: Shared[DropLog],
 }
 
 impl DropGuard {
-    fn new(id: Int, log: SharedVec[Int]) -> DropGuard {
+    fn new(id: Int, log: Shared[DropLog]) -> DropGuard {
         DropGuard { id: id, log: log }
     }
 
@@ -283,23 +283,23 @@ impl DropGuard {
     }
 }
 
-fn make_guard_ok(id: Int, log: SharedVec[Int]) -> DropGuard ! String {
+fn make_guard_ok(id: Int, log: Shared[DropLog]) -> DropGuard ! String {
     let g = DropGuard.new(id, log)
     ok(g)
 }
 
-fn make_guard_opt(id: Int, log: SharedVec[Int]) -> Option[DropGuard] {
+fn make_guard_opt(id: Int, log: Shared[DropLog]) -> Option[DropGuard] {
     let g = DropGuard.new(id, log)
     Some(g)
 }
 
-fn make_guard_cond(flag: Bool, log: SharedVec[Int]) -> DropGuard {
+fn make_guard_cond(flag: Bool, log: Shared[DropLog]) -> DropGuard {
     let a = DropGuard.new(10, log)
     let b = DropGuard.new(20, log)
     if flag { a } else { b }
 }
 
-fn fail_with_guard(log: SharedVec[Int], should_fail: Bool) -> Int ! String {
+fn fail_with_guard(log: Shared[DropLog], should_fail: Bool) -> Int ! String {
     let g1 = DropGuard.new(1, log)
     defer log.push(99)
     let g2 = DropGuard.new(2, log)
@@ -310,8 +310,7 @@ fn fail_with_guard(log: SharedVec[Int], should_fail: Bool) -> Int ! String {
 }
 
 test "lexical defer LIFO, local mutation visibility, early return, and loop exits" {
-    let log: SharedVec[Int] = SharedVec.new()
-    defer log.free()
+    let log = Shared.new(DropLog { items: Mutex.new(Vec.new()) })
 
     {
         let mut x = 10
@@ -321,8 +320,8 @@ test "lexical defer LIFO, local mutation visibility, early return, and loop exit
     }
     // LIFO: 1 runs first, then x (which is now 42!)
     assert_eq(log.len(), 2)
-    assert_eq(log[0], 1)
-    assert_eq(log[1], 42)
+    assert_eq(log.at(0), 1)
+    assert_eq(log.at(1), 42)
 
     // Loop break & continue run loop-body defers per iteration
     let mut i = 0
@@ -340,24 +339,23 @@ test "lexical defer LIFO, local mutation visibility, early return, and loop exit
     }
     // i=0 (100), i=1 continue (101), i=2 (102), i=3 break (103)
     assert_eq(log.len(), 6)
-    assert_eq(log[2], 100)
-    assert_eq(log[3], 101)
-    assert_eq(log[4], 102)
-    assert_eq(log[5], 103)
+    assert_eq(log.at(2), 100)
+    assert_eq(log.at(3), 101)
+    assert_eq(log.at(4), 102)
+    assert_eq(log.at(5), 103)
 }
 
 test "opt-in fn drop RAII, early ? exit, reassignment, and move-out skip" {
-    let log: SharedVec[Int] = SharedVec.new()
-    defer log.free()
+    let log = Shared.new(DropLog { items: Mutex.new(Vec.new()) })
 
     // Normal scope LIFO + defer interleaving + ? early exit
     let r = fail_with_guard(log, true)
     assert(r.is_err())
     // g2 (2), then defer (99), then g1 (1)
     assert_eq(log.len(), 3)
-    assert_eq(log[0], 2)
-    assert_eq(log[1], 99)
-    assert_eq(log[2], 1)
+    assert_eq(log.at(0), 2)
+    assert_eq(log.at(1), 99)
+    assert_eq(log.at(2), 1)
 
     // Move-out via ok(g), Some(g), let g2 = g, Shared.new(g), and conditional return
     {
@@ -366,21 +364,20 @@ test "opt-in fn drop RAII, early ? exit, reassignment, and move-out skip" {
         let g_cond = make_guard_cond(true, log)
         // Only b (20) should have been dropped inside make_guard_cond; 30, 40, 10 are alive
         assert_eq(log.len(), 4)
-        assert_eq(log[3], 20)
+        assert_eq(log.at(3), 20)
 
         let g_moved = g_ok
         // Move into Shared[T] skips drop on the stack variable
-        let log2: SharedVec[Int] = SharedVec.new()
+        let log2 = Shared.new(DropLog { items: Mutex.new(Vec.new()) })
         let g_for_sh = DropGuard.new(60, log2)
         let g_shared = Shared.new(g_for_sh)
         assert_eq(log2.len(), 0)
-        g_shared.free()
 
         // Reassignment drops old value before overwriting
         let mut g_re = DropGuard.new(50, log)
         g_re = DropGuard.new(51, log)
         assert_eq(log.len(), 5)
-        assert_eq(log[4], 50)
+        assert_eq(log.at(4), 50)
         // Disarm g_opt so it won't push
         let mut g_opt_m = g_opt
         g_opt_m.disarm()
@@ -390,15 +387,14 @@ test "opt-in fn drop RAII, early ? exit, reassignment, and move-out skip" {
     }
     // On scope exit: g_re (51), g_moved (30), g_cond (10); g_ok was moved to g_moved; g_opt disarmed
     assert_eq(log.len(), 8)
-    assert_eq(log[5], 51)
-    assert_eq(log[6], 30)
-    assert_eq(log[7], 10)
+    assert_eq(log.at(5), 51)
+    assert_eq(log.at(6), 30)
+    assert_eq(log.at(7), 10)
 }
 
 test "lexical arena blocks reclaim memory and run inner cleanups first" {
-    let before = os.arena_used()
-    let log: SharedVec[Int] = SharedVec.new()
-    defer log.free()
+    let before = unsafe { os.arena_used() }
+    let log = Shared.new(DropLog { items: Mutex.new(Vec.new()) })
 
     let total = arena {
         let mut acc = 0
@@ -407,14 +403,14 @@ test "lexical arena blocks reclaim memory and run inner cleanups first" {
             let s = "hello-arena-allocation-" + i.to_string()
             acc += s.len()
         }
-        assert(os.arena_used() > before)
+        assert(unsafe { os.arena_used() } > before)
         acc + g.id
     }
     assert(total > 0)
     assert_eq(log.len(), 1)
-    assert_eq(log[0], 7)
+    assert_eq(log.at(0), 7)
     // Arena memory reclaimed back to pre-block baseline
-    assert_eq(os.arena_used(), before)
+    assert_eq(unsafe { os.arena_used() }, before)
 
     // Arena block inside a loop with break also restores arena
     for i in 0..10 {
@@ -426,7 +422,7 @@ test "lexical arena blocks reclaim memory and run inner cleanups first" {
             }
         }
     }
-    assert_eq(os.arena_used(), before)
+    assert_eq(unsafe { os.arena_used() }, before)
 }
 
 fn next_countdown(inout n: Int) -> Option[Int] {
@@ -457,9 +453,8 @@ test "if let pattern control flow" {
     assert_eq(msg, "err:NotFound")
 }
 
-test "SharedVec.with_cap, SharedVec.filled, and index assignment" {
-    let iv: SharedVec[Int] = SharedVec.filled(5, 10)
-    defer iv.free()
+test "Vec.with_cap, Vec.filled, and index assignment" {
+    let iv: Vec[Int] = Vec.filled(5, 10)
     assert_eq(iv.len(), 5)
     assert_eq(iv[0], 10)
     assert_eq(iv[4], 10)
@@ -470,23 +465,20 @@ test "SharedVec.with_cap, SharedVec.filled, and index assignment" {
     assert_eq(iv[2], 100)
     assert_eq(iv[3], 6)
 
-    let fv: SharedVec[Float] = SharedVec.filled(3, 1.5)
-    defer fv.free()
+    let fv: Vec[Float] = Vec.filled(3, 1.5)
     fv[1] = 2.5
     fv[1] += 0.5
     assert_eq(fv[0], 1.5)
     assert_eq(fv[1], 3.0)
 
-    let sv: SharedVec[String] = SharedVec.filled(3, "init")
-    defer sv.free()
+    let sv: Vec[String] = Vec.filled(3, "init")
     assert_eq(sv.len(), 3)
     assert_eq(sv[0], "init")
     sv[1] = "updated"
     assert_eq(sv[1], "updated")
     assert_eq(sv[2], "init")
 
-    let capv: SharedVec[Int] = SharedVec.with_cap(64)
-    defer capv.free()
+    let capv: Vec[Int] = Vec.with_cap(64)
     assert_eq(capv.len(), 0)
     capv.push(7)
     capv.push(8)
@@ -620,7 +612,7 @@ test "bit intrinsics (popcount, ctz, clz) and unsigned right shift >>>" {
     assert_eq((0x123400) >>> 8, 0x1234)
 }
 
-test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
+test "native Map[Int, V], HeapMap[Int, V], Set[T], and HeapSet[T]" {
     // Arena Map[Int, String]
     let mut im: Map[Int, String] = Map.new()
     assert(im.is_empty())
@@ -661,9 +653,8 @@ test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
     assert(sset.remove("alpha"))
     assert_eq(sset.to_list().len(), 1)
 
-    // Heap SharedMap[Int, Int]
-    let sm: SharedMap[Int, Int] = SharedMap.new()
-    defer sm.free()
+    // Heap HeapMap[Int, Int]
+    let sm: HeapMap[Int, Int] = HeapMap.new()
     assert(sm.is_empty())
     for i in 0..100 {
         sm.set(i * 1000, i * i)
@@ -679,9 +670,8 @@ test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
     sm.clear()
     assert(sm.is_empty())
 
-    // Heap SharedSet[Int] and SharedSet[String]
-    let sh_iset: SharedSet[Int] = SharedSet.new()
-    defer sh_iset.free()
+    // Heap HeapSet[Int] and HeapSet[String]
+    let sh_iset: HeapSet[Int] = HeapSet.new()
     sh_iset.insert(42)
     sh_iset.insert(99)
     sh_iset.insert(42)
@@ -691,8 +681,7 @@ test "native Map[Int, V], SharedMap[Int, V], Set[T], and SharedSet[T]" {
     assert(!sh_iset.has(42))
     assert_eq(sh_iset.values().len(), 1)
 
-    let sh_sset: SharedSet[String] = SharedSet.new()
-    defer sh_sset.free()
+    let sh_sset: HeapSet[String] = HeapSet.new()
     sh_sset.insert("foo")
     sh_sset.insert("bar")
     assert_eq(sh_sset.len(), 2)
@@ -731,7 +720,7 @@ fn replace_vec_inout(inout v: Vec[Int]) {
 }
 
 test "RAII heap collections (Vec, HeapMap, HeapSet) auto-drop and survive arena resets" {
-    let before = os.arena_used()
+    let before = unsafe { os.arena_used() }
     let mut bag = make_raii_bag()
     arena {
         // Heap collections survive arena resets with zero manual defer/free!
@@ -742,7 +731,7 @@ test "RAII heap collections (Vec, HeapMap, HeapSet) auto-drop and survive arena 
         bag.seen.insert(99)
         let _junk = "temporary-arena-string-payload-1234567890"
     }
-    assert_eq(os.arena_used(), before)
+    assert_eq(unsafe { os.arena_used() }, before)
     assert_eq(bag.nums.len(), 3)
     assert_eq(bag.nums[2], 30)
     assert_eq(bag.nested[0].len(), 3)
@@ -780,17 +769,13 @@ struct OptSharedHolder {
     slot: Option[Shared[SharedNode]]
 }
 
-fn find_opt_node(m: SharedMap[String, Shared[SharedNode]], key: String) -> Option[Shared[SharedNode]] {
+fn find_opt_node(m: HeapMap[String, Shared[SharedNode]], key: String) -> Option[Shared[SharedNode]] {
     m.get(key)
 }
 
 test "null-niche Option[Shared[T]] zero-overhead nullable pointer" {
     let n1 = Shared.new(SharedNode { label: "one", count: 10 })
     let n2 = Shared.new(SharedNode { label: "two", count: 20 })
-    defer {
-        n1.free()
-        n2.free()
-    }
 
     let mut h = OptSharedHolder { slot: None }
     assert(h.slot.is_none())
@@ -815,8 +800,7 @@ test "null-niche Option[Shared[T]] zero-overhead nullable pointer" {
     }
     assert_eq(tag, 20)
 
-    let m: SharedMap[String, Shared[SharedNode]] = SharedMap.new()
-    defer m.free()
+    let m: HeapMap[String, Shared[SharedNode]] = HeapMap.new()
     m.set("k1", n1)
     assert(find_opt_node(m, "missing").is_none())
     if let Some(found) = find_opt_node(m, "k1") {
@@ -915,3 +899,386 @@ test "CoW-safe inout indexing, indexed field/method mutation, and bitwise compou
 }
 
 
+fn cow_append(mut values: List[Int], next: Int) -> List[Int] {
+    values.push(next)
+    values
+}
+
+fn cow_snapshot(inout edited: List[Int], prior: List[Int]) -> Int {
+    edited[0] = 8
+    prior[0]
+}
+
+test "collection copies detach for mutation, sort, and value calls" {
+    let mut source = [3, 1, 2]
+    let mut sorted = source
+    sorted.sort_by(|a, b| a - b)
+    assert_eq(source[0], 3)
+    assert_eq(sorted[0], 1)
+    assert_eq(cow_append(sorted, 4).len(), 4)
+    assert_eq(sorted.len(), 3)
+    assert_eq(cow_snapshot(inout source, source), 3)
+    assert_eq(source[0], 8)
+
+    let mut names: Map[String, Int] = Map.new()
+    names.set("a", 10)
+    let mut other_names = names
+    other_names.set("a", 20)
+    assert(names.remove("a"))
+    assert_eq(other_names.get("a").unwrap(), 20)
+    assert(!names.has("a"))
+
+    let mut numbers: Map[Int, Int] = Map.new()
+    numbers.set(1, 10)
+    let mut other_numbers = numbers
+    assert(other_numbers.remove(1))
+    numbers.set(2, 20)
+    assert_eq(numbers.get(1).unwrap(), 10)
+    assert(!other_numbers.has(1))
+    assert(!other_numbers.has(2))
+}
+
+test "collection copies preserve nested values through aggregates" {
+    let mut original = [InoutCell { val: 0, items: [1] }]
+    let mut copy = original
+    copy[0].items.push(2)
+    assert_eq(original[0].items.len(), 1)
+    assert_eq(copy[0].items.len(), 2)
+
+    let mut map: Map[Int, Option[List[Int]]] = Map.new()
+    map.set(1, Some(original[0].items))
+    let mut saved = map.get(1).unwrap().unwrap()
+    saved.push(3)
+    original[0].items[0] = 7
+    assert_eq(map.get(1).unwrap().unwrap()[0], 1)
+    assert_eq(saved[0], 1)
+
+    let mut filled: List[List[Int]] = List.filled(2, [1])
+    filled[1][0] = 4
+    assert_eq(filled[0][0], 1)
+
+    let mut seen = 0
+    let mut values = [1, 2]
+    for value in values {
+        seen += value
+        values.push(5)
+    }
+    assert_eq(seen, 3)
+    assert_eq(values.len(), 4)
+}
+
+struct CowDefaults {
+    nested: List[List[Int]],
+    keyed: Map[Int, List[Int]],
+}
+
+test "zero-initialized collections retain their element type" {
+    let mut defaults = CowDefaults {}
+    defaults.nested.push([1, 2])
+    defaults.keyed.set(1, defaults.nested[0])
+    let mut copy = defaults
+    copy.nested[0].push(3)
+    copy.keyed.remove(1)
+    assert_eq(defaults.nested[0].len(), 2)
+    assert_eq(copy.nested[0].len(), 3)
+    assert_eq(defaults.keyed.get(1).unwrap().len(), 2)
+    assert(!copy.keyed.has(1))
+}
+
+fn cow_try_copy(r: Result[List[Int]]) -> List[Int] ! String {
+    let xs = r?
+    xs
+}
+
+test "collection projections own snapshots across branches and fallible calls" {
+    let mut source = [1]
+    let mut option = Some(source)
+    let other = [4]
+    let mut yes = option ?? other
+    let none: Option[List[Int]] = None
+    let mut no = none.unwrap_or(other)
+    let mut unwrapped = option.unwrap()
+    let mut conditional = if true { source } else { other }
+    yes.push(2)
+    no.push(5)
+    unwrapped.push(3)
+    conditional.push(6)
+    assert_eq(other.len(), 1)
+    assert_eq(source.len(), 1)
+    assert_eq(option.unwrap().len(), 1)
+
+    let mut matched = match option {
+        Some(snapshot) => {
+            option = None
+            source.push(7)
+            snapshot
+        }
+        None => other
+    }
+    assert_eq(matched.len(), 1)
+    matched.push(8)
+    assert_eq(source[1], 7)
+
+    option = Some(source)
+    let mut branch = if let Some(snapshot) = option {
+        option = None
+        source.push(9)
+        snapshot
+    } else { other }
+    assert_eq(branch.len(), 2)
+    branch.push(10)
+    assert_eq(source[2], 9)
+
+    let rv: Result[List[Int]] = ok(source)
+    let mut from_try = cow_try_copy(rv).unwrap()
+    from_try.push(11)
+    assert_eq(rv.unwrap().len(), 3)
+}
+
+test "mutating temporary collection projections does not write through" {
+    let mut rows = [[1, 2], [3, 4]]
+    let mut copy = rows
+    copy[0].push(5)
+    assert_eq(rows[0].len(), 2)
+    assert_eq(copy[0].len(), 3)
+    assert_eq(rows.get(0).pop(), 2)
+    assert_eq(rows[0].len(), 2)
+
+    let opt = Some(rows)
+    opt.unwrap()[0].push(6)
+    assert_eq(opt.unwrap()[0].len(), 2)
+    assert_eq(rows[0].len(), 2)
+}
+
+fn cow_read_first(values: List[Int], ignore: Int) -> Int {
+    values[0]
+}
+
+test "direct calls snapshot each value argument before evaluating the next" {
+    let mut values = [1]
+    let first = cow_read_first(values, {
+        values[0] = 2
+        0
+    })
+    assert_eq(first, 1)
+    assert_eq(values[0], 2)
+    assert_eq(cow_read_first([3], 0), 3)
+}
+
+test "Own moves, optional owners, and Weak expiration" {
+    let obj = Own.new(SharedNode { label: "owned", count: 8, next: None })
+    let mut slot: Option[Own[SharedNode]] = Some(obj)
+    assert_eq(slot.unwrap().bump(1), 9)
+    slot = None
+    assert(slot.is_none())
+    let weak = {
+        let live = Shared.new(17)
+        let w = live.downgrade()
+        assert_eq(w.upgrade().unwrap().get(), 17)
+        w
+    }
+    assert(weak.upgrade().is_none())
+}
+
+struct HeapDropCounter { drops: sync.AtomicInt }
+struct HeapItem { counter: Shared[HeapDropCounter], label: String }
+
+impl HeapItem {
+    fn change(mut self, label: String) { write_heap_label(inout self, label) }
+    fn drop(mut self) {
+        assert_eq(self.label, "changed!")
+        let _ = self.counter.drops.add(1)
+    }
+}
+
+fn write_heap_label(inout item: HeapItem, label: String) { item.label = label + "!" }
+fn failing_heap_field() -> Int ! Err { Err("failed") }
+
+fn build_heap_pair(counter: Shared[HeapDropCounter]) -> (Own[HeapItem], Int) ! Err {
+    ok((Own.new(HeapItem { counter: counter, label: "changed!" }), failing_heap_field()?))
+}
+
+test "heap aggregate ownership survives forwarding and fallible exits" {
+    let counter = Shared.new(HeapDropCounter { drops: sync.atomic_int(0) })
+    let v: Vec[(Own[HeapItem], Int)] = Vec.new()
+    let item = Own.new(HeapItem { counter: counter, label: "" })
+    item.change("changed")
+    v.push((item, 7))
+    assert_eq(v[0].1, 7)
+    let opt = Some(v)
+    if let Some(items) = opt { items.clear() }
+    assert_eq(counter.drops.load(), 1)
+    assert(build_heap_pair(counter).is_err())
+    assert_eq(counter.drops.load(), 2)
+}
+
+test "HeapSet managed elements use identity and drop their contents" {
+    let counter = Shared.new(HeapDropCounter { drops: sync.atomic_int(0) })
+    let set: HeapSet[Shared[HeapItem]] = HeapSet.new()
+    let weak = {
+        let shared = Shared.new(HeapItem { counter: counter, label: "changed!" })
+        set.add(shared)
+        set.insert(shared)
+        assert_eq(set.len(), 1)
+        assert(set.has(shared))
+        set.del(shared)
+        assert(!set.has(shared))
+        set.insert(shared)
+        shared.downgrade()
+    }
+    assert(weak.upgrade().is_some())
+    set.clear()
+    assert_eq(counter.drops.load(), 1)
+    let weak_set: HeapSet[Weak[HeapItem]] = HeapSet.new()
+    weak_set.add(weak)
+    weak_set.add(weak)
+    assert(weak_set.has(weak))
+    assert_eq(weak_set.len(), 1)
+    assert(weak.upgrade().is_none())
+    weak_set.clear()
+
+    let owned: HeapSet[Own[HeapItem]] = HeapSet.new()
+    let item = Own.new(HeapItem { counter: counter, label: "changed!" })
+    assert(!owned.has(item))
+    owned.insert(item)
+    let vec: Vec[HeapSet[Own[HeapItem]]] = Vec.new()
+    vec.push(owned)
+    let vectors: HeapSet[Vec[HeapSet[Own[HeapItem]]]] = HeapSet.new()
+    vectors.add(vec)
+    let map: HeapMap[Int, HeapSet[Vec[HeapSet[Own[HeapItem]]]]] = HeapMap.new()
+    map.set(7, vectors)
+    let nested: HeapSet[HeapMap[Int, HeapSet[Vec[HeapSet[Own[HeapItem]]]]]] = HeapSet.new()
+    nested.add(map)
+    assert_eq(counter.drops.load(), 1)
+    nested.clear()
+    assert_eq(counter.drops.load(), 2)
+}
+
+struct FrozenRoutes {
+    host: String
+    groups: List[Map[String, List[String]]]
+}
+
+fn freeze_routes() -> Frozen[FrozenRoutes] {
+    arena {
+        let mut paths: Map[String, List[String]] = Map.new()
+        paths.set("us" + "-west", ["/orders/" + 42.to_string()])
+        Frozen.new(FrozenRoutes { host: "api" + ".local", groups: [paths] })
+    }
+}
+
+test "Frozen recursively persists arena-backed keys, values and lists" {
+    let routes = freeze_routes()
+    unsafe { os.arena_reset_current() }
+    let mut junk = Buf.new(8192)
+    for i in 0..1000 { junk.push(i.to_string()) }
+    assert_eq(routes.host, "api.local")
+    for group in routes.groups {
+        assert_eq(group.get("us-west").unwrap()[0], "/orders/42")
+    }
+}
+
+fn update_locked(lock: RwLock[Int], fail: Bool) -> Int ! Err {
+    let guard = lock.write()
+    guard.set(guard.get() + 1)
+    if fail { let unused = failing_heap_field()? }
+    return ok(guard.get())
+}
+
+test "scoped locks release on return and error propagation" {
+    let lock = RwLock.new(1)
+    assert(update_locked(lock, true).is_err())
+    assert_eq(update_locked(lock, false).unwrap(), 3)
+    let read = lock.read()
+    assert_eq(read.get(), 3)
+}
+
+struct LockedRefs {
+    strong: Shared[Int]
+    weak: Weak[Int]
+    frozen: Frozen[List[String]]
+}
+
+test "retained guard projections survive replacement" {
+    let original = Shared.new(42)
+    let lock = RwLock.new(LockedRefs {
+        strong: original, weak: original.downgrade(),
+        frozen: Frozen.new(["original" + "-text"])
+    })
+    let (strong, weak, snapshot) = {
+        let r = lock.read()
+        (r.strong, r.weak, r.frozen)
+    }
+    {
+        let replacement = Shared.new(7)
+        let w = lock.write()
+        w.set(LockedRefs {
+            strong: replacement, weak: replacement.downgrade(),
+            frozen: Frozen.new(["next"])
+        })
+    }
+    assert_eq(strong.get(), 42)
+    assert_eq(weak.upgrade().unwrap().get(), 42)
+    assert_eq(snapshot[0], "original-text")
+}
+
+test "locks persist borrowed text before replacing or releasing its source" {
+    let lock = {
+        let labels: Vec[String] = Vec.new()
+        labels.push("copied-" + 42.to_string())
+        Mutex.new(labels[0])
+    }
+    let guard = lock.lock()
+    guard.set(guard.get())
+    let rw = RwLock.new((guard.get(), Some(guard.get().as_bytes())))
+    guard.set("replaced")
+    assert_eq(guard.get(), "replaced")
+    let snapshot = rw.read()
+    assert_eq(snapshot.0, "copied-42")
+    assert_eq(snapshot.1.unwrap().as_str(), "copied-42")
+}
+
+test "explicit string and vector snapshots outlive their guards" {
+    let text = {
+        let lock = Mutex.new("a" + "b")
+        let g = lock.lock()
+        g.copy()
+    }
+    let item = {
+        let items: Vec[String] = Vec.new()
+        items.push(text + "c")
+        let lock = RwLock.new(items)
+        let g = lock.read()
+        let s = g.get_copy(0)
+        g.unlock()
+        s
+    }
+    assert_eq(item, "abc")
+}
+
+fn replace_locked_text(inout text: String, part: String) {
+    text += part
+}
+
+test "writable guard inout persists replacement across arena reset" {
+    let lock = Mutex.new(SharedNode { label: "order", count: 1, next: None })
+    {
+        let g = lock.lock()
+        replace_locked_text(inout g.label, "-" + 42.to_string())
+    }
+    unsafe { os.arena_reset_current() }
+    let r = lock.lock()
+    assert_eq(r.label, "order-42")
+}
+
+test "reassigned and moved owners leave one live cleanup" {
+    let counter = Shared.new(HeapDropCounter { drops: sync.atomic_int(0) })
+    {
+        let mut owner = Own.new(HeapItem { counter: counter, label: "changed!" })
+        owner = Own.new(HeapItem { counter: counter, label: "changed!" })
+        assert_eq(counter.drops.load(), 1)
+        let moved = owner
+        assert_eq(moved.get().label, "changed!")
+    }
+    assert_eq(counter.drops.load(), 2)
+}

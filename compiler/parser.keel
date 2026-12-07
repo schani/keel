@@ -170,7 +170,7 @@ impl Parser {
     fn parse_attrs(mut self) -> List[Int] ! String {
         let mut attrs: List[Int] = List.new()
         while self.eat(TK_AT) {
-            let name = self.expect_ident()?
+            let name = if self.eat(TK_UNSAFE) { "unsafe" } else { self.expect_ident()? }
             let mut args: List[Int] = List.new()
             if self.eat(TK_LPAREN) {
                 while !self.check(TK_RPAREN) && !self.check(TK_EOF) {
@@ -188,8 +188,11 @@ impl Parser {
     }
 
     fn parse_item(mut self) -> Int ! String {
-        let attrs = self.parse_attrs()?
+        let mut attrs = self.parse_attrs()?
         let is_pub = self.eat(TK_PUB)
+        if is_pub {
+            for attr in self.parse_attrs()? { attrs.push(attr) }
+        }
         let t = self.peek()
         if t.kind == TK_FN {
             return self.parse_fn(is_pub, attrs)
@@ -203,6 +206,9 @@ impl Parser {
         if t.kind == TK_ENUM {
             return self.parse_enum(is_pub, attrs)
         }
+        if t.kind == TK_OPAQUE {
+            return self.parse_opaque_type(is_pub, attrs)
+        }
         if t.kind == TK_IMPL {
             return self.parse_impl()
         }
@@ -213,6 +219,30 @@ impl Parser {
             return self.parse_test()
         }
         Err("line " + t.line.to_string() + ": unexpected top-level token '" + t.text + "'")
+    }
+
+    fn parse_opaque_type(mut self, is_pub: Bool, attrs: List[Int]) -> Int ! String {
+        let line = self.peek().line
+        self.expect(TK_OPAQUE, "'opaque'")?
+        self.expect(TK_TYPE, "'type'")?
+        let name = self.expect_ident()?
+        self.pool.add_item(ItemNode {
+            kind: ITEM_OPAQUE_TYPE,
+            line: line,
+            name: name,
+            is_pub: is_pub,
+            c_symbol: "",
+            attrs: attrs,
+            params: List.new(),
+            ret_ty: -1,
+            is_fallible: false,
+            err_types: List.new(),
+            block_id: -1,
+            fields: List.new(),
+            variants: List.new(),
+            methods: List.new(),
+            expr_id: -1,
+        })
     }
 
     fn parse_const(mut self, is_pub: Bool) -> Int ! String {
@@ -476,8 +506,11 @@ impl Parser {
         while !self.check(TK_RBRACE) && !self.check(TK_EOF) {
             self.skip_semis()
             if self.check(TK_RBRACE) { break }
-            let mattrs = self.parse_attrs()?
+            let mut mattrs = self.parse_attrs()?
             let is_pub = self.eat(TK_PUB)
+            if is_pub {
+                for attr in self.parse_attrs()? { mattrs.push(attr) }
+            }
             methods.push(self.parse_fn(is_pub, mattrs)?)
             self.skip_semis()
         }
@@ -571,7 +604,7 @@ impl Parser {
                     ret: -1,
                 })
             } else {
-                self.expect(TK_RPAREN, "')'")?
+                let _ = self.expect(TK_RPAREN, "')'")?
             }
             if self.eat(TK_QUESTION) {
                 let mut opt_args: List[Int] = List.new()
@@ -964,7 +997,7 @@ impl Parser {
 
     fn parse_unary(mut self) -> Int ! String {
         let t = self.peek()
-        if t.kind == TK_MINUS {
+        if t.kind == TK_MINUS && self.peek_at(1).kind != TK_INT_MIN_MAGNITUDE {
             self.bump()
             let inner = self.parse_unary()?
             let mut n = empty_expr(EXPR_UNARY, t.line)
@@ -1138,7 +1171,7 @@ impl Parser {
                     continue
                 }
             }
-            cur.push_byte(ch)
+            cur.push_byte(ch as Byte)
             i += 1
         }
         lits.push(cur.finish())
@@ -1151,6 +1184,16 @@ impl Parser {
 
     fn parse_primary(mut self) -> Int ! String {
         let t = self.peek()
+        if t.kind == TK_MINUS && self.peek_at(1).kind == TK_INT_MIN_MAGNITUDE {
+            self.bump()
+            let mag = self.bump()
+            let mut n = empty_expr(EXPR_INT, t.line)
+            n.i1 = mag.int_val
+            return self.pool.add_expr(n)
+        }
+        if t.kind == TK_INT_MIN_MAGNITUDE {
+            return Err("line " + t.line.to_string() + ": integer literal out of range")
+        }
         if t.kind == TK_INT {
             self.bump()
             let mut n = empty_expr(EXPR_INT, t.line)
@@ -1240,6 +1283,13 @@ impl Parser {
         }
         if t.kind == TK_IF { return self.parse_if() }
         if t.kind == TK_MATCH { return self.parse_match() }
+        if t.kind == TK_UNSAFE {
+            self.bump()
+            let blk = self.parse_block()?
+            let mut n = empty_expr(EXPR_UNSAFE, t.line)
+            n.a = blk
+            return self.pool.add_expr(n)
+        }
         if t.kind == TK_ARENA {
             self.bump()
             let blk = self.parse_block()?
@@ -1352,8 +1402,16 @@ impl Parser {
         }
         if t.kind == TK_MINUS {
             self.bump()
-            let nt = self.expect(TK_INT, "integer")?
-            return ArmNode { pat_kind: PAT_INT, enum_name: "", variant: "", s_val: "", i_val: -nt.int_val, b_val: false, bindings: List.new(), body_expr: -1 }
+            let value = if self.check(TK_INT_MIN_MAGNITUDE) {
+                self.bump().int_val
+            } else {
+                let nt = self.expect(TK_INT, "integer")?
+                (-nt.int_val)
+            }
+            return ArmNode { pat_kind: PAT_INT, enum_name: "", variant: "", s_val: "", i_val: value, b_val: false, bindings: List.new(), body_expr: -1 }
+        }
+        if t.kind == TK_INT_MIN_MAGNITUDE {
+            return Err("line " + t.line.to_string() + ": integer literal out of range")
         }
         if t.kind == TK_TRUE {
             self.bump()

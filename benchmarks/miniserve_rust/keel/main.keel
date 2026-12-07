@@ -1,6 +1,7 @@
 module main
 
 import std.os
+import std.net
 import std.http
 
 // keelserve: Pure Keel reimplementation of svenstaro/miniserve (Rust Actix-web)
@@ -29,7 +30,7 @@ fn hex_val(b: Int) -> Int {
     if b >= 48 && b <= 57 { return b - 48 }
     if b >= 65 && b <= 70 { return b - 55 }
     if b >= 97 && b <= 102 { return b - 87 }
-    -1
+    return -1
 }
 
 fn url_decode(s: String) -> String {
@@ -43,18 +44,18 @@ fn url_decode(s: String) -> String {
             let hi = hex_val(s.byte_at(i + 1) as Int)
             let lo = hex_val(s.byte_at(i + 2) as Int)
             if hi >= 0 && lo >= 0 {
-                b.push_byte((hi << 4) | lo)
+                b.push_byte(((hi << 4) | lo) as Byte)
                 i += 3
                 continue
             }
         }
-        b.push_byte(ch)
+        b.push_byte(ch as Byte)
         i += 1
     }
     b.finish()
 }
 
-fn sort_names(names: List[String]) {
+fn sort_names(inout names: List[String]) {
     let n = names.len()
     for i in 1..n {
         let key = names.get(i)
@@ -74,8 +75,8 @@ fn format_size(bytes: Int) -> String {
 }
 
 fn render_dir_listing(url_path: String, fs_path: String) -> http.Response {
-    let entries = os.fs_list_dir(fs_path)
-    sort_names(entries)
+    let mut entries = os.fs_list_dir(fs_path)
+    sort_names(inout entries)
 
     let prefix = if url_path.ends_with("/") { url_path } else { url_path + "/" }
     let escaped_title = http.escape_html(url_path)
@@ -172,37 +173,33 @@ fn handle_request(req: http.ParsedFrame) -> http.Response {
 }
 
 fn on_conn(fd: Int) {
-    let mut pending = ""
+    let pending = net.bytesbuf(8192)
     while true {
-        let chunk = os.net_read(fd, 8192)
-        if chunk.len() == 0 { break }
-        let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
-        let mut pos = 0
-        let mut out = Buf.new(4096)
-        let mut close_after = false
-        let mut handled = 0
-        while pos < buf_in.len() {
-            let f_opt = http.parse_next(buf_in, pos)
-            if f_opt.is_none() { break }
-            let frame = f_opt.unwrap()
-            let resp = handle_request(frame)
-            http.append_response(out, resp, frame.keep_alive)
-            handled += 1
-            pos = frame.next_pos
-            if !frame.keep_alive {
-                close_after = true
-                break
+        arena {
+            if pending.read_fd(fd, 8192) <= 0 { break }
+            let buf_in = pending.view()
+            let mut pos = 0
+            let mut out = Buf.new(4096)
+            let mut close_after = false
+            let mut handled = 0
+            while pos < buf_in.len() {
+                let f_opt = http.parse_next(buf_in, pos)
+                if f_opt.is_none() { break }
+                let frame = f_opt.unwrap()
+                let resp = handle_request(frame)
+                http.append_response(out, resp, frame.keep_alive)
+                handled += 1
+                pos = frame.next_pos
+                if !frame.keep_alive {
+                    close_after = true
+                    break
+                }
             }
-        }
-        if handled > 0 {
-            if os.net_write(fd, out.finish()) < 0 { break }
-        }
-        if close_after { break }
-        if pos < buf_in.len() {
-            pending = buf_in.slice(pos, buf_in.len())
-        } else {
-            pending = ""
-            os.arena_reset_current()
+            if handled > 0 {
+                if net.write(fd, out.finish()) < 0 { break }
+            }
+            if close_after { break }
+            pending.consume(pos)
         }
     }
 }

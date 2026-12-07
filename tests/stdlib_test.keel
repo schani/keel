@@ -12,6 +12,8 @@ import std.fs
 import std.cli
 import std.sync
 import std.net
+import std.lmdb
+import std.os
 
 test "std.crypto SHA-256 NIST vectors, Base64URL, and HS256 JWT" {
     // Official NIST SHA-256 test vector for "abc"
@@ -116,6 +118,16 @@ fn failing_tx_insert(db: sql.Db) -> Unit ! Err {
     err(http_err(503, "UPSTREAM_FAIL", "payment failed"))
 }
 
+fn read_cached_in_tx(db: sql.Db, query: String) -> Int ! Err {
+    let mut tx = db.begin()?
+    let stmt = tx.prepare_cached(query)?
+    let _ = stmt.step()?
+    let value = stmt.col_int(0)
+    stmt.reset()
+    tx.commit()?
+    ok(value)
+}
+
 test "std.sql parameterized queries, cached prepare, and RAII transaction rollback" {
     let db = sql.open(":memory:").unwrap()
     defer db.close()
@@ -139,6 +151,8 @@ test "std.sql parameterized queries, cached prepare, and RAII transaction rollba
     assert(r.is_err())
     let rows = db.query(sql.query("SELECT id, name FROM items")).unwrap()
     assert_eq(rows.len(), 1)
+    assert(read_cached_in_tx(db, "SELECT missing FROM items").is_err())
+    assert_eq(read_cached_in_tx(db, "SELECT id FROM items").unwrap(), 1)
 }
 
 test "std.http request parsing, url_decode, with_header, and internal error redaction" {
@@ -262,7 +276,7 @@ test "std.fs RAII File, BufWriter, and path helpers" {
     let p = fs.path_join(dir, "sample.txt")
     {
         let f = fs.File.create(p).unwrap()
-        let mut bw = fs.BufWriter.new(f.fd, 8)
+        let mut bw = fs.BufWriter.new(f, 8)
         assert(bw.write("hello "))
         assert(bw.write("keel-fs"))
         assert(bw.write_byte(33))
@@ -305,29 +319,25 @@ test "std.cli parse_byte_size and Args" {
 }
 
 test "std.sync RAII lock guards and std.net parse_host_port" {
-    let m = sync.mutex()
+    let m = Mutex.new(1)
     {
-        let _g = m.lock_guard()
-        assert(true)
+        let g = m.lock()
+        g.set(g.get() + 2)
     }
-    // Re-acquiring proves MutexGuard.drop released the lock automatically
     {
-        let mut g2 = m.lock_guard()
-        g2.unlock()
+        let g = m.lock()
+        assert_eq(g.get(), 3)
+        g.unlock()
     }
 
-    let rw = sync.rwlock()
+    let rw = RwLock.new(7)
     {
-        let _rg = rw.read_guard()
-        assert(true)
+        let w = rw.write()
+        w.set(9)
     }
     {
-        let _wg = rw.write_guard()
-        assert(true)
-    }
-    {
-        let _rg2 = rw.read_guard()
-        assert(true)
+        let r = rw.read()
+        assert_eq(r.get(), 9)
     }
 
     let (h1, p1) = net.parse_host_port("0.0.0.0:7700", "127.0.0.1", 4222)
@@ -341,4 +351,44 @@ test "std.sync RAII lock guards and std.net parse_host_port" {
     let (h3, p3) = net.parse_host_port("localhost", "127.0.0.1", 4222)
     assert_eq(h3, "localhost")
     assert_eq(p3, 4222)
+}
+
+test "std.lmdb distinguishes missing keys from stored empty strings" {
+    let dir = "/tmp/keel_lmdb_test_" + os.clock_unix_ns().to_string()
+    let env = lmdb.open(dir, 2, 1048576).unwrap()
+    let mut txn = env.begin_rw().unwrap()
+    let db = txn.open_db("test", true)
+    assert(txn.get(db, "key").is_none())
+    assert_eq(txn.put(db, "key", ""), 0)
+    let value = txn.get(db, "key")
+    assert(value.is_some())
+    assert_eq(value.unwrap().len(), 0)
+    let cur = txn.cursor(db)
+    assert(cur.first())
+    assert_eq(txn.put(db, "key", "replacement"), 0)
+    assert_eq(cur.val(), "replacement")
+    assert_eq(txn.commit(), 0)
+    unsafe { env.close() }
+    let _ = os.fs_remove_all(dir)
+}
+
+test "buffered HTTP frames preserve the next request and decode chunk trailers" {
+    let stream = net.bytesbuf(8)
+    let first = "POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=v\r\nab\r\n1\r\nc\r\n0\r\nX-Trace: yes\r\n\r\n"
+    let second = "GET /two HTTP/1.1\r\n\r\n"
+    stream.append(first + second)
+    let layout = http.read_layout(-1, stream)
+    assert_eq(layout.end, first.len())
+    let request = http.parse_buffered_request(stream.view(), layout).unwrap()
+    assert_eq(request.body, "abc")
+    let frame = http.parse_buffered_frame(stream.view(), layout).unwrap()
+    assert_eq(frame.next_pos, first.len())
+    assert_eq(frame.body, "abc")
+    stream.consume(layout.end)
+    let next = http.read_layout(-1, stream)
+    assert_eq(next.end, second.len())
+    assert_eq(http.parse_buffered_frame(stream.view(), next).unwrap().path, "/two")
+    stream.clear()
+    stream.append("POST /bad HTTP/1.1\r\nContent-Length: 8\r\n\r\nabc")
+    assert_eq(http.read_layout(-1, stream).end, 0)
 }

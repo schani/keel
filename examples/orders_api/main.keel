@@ -7,6 +7,7 @@ import std.log
 import std.json
 import std.crypto
 import std.sql
+import std.net
 import std.http
 
 const JWT_SECRET: String = "keel-prod-signing-secret-2026"
@@ -269,14 +270,21 @@ fn dispatch_request(db: sql.Db, req: http.Request) -> http.Response {
 }
 
 fn handle_conn(db: sql.Db, fd: Int) {
+    let pending = net.bytesbuf(8192)
     while true {
-        os.arena_reset_current()
-        let req_opt = http.read_request(fd)
-        if req_opt.is_none() { break }
-        let req = req_opt.unwrap()
-        let resp = dispatch_request(db, req)
-        let ok_w = http.write_response(fd, resp, req.keep_alive)
-        if !ok_w || !req.keep_alive { break }
+        arena {
+            let layout = http.read_layout(fd, pending)
+            if layout.end <= 0 { break }
+            if layout.large { os.arena_set_limit(0) }
+            let req_opt = http.parse_buffered_request(pending.view(), layout)
+            if req_opt.is_none() { break }
+            let req = req_opt.unwrap()
+            let resp = dispatch_request(db, req)
+            let ok_w = http.write_response(fd, resp, req.keep_alive)
+            if !ok_w || !req.keep_alive { break }
+            pending.consume(layout.end)
+            if layout.large { os.arena_set_limit(32 * 1024 * 1024) }
+        }
     }
 }
 

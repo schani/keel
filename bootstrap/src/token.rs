@@ -2,6 +2,7 @@
 pub enum TokenKind {
     // Literals
     Int(i64),
+    IntMinMagnitude,
     Float(f64),
     Str(String),
     InterpStr(Vec<InterpChunk>),
@@ -41,6 +42,9 @@ pub enum TokenKind {
     Not,
     As,
     Arena,
+    Unsafe,
+    Opaque,
+    Type,
 
     // Symbols
     LParen,
@@ -99,6 +103,14 @@ pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
     pub col: usize,
+}
+
+fn int_kind(value: u64) -> Option<TokenKind> {
+    if value == i64::MIN.unsigned_abs() {
+        Some(TokenKind::IntMinMagnitude)
+    } else {
+        i64::try_from(value).ok().map(TokenKind::Int)
+    }
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -360,9 +372,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     col += 1;
                 }
                 let hex_str: String = src[start + 2..i].chars().filter(|&ch| ch != '_').collect();
-                let v = i64::from_str_radix(&hex_str, 16)
-                    .map_err(|_| format!("{}:{}: invalid hex literal", start_line, start_col))?;
-                out.push(Token { kind: TokenKind::Int(v), line: start_line, col: start_col });
+                if hex_str.is_empty() {
+                    return Err(format!("{}:{}: expected hexadecimal digits", start_line, start_col));
+                }
+                let kind = u64::from_str_radix(&hex_str, 16).ok().and_then(int_kind)
+                    .ok_or_else(|| format!("{}:{}: integer literal out of range", start_line, start_col))?;
+                out.push(Token { kind, line: start_line, col: start_col });
                 continue;
             }
             let mut is_float = false;
@@ -386,9 +401,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     .map_err(|_| format!("{}:{}: invalid float '{}'", start_line, start_col, raw))?;
                 out.push(Token { kind: TokenKind::Float(v), line: start_line, col: start_col });
             } else {
-                let v: i64 = raw.parse()
-                    .map_err(|_| format!("{}:{}: invalid int '{}'", start_line, start_col, raw))?;
-                out.push(Token { kind: TokenKind::Int(v), line: start_line, col: start_col });
+                let kind = raw.parse::<u64>().ok().and_then(int_kind)
+                    .ok_or_else(|| format!("{}:{}: integer literal out of range", start_line, start_col))?;
+                out.push(Token { kind, line: start_line, col: start_col });
             }
             continue;
         }
@@ -435,6 +450,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 "not" => TokenKind::Not,
                 "as" => TokenKind::As,
                 "arena" => TokenKind::Arena,
+                "unsafe" => TokenKind::Unsafe,
+                "opaque" => TokenKind::Opaque,
+                "type" => TokenKind::Type,
                 _ => TokenKind::Ident(word.to_string()),
             };
             out.push(Token { kind, line: start_line, col: start_col });

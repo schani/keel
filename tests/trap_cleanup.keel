@@ -1,0 +1,124 @@
+module trap_cleanup
+
+import std.fs
+import std.net
+import std.os
+import std.sql
+import std.sync
+
+struct State {
+    log: sync.AtomicInt
+    lock: Mutex[Int]
+    rw: RwLock[Int]
+    depth: sync.AtomicInt
+    drops: sync.AtomicInt
+}
+
+fn record(state: Shared[State], digit: Int) {
+    state.log.store(state.log.load() * 10 + digit)
+}
+
+struct Probe { state: Shared[State], digit: Int }
+impl Probe {
+    fn drop(mut self) {
+        if self.digit == 0 { let _ = self.state.drops.add(1) }
+        else { record(self.state, self.digit) }
+    }
+}
+
+struct Fragile { state: Shared[State], payload: Vec[Int] }
+impl Fragile {
+    fn drop(mut self) { record(self.state, 6); panic("drop") }
+}
+
+fn pending_return(state: Shared[State]) -> Own[Probe] {
+    defer { panic("return cleanup") }
+    return Own.new(Probe { state: state, digit: 7 })
+}
+
+fn make_owner(state: Shared[State]) -> Own[Probe] ! Err {
+    ok(Own.new(Probe { state: state, digit: 0 }))
+}
+
+fn overflow(state: Shared[State], n: Int) -> Int {
+    let owner = Own.new(Probe { state: state, digit: 0 })
+    let _ = state.depth.add(1)
+    let vec = Vec.filled(2, n)
+    if n < 0 { return 0 }
+    overflow(state, n + 1) + vec.len()
+}
+
+fn later() -> Int { panic("argument") }
+fn use_args(owner: Own[Probe], n: Int) -> Int { n }
+
+fn trap_guards(state: Shared[State]) {
+    defer {
+        let m = state.lock.lock()
+        let r = state.rw.write()
+        record(state, 9)
+    }
+    let m = state.lock.lock()
+    let r = state.rw.read()
+    defer record(state, 8)
+    panic("guards")
+}
+
+fn handle(state: Shared[State], fd: Int) {
+    let cmd = net.read(fd, 1)
+    if cmd == "q" { net.stop_all(); return }
+    if cmd == "w" {
+        let _ = net.write(fd, "w")
+        let _ = net.read(fd, 1)
+        let _ = net.write(fd, "w")
+        return
+    }
+    if cmd == "l" { state.log.store(0); trap_guards(state); return }
+    let g = state.lock.lock()
+    let rw = state.rw.write()
+    if cmd == "p" {
+        let _ = net.write(fd, state.log.load().to_string() + "," + state.depth.load().to_string() + "," + state.drops.load().to_string())
+        return
+    }
+    if cmd == "s" {
+        let pending = make_owner(state)
+        let _ = state.depth.add(1)
+        let _ = overflow(state, 0)
+        return
+    }
+    state.log.store(0)
+    if cmd == "r" { let value = pending_return(state); return }
+    if cmd == "f" || cmd == "d" {
+        defer record(state, 1)
+        let value = Own.new(Fragile { state: state, payload: Vec.filled(12, 1) })
+        if cmd == "f" { panic("outer") }
+        return
+    }
+    if cmd == "b" {
+        let vec: Vec[Own[Probe]] = Vec.new()
+        vec.set(2, Own.new(Probe { state: state, digit: 8 }))
+        return
+    }
+    let mut digit = 0
+    defer record(state, digit)
+    let owner = Own.new(Probe { state: state, digit: 2 })
+    let values: Vec[Int] = Vec.filled(3, 17)
+    let index: HeapMap[String, Int] = HeapMap.new()
+    index.set("a", 8)
+    let share = Shared.new(7)
+    let frozen = Frozen.new(["a", "b"])
+    let buf = net.bytesbuf(1024)
+    let file = fs.File.open_ro("/dev/null").unwrap()
+    let db = sql.open(":memory:").unwrap()
+    let tx = db.begin().unwrap()
+    let mut probe = Probe { state: state, digit: 0 }
+    probe.digit = 3
+    digit = 1
+    defer record(state, 4)
+    if cmd == "n" { defer { panic("nested cleanup") }; panic("first") }
+    let _ = use_args(Own.new(Probe { state: state, digit: 5 }), later())
+}
+
+fn main() {
+    let state = Shared.new(State { log: sync.atomic_int(0), lock: Mutex.new(0), rw: RwLock.new(0), depth: sync.atomic_int(0), drops: sync.atomic_int(0) })
+    let _ = net.serve("127.0.0.1", os.argv(1).to_int().unwrap(), 1, |fd: Int| { handle(state, fd) })
+}

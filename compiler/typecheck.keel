@@ -1,0 +1,3338 @@
+module compiler.typecheck
+
+import ast
+import program
+import c_runtime_emit
+import intrinsics
+
+struct ViewBorrow {
+    owner: Int,
+    epoch: Int,
+}
+
+struct ViewMemo {
+    owners: List[Int],
+    borrows: List[Int],
+    mutations: List[Int],
+    closed: List[Int],
+    child_mutations: List[String],
+    child_closed: List[String],
+}
+
+struct ViewInfo {
+    owners: List[Int],
+    borrows: List[ViewBorrow],
+}
+
+fn empty_view() -> ViewInfo { ViewInfo {} }
+
+fn merge_view(a: ViewInfo, b: ViewInfo) -> ViewInfo {
+    if b.owners.len() == 0 && b.borrows.len() == 0 { return a }
+    if a.owners.len() == 0 && a.borrows.len() == 0 { return b }
+    let mut out = ViewInfo { owners: List.new(), borrows: List.new() }
+    for owner in a.owners { out.owners.push(owner) }
+    for borrow in a.borrows { out.borrows.push(borrow) }
+    for owner in b.owners {
+        let mut found = false
+        for prev in out.owners { if prev == owner { found = true; break } }
+        if !found { out.owners.push(owner) }
+    }
+    for borrow in b.borrows {
+        let mut found = false
+        for prev in out.borrows {
+            if prev.owner == borrow.owner && prev.epoch == borrow.epoch { found = true; break }
+        }
+        if !found { out.borrows.push(borrow) }
+    }
+    out
+}
+
+struct Binding {
+    region: Int,
+    oldest_region: Int,
+    storage_depth: Int,
+    view: ViewInfo,
+    view_level: Int,
+    view_inout: Bool,
+    view_drop: Bool,
+    view_moved: Bool,
+    affine_moved: Bool,
+    affine_param: Bool,
+    affine_loan: Bool,
+    heap_payload: Bool,
+    worker_safe: Bool,
+    name: String,
+    ty: String,
+    writable: Bool,
+}
+
+struct LoopExit {
+    locals: List[Binding],
+    epochs: Map[String, Int],
+    continuing: Bool,
+}
+
+struct TypeChecker {
+    arena_depth: Int,
+    expr_regions: List[Int],
+    expr_oldest: List[Int],
+    expr_types: List[String],
+    view_expr: Map[String, ViewInfo],
+    view_owner_types: Map[String, Bool],
+    view_value_types: Map[String, Bool],
+    view_loan_types: Map[String, Bool],
+    heap_string_types: Map[String, Bool],
+    affine_types: Map[String, Bool],
+    view_owner_levels: List[Int],
+    view_owner_parents: List[Int],
+    view_owner_roles: List[String],
+    view_children: Map[String, Int],
+    view_cursor_ids: Map[String, Bool],
+    view_epochs: Map[String, Int],
+    view_clock: Int,
+    view_level: Int,
+    view_frame: Int,
+    view_calls: Map[String, Int],
+    view_cache: Map[String, ViewMemo],
+    view_updates: Map[String, ViewInfo],
+    view_returns: ViewInfo,
+    view_exit_epochs: Map[String, Int],
+    view_changed: Int,
+    view_defer: Map[String, Int],
+    view_defer_loans: Map[String, List[ViewBorrow]],
+    view_defer_scope: Int,
+    assign_target: Int,
+    view_deferred: Bool,
+    view_block: ViewInfo,
+    view_lambda_args: ViewInfo,
+    view_lambda_immediate: Bool,
+    view_capture_depth: Int,
+    closure_frame: Int,
+    closure_capture: Int,
+    closure_heap_possible: Bool,
+    closure_has_arc: Bool,
+    closure_worker_error: String,
+    worker_values: Map[String, Bool],
+    closure_loans: ViewInfo,
+    closure_owners: ViewInfo,
+    prog: LoadedProgram,
+    // Module-scoped names point to declarations; imported names retain their owner.
+    names: Map[String, Int],
+    owners: List[Int],
+    nominal: Map[String, Int],
+    methods: Map[String, Int],
+    locals: List[Binding],
+    current: Int,
+    ret: String,
+    fallible: Bool,
+    unsafe_context: Bool,
+    loops: Int,
+    loop_exits: List[LoopExit],
+    line: Int,
+}
+
+fn shallower(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+fn deeper(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+fn scoped(mi: Int, name: String) -> String { mi.to_string() + "/" + name }
+
+fn numeric(t: String) -> Bool { t == "Int" || t == "Byte" || t == "Float" }
+fn integral(t: String) -> Bool { t == "Int" || t == "Byte" }
+
+fn guard_type(t: String) -> Bool {
+    t.starts_with("MutexGuard:") || t.starts_with("RwReadGuard:") || t.starts_with("RwWriteGuard:")
+}
+
+fn lock_type(t: String) -> Bool { t.starts_with("Mutex:") || t.starts_with("RwLock:") }
+
+fn readonly_type(t: String) -> Bool {
+    t.starts_with("Frozen:") || t.starts_with("RwReadGuard:") || ty_is_shared(t)
+}
+
+fn primitive(t: String) -> Bool { numeric(t) || t == "Bool" || t == "Unit" }
+
+impl TypeChecker {
+    fn transferable(self, t: String, rule: String, seen: Map[String, Bool]) -> Bool ! String {
+        if t == "Never" || primitive(t) || t == "String" || t == "Bytes" || t == "Err" { return true }
+        if guard_type(t) { return false }
+        if t.starts_with("Frozen:") { return self.transferable(ty_inner(t), "freezable", seen) }
+        if lock_type(t) { return rule != "freezable" && self.transferable(ty_inner(t), "Sendable", seen)? }
+        if ty_is_shared(t) || t.starts_with("Weak:") { return rule != "freezable" && self.transferable(ty_inner(t), "Syncable", seen)? }
+        if t == "Struct:m_std_sync__AtomicInt" || t == "Struct:m_std_net__OutBuf" ||
+           t == "Struct:m_std_lmdb__Env" || (t == "Struct:m_std_sql__Db" || t == "Struct:m_std_sql__DbOwner") { return rule == "Sendable" || rule == "Syncable" }
+        if t == "Struct:m_std_net__BytesBuf" { return rule == "Sendable" }
+        if t.starts_with("Own:") {
+            return rule != "Syncable" && self.transferable(ty_inner(t), rule, seen)?
+        }
+        if ty_is_vec(t) || ty_is_hmap_like(t) || ty_is_hset_like(t) {
+            return rule == "Sendable" && self.transferable(ty_inner(t), rule, seen)?
+        }
+        if ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_set(t) {
+            return rule == "freezable" && self.transferable(ty_inner(t), rule, seen)?
+        }
+        if ty_is_opt(t) || ty_is_res(t) { return self.transferable(ty_inner(t), rule, seen) }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if !self.transferable(elem, rule, seen)? { return false } }
+            return true
+        }
+        if !ty_is_struct(t) && !ty_is_enum(t) { return false }
+        let key = rule + "/" + t
+        if seen.has(key) { return true }
+        let mut visiting = seen
+        visiting.set(key, true)
+        let iid = self.nominal.get(t).unwrap()
+        let item = self.prog.pool.items.get(iid)
+        let mi = self.owners.get(iid)
+        for fid in item.fields {
+            if !self.transferable(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, rule, visiting)? { return false }
+        }
+        for vid in item.variants {
+            for fid in self.prog.pool.variants.get(vid).fields {
+                if !self.transferable(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, rule, visiting)? { return false }
+            }
+        }
+        true
+    }
+
+    fn persists_loans(self, eid: Int) -> Bool ! String {
+        if self.view_get(eid).borrows.len() == 0 { return true }
+        if self.transferable(self.expr_types.get(eid), "persist-copy", Map.new())? { return true }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_STRUCT_LIT || e.kind == EXPR_TUPLE_LIT {
+            for child in e.kids { if !self.persists_loans(child)? { return false } }
+            return true
+        }
+        false
+    }
+
+    fn validate_concurrent_type(self, t: String) -> Unit ! String {
+        if ty_is_fn(t) {
+            for p in ty_fn_params(t) { self.validate_concurrent_type(if p.starts_with("inout:") { ty_inner(p) } else { p })? }
+            self.validate_concurrent_type(ty_fn_ret(t))?
+        } else if ty_is_tuple(t) {
+            for p in ty_tuple_elems(t) { self.validate_concurrent_type(p)? }
+        } else if t.contains(":") && !ty_is_struct(t) && !ty_is_enum(t) && !t.starts_with("Opaque:") {
+            let inner = ty_inner(t)
+            let req = if lock_type(t) || guard_type(t) { "Sendable" } else if ty_is_shared(t) || t.starts_with("Weak:") { "Syncable" } else if t.starts_with("Frozen:") { "freezable" } else { "" }
+            if req != "" && !self.transferable(inner, req, Map.new())? { return Err(inner + " is not " + req) }
+            self.validate_concurrent_type(inner)?
+        }
+    }
+
+    fn readonly_view(self, info: ViewInfo) -> Bool {
+        for b in info.borrows {
+            let role = self.view_owner_roles.get(b.owner)
+            if role.starts_with("readonly/") || role.starts_with("shared-readonly/") { return true }
+        }
+        false
+    }
+
+    fn projection_readonly(self, eid: Int) -> Bool {
+        !guard_type(self.expr_types.get(eid)) && self.readonly_view(self.view_get(eid))
+    }
+
+    fn readonly_lvalue(self, eid: Int) -> Bool {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind != EXPR_FIELD && e.kind != EXPR_INDEX { return self.projection_readonly(eid) }
+        readonly_type(self.expr_types.get(e.a)) || self.projection_readonly(eid) || self.readonly_lvalue(e.a)
+    }
+
+    fn protected_view(self, info: ViewInfo) -> Bool {
+        for b in info.borrows {
+            let role = self.view_owner_roles.get(b.owner)
+            if role.starts_with("readonly/") || role.starts_with("shared-readonly/") || role.starts_with("shared-loan/") ||
+               role.starts_with("guard-payload/") || role.starts_with("locked-owner/") { return true }
+        }
+        false
+    }
+
+    fn lock_projection(mut self, rid: Int, receiver: String, payload: String) -> ViewInfo ! String {
+        if primitive(payload) || self.arc_handle(payload) ||
+           ty_is_shared(receiver) && payload == "Struct:m_std_net__OutBuf" { return empty_view() }
+        let input = self.view_get(rid)
+        let rec = if guard_type(receiver) { ViewInfo { owners: input.owners } } else { input }
+        let mut tagged = empty_view()
+        let immutable = payload == "String" || payload == "Bytes" || payload == "Err"
+        let role = if ty_is_shared(receiver) { if immutable { "shared-loan" } else { "shared-readonly" } }
+                   else if readonly_type(receiver) && !immutable { "readonly" } else { "guard-payload" }
+        let selected = self.view_projection(rec, role, receiver)
+        tagged.borrows = self.view_from(rid, selected)?.borrows
+        if self.view_has_owner(payload) { tagged.owners = selected.owners }
+        tagged
+    }
+
+    fn resource_loans(mut self, info: ViewInfo) -> List[ViewBorrow] {
+        let mut loans: List[ViewBorrow] = List.new()
+        for b in info.borrows {
+            if self.view_owner_roles.get(b.owner).contains("readonly/") {
+                let marker = self.view_subowner(b.owner, "guard-resource", "Unit")
+                loans.push(ViewBorrow { owner: marker, epoch: self.view_epochs.get(marker.to_string()).unwrap_or(0) })
+            } else { loans.push(b) }
+        }
+        loans
+    }
+
+    fn protected_resource(self, t: String) -> Bool {
+        let kind = self.view_owner_kind(t)
+        kind == "txn" || kind == "cursor" || kind == "sql-tx"
+    }
+
+    fn check_guard_release(self, guard: ViewInfo) -> Unit ! String {
+        for b in self.locals {
+            let ty = if ty_is_res(b.ty) || ty_is_opt(b.ty) { ty_inner(b.ty) } else { b.ty }
+            if !self.protected_resource(ty) || !b.view_drop || b.affine_moved { continue }
+            let mut live = b.view.owners.len() > 0
+            for owner in b.view.owners {
+                if self.view_epochs.get(owner.to_string()).unwrap_or(0) % 2 == 1 { live = false }
+            }
+            if live {
+                for loan in b.view.borrows {
+                    if self.view_key_index(guard.owners, loan.owner) >= 0 {
+                        return Err("cannot release a guard while a resource borrowed from it is live")
+                    }
+                }
+            }
+        }
+    }
+
+    fn mutating_intrinsic(self, t: String, m: String) -> Bool {
+        if t == "Buf" { return m != "len" && m != "finish" && m != "finish_bytes" }
+        if ty_is_list(t) || ty_is_vec_like(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_hmap_like(t) || ty_is_set(t) || ty_is_hset_like(t) {
+            return m == "push" || m == "pop" || m == "set" || m == "sort_by" || m == "remove_swap" || m == "remove_val" || m == "clear" || m == "remove" || m == "del" || m == "add" || m == "insert"
+        }
+        false
+    }
+
+    fn projected(self, t: String) -> Bool {
+        guard_type(t) || t.starts_with("Frozen:") || ty_is_shared(t)
+    }
+
+    fn worker_boundary(self, iid: Int) -> Bool {
+        let module_name = self.prog.mods.get(self.owners.get(iid)).logical_name
+        self.prog.pool.items.get(iid).name == "serve" && (module_name == "std.http" || module_name == "std.net")
+    }
+
+    fn affine(self, t: String) -> Bool {
+        if guard_type(t) || lock_type(t) { return true }
+        if t.starts_with("Own:") || ty_is_vec(t) || ty_is_heap_map(t) || ty_is_heap_int_map(t) || ty_is_heap_set(t) ||
+           self.affine_types.has(t) || t == "Struct:m_std_fs__BufWriter" { return true }
+        if ty_is_struct(t) && self.methods.has(t + ".drop") { return true }
+        let kind = self.view_owner_kind(t)
+        if kind == "buf" || kind == "txn" || kind == "cursor" { return true }
+        if ty_is_opt(t) || ty_is_res(t) || ty_is_box(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) {
+            return self.affine(ty_inner(t))
+        }
+        if ty_is_tuple(t) {
+            for part in ty_tuple_elems(t) { if self.affine(part) { return true } }
+        }
+        false
+    }
+
+    fn managed_value(self, t: String, inout seen: Map[String, Bool]) -> Bool ! String {
+        if self.affine(t) || ty_is_shared(t) || t.starts_with("Weak:") { return true }
+        if ty_is_opt(t) || ty_is_res(t) || ty_is_box(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) {
+            return self.managed_value(ty_inner(t), inout seen)
+        }
+        if ty_is_tuple(t) {
+            for part in ty_tuple_elems(t) { if self.managed_value(part, inout seen)? { return true } }
+        }
+        if (!ty_is_struct(t) && !ty_is_enum(t)) || seen.has(t) { return false }
+        seen.set(t, true)
+        let iid = self.nominal.get(t).unwrap()
+        let item = self.prog.pool.items.get(iid)
+        let mi = self.owners.get(iid)
+        for fid in item.fields {
+            if self.managed_value(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, inout seen)? { return true }
+        }
+        for vid in item.variants {
+            for fid in self.prog.pool.variants.get(vid).fields {
+                if self.managed_value(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, inout seen)? { return true }
+            }
+        }
+        false
+    }
+
+    fn index_affine(mut self) {
+        let types = self.nominal.keys()
+        let mut changed = true
+        while changed {
+            changed = false
+            for t in types {
+                if (!ty_is_struct(t) && !ty_is_enum(t)) || self.affine(t) { continue }
+                let iid = self.nominal.get(t).unwrap()
+                let mi = self.owners.get(iid)
+                let item = self.prog.pool.items.get(iid)
+                let mut fields: List[Int] = List.new()
+                for fid in item.fields { fields.push(fid) }
+                for vid in item.variants {
+                    for fid in self.prog.pool.variants.get(vid).fields { fields.push(fid) }
+                }
+                for fid in fields {
+                    let ty = self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)
+                    if ty.is_ok() && self.affine(ty.unwrap()) {
+                        self.affine_types.set(t, true)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_capture(mut self, b: Binding) -> Unit ! String {
+        self.closure_capture = shallower(self.closure_capture, b.view_level)
+        let arc = self.arc_handle(b.ty)
+        let bytes = b.ty == "String" || b.ty == "Bytes"
+        let scalar = primitive(b.ty) || bytes
+        let safe = if ty_is_fn(b.ty) { b.worker_safe }
+                   else { b.view.borrows.len() == 0 && self.transferable(b.ty, "Syncable", Map.new())? }
+        if self.closure_worker_error == "" && (b.writable || b.view_inout || !safe) {
+            self.closure_worker_error = "worker callback capture '" + b.name + "' must be immutable and Syncable"
+        }
+        if b.writable || !arc && !scalar || bytes && self.protected_view(b.view) { self.closure_heap_possible = false }
+        if arc || bytes { self.closure_has_arc = true }
+        if arc {
+            self.closure_owners = merge_view(self.closure_owners, ViewInfo { owners: b.view.owners })
+        }
+        let deps = if self.affine(b.ty) { self.view_borrow(b.view)? } else { ViewInfo { borrows: b.view.borrows } }
+        self.closure_loans = merge_view(self.closure_loans, deps)
+    }
+
+    fn affine_projection(self, eid: Int) -> Bool {
+        if eid < 0 || !self.affine(self.expr_types.get(eid)) { return false }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_FIELD {
+            return self.view_stable_receiver(e.a)
+        }
+        if e.kind == EXPR_INDEX { return true }
+        if e.kind == EXPR_CALL {
+            let cal = self.prog.pool.exprs.get(e.a)
+            if cal.kind == EXPR_FIELD {
+                if cal.s1 == "get" || cal.s1 == "get_or" { return self.view_get(eid).borrows.len() > 0 }
+                if cal.s1 == "unwrap" { return self.affine_projection(cal.a) }
+            }
+        }
+        if e.kind == EXPR_IDENT {
+            let b = self.local(e.s1)
+            return b.is_some() && (b.unwrap().affine_param || b.unwrap().affine_loan)
+        }
+        false
+    }
+
+    fn affine_pattern(mut self, eid: Int) -> ViewInfo ! String {
+        let info = self.view_get(eid)
+        if self.affine_projection(eid) {
+            if info.borrows.len() > 0 { return info }
+            let loan = self.view_from(eid, info)?
+            return ViewInfo { owners: info.owners, borrows: loan.borrows }
+        }
+        self.affine_take(eid)?
+        info
+    }
+
+    fn pattern_bind(mut self, name: String, t: String, info: ViewInfo, loan: Bool) {
+        self.bind(name, t, false)
+        let slot = self.locals.len() - 1
+        self.view_bind(slot, info)
+        if self.affine(t) {
+            let mut b = self.locals.get(slot)
+            b.view_drop = !loan
+            b.affine_loan = loan
+            self.locals.set(slot, b)
+        }
+    }
+
+    fn affine_take(mut self, eid: Int) -> Unit ! String {
+        if eid < 0 || !self.affine(self.expr_types.get(eid)) { return }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let mut i = self.locals.len() - 1
+            while i >= 0 {
+                let mut v = self.locals.get(i)
+                if v.name == e.s1 {
+                    if v.affine_moved { return Err("use of moved value '" + e.s1 + "'") }
+                    if self.view_deferred { return Err("cannot move an affine binding in defer") }
+                    if v.affine_param || v.affine_loan {
+                        return Err("cannot move borrowed affine value '" + e.s1 + "'")
+                    }
+                    if guard_type(v.ty) { self.check_guard_release(v.view)? }
+                    if lock_type(v.ty) {
+                        for binding in self.locals {
+                            if !guard_type(binding.ty) || binding.affine_moved { continue }
+                            for loan in binding.view.borrows {
+                                if self.view_key_index(v.view.owners, loan.owner) >= 0 {
+                                    return Err("cannot move a lock while it is borrowed by a guard")
+                                }
+                            }
+                        }
+                    }
+                    self.view_invalidate(v.view.owners, false)
+                    for owner in v.view.owners {
+                        self.view_epoch(self.view_subowner(owner, "move", v.ty), false)
+                    }
+                    v.affine_moved = true
+                    v.view_drop = false
+                    self.locals.set(i, v)
+                    self.view_changed += 1
+                    return
+                }
+                i -= 1
+            }
+            // None and payload-free enum variants have no resource to move.
+            return
+        }
+        if e.kind == EXPR_FIELD {
+            if self.names.has(scoped(self.current, self.path(eid))) { return }
+            if ty_is_enum(self.expr_types.get(e.a)) && !self.view_stable_receiver(e.a) { return }
+            return Err("cannot move a borrowed affine field")
+        }
+        if self.affine_projection(eid) { return Err("cannot move a borrowed affine projection") }
+    }
+
+    fn view_owner_kind(self, t: String) -> String {
+        if t == "Vec:String" || t == "Vec:Bytes" { return "vec" }
+        let iid = self.nominal.get(t)
+        if iid.is_none() { return "" }
+        let mi = self.owners.get(iid.unwrap())
+        let module_name = self.prog.mods.get(mi).logical_name
+        let name = self.prog.pool.items.get(iid.unwrap()).name
+        if module_name == "std.lmdb" {
+            if name == "Txn" { return "txn" }
+            if name == "Cursor" { return "cursor" }
+        }
+        if module_name == "std.sql" && name == "Tx" { return "sql-tx" }
+        if module_name == "std.net" && name == "BytesBuf" { return "buf" }
+        if module_name == "std.fs" && name == "File" { return "file" }
+        ""
+    }
+
+    fn view_has_owner(self, t: String) -> Bool {
+        if ty_is_fn(t) || self.projected(t) || lock_type(t) { return true }
+        if ty_is_shared(t) {
+            let inner = ty_inner(t)
+            if self.heap_payload_bytes(inner) { return true }
+        }
+        if (ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t)) && self.arc_handle(ty_inner(t)) { return true }
+        if self.view_owner_kind(t) != "" || self.view_owner_types.has(t) || self.affine(t) { return true }
+        if ty_is_opt(t) || ty_is_res(t) || ty_is_box(t) || ty_is_shared(t) || ty_is_list(t) || ty_is_vec_like(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_hmap_like(t) {
+            return self.view_has_owner(ty_inner(t))
+        }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.view_has_owner(elem) { return true } }
+        }
+        false
+    }
+
+    fn view_can_return_loan(self, t: String) -> Bool {
+        if t == "String" || t == "Bytes" || t == "Err" || ty_is_res(t) || self.view_loan_types.has(t) { return true }
+        if ty_is_opt(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_box(t) {
+            return self.view_can_return_loan(ty_inner(t))
+        }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.view_can_return_loan(elem) { return true } }
+        }
+        false
+    }
+
+    fn heap_payload_bytes(self, t: String) -> Bool {
+        if t == "String" || t == "Bytes" || t == "Err" || ty_is_res(t) || self.heap_string_types.has(t) { return true }
+        if ty_is_opt(t) { return self.heap_payload_bytes(ty_inner(t)) }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.heap_payload_bytes(elem) { return true } }
+        }
+        false
+    }
+
+    fn view_index_owners(mut self) {
+        let types = self.nominal.keys()
+        let mut changed = true
+        while changed {
+            changed = false
+            for t in types {
+                if !ty_is_struct(t) && !ty_is_enum(t) { continue }
+                let iid = self.nominal.get(t).unwrap()
+                let mi = self.owners.get(iid)
+                let item = self.prog.pool.items.get(iid)
+                let mut fields: List[Int] = List.new()
+                for fid in item.fields { fields.push(fid) }
+                for vid in item.variants {
+                    for fid in self.prog.pool.variants.get(vid).fields { fields.push(fid) }
+                }
+                for fid in fields {
+                    let ty = self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)
+                    if ty.is_err() { continue }
+                    let ft = ty.unwrap()
+                    if self.heap_payload_bytes(ft) && !self.heap_string_types.has(t) {
+                        self.heap_string_types.set(t, true)
+                        changed = true
+                    }
+                    if !self.view_owner_types.has(t) && self.view_has_owner(ty.unwrap()) {
+                        self.view_owner_types.set(t, true)
+                        changed = true
+                    }
+                    if !self.view_value_types.has(t) && self.view_carries_value(ft) {
+                        self.view_value_types.set(t, true)
+                        changed = true
+                    }
+                    if !self.view_loan_types.has(t) && self.view_can_return_loan(ft) {
+                        self.view_loan_types.set(t, true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    fn view_new_owner(mut self, kind: String) -> Int {
+        let owner = self.view_owner_levels.len()
+        self.view_owner_levels.push(self.view_level)
+        self.view_owner_parents.push(-1)
+        self.view_owner_roles.push("")
+        if kind == "cursor" { self.view_cursor_ids.set(owner.to_string(), true) }
+        owner
+    }
+
+    fn view_subowner(mut self, parent: Int, name: String, ty: String) -> Int {
+        let key = parent.to_string() + "/" + name + "/" + ty
+        let known = self.view_children.get(key)
+        if known.is_some() { return known.unwrap() }
+        let id = self.view_new_owner(self.view_owner_kind(ty))
+        self.view_owner_levels.set(id, self.view_owner_levels.get(parent))
+        if name != "move" { self.view_owner_parents.set(id, parent) }
+        self.view_owner_roles.set(id, name + "/" + ty)
+        self.view_children.set(key, id)
+        id
+    }
+
+    fn view_projection(mut self, info: ViewInfo, name: String, ty: String) -> ViewInfo {
+        if !self.view_has_owner(ty) { return info }
+        let mut ids: List[Int] = List.new()
+        for owner in info.owners { ids.push(self.view_subowner(owner, name, ty)) }
+        ViewInfo { owners: ids, borrows: info.borrows }
+    }
+
+    fn view_element(mut self, rid: Int, rec: ViewInfo, ty: String) -> ViewInfo ! String {
+        let loan = self.view_from(rid, rec)?
+        let inner = self.view_projection(rec, "[]", ty)
+        let inherited = if inner.owners.len() > 0 { self.view_borrow(inner)? } else { loan }
+        ViewInfo { owners: inner.owners, borrows: inherited.borrows }
+    }
+
+    fn persisted_payload(self, eid: Int) -> Bool {
+        if eid < 0 { return false }
+        let ty = self.expr_types.get(eid)
+        if ty_is_shared(ty) || ty.starts_with("Own:") || guard_type(ty) || ty.starts_with("Frozen:") { return true }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let b = self.local(e.s1)
+            return b.is_some() && b.unwrap().heap_payload
+        }
+        if e.kind == EXPR_FIELD { return self.persisted_payload(e.a) }
+        if e.kind == EXPR_CALL {
+            let callee = self.prog.pool.exprs.get(e.a)
+            if callee.kind == EXPR_FIELD && callee.s1 == "get" {
+                let base_ty = self.expr_types.get(callee.a)
+                return ty_is_shared(base_ty) || base_ty.starts_with("Own:") || guard_type(base_ty) || base_ty.starts_with("Frozen:")
+            }
+        }
+        false
+    }
+
+    fn assignment_path(self, eid: Int) -> Bool {
+        let mut id = self.assign_target
+        while id >= 0 {
+            if id == eid { return true }
+            let node = self.prog.pool.exprs.get(id)
+            if node.kind != EXPR_FIELD { return false }
+            id = node.a
+        }
+        false
+    }
+
+    fn persisted_field(mut self, eid: Int, name: String, ty: String) -> ViewInfo {
+        self.view_projection(self.view_get(eid), "." + name, "Own:" + ty)
+    }
+
+    fn persisted_children(mut self, info: ViewInfo, ty: String) -> ViewInfo ! String {
+        let mut out = self.view_borrow(info)?
+        if ty_is_struct(ty) {
+            let iid = self.nominal.get(ty).unwrap()
+            let mi = self.owners.get(iid)
+            for fid in self.prog.pool.items.get(iid).fields {
+                let f = self.prog.pool.fields.get(fid)
+                let ft = self.resolve(mi, f.ty_id)?
+                if self.heap_payload_bytes(ft) {
+                    let child = self.view_projection(info, "." + f.name, "Own:" + ft)
+                    out = merge_view(out, self.persisted_children(child, ft)?)
+                }
+            }
+        } else if ty == "Err" {
+            for field in ["code", "public_msg", "internal_msg"] {
+                let child = self.view_projection(info, "." + field, "Own:String")
+                out = merge_view(out, self.view_borrow(child)?)
+            }
+        } else if ty_is_tuple(ty) {
+            let fields = ty_tuple_elems(ty)
+            for i in 0..fields.len() {
+                let ft = fields.get(i)
+                if self.heap_payload_bytes(ft) {
+                    let child = self.view_projection(info, "." + i.to_string(), "Own:" + ft)
+                    out = merge_view(out, self.persisted_children(child, ft)?)
+                }
+            }
+        }
+        out
+    }
+
+    fn view_get(self, eid: Int) -> ViewInfo {
+        if eid < 0 { return empty_view() }
+        self.view_expr.get(eid.to_string()).unwrap_or(empty_view())
+    }
+
+    fn view_record(mut self, eid: Int, info: ViewInfo) {
+        if info.owners.len() == 0 && info.borrows.len() == 0 { return }
+        self.view_expr.set(eid.to_string(), info)
+    }
+
+    fn view_owner_name(self, owner: Int) -> String {
+        let mut i = self.locals.len() - 1
+        while i >= 0 {
+            let binding = self.locals.get(i)
+            for id in binding.view.owners {
+                if id == owner { return binding.name }
+            }
+            i -= 1
+        }
+        ""
+    }
+
+    fn view_check(mut self, info: ViewInfo) -> Unit ! String {
+        self.view_check_at(info, "")
+    }
+
+    fn view_check_at(mut self, info: ViewInfo, binding: String) -> Unit ! String {
+        if self.view_deferred && info.borrows.len() > 0 {
+            let scope = self.view_defer_scope.to_string()
+            let mut recorded = self.view_defer_loans.get(scope).unwrap()
+            for loan in info.borrows { recorded.push(loan) }
+            self.view_defer_loans.set(scope, recorded)
+        }
+        for b in info.borrows {
+            if self.view_owner_levels.get(b.owner) > self.view_level {
+                return Err("borrowed view outlives its owner. Use .copy() before leaving the owner's scope")
+            }
+            if self.view_epochs.get(b.owner.to_string()).unwrap_or(0) != b.epoch {
+                let owner = self.view_owner_name(b.owner)
+                let mut detail = ""
+                if binding != "" {
+                    detail = " '" + binding + "'"
+                }
+                if owner != "" { detail = detail + " from '" + owner + "'" }
+                return Err("borrowed view" + detail + " used after its owner was invalidated. Use .copy() before invalidation")
+            }
+        }
+    }
+
+    fn check_defer_loans(mut self, all: Bool) -> Unit ! String {
+        let was_deferred = self.view_deferred
+        self.view_deferred = false
+        if all {
+            for scope in self.view_defer_loans.keys() {
+                self.view_check(ViewInfo { borrows: self.view_defer_loans.get(scope).unwrap() })?
+            }
+        } else {
+            self.view_check(ViewInfo { borrows: self.view_defer_loans.get(self.view_level.to_string()).unwrap() })?
+        }
+        self.view_deferred = was_deferred
+    }
+
+    fn view_owner_available(self, info: ViewInfo) -> Unit ! String {
+        for owner in info.owners {
+            if self.view_epochs.get(owner.to_string()).unwrap_or(0) % 2 == 1 {
+                return Err("cannot read a borrowed view from a closed owner")
+            }
+        }
+    }
+
+    fn view_borrow(self, info: ViewInfo) -> ViewInfo ! String {
+        self.view_owner_available(info)?
+        let mut borrows: List[ViewBorrow] = List.new()
+        for b in info.borrows { borrows.push(b) }
+        for owner in info.owners {
+            let mut id = owner
+            while id >= 0 {
+                let epoch = self.view_epochs.get(id.to_string()).unwrap_or(0)
+                borrows.push(ViewBorrow { owner: id, epoch: epoch })
+                id = self.view_owner_parents.get(id)
+            }
+        }
+        ViewInfo { owners: List.new(), borrows: borrows }
+    }
+
+    // Epoch parity distinguishes ordinary invalidation from destruction.
+    fn view_epoch(mut self, owner: Int, close: Bool) {
+        let key = owner.to_string()
+        if self.view_epochs.get(key).unwrap_or(0) % 2 == 1 { return }
+        self.view_clock += 1
+        self.view_epochs.set(key, self.view_clock * 2 + (if close { 1 } else { 0 }))
+    }
+
+    fn view_end(mut self, owners: List[Int], cursor_only: Bool, close: Bool) {
+        let mut matched = false
+        if cursor_only {
+            for owner in owners {
+                if self.view_cursor_ids.has(owner.to_string()) {
+                    self.view_epoch(owner, close)
+                    matched = true
+                }
+            }
+        }
+        if !matched { for owner in owners { self.view_epoch(owner, close) } }
+    }
+
+    fn view_invalidate(mut self, owners: List[Int], cursor_only: Bool) {
+        self.view_end(owners, cursor_only, false)
+    }
+
+    fn view_value_lvalue(self, eid: Int) -> String ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let b = self.local(e.s1)
+            if b.is_some() { return b.unwrap().ty }
+        }
+        if e.kind == EXPR_FIELD {
+            let base = self.view_value_lvalue(e.a)?
+            if ty_is_struct(base) || ty_is_tuple(base) { return self.field(base, e.s1) }
+        }
+        Err("cannot store borrowed view through a non-local field")
+    }
+
+    fn view_assign(mut self, eid: Int, info: ViewInfo, replace: Bool) -> Unit ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_INDEX {
+            let rec = self.view_get(e.a)
+            let ty = self.expr_types.get(e.a)
+            let items = self.view_projection(rec, "items", ty)
+            self.view_invalidate(items.owners, false)
+            return
+        }
+        if e.kind != EXPR_IDENT {
+            if info.borrows.len() > 0 { let _ = self.view_value_lvalue(eid)? }
+            if e.kind == EXPR_FIELD && info.borrows.len() > 0 {
+                self.view_assign(e.a, info, false)?
+            }
+            return
+        }
+        let mut i = self.locals.len() - 1
+        while i >= 0 {
+            let mut v = self.locals.get(i)
+            if v.name == e.s1 {
+                if info.borrows.len() > 0 && (v.view_level < self.view_frame || v.view_inout && self.view_frame == 0) {
+                    return Err("cannot store borrowed view in an escaping binding")
+                }
+                for b in info.borrows {
+                    let owner_level = self.view_owner_levels.get(b.owner)
+                    let resource = if ty_is_res(v.ty) || ty_is_opt(v.ty) { ty_inner(v.ty) } else { v.ty }
+                    if self.protected_resource(resource) || guard_type(resource) {
+                        for j in (i + 1)..self.locals.len() {
+                            let later = self.locals.get(j)
+                            if self.view_key_index(later.view.owners, b.owner) >= 0 && (guard_type(later.ty) || lock_type(later.ty)) {
+                                return Err("borrowed resource would be dropped after its owner")
+                            }
+                        }
+                    }
+                    if owner_level > v.view_level || v.view_inout && owner_level >= self.view_frame {
+                        return Err("borrowed view outlives its owner")
+                    }
+                }
+                if v.view_inout && (info.owners.len() > 0 || info.borrows.len() > 0) {
+                    let key = i.to_string()
+                    self.view_updates.set(key, merge_view(self.view_updates.get(key).unwrap_or(empty_view()), info))
+                }
+                if info.owners.len() > 0 || info.borrows.len() > 0 || v.view.owners.len() > 0 || v.view.borrows.len() > 0 { self.view_changed += 1 }
+                if replace && (self.arc_handle(v.ty) || ty_is_fn(v.ty)) {
+                    for id in info.owners {
+                        if self.view_owner_levels.get(id) > v.view_level { self.view_owner_levels.set(id, v.view_level) }
+                    }
+                }
+                v.view = if replace { info } else { merge_view(v.view, info) }
+                self.locals.set(i, v)
+                return
+            }
+            i -= 1
+        }
+    }
+
+    fn view_bind(mut self, slot: Int, info: ViewInfo) {
+        if info.owners.len() == 0 && info.borrows.len() == 0 { return }
+        let mut v = self.locals.get(slot)
+        if self.view_carries_value(v.ty) || self.protected_view(info) {
+            v.view = info
+            self.locals.set(slot, v)
+        }
+    }
+
+    fn view_carries_value(self, t: String) -> Bool {
+        if t == "Struct:m_std_sql__Stmt" { return true }
+        if ty_is_fn(t) || lock_type(t) || t.starts_with("Frozen:") || self.affine(t) || self.view_value_types.has(t) || self.arc_handle(t) || t == "String" || t == "Bytes" || t == "Err" || ty_is_res(t) { return true }
+        if ty_is_opt(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_box(t) || ty_is_vec_like(t) || ty_is_hmap_like(t) { return self.view_carries_value(ty_inner(t)) }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.view_carries_value(elem) { return true } }
+        }
+        false
+    }
+
+    fn view_data(mut self, eid: Int, t: String, got: ViewInfo, binding: String) -> ViewInfo ! String {
+        if !self.view_carries_value(t) && (primitive(t) || !self.protected_view(got)) {
+            if got.owners.len() > 0 || got.borrows.len() > 0 { self.view_expr.remove(eid.to_string()) }
+            return empty_view()
+        }
+        let mut info = got
+        let mut owner_ty = t
+        while ty_is_opt(owner_ty) || ty_is_res(owner_ty) || ty_is_box(owner_ty) { owner_ty = ty_inner(owner_ty) }
+        let owner_bearing = self.view_has_owner(owner_ty)
+        let dynamic_fn = ty_is_fn(t) && self.prog.pool.exprs.get(eid).kind == EXPR_CALL
+        if owner_bearing && info.owners.len() == 0 && info.borrows.len() == 0 && (!ty_is_fn(t) || dynamic_fn) {
+            let mut owners: List[Int] = List.new()
+            owners.push(self.view_new_owner(self.view_owner_kind(owner_ty)))
+            info.owners = owners
+            self.view_record(eid, info)
+        } else if !owner_bearing && !ty_is_fn(t) && info.owners.len() > 0 {
+            info.owners = List.new()
+            if info.borrows.len() == 0 { let _ = self.view_expr.remove(eid.to_string()) } else { self.view_record(eid, info) }
+        }
+        self.view_check_at(info, binding)?
+        info
+    }
+
+    fn view_args(mut self, args: List[Int]) -> ViewInfo ! String {
+        let mut info = empty_view()
+        for a in args {
+            let arg = self.prog.pool.exprs.get(a)
+            let next = self.view_get(if arg.kind == EXPR_INOUT { arg.a } else { a })
+            self.view_check(next)?
+            info = merge_view(info, next)
+        }
+        info
+    }
+
+    fn arc_handle(self, t: String) -> Bool {
+        if ty_is_shared(t) || t.starts_with("Weak:") || t.starts_with("Frozen:") { return true }
+        if ty_is_opt(t) || ty_is_res(t) { return self.arc_handle(ty_inner(t)) }
+        false
+    }
+
+    fn owned_view(self, t: String, info: ViewInfo) -> ViewInfo {
+        if info.borrows.len() == 0 { return info }
+        if ty_is_opt(t) { return self.owned_view(ty_inner(t), info) }
+        // A Result's error can still borrow bytes even when its success payload is retained.
+        if ty_is_shared(t) || t.starts_with("Weak:") || t.starts_with("Frozen:") { return empty_view() }
+        info
+    }
+
+    fn view_store_args(mut self, args: List[Int]) -> ViewInfo ! String {
+        let mut info = empty_view()
+        for eid in args {
+            let next = self.view_get(eid)
+            self.view_check(next)?
+            info = merge_view(info, self.owned_view(self.expr_types.get(eid), next))
+        }
+        info
+    }
+
+    fn view_local_storage(mut self, rid: Int, info: ViewInfo) -> Unit ! String {
+        if info.borrows.len() == 0 { return }
+        let _ = self.view_value_lvalue(rid)?
+        self.view_assign(rid, info, false)?
+    }
+
+    fn view_intrinsic(mut self, t: String, method: String, rid: Int, args: List[Int]) -> ViewInfo ! String {
+        let original = self.view_get(rid)
+        let container = ty_is_vec_like(t) || ty_is_hmap_like(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t)
+        let rec = if container { self.view_projection(original, "items", t) } else { original }
+        self.view_check(rec)?
+        let mut vals = self.view_args(args)?
+        if self.arc_handle(ty_inner(t)) && (method == "push" || method == "set") {
+            vals = self.view_store_args(args)?
+        }
+        if ty_is_shared(t) && method == "clone" {
+            return if rec.borrows.len() == 0 { rec } else { empty_view() }
+        }
+        if ty_is_shared(t) && method == "downgrade" || t.starts_with("Weak:") { return empty_view() }
+        if (t.starts_with("Own:") || ty_is_shared(t)) && method == "get" {
+            let payload = ty_inner(t)
+            if self.heap_payload_bytes(payload) {
+                if !self.view_stable_receiver(rid) { return Err("cannot borrow a view from a temporary owner; bind it first") }
+                let loan = self.persisted_children(rec, payload)?
+                return ViewInfo { owners: rec.owners, borrows: loan.borrows }
+            }
+            if self.affine(payload) || self.arc_handle(payload) || payload == "String" || payload == "Bytes" {
+                return self.view_element(rid, rec, payload)
+            }
+            return empty_view()
+        }
+        if ty_is_hmap_like(t) && method == "get_or" {
+            if self.affine(ty_inner(t)) { return Err("get_or cannot borrow an affine fallback; use get with a pattern") }
+            if self.arc_handle(ty_inner(t)) { return empty_view() }
+        }
+        if container && (self.affine(ty_inner(t)) || self.arc_handle(ty_inner(t))) {
+            if method == "get" { return self.view_element(rid, rec, ty_inner(t)) }
+            if method == "set" || method == "push" || method == "remove_swap" || method == "remove_val" || method == "remove" || method == "del" || method == "clear" || method == "pop" || method == "sort_by" {
+                self.view_invalidate(rec.owners, false)
+                if !ty_is_list(t) && !ty_is_map(t) && !ty_is_int_map(t) || method == "pop" { return empty_view() }
+            }
+        }
+        if self.view_owner_kind(t) == "vec" {
+            self.view_owner_available(rec)?
+            if method == "get" { return self.view_from(rid, rec) }
+            if method == "push" || method == "set" || method == "remove_swap" || method == "remove_val" || method == "clear" {
+                self.view_invalidate(rec.owners, false)
+                return empty_view()
+            }
+        }
+        if t == "String" || t == "Bytes" {
+            if method == "as_str" || method == "as_bytes" || method == "slice" || method == "trim" || method == "replace" || method == "split" { return rec }
+            return empty_view()
+        }
+        if ty_is_opt(t) || ty_is_res(t) || ty_is_box(t) {
+            if method == "unwrap" || method == "unwrap_or" || method == "unbox" || method == "error" { return merge_view(rec, vals) }
+            return empty_view()
+        }
+        if ty_is_vec(t) {
+            if method == "push" && vals.owners.len() > 0 { self.view_mark_moved(args.get(0)) }
+            if method == "set" && vals.owners.len() > 0 { self.view_mark_moved(args.get(1)) }
+        }
+        if t == "Buf" { return empty_view() }
+        if vals.borrows.len() > 0 {
+            if ty_is_list(t) && method == "sort_by" { return empty_view() }
+            if ty_is_list(t) && (method == "push" || method == "set") || ty_is_map(t) && method == "set" || ty_is_int_map(t) && method == "set" || ty_is_set(t) && (method == "add" || method == "insert") {
+                self.view_local_storage(rid, vals)?
+                return empty_view()
+            }
+            let string_key = !ty_is_int_map(t) && !ty_is_heap_int_map(t)
+            if ty_is_hmap_like(t) || ty_is_hset_like(t) || ty_is_set(t) || ty_is_map(t) || ty_is_int_map(t) {
+                if method == "set" {
+                    let v = self.view_get(args.get(1))
+                    if ty_is_hmap_like(t) && (ty_inner(t) == "String" || ty_inner(t) == "Bytes") { return empty_view() }
+                    if v.borrows.len() > 0 { return Err("cannot store borrowed view in a map value") }
+                    if string_key && ty_is_hmap_like(t) { return empty_view() }
+                    return Err("cannot store borrowed view as a map key")
+                }
+                if ty_is_set(t) && (method == "add" || method == "insert") {
+                    return Err("cannot store borrowed view in a set")
+                }
+                return empty_view()
+            }
+            if method != "join" && method != "remove_val" {
+                return Err("cannot store borrowed view in " + t + "." + method)
+            }
+        }
+        if method == "get" || method == "keys" || method == "values" || method == "to_list" || method == "pop" || method == "get_or" { return rec }
+        empty_view()
+    }
+
+    fn view_source_call(mut self, t: String, name: String, rid: Int, args: List[Int]) -> ViewInfo ! String {
+        let rec = self.view_get(rid)
+        self.view_check(rec)?
+        let _ = self.view_args(args)?
+        let kind = self.view_owner_kind(t)
+        if name == "drop" || name == "close" || name == "commit" || name == "abort" {
+            let receiver = self.prog.pool.exprs.get(rid)
+            if receiver.kind == EXPR_IDENT {
+                let local = self.local(receiver.s1).unwrap()
+                if !local.view_drop && !local.view_inout {
+                    return Err("cannot consume a borrowed view owner through a by-value parameter or alias; pass it as inout")
+                }
+            }
+        }
+        if name != "drop" && name != "close" && name != "commit" && name != "abort" { self.view_owner_available(rec)? }
+        if kind == "txn" {
+            if name == "get" { return self.view_from(rid, rec) }
+            if name == "cursor" {
+                self.view_owner_available(rec)?
+                let mut owners: List[Int] = List.new()
+                owners.push(self.view_new_owner("cursor"))
+                for owner in rec.owners { owners.push(owner) }
+                return ViewInfo { owners: owners, borrows: rec.borrows }
+            }
+            if name == "commit" || name == "abort" || name == "drop" {
+                self.view_end(rec.owners, false, true)
+            } else if name == "put" || name == "put_append" || name == "del" || name == "clear" || name == "open_db" {
+                self.view_invalidate(rec.owners, false)
+            }
+        }
+        if kind == "sql-tx" {
+            if name == "prepare_cached" { return self.view_from(rid, rec) }
+            if name == "drop" || name == "commit" || name == "rollback_if_open" { self.view_end(rec.owners, false, true) }
+        }
+        if kind == "cursor" {
+            if name == "key" || name == "val" { return self.view_from(rid, rec) }
+            if name == "close" || name == "drop" { self.view_end(rec.owners, true, true) }
+            else if name != "is_valid" { self.view_invalidate(rec.owners, true) }
+        }
+        if kind == "file" && (name == "close" || name == "drop") {
+            self.view_end(rec.owners, false, true)
+        }
+        if kind == "buf" {
+            if name == "view" { return self.view_from(rid, rec) }
+            if name == "drop" { self.view_end(rec.owners, false, true) }
+            else if name != "len" && name != "is_empty" { self.view_invalidate(rec.owners, false) }
+        }
+        empty_view()
+    }
+
+    fn view_key_index(self, ids: List[Int], owner: Int) -> Int {
+        for i in 0..ids.len() { if ids.get(i) == owner { return i } }
+        -1
+    }
+
+    fn view_key_arg(self, info: ViewInfo, inout ids: List[Int]) -> String {
+        let mut key = ":"
+        for owner in info.owners {
+            let i = self.view_key_index(ids, owner)
+            if i < 0 { ids.push(owner) }
+            key = key + (if i < 0 { ids.len() - 1 } else { i }).to_string()
+            let id = owner.to_string()
+            if self.view_epochs.get(id).unwrap_or(0) % 2 == 1 { key = key + "!" }
+            if self.view_cursor_ids.has(id) { key = key + "c" }
+            key = key + ","
+        }
+        key = key + "/"
+        for origin in info.borrows {
+            let i = self.view_key_index(ids, origin.owner)
+            if i < 0 { ids.push(origin.owner) }
+            let protected = if self.view_owner_roles.get(origin.owner).contains("readonly/") { "r" } else { "" }
+            key = key + (if i < 0 { ids.len() - 1 } else { i }).to_string() + protected + ","
+        }
+        key
+    }
+
+    fn view_relative_owner(self, ids: List[Int], owner: Int) -> String {
+        let i = self.view_key_index(ids, owner)
+        if i >= 0 { return i.to_string() }
+        let parent = self.view_owner_parents.get(owner)
+        if parent < 0 { return "" }
+        let base = self.view_relative_owner(ids, parent)
+        if base == "" { return "" }
+        base + "|" + self.view_owner_roles.get(owner)
+    }
+
+    fn view_replay_owner(mut self, ids: List[Int], path: String) -> Int {
+        let parts = path.split("|")
+        let mut owner = ids.get(parts.get(0).to_int().unwrap())
+        for i in 1..parts.len() {
+            let role = parts.get(i).split("/")
+            owner = self.view_subowner(owner, role.get(0), role.get(1))
+        }
+        owner
+    }
+
+    fn view_cached_call(mut self, memo: ViewMemo, ids: List[Int]) -> ViewInfo {
+        let mut owners: List[Int] = List.new()
+        let mut borrows: List[ViewBorrow] = List.new()
+        for i in memo.owners { owners.push(ids.get(i)) }
+        for i in memo.borrows {
+            let id = ids.get(i)
+            borrows.push(ViewBorrow { owner: id, epoch: self.view_epochs.get(id.to_string()).unwrap_or(0) })
+        }
+        for i in memo.closed { self.view_epoch(ids.get(i), true) }
+        for i in memo.mutations { self.view_epoch(ids.get(i), false) }
+        for path in memo.child_closed { self.view_epoch(self.view_replay_owner(ids, path), true) }
+        for path in memo.child_mutations { self.view_epoch(self.view_replay_owner(ids, path), false) }
+        ViewInfo { owners: owners, borrows: borrows }
+    }
+
+    // Analyzed in the caller's borrow context so that forwarding a parameter
+    // retains its provenance and a mutator reached through a helper is visible.
+    fn view_call(mut self, iid: Int, receiver: String, rid: Int, args: List[Int]) -> ViewInfo ! String {
+        let actual = self.view_get(rid)
+        self.view_check(actual)?
+        let rt = if rid < 0 { "" } else { self.expr_types.get(rid) }
+        let rec = if rt != receiver && (guard_type(rt) || rt.starts_with("Frozen:")) {
+            self.lock_projection(rid, rt, receiver)?
+        } else { actual }
+        let vals = self.view_args(args)?
+        let info = merge_view(rec, vals)
+        if info.owners.len() == 0 && info.borrows.len() == 0 { return empty_view() }
+        let it = self.prog.pool.items.get(iid)
+        let mut ids: List[Int] = List.new()
+        let mut key = iid.to_string() + self.view_key_arg(rec, inout ids)
+        let psig = self.sig(iid, receiver)?
+        let ret = ty_fn_ret(psig)
+        if ret == "Struct:m_std_fs__BufWriter" && it.name == "new" && args.len() > 0 {
+            let file = args.get(0)
+            return self.view_from(file, self.view_get(file))
+        }
+        let mut cacheable = true
+        if rid >= 0 && it.params.len() > 0 && self.prog.pool.params.get(it.params.get(0)).is_mut {
+            cacheable = false
+        }
+        for aid in args {
+            let arg = self.prog.pool.exprs.get(aid)
+            if arg.kind == EXPR_INOUT { cacheable = false }
+            key = key + self.view_key_arg(self.view_get(if arg.kind == EXPR_INOUT { arg.a } else { aid }), inout ids)
+        }
+        if it.block_id < 0 || self.view_calls.has("active:" + iid.to_string()) {
+            let mut actuals: List[ViewInfo] = List.new()
+            actuals.push(rec)
+            for eid in args {
+                let arg = self.prog.pool.exprs.get(eid)
+                actuals.push(self.view_get(if arg.kind == EXPR_INOUT { arg.a } else { eid }))
+            }
+            for i in 0..actuals.len() {
+                let actual = actuals.get(i)
+                for j in 0..actuals.len() {
+                    if i == j { continue }
+                    for loan in actuals.get(j).borrows {
+                        if self.view_key_index(actual.owners, loan.owner) >= 0 {
+                            return Err("cannot pass a borrowed view and owner through recursive call '" + it.name + "'")
+                        }
+                    }
+                }
+                // A call borrowing a handle may mutate contents, not replace the handle.
+                let ps = ty_fn_params(psig)
+                let p = if rid >= 0 { i } else { i - 1 }
+                if p < 0 { continue }
+                let ty = ps.get(p)
+                if ty.starts_with("inout:") || !self.affine(ty) {
+                    self.view_invalidate(actual.owners, false)
+                }
+                for owner in 0..self.view_owner_parents.len() {
+                    let mut parent = self.view_owner_parents.get(owner)
+                    while parent >= 0 {
+                        if self.view_key_index(actual.owners, parent) >= 0 {
+                            self.view_epoch(owner, false)
+                            break
+                        }
+                        parent = self.view_owner_parents.get(parent)
+                    }
+                }
+            }
+            if it.block_id >= 0 && info.borrows.len() > 0 {
+                let ps = ty_fn_params(psig)
+                let first = if rid >= 0 { 1 } else { 0 }
+                for i in 0..args.len() {
+                    let arg = self.prog.pool.exprs.get(args.get(i))
+                    let target = ty_inner(ps.get(i + first))
+                    if arg.kind == EXPR_INOUT && !(ty_is_list(target) && ty_is_shared(ty_inner(target))) && self.ty_uses_arena(target)? {
+                        let projection = ViewInfo { borrows: info.borrows }
+                        self.view_assign(arg.a, projection, false)?
+                    }
+                }
+            }
+            // A raw foreign call is only reachable through an unsafe boundary.
+            return ViewInfo { owners: List.new(), borrows: info.borrows }
+        }
+        if cacheable {
+            let cached = self.view_cache.get(key)
+            if cached.is_some() { return self.view_cached_call(cached.unwrap(), ids) }
+        }
+        let saved_epochs = self.view_clone_map(self.view_epochs)
+        let old_clock = self.view_clock
+        let mut child = self
+        child.arena_depth = 0
+        child.view_calls = self.view_clone_map(self.view_calls)
+        child.current = self.owners.get(iid)
+        child.locals = List.new()
+        child.view_expr = Map.new()
+        child.worker_values = Map.new()
+        child.view_level += 1
+        child.view_frame = child.view_level
+        child.view_calls.set("active:" + iid.to_string(), 1)
+        child.view_returns = empty_view()
+        child.view_updates = Map.new()
+        child.view_exit_epochs = Map.new()
+        child.view_defer = Map.new()
+        child.view_defer_loans = Map.new()
+        child.view_deferred = false
+        child.closure_frame = -1
+        child.unsafe_context = self.unsafe_fn(it)
+        child.fallible = it.is_fallible
+        child.loops = 0
+        child.ret = ret
+        let ps = ty_fn_params(psig)
+        let n = if rid < 0 { 0 } else { 1 }
+        for i in 0..it.params.len() {
+            let p = self.prog.pool.params.get(it.params.get(i))
+            child.bind(p.name, if p.is_inout { ty_inner(ps.get(i)) } else { ps.get(i) }, p.is_mut || p.is_inout)
+            let mut v = child.locals.get(i)
+            v.view_inout = p.is_inout || p.name == "self" && p.is_mut
+            v.affine_param = true
+            if i < n {
+                v.view = rec
+                v.heap_payload = self.persisted_payload(rid)
+            }
+            else {
+                let aid = args.get(i - n)
+                let a = self.prog.pool.exprs.get(aid)
+                let actual = self.view_get(if a.kind == EXPR_INOUT { a.a } else { aid })
+                if actual.owners.len() > 0 || actual.borrows.len() > 0 { v.view = actual }
+                v.worker_safe = self.worker_values.get(aid.to_string()).unwrap_or(false)
+                v.heap_payload = a.kind == EXPR_INOUT && self.persisted_payload(a.a)
+            }
+            child.locals.set(i, v)
+        }
+        let attempt = child.block(it.block_id, child.ret)
+        if attempt.is_err() { return Err("in call to " + it.name + " at line " + child.line.to_string() + ": " + attempt.error().internal_msg) }
+        let result = merge_view(child.return_view(child.view_block, child.ret), child.view_returns)
+        child.view_result(result)?
+        self.view_epochs = child.view_epochs
+        self.view_join_epochs(child.view_exit_epochs)
+        self.view_clock = child.view_clock
+        self.view_cache = child.view_cache
+        self.view_owner_levels = child.view_owner_levels
+        self.view_owner_parents = child.view_owner_parents
+        self.view_owner_roles = child.view_owner_roles
+        self.view_children = child.view_children
+        self.view_cursor_ids = child.view_cursor_ids
+        for i in 0..it.params.len() {
+            let p = self.prog.pool.params.get(it.params.get(i))
+            if p.is_inout || p.name == "self" && p.is_mut && rid >= 0 {
+                let target = if i < n { rid } else { self.prog.pool.exprs.get(args.get(i - n)).a }
+                let update = child.view_updates.get(i.to_string())
+                if update.is_some() {
+                    let changed = update.unwrap()
+                    self.view_assign(target, changed, false)?
+                }
+            }
+        }
+        let mut projected = empty_view()
+        projected.borrows = result.borrows
+        for owner in result.owners {
+            if self.view_owner_levels.get(owner) < child.view_frame { projected.owners.push(owner) }
+        }
+        if cacheable {
+            let mut complete = true
+            let mut memo = ViewMemo { owners: List.new(), borrows: List.new(), mutations: List.new(), closed: List.new(), child_mutations: List.new(), child_closed: List.new() }
+            for owner in projected.owners {
+                let i = self.view_key_index(ids, owner)
+                if i >= 0 { memo.owners.push(i) } else { complete = false }
+            }
+            for origin in projected.borrows {
+                let i = self.view_key_index(ids, origin.owner)
+                if i >= 0 { memo.borrows.push(i) } else { complete = false }
+            }
+            for i in 0..ids.len() {
+                let id = ids.get(i).to_string()
+                let epoch = self.view_epochs.get(id).unwrap_or(0)
+                if saved_epochs.get(id).unwrap_or(0) != epoch {
+                    if epoch % 2 == 1 { memo.closed.push(i) } else { memo.mutations.push(i) }
+                }
+            }
+            if complete && old_clock != self.view_clock {
+                for id in self.view_epochs.keys() {
+                    let epoch = self.view_epochs.get(id).unwrap()
+                    if epoch == saved_epochs.get(id).unwrap_or(0) { continue }
+                    let owner = id.to_int().unwrap()
+                    if self.view_owner_levels.get(owner) >= child.view_frame || self.view_key_index(ids, owner) >= 0 { continue }
+                    let path = self.view_relative_owner(ids, owner)
+                    if path != "" {
+                        if epoch % 2 == 1 { memo.child_closed.push(path) } else { memo.child_mutations.push(path) }
+                    }
+                }
+            }
+            if complete { self.view_cache.set(key, memo) }
+        }
+        projected
+    }
+
+    fn view_indirect(mut self, rid: Int, typ: String, args: List[Int]) -> ViewInfo ! String {
+        let rec = self.view_get(rid)
+        self.view_check(rec)?
+        let arguments = self.view_args(args)?
+        if arguments.borrows.len() > 0 { return Err("cannot pass a borrowed view to an indirect call") }
+        self.view_invalidate(merge_view(rec, arguments).owners, false)
+        if self.view_can_return_loan(typ) && (rec.owners.len() > 0 || rec.borrows.len() > 0) {
+            return self.view_from(rid, rec)
+        }
+        empty_view()
+    }
+
+    fn return_view(self, info: ViewInfo, t: String) -> ViewInfo {
+        self.owned_view(t, info)
+    }
+
+    fn view_result(mut self, info: ViewInfo) -> Unit ! String {
+        if info.owners.len() > 0 {
+            for binding in self.locals {
+                let kind = self.view_owner_kind(binding.ty)
+                if binding.view_level > self.view_frame || (kind != "buf" && kind != "txn" && kind != "cursor") { continue }
+                if binding.view.owners.len() > 0 && info.owners.get(0) == binding.view.owners.get(0) {
+                    return Err("cannot transfer a borrowed view owner out of its caller")
+                }
+            }
+        }
+        for borrow in info.borrows {
+            if self.view_frame == 0 || self.view_owner_levels.get(borrow.owner) >= self.view_frame {
+                return Err("borrowed view cannot be returned; use .copy()")
+            }
+        }
+        self.view_returns = merge_view(self.view_returns, info)
+        for key in self.view_epochs.keys() {
+            let epoch = self.view_epochs.get(key).unwrap()
+            if epoch > self.view_exit_epochs.get(key).unwrap_or(0) { self.view_exit_epochs.set(key, epoch) }
+        }
+    }
+
+    fn view_clone_map(self, source: Map[String, Int]) -> Map[String, Int] {
+        let mut out: Map[String, Int] = Map.new()
+        for key in source.keys() { out.set(key, source.get(key).unwrap()) }
+        out
+    }
+
+    fn view_clone_locals(self, source: List[Binding]) -> List[Binding] {
+        let mut out: List[Binding] = List.new()
+        for binding in source { out.push(binding) }
+        out
+    }
+
+    fn view_join_epochs(mut self, first: Map[String, Int]) {
+        for owner in first.keys() {
+            let epoch = first.get(owner).unwrap()
+            let other = self.view_epochs.get(owner).unwrap_or(0)
+            let latest = deeper(epoch, other)
+            let joined = if latest % 2 == 0 && (epoch % 2 == 1 || other % 2 == 1) { latest + 1 } else { latest }
+            if joined != other { self.view_epochs.set(owner, joined) }
+        }
+    }
+
+    fn view_join_locals(mut self, first: List[Binding]) {
+        for i in 0..self.locals.len() {
+            let v = self.locals.get(i)
+            let alt = first.get(i)
+            if v.view_drop != alt.view_drop || v.view_moved != alt.view_moved || v.affine_moved != alt.affine_moved {
+                let mut binding = self.locals.get(i)
+                binding.view_drop = v.view_drop || alt.view_drop
+                binding.view_moved = v.view_moved || alt.view_moved
+                binding.affine_moved = v.affine_moved || alt.affine_moved
+                self.locals.set(i, binding)
+            }
+            if self.arena_depth > 0 {
+                let mut joined = self.locals.get(i)
+                joined.region = deeper(v.region, alt.region)
+                joined.oldest_region = shallower(v.oldest_region, alt.oldest_region)
+                self.locals.set(i, joined)
+            }
+            let mut merged = self.locals.get(i)
+            merged.worker_safe = v.worker_safe && alt.worker_safe
+            self.locals.set(i, merged)
+            self.view_bind(i, merge_view(v.view, alt.view))
+        }
+    }
+
+    // The loop head accumulates possible aliases. Two epochs of the same owner
+    // are equivalent here if both views are live, or both are already stale.
+    fn loop_head_changed(self, head: List[Binding], epochs: Map[String, Int]) -> Bool {
+        for i in 0..head.len() {
+            let before = head.get(i)
+            let after = self.locals.get(i)
+            if before.region != after.region || before.oldest_region != after.oldest_region ||
+               before.view_moved != after.view_moved || before.affine_moved != after.affine_moved ||
+               before.view_drop != after.view_drop || before.worker_safe != after.worker_safe { return true }
+            for owner in after.view.owners {
+                let key = owner.to_string()
+                if self.view_key_index(before.view.owners, owner) < 0 {
+                    for b in self.locals {
+                        for loan in b.view.borrows { if loan.owner == owner { return true } }
+                    }
+                } else if self.view_epochs.get(key).unwrap_or(0) % 2 != epochs.get(key).unwrap_or(0) % 2 { return true }
+            }
+            for b in after.view.borrows {
+                let key = b.owner.to_string()
+                let live = b.epoch == self.view_epochs.get(key).unwrap_or(0)
+                let mut known = false
+                for old in before.view.borrows {
+                    if old.owner == b.owner && (old.epoch == epochs.get(key).unwrap_or(0)) == live { known = true; break }
+                }
+                if !known { return true }
+            }
+        }
+        false
+    }
+
+    fn check_loop(mut self, bid: Int, condition: Int, iteration: ViewInfo) -> Unit ! String {
+        let mut pass = 0
+        let outer_exits = self.loop_exits
+        self.loops += 1
+        while true {
+            self.loop_exits = List.new()
+            let head = self.view_clone_locals(self.locals)
+            let epochs = self.view_clone_map(self.view_epochs)
+            let clock = self.view_clock
+            let changed = self.view_changed
+            if pass > 0 && condition >= 0 { self.expr(condition, "Bool")? }
+            let body = self.block(bid, "")?
+            let mut back_edge = body != "Never"
+            if !back_edge {
+                self.locals = self.view_clone_locals(head)
+                self.view_epochs = self.view_clone_map(epochs)
+            }
+            for exit in self.loop_exits {
+                if !exit.continuing { continue }
+                self.view_join_epochs(exit.epochs)
+                self.view_join_locals(exit.locals)
+                back_edge = true
+            }
+            self.view_check(iteration)?
+            self.view_join_locals(head)
+            if !back_edge || (self.arena_depth == 0 && self.view_clock == clock && self.view_changed == changed) || !self.loop_head_changed(head, epochs) {
+                for exit in self.loop_exits {
+                    if exit.continuing { continue }
+                    self.view_join_epochs(exit.epochs)
+                    self.view_join_locals(exit.locals)
+                }
+                break
+            }
+            pass += 1
+            if pass > head.len() + 2 { return Err("borrowed view owner changes across loop iterations; use .copy() before carrying the view") }
+        }
+        self.loops -= 1
+        self.loop_exits = outer_exits
+    }
+
+    fn index(mut self) {
+        let mut modules: Map[String, Int] = Map.new()
+        for mi in 0..self.prog.mods.len() {
+            let lm = self.prog.mods.get(mi)
+            modules.set(lm.logical_name, mi)
+            let mn = self.prog.pool.modules.get(lm.mod_id)
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                self.owners.set(iid, mi)
+                if it.kind != ITEM_IMPL && it.kind != ITEM_TEST {
+                    self.names.set(scoped(mi, it.name), iid)
+                }
+                if it.kind == ITEM_STRUCT || it.kind == ITEM_ENUM || it.kind == ITEM_OPAQUE_TYPE {
+                    self.nominal.set(self.nominal_ty(iid), iid)
+                }
+            }
+            for imp_id in mn.imports {
+                let imp = self.prog.pool.imports.get(imp_id)
+                let target = modules.get(imp.path.join(".")).unwrap()
+                let alias = if imp.alias == "" { imp.path.get(imp.path.len() - 1) } else { imp.alias }
+                let imported = self.prog.pool.modules.get(self.prog.mods.get(target).mod_id)
+                for iid in imported.items {
+                    let it = self.prog.pool.items.get(iid)
+                    if !it.is_pub || it.kind == ITEM_IMPL || it.kind == ITEM_TEST { continue }
+                    self.names.set(scoped(mi, alias + "." + it.name), iid)
+                    let k = scoped(mi, it.name)
+                    if !self.names.has(k) { self.names.set(k, iid) }
+                }
+            }
+            for iid in mn.items {
+                let it = self.prog.pool.items.get(iid)
+                if it.kind == ITEM_IMPL {
+                    let owner = self.names.get(scoped(mi, it.name))
+                    if owner.is_some() {
+                        for mid in it.methods {
+                            self.owners.set(mid, mi)
+                            self.methods.set(self.nominal_ty(owner.unwrap()) + "." + self.prog.pool.items.get(mid).name, mid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn nominal_ty(self, iid: Int) -> String {
+        let it = self.prog.pool.items.get(iid)
+        let prefix = if it.kind == ITEM_STRUCT { "Struct:" } else if it.kind == ITEM_ENUM { "Enum:" } else { "Opaque:" }
+        prefix + self.prog.mods.get(self.owners.get(iid)).c_prefix + sanitize_ident(it.name)
+    }
+
+    fn resolve(self, mi: Int, tid: Int) -> String ! String {
+        if tid < 0 { return "Unit" }
+        let t = self.prog.pool.types.get(tid)
+        if t.kind == TY_UNIT { return "Unit" }
+        let mut args: List[String] = List.new()
+        for id in t.args { args.push(self.resolve(mi, id)?) }
+        if t.kind == TY_FN { return ty_make_fn(args, self.resolve(mi, t.ret)?) }
+        if t.kind == TY_TUPLE { return ty_make_tuple(args) }
+        let n = t.name
+        if n == "List" || n == "Vec" || n == "Set" || n == "HeapSet" || n == "Option" || n == "Result" || n == "Box" || n == "Shared" || n == "Own" || n == "Weak" || n == "Frozen" || n == "Mutex" || n == "RwLock" || n == "MutexGuard" || n == "RwReadGuard" || n == "RwWriteGuard" {
+            if args.len() != 1 { return Err("expected one type argument for " + n) }
+            if n == "List" && self.affine(args.get(0)) { return Err("List cannot contain affine elements; use Vec") }
+            if n == "Set" || n == "HeapSet" {
+                let elem = args.get(0)
+                if elem != "Int" && elem != "String" && !(n == "HeapSet" && (ty_is_opt_handle("Option:" + elem) || ty_is_opt_handle(elem))) {
+                    return Err("invalid " + n + " element type")
+                }
+            }
+            return n + ":" + args.get(0)
+        }
+        if n == "Map" || n == "HeapMap" {
+            if args.len() != 2 || (args.get(0) != "Int" && args.get(0) != "String") { return Err("expected Int or String map key and a value type") }
+            if n == "Map" && self.affine(args.get(1)) { return Err("Map cannot contain affine values; use HeapMap") }
+            let prefix = if args.get(0) == "Int" { n.replace("Map", "IntMap") } else { n }
+            return prefix + ":" + args.get(1)
+        }
+        if args.len() > 0 { return Err("unexpected type arguments on " + n) }
+        if n == "Int" || n == "Int32" || n == "Int64" { return "Int" }
+        if n == "Float" || n == "Float64" { return "Float" }
+        if n == "Byte" || n == "UInt8" { return "Byte" }
+        if n == "Error" || n == "Err" { return "Err" }
+        if n == "Bool" || n == "Unit" || n == "String" || n == "Bytes" || n == "Buf" { return n }
+        let iid = self.names.get(scoped(mi, n))
+        if iid.is_some() {
+            let k = self.prog.pool.items.get(iid.unwrap()).kind
+            if k == ITEM_STRUCT || k == ITEM_ENUM || k == ITEM_OPAQUE_TYPE { return self.nominal_ty(iid.unwrap()) }
+        }
+        Err("unknown type '" + n + "'")
+    }
+
+    fn unsafe_fn(self, item: ItemNode) -> Bool {
+        for aid in item.attrs { if self.prog.pool.attrs.get(aid).name == "unsafe" { return true } }
+        false
+    }
+
+    fn sig(self, iid: Int, receiver: String) -> String ! String {
+        let mi = self.owners.get(iid)
+        let it = self.prog.pool.items.get(iid)
+        let mut params: List[String] = List.new()
+        for pid in it.params {
+            let p = self.prog.pool.params.get(pid)
+            let t = if p.name == "self" && p.ty_id < 0 { receiver } else { self.resolve(mi, p.ty_id)? }
+            params.push(if p.is_inout { "inout:" + t } else { t })
+        }
+        let ret = self.resolve(mi, it.ret_ty)?
+        ty_make_fn(params, if it.is_fallible { "Result:" + ret } else { ret })
+    }
+
+    fn local(self, name: String) -> Option[Binding] {
+        let mut i = self.locals.len() - 1
+        while i >= 0 {
+            let v = self.locals.get(i)
+            if v.name == name { return v }
+            i -= 1
+        }
+        None
+    }
+
+    fn bind(mut self, name: String, ty: String, writable: Bool) {
+        let mut vt = ty
+        while ty_is_opt(vt) || ty_is_res(vt) || ty_is_box(vt) { vt = ty_inner(vt) }
+        let mut view = empty_view()
+        if self.view_has_owner(vt) { view.owners.push(self.view_new_owner(self.view_owner_kind(vt))) }
+        self.locals.push(Binding { storage_depth: self.arena_depth, region: 0, view: view, view_level: self.view_level, view_inout: false, view_drop: false, view_moved: false, name: name, ty: ty, writable: writable })
+    }
+
+    // Keep the drop bit in step with the emitter's ownership transfer points.
+    fn view_owned_initializer(self, eid: Int) -> Bool {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let binding = self.local(e.s1)
+            if binding.is_none() { return false }
+            return binding.unwrap().view_drop
+        }
+        if e.kind == EXPR_INDEX || e.kind == EXPR_FIELD { return false }
+        if e.kind == EXPR_CALL {
+            let cal = self.prog.pool.exprs.get(e.a)
+            if cal.kind == EXPR_FIELD && (cal.s1 == "get" || cal.s1 == "get_or") { return false }
+        }
+        true
+    }
+
+    fn view_mark_moved(mut self, eid: Int) {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let mut i = self.locals.len() - 1
+            while i >= 0 {
+                let mut binding = self.locals.get(i)
+                if binding.name == e.s1 {
+                    if binding.view_drop {
+                        binding.view_drop = false
+                        let kind = self.view_owner_kind(binding.ty)
+                        binding.view_moved = kind == "buf" || kind == "txn" || kind == "cursor"
+                        self.locals.set(i, binding)
+                    }
+                    break
+                }
+                i -= 1
+            }
+        } else if e.kind == EXPR_STRUCT_LIT || e.kind == EXPR_TUPLE_LIT {
+            for kid in e.kids { self.view_mark_moved(kid) }
+        } else if e.kind == EXPR_CALL && e.kids.len() == 1 {
+            let cal = self.prog.pool.exprs.get(e.a)
+            if cal.kind == EXPR_IDENT && (cal.s1 == "ok" || cal.s1 == "Some") { self.view_mark_moved(e.kids.get(0)) }
+        }
+    }
+
+    fn view_stable_receiver(self, eid: Int) -> Bool {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT { return self.local(e.s1).is_some() }
+        if e.kind == EXPR_FIELD || e.kind == EXPR_INDEX { return self.view_stable_receiver(e.a) }
+        if e.kind == EXPR_COALESCE { return self.view_stable_receiver(e.a) && self.view_stable_receiver(e.b) }
+        if e.kind == EXPR_CALL {
+            let cal = self.prog.pool.exprs.get(e.a)
+            if cal.kind == EXPR_FIELD && (cal.s1 == "get" || cal.s1 == "get_or" || cal.s1 == "unwrap" || cal.s1 == "unbox") {
+                return self.view_stable_receiver(cal.a)
+            }
+        }
+        false
+    }
+
+    fn view_from(self, rid: Int, info: ViewInfo) -> ViewInfo ! String {
+        if !self.view_stable_receiver(rid) { return Err("cannot borrow a view from a temporary owner; bind it first") }
+        self.view_borrow(info)
+    }
+
+    fn view_drop_locals(mut self, depth: Int, escaping: ViewInfo) {
+        for i in depth..self.locals.len() {
+            let b = self.locals.get(i)
+            let kind = self.view_owner_kind(b.ty)
+            if !self.affine(b.ty) && kind == "" && !ty_is_struct(b.ty) { continue }
+            if !b.view_drop || b.view.owners.len() == 0 { continue }
+            let primary = b.view.owners.get(0)
+            let mut moved = false
+            for owner in escaping.owners { if owner == primary { moved = true; break } }
+            if !moved { self.view_end(b.view.owners, kind == "cursor", kind == "txn" || kind == "cursor" || kind == "buf" || kind == "file") }
+        }
+    }
+
+    fn restore(mut self, depth: Int) {
+        while self.locals.len() > depth { let _ = self.locals.pop() }
+    }
+
+    fn require(self, want: String, got: String, eid: Int) -> Unit ! String {
+        if want == "" || want == got || got == "Never" { return }
+        if want == "Int" && got == "Byte" { return }
+        if want == "Byte" && got == "Int" && eid >= 0 {
+            let e = self.prog.pool.exprs.get(eid)
+            if e.kind == EXPR_INT && e.i1 >= 0 && e.i1 <= 255 { return }
+        }
+        if (ty_is_opt(want) && !ty_is_opt(got)) || (ty_is_res(want) && !ty_is_res(got)) {
+            return self.require(ty_inner(want), got, eid)
+        }
+        Err("type mismatch: expected " + want + ", got " + got)
+    }
+
+    fn expr(mut self, eid: Int, want: String) -> String ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        self.line = e.line
+        if self.view_expr.len() > 0 { self.view_expr.remove(eid.to_string()) }
+        let _ = self.worker_values.remove(eid.to_string())
+        let t = self.infer(e, want, eid)?
+        self.expr_types.set(eid, t)
+        let info = self.view_data(eid, t, self.view_get(eid), if e.kind == EXPR_IDENT { e.s1 } else { "" })?
+        if info.borrows.len() > 0 && self.arc_handle(t) {
+            if e.kind == EXPR_INDEX || e.kind == EXPR_FIELD || e.kind == EXPR_CALL {
+                self.prog.lambda_types.set("borrowed-shared:" + eid.to_string(), "yes")
+            }
+        }
+        if e.kind == EXPR_LAMBDA { self.prog.lambda_types.set(eid.to_string(), t) }
+        self.line = e.line
+        if self.arena_depth > 0 {
+            self.expr_types.set(eid, t)
+            let r = self.expr_region(e, t)?
+            self.expr_regions.set(eid, r)
+            self.expr_oldest.set(eid, self.expr_oldest_region(e, r)?)
+        }
+        self.require(want, t, eid)?
+        if want != "" && t != "Never" { return want }
+        t
+    }
+
+    fn ty_uses_arena(self, t: String) -> Bool ! String {
+        self.arena_type(t, false)
+    }
+
+    // A by-value Buf or Box can still write through to its caller's arena.
+    fn arena_type(self, t: String, mutable_alias: Bool) -> Bool ! String {
+        let mut seen: Map[String, Bool] = Map.new()
+        self.arena_type_rec(t, mutable_alias, inout seen)
+    }
+
+    fn arena_type_rec(self, t: String, mutable_alias: Bool, inout seen: Map[String, Bool]) -> Bool ! String {
+        if t == "Buf" || ty_is_fn(t) || ty_is_box(t) { return true }
+        if !mutable_alias && (t == "String" || t == "Bytes" || t == "Err" || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_set(t) || ty_is_res(t)) { return true }
+        if ty_is_opt(t) || ty_is_res(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) { return self.arena_type_rec(ty_inner(t), mutable_alias, inout seen) }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.arena_type_rec(elem, mutable_alias, inout seen)? { return true } }
+        }
+        if ty_is_struct(t) || ty_is_enum(t) {
+            if seen.has(t) { return false }
+            seen.set(t, true)
+            let iid = self.nominal.get(t).unwrap()
+            let mi = self.owners.get(iid)
+            let it = self.prog.pool.items.get(iid)
+            for fid in it.fields {
+                if self.arena_type_rec(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, mutable_alias, inout seen)? { return true }
+            }
+            for vid in it.variants {
+                for fid in self.prog.pool.variants.get(vid).fields {
+                    if self.arena_type_rec(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, mutable_alias, inout seen)? { return true }
+                }
+            }
+        }
+        false
+    }
+
+    fn shared_can_own(self, t: String) -> Bool ! String {
+        let mut seen: Map[String, Bool] = Map.new()
+        self.persistable(t, inout seen)
+    }
+
+    fn persistable(self, t: String, inout seen: Map[String, Bool]) -> Bool ! String {
+        if t == "Buf" || ty_is_fn(t) || ty_is_box(t) || ty_is_list(t) || ty_is_map(t) || ty_is_int_map(t) || ty_is_set(t) { return false }
+        if ty_is_opt(t) || ty_is_res(t) { return self.persistable(ty_inner(t), inout seen) }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if !self.persistable(elem, inout seen)? { return false } }
+        }
+        if (ty_is_struct(t) || ty_is_enum(t)) && !seen.has(t) {
+            seen.set(t, true)
+            let iid = self.nominal.get(t).unwrap()
+            let mi = self.owners.get(iid)
+            let item = self.prog.pool.items.get(iid)
+            for fid in item.fields {
+                if !self.persistable(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, inout seen)? { return false }
+            }
+            for vid in item.variants {
+                for fid in self.prog.pool.variants.get(vid).fields {
+                    if !self.persistable(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?, inout seen)? { return false }
+                }
+            }
+        }
+        true
+    }
+
+    fn region(self, eid: Int) -> Int {
+        if eid < 0 { return 0 }
+        self.expr_regions.get(eid)
+    }
+
+    fn tail_region(self, bid: Int) -> Int {
+        if bid < 0 { return 0 }
+        self.region(self.prog.pool.blocks.get(bid).tail)
+    }
+
+    fn expr_region(self, e: ExprNode, t: String) -> Int ! String {
+        let k = e.kind
+        if !self.ty_uses_arena(t)? || k == EXPR_STR { return 0 }
+        if k == EXPR_IDENT {
+            let local = self.local(e.s1)
+            return if local.is_some() { local.unwrap().region } else { 0 }
+        }
+        if k == EXPR_FIELD || k == EXPR_INDEX || k == EXPR_TRY { return self.region(e.a) }
+        if k == EXPR_ARENA || k == EXPR_BLOCK || k == EXPR_UNSAFE { return self.tail_region(e.a) }
+        if k == EXPR_IF || k == EXPR_IF_LET { return deeper(self.tail_region(e.b), self.tail_region(e.c)) }
+        if k == EXPR_COALESCE { return deeper(self.region(e.a), self.region(e.b)) }
+        let mut r = 0
+        if k == EXPR_MATCH {
+            for aid in e.kids { r = deeper(r, self.region(self.prog.pool.arms.get(aid).body_expr)) }
+            return r
+        }
+        if k == EXPR_CALL || k == EXPR_TUPLE_LIT || k == EXPR_STRUCT_LIT {
+            for kid in e.kids { r = deeper(r, self.region(kid)) }
+            if k == EXPR_TUPLE_LIT { return r }
+            if k == EXPR_CALL {
+                let callee = self.prog.pool.exprs.get(e.a)
+                if callee.kind == EXPR_IDENT {
+                    let n = callee.s1
+                    if n == "Some" || n == "Ok" || n == "ok" || n == "Err" || n == "err" || n == "http_err" || n == "http_error" || n == "internal_error" { return r }
+                }
+                if callee.kind == EXPR_FIELD {
+                    let m = callee.s1
+                    let rec = self.expr_types.get(callee.a)
+                    if ((rec == "String" || rec == "Bytes") && (m == "slice" || m == "trim" || m == "as_str" || m == "as_bytes")) ||
+                       ((ty_is_list(rec) || ty_is_vec_like(rec) || ty_is_map(rec) || ty_is_int_map(rec)) && m == "get") ||
+                       ((ty_is_res(rec) || ty_is_opt(rec)) && (m == "unwrap" || m == "error" || m == "unwrap_or")) ||
+                       (rec == "Buf" && (m == "finish" || m == "finish_bytes")) {
+                        return if m == "unwrap_or" { deeper(self.region(callee.a), r) } else { self.region(callee.a) }
+                    }
+                }
+            }
+        }
+        self.arena_depth
+    }
+
+    fn oldest(self, eid: Int) -> Int {
+        if eid < 0 { return self.arena_depth }
+        self.expr_oldest.get(eid)
+    }
+
+    fn expr_oldest_region(self, e: ExprNode, r: Int) -> Int ! String {
+        if e.kind == EXPR_IDENT {
+            let local = self.local(e.s1)
+            if local.is_some() { return local.unwrap().oldest_region }
+        }
+        if e.kind == EXPR_FIELD || e.kind == EXPR_INDEX || e.kind == EXPR_TRY { return self.oldest(e.a) }
+        if e.kind == EXPR_IF || e.kind == EXPR_IF_LET {
+            if e.c >= 0 {
+                return shallower(self.oldest(self.prog.pool.blocks.get(e.b).tail), self.oldest(self.prog.pool.blocks.get(e.c).tail))
+            }
+        }
+        if e.kind == EXPR_MATCH {
+            let mut bound = r
+            for aid in e.kids { bound = shallower(bound, self.oldest(self.prog.pool.arms.get(aid).body_expr)) }
+            return bound
+        }
+        if e.kind == EXPR_BLOCK || e.kind == EXPR_ARENA || e.kind == EXPR_UNSAFE {
+            return self.oldest(self.prog.pool.blocks.get(e.a).tail)
+        }
+        if e.kind == EXPR_COALESCE { return shallower(self.oldest(e.a), self.oldest(e.b)) }
+        if e.kind == EXPR_CALL || e.kind == EXPR_STRUCT_LIT || e.kind == EXPR_LIST_LIT || e.kind == EXPR_TUPLE_LIT {
+            let mut bound = r
+            if e.kind == EXPR_CALL {
+                let callee = self.prog.pool.exprs.get(e.a)
+                if callee.kind == EXPR_FIELD {
+                    if self.arena_type(self.expr_types.get(callee.a), true)? { bound = shallower(bound, self.oldest(callee.a)) }
+                }
+            }
+            for kid in e.kids {
+                if self.arena_type(self.expr_types.get(kid), true)? { bound = shallower(bound, self.oldest(kid)) }
+            }
+            return bound
+        }
+        r
+    }
+
+    fn check_alias_argument(self, eid: Int, t: String) -> Unit ! String {
+        if self.arena_depth == 0 || self.oldest(eid) >= self.arena_depth { return }
+        if self.arena_type(t, true)? {
+            return Err("outer arena reference could be mutated by this call")
+        }
+    }
+
+    fn bind_regions(mut self, start: Int, source: Int) -> Unit ! String {
+        if self.arena_depth == 0 { return }
+        for i in start..self.locals.len() {
+            let mut v = self.locals.get(i)
+            if self.ty_uses_arena(v.ty)? {
+                v.region = self.region(source)
+                v.oldest_region = self.oldest(source)
+                self.locals.set(i, v)
+            }
+        }
+    }
+
+    fn check_region_write(self, eid: Int) -> Unit ! String {
+        if self.arena_depth == 0 { return }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_INDEX {
+            if ty_is_list(self.expr_types.get(e.a)) && self.oldest(e.a) < self.arena_depth {
+                return Err("cannot mutate an outer List in an inner arena")
+            }
+        }
+        if e.kind == EXPR_INDEX || e.kind == EXPR_FIELD { self.check_region_write(e.a)? }
+    }
+
+    fn assign_region(mut self, s: StmtNode, ty: String) -> Unit ! String {
+        if self.arena_depth == 0 { return }
+        self.check_region_write(s.target_id)?
+        let e = self.prog.pool.exprs.get(s.target_id)
+        let r = if s.op == 2 && (ty == "String" || ty == "Bytes") { self.arena_depth } else { self.region(s.expr_id) }
+        if e.kind == EXPR_IDENT {
+            let mut i = self.locals.len() - 1
+            while i >= 0 {
+                let mut v = self.locals.get(i)
+                if v.name == e.s1 {
+                    if r > v.storage_depth { return Err("arena value escapes through assignment to '" + v.name + "'") }
+                    v.region = deeper(v.region, r)
+                    v.oldest_region = shallower(v.oldest_region, self.oldest(s.expr_id))
+                    self.locals.set(i, v)
+                    break
+                }
+                i -= 1
+            }
+        } else {
+            let rec = self.expr_types.get(e.a)
+            if self.heap_payload_bytes(ty) && self.persisted_payload(e.a) { return }
+            if (ty == "String" || ty == "Bytes") && ty_is_vec_like(rec) { return }
+            self.check_alias_argument(s.expr_id, ty)?
+            if r > self.oldest(e.a) { return Err("arena value escapes through assignment into an outer container") }
+        }
+    }
+
+    fn writable(self, eid: Int) -> Unit ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT {
+            let v = self.local(e.s1)
+            if v.is_none() { return Err("unknown binding " + e.s1) }
+            let b = v.unwrap()
+            if !b.writable { return Err("immutable binding '" + e.s1 + "'") }
+            if self.affine(b.ty) && (!b.view_inout && b.affine_param || b.affine_loan) {
+                return Err("cannot replace borrowed affine binding '" + e.s1 + "'")
+            }
+        } else if e.kind != EXPR_FIELD && e.kind != EXPR_INDEX { return Err("expected assignable expression") }
+    }
+
+    // Omitted fields are zero-initialized. An opaque value has no Keel
+    // initializer, including when embedded in another value type.
+    fn needs_initializer(self, t: String, visiting: List[String]) -> Bool ! String {
+        if guard_type(t) || lock_type(t) || t.starts_with("Frozen:") || t.starts_with("Opaque:") || t.starts_with("Own:") || t.starts_with("Weak:") || ty_is_shared(t) || ty_is_vec(t) || ty_is_hmap_like(t) || ty_is_hset_like(t) { return true }
+        if ty_is_tuple(t) {
+            for elem in ty_tuple_elems(t) { if self.needs_initializer(elem, visiting)? { return true } }
+        }
+        if !ty_is_struct(t) && !ty_is_enum(t) { return false }
+        for ancestor in visiting { if ancestor == t { return Err("recursive value type " + t) } }
+        let mut path = visiting
+        path.push(t)
+        let iid = self.nominal.get(t).unwrap()
+        let it = self.prog.pool.items.get(iid)
+        let mut fields = it.fields
+        if ty_is_enum(t) && it.variants.len() > 0 { fields = self.prog.pool.variants.get(it.variants.get(0)).fields }
+        for fid in fields {
+            let f = self.prog.pool.fields.get(fid)
+            if self.needs_initializer(self.resolve(self.owners.get(iid), f.ty_id)?, path)? { return true }
+        }
+        false
+    }
+
+    fn field(self, ty: String, name: String) -> String ! String {
+        let mut t = if self.projected(ty) || ty_is_box(ty) || ty.starts_with("Own:") { ty_inner(ty) } else { ty }
+        if ty.starts_with("Frozen:") {
+            while t.starts_with("Own:") { t = ty_inner(t) }
+        }
+        if ty_is_struct(t) {
+            let iid = self.nominal.get(t).unwrap()
+            for fid in self.prog.pool.items.get(iid).fields {
+                let f = self.prog.pool.fields.get(fid)
+                if f.name == name {
+                    let ft = self.resolve(self.owners.get(iid), f.ty_id)?
+                    if !f.is_pub && ft.starts_with("Opaque:") && self.current != self.owners.get(iid) { return Err("private opaque field '" + name + "'") }
+                    return ft
+                }
+            }
+        } else if ty_is_tuple(t) {
+            let i = name.to_int().unwrap_or(-1)
+            let elems = ty_tuple_elems(t)
+            if i >= 0 && i < elems.len() { return elems.get(i) }
+        } else if t == "Err" {
+            if name == "http_status" { return "Int" }
+            if name == "code" || name == "public_msg" || name == "internal_msg" || name == "message" { return "String" }
+        }
+        Err("unknown field '" + name + "' on " + ty)
+    }
+
+    fn path(self, eid: Int) -> String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_IDENT { return e.s1 }
+        if e.kind == EXPR_FIELD { return self.path(e.a) + "." + e.s1 }
+        ""
+    }
+
+    fn variant(self, t: String, name: String) -> Int ! String {
+        if ty_is_enum(t) {
+            for vid in self.prog.pool.items.get(self.nominal.get(t).unwrap()).variants {
+                if self.prog.pool.variants.get(vid).name == name { return vid }
+            }
+        }
+        Err("unknown variant '" + name + "' on " + t)
+    }
+
+    fn writable_guard_base(self, eid: Int) -> Int {
+        let t = self.expr_types.get(eid)
+        if t.starts_with("MutexGuard:") || t.starts_with("RwWriteGuard:") { return eid }
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_FIELD || e.kind == EXPR_INDEX { return self.writable_guard_base(e.a) }
+        return -1
+    }
+
+    fn inout_region(mut self, eid: Int, ty: String) -> Unit ! String {
+        let e = self.prog.pool.exprs.get(eid)
+        if e.kind == EXPR_FIELD && (ty == "String" || ty == "Bytes") && self.persisted_payload(e.a) {
+            let base = self.writable_guard_base(e.a)
+            if base < 0 { return Err("cannot pass a heap-owned string field as inout") }
+            let part = self.view_projection(self.view_get(base), "guard-payload", self.expr_types.get(base))
+            self.view_invalidate(part.owners, false)
+            // The call sees the current slot, not a loan to its former contents.
+            self.view_expr.remove(eid.to_string())
+            return
+        }
+        if self.arena_depth == 0 { return }
+        self.check_region_write(eid)?
+        if !self.ty_uses_arena(ty)? { return }
+        if e.kind == EXPR_IDENT {
+            let mut i = self.locals.len() - 1
+            while i >= 0 {
+                let mut v = self.locals.get(i)
+                if v.name == e.s1 {
+                    if v.storage_depth < self.arena_depth { return Err("cannot pass an outer arena binding as inout") }
+                    self.check_alias_argument(eid, ty)?
+                    // The callee may replace even a static literal with a fresh value.
+                    v.region = self.arena_depth
+                    self.locals.set(i, v)
+                    return
+                }
+                i -= 1
+            }
+        }
+        if self.oldest(eid) < self.arena_depth { return Err("cannot pass outer arena storage as inout") }
+    }
+
+    fn arguments(mut self, args: List[Int], params: List[String], offset: Int) -> Unit ! String {
+        if args.len() != params.len() - offset {
+            return Err("expected " + (params.len() - offset).to_string() + " arguments, got " + args.len().to_string())
+        }
+        for i in 0..args.len() {
+            let t = params.get(i + offset)
+            let arg = self.prog.pool.exprs.get(args.get(i))
+            if t.starts_with("inout:") {
+                if arg.kind != EXPR_INOUT { return Err("expected inout argument") }
+                self.writable(arg.a)?
+                let target = self.assign_target
+                self.assign_target = arg.a
+                let actual = self.expr(arg.a, "")?
+                self.assign_target = target
+                if self.readonly_lvalue(arg.a) {
+                    return Err("cannot pass a read-only projection as inout")
+                }
+                self.inout_region(arg.a, actual)?
+                if ty_inner(t) != actual { return Err("inout type mismatch: expected " + ty_inner(t) + ", got " + actual) }
+            } else { let _ = self.expr(args.get(i), t)? }
+        }
+    }
+
+    fn constructor(mut self, ty: String, name: String, args: List[Int]) -> String ! String {
+        let v = self.prog.pool.variants.get(self.variant(ty, name)?)
+        let mi = self.owners.get(self.nominal.get(ty).unwrap())
+        let mut ps: List[String] = List.new()
+        for fid in v.fields { ps.push(self.resolve(mi, self.prog.pool.fields.get(fid).ty_id)?) }
+        self.arguments(args, ps, 0)?
+        for arg in args { self.affine_take(arg)? }
+        ty
+    }
+
+    fn named_call(mut self, iid: Int, receiver: String, args: List[Int], offset: Int) -> String ! String {
+        let it = self.prog.pool.items.get(iid)
+        if self.unsafe_fn(it) && !self.unsafe_context { return Err("call to @unsafe function '" + it.name + "' requires unsafe block") }
+        if offset == 1 && (it.params.len() == 0 || self.prog.pool.params.get(it.params.get(0)).name != "self") { return Err("expected instance method") }
+        let signature = self.sig(iid, receiver)?
+        self.call_arguments(args, ty_fn_params(signature), offset)?
+        ty_fn_ret(signature)
+    }
+
+    fn call_arguments(mut self, args: List[Int], ps: List[String], offset: Int) -> Unit ! String {
+        self.arguments(args, ps, offset)?
+        if self.arena_depth > 0 {
+            for i in 0..args.len() { self.check_alias_argument(args.get(i), ps.get(i + offset))? }
+        }
+    }
+
+    fn pattern(mut self, arm: ArmNode, t: String, info: ViewInfo, loan: Bool) -> String ! String {
+        if arm.pat_kind == PAT_WILD { return "*" }
+        if arm.pat_kind == PAT_IDENT {
+            self.pattern_bind(arm.s_val, t, info, loan)
+            return "*"
+        }
+        if arm.pat_kind == PAT_INT {
+            if !integral(t) || (t == "Byte" && (arm.i_val < 0 || arm.i_val > 255)) {
+                return Err("integer pattern does not match " + t)
+            }
+            return "int:" + arm.i_val.to_string()
+        }
+        if arm.pat_kind == PAT_STR {
+            self.require("String", t, -1)?
+            return "str:" + arm.s_val
+        }
+        if arm.pat_kind == PAT_BOOL {
+            self.require("Bool", t, -1)?
+            return if arm.b_val { "true" } else { "false" }
+        }
+        if arm.pat_kind == PAT_NONE || arm.pat_kind == PAT_SOME {
+            if !ty_is_opt(t) { return Err("option pattern does not match " + t) }
+            if arm.pat_kind == PAT_NONE { return "None" }
+            if arm.s_val != "_" {
+                self.pattern_bind(arm.s_val, ty_inner(t), info, loan)
+            }
+            return "Some"
+        }
+        if arm.pat_kind == PAT_OK || arm.pat_kind == PAT_ERR {
+            if !ty_is_res(t) { return Err("result pattern does not match " + t) }
+            let is_ok = arm.pat_kind == PAT_OK
+            if arm.s_val != "_" {
+                self.pattern_bind(arm.s_val, if is_ok { ty_inner(t) } else { "Err" }, info, loan)
+            }
+            return if is_ok { "Ok" } else { "Err" }
+        }
+        if arm.pat_kind == PAT_ENUM {
+            let vid = self.variant(t, arm.variant)?
+            let iid = self.nominal.get(t).unwrap()
+            if arm.enum_name != "" && self.names.get(scoped(self.current, arm.enum_name)).unwrap_or(-1) != iid {
+                return Err("enum pattern " + arm.enum_name + "." + arm.variant + " does not match " + t)
+            }
+            let v = self.prog.pool.variants.get(vid)
+            if arm.bindings.len() != v.fields.len() {
+                return Err("wrong number of bindings in pattern " + arm.variant)
+            }
+            let mi = self.owners.get(iid)
+            let mut bound: Map[String, Bool] = Map.new()
+            for i in 0..arm.bindings.len() {
+                let name = arm.bindings.get(i)
+                if name == "_" { continue }
+                if bound.has(name) { return Err("duplicate pattern binding '" + name + "'") }
+                bound.set(name, true)
+                let f = self.prog.pool.fields.get(v.fields.get(i))
+                self.pattern_bind(name, self.resolve(mi, f.ty_id)?, info, loan)
+            }
+            return arm.variant
+        }
+        Err("unsupported pattern")
+    }
+
+    fn exhaustive(self, t: String, covered: Map[String, Bool]) -> Unit ! String {
+        if covered.has("*") { return }
+        if ty_is_enum(t) {
+            let it = self.prog.pool.items.get(self.nominal.get(t).unwrap())
+            for vid in it.variants {
+                let name = self.prog.pool.variants.get(vid).name
+                if !covered.has(name) { return Err("non-exhaustive match: missing " + name) }
+            }
+            return
+        }
+        if t == "Bool" && covered.has("true") && covered.has("false") { return }
+        if ty_is_opt(t) && covered.has("None") && covered.has("Some") { return }
+        if ty_is_res(t) && covered.has("Ok") && covered.has("Err") { return }
+        if t == "Byte" && covered.len() == 256 { return }
+        Err("non-exhaustive match on " + t)
+    }
+
+    fn binary(self, op: Int, left: String, right: String) -> String ! String {
+        if op == BOP_AND || op == BOP_OR {
+            if left == "Bool" && right == "Bool" { return "Bool" }
+        } else if op == BOP_ADD && left == "String" && (right == "String" || numeric(right) || right == "Bool") {
+            return "String"
+        } else if op == BOP_ADD && left == "Bytes" && right == "Bytes" {
+            return "Bytes"
+        } else if op >= BOP_EQ && op <= BOP_GTE {
+            if (integral(left) && integral(right)) || (left == right && (numeric(left) || left == "String" || left == "Bytes")) { return "Bool" }
+            if (op == BOP_EQ || op == BOP_NEQ) && left == right && (left == "Bool" || ty_is_shared(left) || ty_is_box(left) || left.starts_with("Opaque:")) { return "Bool" }
+        } else if integral(left) && integral(right) {
+            return "Int"
+        } else if op <= BOP_DIV && left == "Float" && right == "Float" {
+            return "Float"
+        }
+        Err("operator does not accept " + left + " and " + right)
+    }
+
+    fn value(mut self, iid: Int) -> String ! String {
+        let it = self.prog.pool.items.get(iid)
+        if it.kind == ITEM_CONST { return if it.ret_ty < 0 { "Int" } else { self.resolve(self.owners.get(iid), it.ret_ty)? } }
+        if it.kind == ITEM_FN || it.kind == ITEM_EXTERN_FN {
+            if self.worker_boundary(iid) { return Err("worker callback API must be called directly") }
+            if self.unsafe_fn(it) { return Err("@unsafe function cannot be used as a safe function value") }
+            return self.sig(iid, "")
+        }
+        Err("expected value, got type " + it.name)
+    }
+
+    fn builtin(mut self, e: ExprNode, name: String, want: String) -> String ! String {
+        let args = e.kids
+        let n = args.len()
+        let hint = if ty_is_res(want) { ty_inner(want) } else { want }
+        if name == "Some" || name == "Ok" || name == "ok" {
+            let opt = name == "Some"
+            if !opt && n == 0 { return "Result:Unit" }
+            if n != 1 { return Err("expected one argument to " + name) }
+            let inner = if opt && ty_is_opt(hint) { ty_inner(hint) } else if !opt && ty_is_res(want) { hint } else { "" }
+            let t = self.expr(args.get(0), inner)?
+            self.affine_take(args.get(0))?
+            return (if opt { "Option:" } else { "Result:" }) + t
+        }
+        if name == "Err" || name == "err" {
+            if n != 1 { return Err("expected one error argument") }
+            let t = self.expr(args.get(0), "")?
+            if t != "Err" && t != "String" && !ty_is_enum(t) { return Err("invalid error type " + t) }
+            return if ty_is_res(want) { want } else if ty_is_res(self.ret) { self.ret } else { "Result:Unit" }
+        }
+        if name == "str" || name == "println" || name == "eprintln" || name == "print" {
+            if n > 1 || (n == 0 && name != "println") { return Err("wrong number of arguments to " + name) }
+            if n == 1 { let _ = self.expr(args.get(0), "")? }
+            return if name == "str" { "String" } else { "Unit" }
+        }
+        if name == "assert_eq" {
+            if n != 2 { return Err("assert_eq expects two arguments") }
+            let a = self.expr(args.get(0), "")?
+            let b = self.expr(args.get(1), "")?
+            self.binary(BOP_EQ, a, b)?
+            return "Unit"
+        }
+        let mut signature = ""
+        if name == "assert" { signature = if n == 2 { "Fn(Bool,String->Unit)" } else { "Fn(Bool->Unit)" } }
+        if name == "panic" { signature = "Fn(String->Never)" }
+        if name == "internal_error" { signature = "Fn(String->Err)" }
+        if name == "http_error" || name == "http_err" { signature = if n == 4 { "Fn(Int,String,String,String->Err)" } else { "Fn(Int,String,String->Err)" } }
+        if signature != "" {
+            self.arguments(args, ty_fn_params(signature), 0)?
+            return ty_fn_ret(signature)
+        }
+        ""
+    }
+
+    fn static_builtin(mut self, base: String, name: String, args: List[Int], want: String) -> String ! String {
+        let hint = if ty_is_opt(want) || ty_is_res(want) { ty_inner(want) } else { want }
+        if base == "Buf" && name == "new" {
+            if args.len() > 1 { return Err("Buf.new accepts at most one capacity") }
+            if args.len() == 1 { let _ = self.expr(args.get(0), "Int")? }
+            return "Buf"
+        }
+        if name == "new" && (base == "Mutex" || base == "RwLock" || base == "Frozen") {
+            if args.len() != 1 { return Err("expected one argument to " + base + ".new") }
+            let inner = if hint.starts_with(base + ":") { ty_inner(hint) } else { "" }
+            let value = self.expr(args.get(0), inner)?
+            let req = if base == "Frozen" { "freezable" } else { "Sendable" }
+            if !self.transferable(value, req, Map.new())? { return Err(value + " is not " + req) }
+            self.affine_take(args.get(0))?
+            return base + ":" + value
+        }
+        let managed = base == "Shared" || base == "Own" || base == "Weak"
+        if managed && (name == "null" || name == "from_handle") { return Err(base + "." + name + " is not available on managed values; use Option for absence") }
+        if (base == "Box" || base == "Shared" || base == "Own") && name == "new" {
+            if args.len() != 1 { return Err("expected one argument to " + base + ".new") }
+            let inner = if hint.starts_with(base + ":") { ty_inner(hint) } else { "" }
+            let value = self.expr(args.get(0), inner)?
+            if base == "Box" {
+                let mut seen: Map[String, Bool] = Map.new()
+                if self.managed_value(value, inout seen)? { return Err("Box cannot contain a managed value; use Own instead") }
+            }
+            if base == "Shared" && !self.transferable(value, "Syncable", Map.new())? { return Err(value + " is not Syncable") }
+            if (base == "Shared" || base == "Own") && !self.shared_can_own(value)? {
+                return Err(base + " cannot own nested arena storage of type " + value)
+            }
+            self.affine_take(args.get(0))?
+            return base + ":" + value
+        }
+        let seq = base == "List" || base == "Vec"
+        let map = base == "Map" || base == "HeapMap"
+        let set = base == "Set" || base == "HeapSet"
+        if !(seq || map || set || base == "Shared") { return "" }
+        let mut result = base + (if set { ":String" } else { ":Int" })
+        if hint.starts_with(base + ":") || (map && hint.starts_with(base.replace("Map", "IntMap") + ":")) { result = hint }
+        if (seq || map || set) && name == "new" {
+            if args.len() != 0 { return Err("expected zero arguments to " + name) }
+            return result
+        }
+        if seq && name == "with_cap" {
+            if args.len() != 1 { return Err("expected one argument to " + name) }
+            self.expr(args.get(0), "Int")?
+            return result
+        }
+        if seq && name == "filled" {
+            if args.len() != 2 { return Err("expected two arguments to filled") }
+            self.expr(args.get(0), "Int")?
+            let inner = if hint.starts_with(base + ":") { ty_inner(hint) } else { "" }
+            let elem = self.expr(args.get(1), inner)?
+            if self.affine(elem) { return Err("cannot duplicate an affine value in " + base + ".filled") }
+            if base != "List" && elem != "String" && elem != "Bytes" && self.ty_uses_arena(elem)? { return Err("heap container cannot own nested arena storage") }
+            return base + ":" + elem
+        }
+        ""
+    }
+
+    fn call(mut self, e: ExprNode, want: String, eid: Int) -> String ! String {
+        let callee = self.prog.pool.exprs.get(e.a)
+        let p = self.path(e.a)
+        if callee.kind == EXPR_IDENT {
+            let t = self.builtin(e, p, want)?
+            if t != "" {
+                let info = self.view_args(e.kids)?
+                if p == "Some" || p == "Ok" || p == "ok" {
+                    self.view_record(eid, self.view_store_args(e.kids)?)
+                } else if p == "Err" || p == "err" || p == "str" || p == "internal_error" || p == "http_error" || p == "http_err" {
+                    self.view_record(eid, info)
+                }
+                return t
+            }
+        }
+        let decl = self.names.get(scoped(self.current, p))
+        if decl.is_some() && self.local(p).is_none() {
+            let k = self.prog.pool.items.get(decl.unwrap()).kind
+            if k == ITEM_FN || k == ITEM_EXTERN_FN {
+                let t = self.named_call(decl.unwrap(), "", e.kids, 0)?
+                if self.worker_boundary(decl.unwrap()) && !self.worker_values.get(e.kids.get(3).to_string()).unwrap_or(false) {
+                    let key = "worker-capture:" + e.kids.get(3).to_string()
+                    return Err(self.prog.lambda_types.get(key).unwrap_or("worker callback must have immutable Syncable captures"))
+                }
+                self.view_record(eid, self.view_call(decl.unwrap(), "", -1, e.kids)?)
+                return t
+            }
+        }
+        if callee.kind == EXPR_FIELD {
+            let base = self.path(callee.a)
+            let m = callee.s1
+            let builtin_ty = self.static_builtin(base, m, e.kids, want)?
+            if builtin_ty != "" {
+                let info = self.view_args(e.kids)?
+                let stores = lock_type(builtin_ty) || base == "Shared" || base == "Own"
+                let lock_copy = stores && e.kids.len() == 1 && self.persists_loans(e.kids.get(0))?
+                if info.borrows.len() > 0 && !lock_copy && base != "Frozen" && base != "Box" && base != "List" && self.view_owner_kind(builtin_ty) != "vec" {
+                    return Err("cannot store borrowed view in " + base)
+                }
+                if base == "Box" || base == "List" { self.view_record(eid, info) }
+                if (base == "Shared" || base == "Own") && info.owners.len() > 0 { self.view_mark_moved(e.kids.get(0)) }
+                return builtin_ty
+            }
+            let owner = self.names.get(scoped(self.current, base))
+            if owner.is_some() && self.local(base).is_none() {
+                let k = self.prog.pool.items.get(owner.unwrap()).kind
+                if k == ITEM_STRUCT || k == ITEM_ENUM || k == ITEM_OPAQUE_TYPE {
+                    let t = self.nominal_ty(owner.unwrap())
+                    let method = self.methods.get(t + "." + m)
+                    if method.is_some() {
+                        let result = self.named_call(method.unwrap(), t, e.kids, 0)?
+                        self.view_record(eid, self.view_call(method.unwrap(), t, -1, e.kids)?)
+                        return result
+                    }
+                    let result = self.constructor(t, m, e.kids)?
+                    self.view_record(eid, self.view_store_args(e.kids)?)
+                    return result
+                }
+            }
+            let receiver = self.expr(callee.a, "")?
+            if self.arena_depth > 0 && self.oldest(callee.a) < self.arena_depth {
+                if (receiver == "Buf" && m != "len" && m != "finish" && m != "finish_bytes") ||
+                   (ty_is_list(receiver) && (m == "push" || m == "pop" || m == "set" || m == "sort_by")) ||
+                   ((ty_is_map(receiver) || ty_is_int_map(receiver) || ty_is_set(receiver)) && (m == "set" || m == "remove" || m == "add" || m == "insert")) {
+                    return Err("cannot mutate outer " + receiver + " in an inner arena")
+                }
+            }
+            let managed = ty_is_shared(receiver) || receiver.starts_with("Own:") || receiver.starts_with("Weak:")
+            if managed && (m == "handle" || m == "free" || m == "retain" || m == "release" || m == "is_null") {
+                return Err("manual ." + m + "() is not available on managed values")
+            }
+            if ty_is_heap_set(receiver) && (m == "values" || m == "to_list") && (ty_is_opt_handle("Option:" + ty_inner(receiver)) || ty_is_opt_handle(ty_inner(receiver))) {
+                return Err("cannot copy handles out of HeapSet")
+            }
+            let mode = if receiver.starts_with("Mutex:") && m == "lock" { "MutexGuard" }
+                       else if receiver.starts_with("RwLock:") && m == "read" { "RwReadGuard" }
+                       else if receiver.starts_with("RwLock:") && m == "write" { "RwWriteGuard" } else { "" }
+            if mode != "" {
+                if e.kids.len() != 0 { return Err("expected zero arguments to " + m) }
+                let source = self.view_projection(self.view_get(callee.a), "locked-owner", receiver)
+                let loan = self.view_from(callee.a, source)?
+                let ty = mode + ":" + ty_inner(receiver)
+                self.view_record(eid, ViewInfo { owners: [self.view_new_owner("")], borrows: loan.borrows })
+                return ty
+            }
+            if guard_type(receiver) && m == "unlock" {
+                if e.kids.len() != 0 { return Err("expected zero arguments to unlock") }
+                self.affine_take(callee.a)?
+                self.view_end(self.view_get(callee.a).owners, false, true)
+                return "Unit"
+            }
+            if guard_type(receiver) && m == "set" && e.kids.len() == 1 {
+                if readonly_type(receiver) { return Err("cannot mutate a read-only projection") }
+                self.check_guard_release(self.view_get(callee.a))?
+                self.arguments(e.kids, [ty_inner(receiver)], 0)?
+                if !self.persists_loans(e.kids.get(0))? {
+                    return Err("cannot store borrowed view in a lock")
+                }
+                self.affine_take(e.kids.get(0))?
+                // Replace invalidates payload loans without invalidating the guard itself.
+                let part = self.view_projection(self.view_get(callee.a), "guard-payload", receiver)
+                self.view_end(part.owners, false, false)
+                return "Unit"
+            }
+            if receiver.starts_with("Frozen:") && m == "clone" {
+                if e.kids.len() != 0 { return Err("expected zero arguments to clone") }
+                return receiver
+            }
+            if (guard_type(receiver) || receiver.starts_with("Frozen:")) && m == "get" && e.kids.len() == 0 {
+                let payload = ty_inner(receiver)
+                if self.affine(payload) { return Err("cannot copy an affine protected payload; use a projected field or method") }
+                self.view_record(eid, self.lock_projection(callee.a, receiver, payload)?)
+                return payload
+            }
+            let transparent = guard_type(receiver) || receiver.starts_with("Frozen:")
+            let effective = if transparent { ty_inner(receiver) } else { receiver }
+            if (readonly_type(receiver) || self.projection_readonly(callee.a)) && self.mutating_intrinsic(effective, m) {
+                return Err("cannot mutate a read-only projection")
+            }
+            let s = intrinsics.method_sig(effective, m, e.kids.len())
+            if s != "" {
+                if ty_is_list(receiver) && m == "sort_by" && e.kids.len() == 1 {
+                    let comparator = self.prog.pool.exprs.get(e.kids.get(0))
+                    let input = self.view_get(callee.a)
+                    if comparator.kind == EXPR_LAMBDA {
+                        self.view_lambda_immediate = true
+                        self.view_lambda_args = input
+                    } else if input.borrows.len() > 0 {
+                        return Err("cannot pass borrowed view to an indirect sort callback")
+                    }
+                }
+                self.arguments(e.kids, ty_fn_params(s), 0)?
+                if m == "unwrap" || m == "unwrap_or" || m == "unbox" {
+                    if m == "unwrap" && self.affine_projection(callee.a) {
+                        self.view_record(eid, self.affine_pattern(callee.a)?)
+                        return ty_fn_ret(s)
+                    }
+                    self.affine_take(callee.a)?
+                    if m == "unwrap_or" { self.affine_take(e.kids.get(0))? }
+                }
+                if m == "push" || m == "set" || ty_is_heap_set(receiver) && (m == "add" || m == "insert") {
+                    self.affine_take(e.kids.get(e.kids.len() - 1))?
+                }
+                if (ty_is_hmap_like(receiver) || ty_is_vec_like(receiver)) && (m == "set" || m == "push") {
+                    let elem = ty_inner(receiver)
+                    if elem != "String" && elem != "Bytes" && self.ty_uses_arena(elem)? { return Err("heap container cannot own nested arena storage") }
+                }
+                if self.arena_depth > 0 && (m == "set" || m == "push" || m == "sort_by") {
+                    for kid in e.kids { self.check_alias_argument(kid, self.expr_types.get(kid))? }
+                }
+                let result = ty_fn_ret(s)
+                let info = self.view_intrinsic(effective, m, callee.a, e.kids)?
+                let copied = m == "copy" || m == "get_copy"
+                let projection = if transparent && !copied || ty_is_shared(receiver) && m == "get" { self.lock_projection(callee.a, receiver, result)? } else { empty_view() }
+                self.view_record(eid, merge_view(info, projection))
+                return ty_fn_ret(s)
+            }
+            let owner_ty = if self.projected(receiver) || receiver.starts_with("Own:") { ty_inner(receiver) } else { receiver }
+            let method = self.methods.get(owner_ty + "." + m)
+            if method.is_some() {
+                let params = self.prog.pool.items.get(method.unwrap()).params
+                if (readonly_type(receiver) || self.projection_readonly(callee.a)) && params.len() > 0 && self.prog.pool.params.get(params.get(0)).is_mut {
+                    return Err("cannot mutate a read-only projection")
+                }
+                self.check_alias_argument(callee.a, receiver)?
+                if self.arena_depth > 0 && self.oldest(callee.a) < self.arena_depth && self.ty_uses_arena(receiver)? {
+                    let params = self.prog.pool.items.get(method.unwrap()).params
+                    if params.len() > 0 && self.prog.pool.params.get(params.get(0)).is_mut { return Err("cannot mutate outer receiver in an inner arena") }
+                }
+                let t = self.named_call(method.unwrap(), owner_ty, e.kids, 1)?
+                let loans = self.view_get(callee.a)
+                if self.protected_view(loans) && ((owner_ty == "Struct:m_std_lmdb__Env" && (m == "begin_ro" || m == "begin_rw")) ||
+                   (owner_ty == "Struct:m_std_sql__Db" && m == "begin")) {
+                    let owner = self.view_new_owner(self.view_owner_kind(ty_inner(t)))
+                    self.view_record(eid, ViewInfo { owners: [owner], borrows: self.resource_loans(loans) })
+                    self.prog.lambda_types.set("success-only-loan:" + eid.to_string(), "yes")
+                } else if self.view_owner_kind(owner_ty) != "" {
+                    self.view_record(eid, self.view_source_call(owner_ty, m, callee.a, e.kids)?)
+                    if owner_ty == "Struct:m_std_sql__Tx" && m == "prepare_cached" {
+                        self.prog.lambda_types.set("success-only-loan:" + eid.to_string(), "yes")
+                    }
+                } else {
+                    self.view_record(eid, self.view_call(method.unwrap(), owner_ty, callee.a, e.kids)?)
+                }
+                if transparent || ty_is_shared(receiver) {
+                    self.view_record(eid, merge_view(self.view_get(eid), self.lock_projection(callee.a, receiver, t)?))
+                }
+                return t
+            }
+            let f = self.field(receiver, m)?
+            if !ty_is_fn(f) { return Err("expected callable field '" + m + "'") }
+            self.check_alias_argument(callee.a, f)?
+            self.call_arguments(e.kids, ty_fn_params(f), 0)?
+            self.view_record(e.a, self.view_projection(self.view_get(callee.a), "." + m, f))
+            self.view_record(eid, self.view_indirect(e.a, ty_fn_ret(f), e.kids)?)
+            return ty_fn_ret(f)
+        }
+        if callee.kind == EXPR_IDENT && self.local(p).is_none() {
+            let t = if ty_is_res(want) || ty_is_opt(want) { ty_inner(want) } else { want }
+            if ty_is_enum(t) {
+                let result = self.constructor(t, p, e.kids)?
+                self.view_record(eid, self.view_store_args(e.kids)?)
+                return result
+            }
+            for lm in self.prog.mods {
+                for iid in self.prog.pool.modules.get(lm.mod_id).items {
+                    let it = self.prog.pool.items.get(iid)
+                    if it.kind != ITEM_ENUM { continue }
+                    for vid in it.variants {
+                        if self.prog.pool.variants.get(vid).name == p {
+                            let result = self.constructor(self.nominal_ty(iid), p, e.kids)?
+                            self.view_record(eid, self.view_store_args(e.kids)?)
+                            return result
+                        }
+                    }
+                }
+            }
+        }
+        let t = self.expr(e.a, "")?
+        if !ty_is_fn(t) { return Err("expected callable value, got " + t) }
+        self.check_alias_argument(e.a, t)?
+        self.call_arguments(e.kids, ty_fn_params(t), 0)?
+        self.view_record(eid, self.view_indirect(e.a, ty_fn_ret(t), e.kids)?)
+        ty_fn_ret(t)
+    }
+    fn block(mut self, bid: Int, want: String) -> String ! String {
+        let depth = self.locals.len()
+        let b = self.prog.pool.blocks.get(bid)
+        let outer_defer = self.view_defer
+        self.view_defer = Map.new()
+        self.view_level += 1
+        let defer_scope = self.view_level.to_string()
+        self.view_defer_loans.set(defer_scope, List.new())
+        let mut diverged = false
+        for sid in b.stmts {
+            if self.stmt(sid)? == "Never" { diverged = true }
+        }
+        let ty = if b.tail >= 0 {
+            self.expr(b.tail, if diverged { "" } else { want })?
+        } else {
+            "Unit"
+        }
+        if !diverged { self.affine_take(b.tail)? }
+        let tail = self.view_get(b.tail)
+        self.view_block = if diverged { empty_view() } else if self.protected_view(tail) { self.owned_view(ty, tail) } else { tail }
+        let pending = self.view_defer
+        self.view_join_epochs(pending)
+        self.check_defer_loans(false)?
+        let _ = self.view_defer_loans.remove(defer_scope)
+        self.view_check(self.view_block)?
+        self.view_defer = outer_defer
+        self.view_drop_locals(depth, self.view_block)
+        self.view_check(self.view_block)?
+        for owner in self.view_block.owners {
+            if self.view_owner_levels.get(owner) == self.view_level { self.view_owner_levels.set(owner, self.view_level - 1) }
+        }
+        self.view_level -= 1
+        self.restore(depth)
+        if diverged { return "Never" }
+        self.require(want, ty, b.tail)?
+        ty
+    }
+
+    fn stmt(mut self, sid: Int) -> String ! String {
+        let s = self.prog.pool.stmts.get(sid)
+        self.line = s.line
+        if s.kind == STMT_LET {
+            let want = if s.ty_id < 0 { "" } else { self.resolve(self.current, s.ty_id)? }
+            self.validate_concurrent_type(want)?
+            let got = self.expr(s.expr_id, want)?
+            let mut info = self.view_get(s.expr_id)
+            let source = self.prog.pool.exprs.get(s.expr_id)
+            if source.kind == EXPR_IDENT {
+                let v = self.local(source.s1)
+                if v.is_some() {
+                    if v.unwrap().view_moved { return Err("cannot transfer moved view owner '" + source.s1 + "' again") }
+                }
+            }
+            if self.arc_handle(got) && (s.is_mut || !self.prog.lambda_types.has("borrowed-shared:" + s.expr_id.to_string())) {
+                info = self.owned_view(got, info)
+            }
+            let affine = self.affine(got)
+            let loan = affine && self.affine_projection(s.expr_id) && source.kind != EXPR_IDENT
+            if loan {
+                if info.borrows.len() == 0 {
+                    let loan = self.view_from(s.expr_id, info)?
+                    info.borrows = loan.borrows
+                }
+            } else { self.affine_take(s.expr_id)? }
+            let own = info.owners.len() > 0 && (affine || self.view_owned_initializer(s.expr_id))
+            if own && !affine { self.view_mark_moved(s.expr_id) }
+            self.bind(s.name, if want == "" { got } else { want }, s.is_mut)
+            let last = self.locals.len() - 1
+            self.bind_regions(last, s.expr_id)?
+            self.view_bind(last, info)
+            let mut binding = self.locals.get(last)
+            binding.worker_safe = self.worker_values.get(s.expr_id.to_string()).unwrap_or(false)
+            self.locals.set(last, binding)
+            if own || loan {
+                let mut binding = self.locals.get(last)
+                binding.view_drop = own && !loan
+                binding.affine_loan = loan
+                self.locals.set(last, binding)
+            }
+            return if got == "Never" { "Never" } else { "Unit" }
+        }
+        if s.kind == STMT_LET_TUPLE {
+            let t = self.expr(s.expr_id, "")?
+            if t == "Never" {
+                for name in s.names { self.bind(name, "Never", false) }
+                return "Never"
+            }
+            if !ty_is_tuple(t) { return Err("expected tuple for destructuring, got " + t) }
+            self.affine_take(s.expr_id)?
+            let elems = ty_tuple_elems(t)
+            if elems.len() != s.names.len() { return Err("tuple destructuring arity mismatch") }
+            for i in 0..s.names.len() {
+                self.pattern_bind(s.names.get(i), elems.get(i), self.view_get(s.expr_id), false)
+                self.bind_regions(self.locals.len() - 1, s.expr_id)?
+            }
+            return "Unit"
+        }
+        if s.kind == STMT_ASSIGN {
+            self.writable(s.target_id)?
+            let target = self.prog.pool.exprs.get(s.target_id)
+            if target.kind == EXPR_IDENT && self.closure_frame >= 0 {
+                let b = self.local(target.s1).unwrap()
+                if b.view_level < self.closure_frame {
+                    self.note_capture(b)?
+                }
+            }
+            let mut container = ""
+            if target.kind == EXPR_INDEX {
+                let rec = self.expr(target.a, "")?
+                container = if guard_type(rec) || rec.starts_with("Frozen:") { ty_inner(rec) } else { rec }
+                if !ty_is_list(container) && !ty_is_vec_like(container) && container != "Never" {
+                    return Err("cannot assign through an index on " + container)
+                }
+            }
+            let saved_target = self.assign_target
+            self.assign_target = s.target_id
+            let ty = if target.kind == EXPR_IDENT && s.op == 1 {
+                self.local(target.s1).unwrap().ty
+            } else if target.kind == EXPR_INDEX {
+                self.expr(target.b, "Int")?
+                if container == "Never" { "Never" } else { ty_inner(container) }
+            } else { self.expr(s.target_id, "")? }
+            self.assign_target = saved_target
+            if target.kind != EXPR_IDENT && self.readonly_lvalue(s.target_id) { return Err("cannot mutate a read-only projection") }
+            let rhs = self.expr(s.expr_id, if ty == "Never" { "" } else { ty })?
+            if ty_is_vec_like(container) && ty != "String" && ty != "Bytes" && self.ty_uses_arena(ty)? { return Err("heap container cannot own nested arena storage") }
+            self.affine_take(s.expr_id)?
+            self.assign_region(s, ty)?
+            if ty == "Never" || rhs == "Never" { return "Never" }
+            if s.op != 1 {
+                let op = if s.op == 2 { BOP_ADD } else if s.op == 3 { BOP_SUB } else if s.op == 4 { BOP_MUL } else if s.op == 5 { BOP_DIV } else if s.op == 6 { BOP_BITOR } else if s.op == 7 { BOP_BITAND } else { BOP_BITXOR }
+                let result = self.binary(op, ty, rhs)?
+                self.require(ty, result, -1)?
+            }
+            let info = self.view_get(s.expr_id)
+            if target.kind == EXPR_IDENT && s.op == 1 {
+                let mut i = self.locals.len() - 1
+                while i >= 0 {
+                    let mut v = self.locals.get(i)
+                    if v.name == target.s1 {
+                        v.worker_safe = self.worker_values.get(s.expr_id.to_string()).unwrap_or(false)
+                        self.locals.set(i, v)
+                        break
+                    }
+                    i -= 1
+                }
+            }
+            if target.kind == EXPR_INDEX {
+                let rec = self.view_get(target.a)
+                if self.view_owner_kind(container) == "vec" || self.affine(ty) || self.arc_handle(ty) {
+                    let items = self.view_projection(rec, "items", container)
+                    self.view_invalidate(items.owners, false)
+                } else if info.borrows.len() > 0 {
+                    self.view_local_storage(target.a, info)?
+                }
+            } else if target.kind == EXPR_FIELD && self.heap_payload_bytes(ty) && self.persisted_payload(target.a) {
+                let dest = self.persisted_field(target.a, target.s1, ty)
+                self.view_invalidate(dest.owners, false)
+                let rt = self.expr_types.get(target.a)
+                if guard_type(rt) {
+                    let part = self.view_projection(self.view_get(target.a), "guard-payload", rt)
+                    self.view_invalidate(part.owners, false)
+                }
+            } else {
+                let left = if target.kind == EXPR_IDENT { self.local(target.s1).unwrap().view } else { self.view_get(s.target_id) }
+                if s.op != 1 { self.view_check(left)? }
+                if self.view_has_owner(ty) { self.view_invalidate(left.owners, false) }
+                let stored = self.owned_view(ty, info)
+                self.view_assign(s.target_id, if s.op == 1 { stored } else { merge_view(left, stored) }, s.op == 1)?
+                if target.kind == EXPR_IDENT && s.op == 1 && self.affine(ty) {
+                    let mut i = self.locals.len() - 1
+                    while i >= 0 {
+                        let mut v = self.locals.get(i)
+                        if v.name == target.s1 {
+                            v.affine_moved = false
+                            v.view_drop = !v.affine_param
+                            self.locals.set(i, v)
+                            break
+                        }
+                        i -= 1
+                    }
+                }
+            }
+            return "Unit"
+        }
+        if s.kind == STMT_EXPR {
+            let t = self.expr(s.expr_id, "")?
+            return if t == "Never" { "Never" } else { "Unit" }
+        }
+        if s.kind == STMT_RETURN {
+            let returned = if s.expr_id >= 0 { self.expr(s.expr_id, self.ret)? } else { "Unit" }
+            if self.arena_depth > 0 && self.region(s.expr_id) > 0 { return Err("arena value escapes through return") }
+            self.require(self.ret, returned, s.expr_id)?
+            self.affine_take(s.expr_id)?
+            self.check_defer_loans(true)?
+            self.view_result(self.return_view(self.view_get(s.expr_id), returned))?
+            if self.ret == "" && returned != "Never" { self.ret = returned }
+            return "Never"
+        }
+        if s.kind == STMT_BREAK || s.kind == STMT_CONTINUE {
+            if self.loops == 0 {
+                if s.kind == STMT_BREAK { return Err("break outside loop") }
+                return Err("continue outside loop")
+            }
+            self.check_defer_loans(true)?
+            self.loop_exits.push(LoopExit { locals: self.view_clone_locals(self.locals), epochs: self.view_clone_map(self.view_epochs), continuing: s.kind == STMT_CONTINUE })
+            return "Never"
+        }
+        if s.kind == STMT_WHILE {
+            let cond = self.expr(s.expr_id, "Bool")?
+            self.check_loop(s.block_id, s.expr_id, empty_view())?
+            return if cond == "Never" { "Never" } else { "Unit" }
+        }
+        if s.kind == STMT_FOR_RANGE || s.kind == STMT_FOR_IN {
+            let source = self.expr(s.expr_id, if s.kind == STMT_FOR_RANGE { "Int" } else { "" })?
+            let transparent = guard_type(source) || source.starts_with("Frozen:")
+            let first = if transparent { ty_inner(source) } else { source }
+            let mut item_ty = "Int"
+            let mut diverged = first == "Never"
+            if s.kind == STMT_FOR_RANGE {
+                if self.expr(s.expr2_id, "Int")? == "Never" { diverged = true }
+            } else if ty_is_list(first) || ty_is_vec_like(first) {
+                item_ty = ty_inner(first)
+            } else if first == "String" || first == "Bytes" {
+                item_ty = "Byte"
+            } else if first == "Never" {
+                item_ty = "Never"
+            } else {
+                return Err("cannot iterate over " + first)
+            }
+            let depth = self.locals.len()
+            self.bind(s.name, item_ty, false)
+            self.bind_regions(depth, s.expr_id)?
+            let iterated = if transparent { self.lock_projection(s.expr_id, source, first)? }
+                           else if s.kind == STMT_FOR_IN { self.view_get(s.expr_id) } else { empty_view() }
+            let vector = self.view_owner_kind(first) == "vec" || self.affine(item_ty) || self.arc_handle(item_ty)
+            let contents = if vector { self.view_projection(iterated, "items", first) } else { iterated }
+            let iteration = if vector { self.view_borrow(contents)? } else { iterated }
+            if vector {
+                let item = self.view_projection(contents, "[]", item_ty)
+                self.view_bind(depth, ViewInfo { owners: item.owners, borrows: iteration.borrows })
+            } else if ty_is_list(first) { self.view_bind(depth, iteration) }
+            if self.affine(item_ty) {
+                let mut item = self.locals.get(depth)
+                item.affine_loan = true
+                self.locals.set(depth, item)
+            }
+            self.check_loop(s.block_id, -1, iteration)?
+            self.restore(depth)
+            return if diverged { "Never" } else { "Unit" }
+        }
+        if s.kind == STMT_DEFER {
+            let old_epochs = self.view_clone_map(self.view_epochs)
+            let old_locals = self.view_clone_locals(self.locals)
+            let old_deferred = self.view_deferred
+            let old_scope = self.view_defer_scope
+            self.view_defer_scope = self.view_level
+            self.view_deferred = true
+            self.expr(s.expr_id, "")?
+            let effects = self.view_clone_map(self.view_epochs)
+            let current = self.view_defer
+            self.view_epochs = current
+            self.view_join_epochs(effects)
+            self.view_defer = self.view_clone_map(self.view_epochs)
+            self.view_epochs = old_epochs
+            self.locals = old_locals
+            self.view_deferred = old_deferred
+            self.view_defer_scope = old_scope
+            return "Unit"
+        }
+        Err("unsupported statement")
+    }
+
+    fn infer(mut self, e: ExprNode, want: String, eid: Int) -> String ! String {
+        let k = e.kind
+        if k == EXPR_INT { return "Int" }
+        if k == EXPR_FLOAT { return "Float" }
+        if k == EXPR_BOOL { return "Bool" }
+        if k == EXPR_UNIT { return "Unit" }
+        if k == EXPR_STR || k == EXPR_INTERP {
+            for kid in e.kids { let _ = self.expr(kid, "")? }
+            return "String"
+        }
+        if k == EXPR_IDENT {
+            let n = e.s1
+            let hint = if ty_is_res(want) { ty_inner(want) } else { want }
+            if n == "None" { return if ty_is_opt(hint) { hint } else { "Option:Int" } }
+            let local = self.local(n)
+            if local.is_some() {
+                let b = local.unwrap()
+                let capture = self.closure_frame >= 0 && b.view_level < self.closure_frame
+                if capture { self.note_capture(b)? }
+                if b.worker_safe { self.worker_values.set(eid.to_string(), true) }
+                if b.affine_moved { return Err("use of moved value '" + n + "'") }
+                if b.view_moved { return Err("cannot use moved borrowed view owner '" + n + "'") }
+                if capture && self.affine(b.ty) && !lock_type(b.ty) && self.view_capture_depth != self.view_frame {
+                    return Err("cannot capture an affine owner in a closure")
+                }
+                if self.view_deferred && self.affine(b.ty) {
+                    let mut motion: List[ViewBorrow] = List.new()
+                    for owner in b.view.owners {
+                        let id = self.view_subowner(owner, "move", b.ty)
+                        motion.push(ViewBorrow { owner: id, epoch: self.view_epochs.get(id.to_string()).unwrap_or(0) })
+                    }
+                    self.view_check(ViewInfo { borrows: motion })?
+                }
+                self.view_check(b.view)?
+                let info = if capture && !b.writable && self.arc_handle(b.ty) { self.owned_view(b.ty, b.view) } else { b.view }
+                self.view_record(eid, info)
+                return b.ty
+            }
+            let decl = self.names.get(scoped(self.current, n))
+            if decl.is_some() {
+                if self.prog.pool.items.get(decl.unwrap()).kind == ITEM_FN { self.worker_values.set(eid.to_string(), true) }
+                return self.value(decl.unwrap())
+            }
+            if ty_is_enum(hint) { return self.constructor(hint, n, e.kids) }
+            return Err("unknown identifier '" + n + "'")
+        }
+        if k == EXPR_FIELD {
+            let name = self.path(e.a)
+            let symbol = self.names.get(scoped(self.current, name + "." + e.s1))
+            if symbol.is_some() {
+                if self.prog.pool.items.get(symbol.unwrap()).kind == ITEM_FN { self.worker_values.set(eid.to_string(), true) }
+                return self.value(symbol.unwrap())
+            }
+            let base = self.names.get(scoped(self.current, name))
+            if base.is_some() {
+                if self.prog.pool.items.get(base.unwrap()).kind == ITEM_ENUM { return self.constructor(self.nominal_ty(base.unwrap()), e.s1, e.kids) }
+            }
+            let base_ty = self.expr(e.a, "")?
+            let t = self.field(base_ty, e.s1)?
+            let rec = self.view_get(e.a)
+            if self.projected(base_ty) && !ty_is_shared(base_ty) {
+                if !self.assignment_path(eid) { self.view_record(eid, self.lock_projection(e.a, base_ty, t)?) }
+            } else if self.persisted_payload(e.a) && self.heap_payload_bytes(t) {
+                let part = self.persisted_field(e.a, e.s1, t)
+                if self.assignment_path(eid) {
+                    self.view_record(eid, part)
+                } else {
+                    if !self.view_stable_receiver(e.a) { return Err("cannot borrow a view from a temporary owner; bind it first") }
+                    let loan = self.persisted_children(part, t)?
+                    let tagged = if ty_is_shared(base_ty) { self.lock_projection(e.a, base_ty, t)? } else { empty_view() }
+                    self.view_record(eid, merge_view(ViewInfo { owners: part.owners, borrows: loan.borrows }, tagged))
+                }
+            } else if base_ty.starts_with("Own:") && ty_is_shared(t) {
+                self.view_record(eid, self.view_element(e.a, rec, t)?)
+            } else if self.projected(base_ty) {
+                self.view_record(eid, self.lock_projection(e.a, base_ty, t)?)
+            } else { self.view_record(eid, self.view_projection(rec, "." + e.s1, t)) }
+            return t
+        }
+        if k == EXPR_CALL { return self.call(e, want, eid) }
+        if k == EXPR_UNARY {
+            let t = self.expr(e.a, "")?
+            if e.i1 == 2 && t == "Bool" { return "Bool" }
+            if e.i1 == 1 && numeric(t) || e.i1 == 3 && integral(t) { return if t == "Byte" { "Int" } else { t } }
+            return Err("invalid unary operand " + t)
+        }
+        if k == EXPR_BINARY {
+            let left = self.expr(e.a, "")?
+            let short = e.i1 == BOP_AND || e.i1 == BOP_OR
+            let before = if short { self.view_clone_locals(self.locals) } else { List.new() }
+            let right = self.expr(e.b, "")?
+            if short { self.view_join_locals(before) }
+            self.view_check(self.view_get(e.a))?
+            if e.i1 == BOP_ADD && (left == "String" || left == "Bytes") {
+                // Concatenation can return its input only when the other input is empty.
+                let a = self.prog.pool.exprs.get(e.a)
+                let b = self.prog.pool.exprs.get(e.b)
+                let left_loan = if b.kind == EXPR_STR && b.s1 != "" || numeric(right) || right == "Bool" { empty_view() } else { self.view_get(e.a) }
+                let right_loan = if a.kind == EXPR_STR && a.s1 != "" { empty_view() } else { self.view_get(e.b) }
+                self.view_record(eid, merge_view(left_loan, right_loan))
+            }
+            return self.binary(e.i1, left, right)
+        }
+        if k == EXPR_CAST {
+            let from = self.expr(e.a, "")?
+            let to = self.resolve(self.current, e.b)?
+            if numeric(from) && numeric(to) || from == "Bool" && to == "Int" { return to }
+            return Err("illegal cast from " + from + " to " + to)
+        }
+        if k == EXPR_INOUT { return Err("inout requires an inout parameter") }
+        if k == EXPR_TRY {
+            if !self.fallible { return Err("'?' requires a fallible function") }
+            let t = self.expr(e.a, "")?
+            if !ty_is_res(t) { return Err("'?' requires Result, got " + t) }
+            let info = self.view_get(e.a)
+            if info.borrows.len() > 0 && !self.prog.lambda_types.has("success-only-loan:" + e.a.to_string()) {
+                self.view_result(ViewInfo { borrows: info.borrows })?
+            }
+            self.affine_take(e.a)?
+            self.view_record(eid, info)
+            return ty_inner(t)
+        }
+        if k == EXPR_COALESCE {
+            let t = self.expr(e.a, "")?
+            if !ty_is_opt(t) { return Err("operator ?? requires Option, got " + t) }
+            self.affine_take(e.a)?
+            let before = self.view_clone_locals(self.locals)
+            self.expr(e.b, ty_inner(t))?
+            self.affine_take(e.b)?
+            self.view_join_locals(before)
+            self.view_record(eid, merge_view(self.view_get(e.a), self.view_get(e.b)))
+            return ty_inner(t)
+        }
+        if k == EXPR_INDEX {
+            let source = self.expr(e.a, "")?
+            let transparent = guard_type(source) || source.starts_with("Frozen:")
+            let t = if transparent { ty_inner(source) } else { source }
+            self.expr(e.b, "Int")?
+            self.view_check(self.view_get(e.a))?
+            if t == "String" || t == "Bytes" { return "Byte" }
+            if ty_is_list(t) || ty_is_vec_like(t) {
+                let rec = if transparent { self.lock_projection(e.a, source, t)? } else { self.view_get(e.a) }
+                if self.view_owner_kind(t) == "vec" || self.affine(ty_inner(t)) || self.arc_handle(ty_inner(t)) {
+                    let contents = self.view_projection(rec, "items", t)
+                    self.view_record(eid, self.view_element(e.a, contents, ty_inner(t))?)
+                } else { self.view_record(eid, rec) }
+                return ty_inner(t)
+            }
+            return Err("cannot index " + t)
+        }
+        let hint = if ty_is_opt(want) || ty_is_res(want) { ty_inner(want) } else { want }
+        if k == EXPR_TUPLE_LIT {
+            let elems = ty_tuple_elems(hint)
+            let mut ts: List[String] = List.new()
+            for i in 0..e.kids.len() {
+                let kid = e.kids.get(i)
+                ts.push(self.expr(kid, if i < elems.len() { elems.get(i) } else { "" })?)
+                self.affine_take(kid)?
+            }
+            self.view_record(eid, self.view_store_args(e.kids)?)
+            return ty_make_tuple(ts)
+        }
+        if k == EXPR_LIST_LIT {
+            let mut inner = if ty_is_list(hint) { ty_inner(hint) } else { "" }
+            for kid in e.kids {
+                inner = self.expr(kid, inner)?
+                if self.affine(inner) { return Err("List cannot contain affine elements; use Vec") }
+            }
+            self.view_record(eid, self.view_store_args(e.kids)?)
+            return "List:" + (if inner == "" { "Int" } else { inner })
+        }
+        if k == EXPR_STRUCT_LIT {
+            let iid = self.names.get(scoped(self.current, e.s1))
+            if iid.is_none() { return Err("unknown struct " + e.s1) }
+            if self.prog.pool.items.get(iid.unwrap()).kind != ITEM_STRUCT { return Err("unknown struct '" + e.s1 + "'") }
+            let t = self.nominal_ty(iid.unwrap())
+            let mut seen: Map[String, Bool] = Map.new()
+            for i in 0..e.strs.len() {
+                let name = e.strs.get(i)
+                if seen.has(name) { return Err("duplicate field '" + name + "'") }
+                seen.set(name, true)
+                self.expr(e.kids.get(i), self.field(t, name)?)?
+                self.affine_take(e.kids.get(i))?
+            }
+            for fid in self.prog.pool.items.get(iid.unwrap()).fields {
+                let f = self.prog.pool.fields.get(fid)
+                if !seen.has(f.name) {
+                    if f.default_expr < 0 && self.needs_initializer(self.field(t, f.name)?, List.new())? { return Err("missing required initializer for field '" + f.name + "'") }
+                }
+            }
+            self.view_record(eid, self.view_store_args(e.kids)?)
+            return t
+        }
+        if k == EXPR_BLOCK || k == EXPR_ARENA || k == EXPR_UNSAFE {
+            let saved = self.unsafe_context
+            self.unsafe_context = saved || k == EXPR_UNSAFE
+            if k == EXPR_ARENA { self.arena_depth += 1 }
+            let t = self.block(e.a, want)?
+            if k == EXPR_ARENA {
+                self.arena_depth -= 1
+                if t != "Never" && self.tail_region(e.a) > self.arena_depth { return Err("arena value escapes as the tail of an arena block") }
+            }
+            self.unsafe_context = saved
+            self.view_record(eid, self.view_block)
+            let tail = self.prog.pool.blocks.get(e.a).tail
+            if self.worker_values.get(tail.to_string()).unwrap_or(false) { self.worker_values.set(eid.to_string(), true) }
+            return t
+        }
+        if k == EXPR_IF || k == EXPR_IF_LET {
+            let depth = self.locals.len()
+            if k == EXPR_IF {
+                let _ = self.expr(e.a, "Bool")?
+            } else {
+                let t = self.expr(e.a, "")?
+                let loan = self.affine_projection(e.a)
+                let scrutinee = self.affine_pattern(e.a)?
+                let _ = self.pattern(self.prog.pool.arms.get(e.i1), t, scrutinee, loan)?
+                self.bind_regions(depth, e.a)?
+            }
+            let before_epochs = self.view_clone_map(self.view_epochs)
+            let before_locals = self.view_clone_locals(self.locals)
+            let first = self.block(e.b, if e.c < 0 { "" } else { want })?
+            let view = self.view_block
+            let first_worker = first == "Never" || self.worker_values.get(self.prog.pool.blocks.get(e.b).tail.to_string()).unwrap_or(false)
+            self.restore(depth)
+            let first_epochs = self.view_clone_map(self.view_epochs)
+            let first_locals = self.view_clone_locals(self.locals)
+            self.view_epochs = self.view_clone_map(before_epochs)
+            self.locals = self.view_clone_locals(before_locals)
+            self.restore(depth)
+            if e.c < 0 {
+                if first != "Never" || self.loops > 0 {
+                    self.view_join_epochs(first_epochs)
+                    if first != "Never" { self.view_join_locals(first_locals) }
+                }
+                return "Unit"
+            }
+            let other = self.block(e.c, if want == "" && first != "Never" { first } else { want })?
+            let alt = self.view_block
+            if first != "Never" {
+                if other == "Never" {
+                    self.view_epochs = first_epochs
+                    self.locals = first_locals
+                } else {
+                    self.view_join_epochs(first_epochs)
+                    self.view_join_locals(first_locals)
+                }
+            }
+            if self.loops > 0 { self.view_join_epochs(first_epochs) }
+            self.view_record(eid, merge_view(view, alt))
+            if first_worker && (other == "Never" || self.worker_values.get(self.prog.pool.blocks.get(e.c).tail.to_string()).unwrap_or(false)) {
+                self.worker_values.set(eid.to_string(), true)
+            }
+            return if first == "Never" { other } else { first }
+        }
+        if k == EXPR_MATCH {
+            let scrut = self.expr(e.a, "")?
+            let loan = self.affine_projection(e.a)
+            let scrutinee = self.affine_pattern(e.a)?
+            let mut covered: Map[String, Bool] = Map.new()
+            let mut result = "Never"
+            let before_epochs = self.view_clone_map(self.view_epochs)
+            let before_locals = self.view_clone_locals(self.locals)
+            let mut joined_epochs = self.view_clone_map(self.view_epochs)
+            let mut joined_locals = self.view_clone_locals(self.locals)
+            let mut value = empty_view()
+            let mut worker_safe = true
+            for aid in e.kids {
+                self.view_epochs = self.view_clone_map(before_epochs)
+                self.locals = self.view_clone_locals(before_locals)
+                let arm = self.prog.pool.arms.get(aid)
+                let depth = self.locals.len()
+                covered.set(self.pattern(arm, scrut, scrutinee, loan)?, true)
+                self.bind_regions(depth, e.a)?
+                let ty = self.expr(arm.body_expr, if want != "" || result == "Never" { want } else { result })?
+                self.affine_take(arm.body_expr)?
+                self.restore(depth)
+                if self.loops > 0 && ty == "Never" {
+                    let prev = self.view_epochs
+                    self.view_epochs = joined_epochs
+                    self.view_join_epochs(prev)
+                    joined_epochs = self.view_epochs
+                }
+                if ty != "Never" {
+                    worker_safe = worker_safe && self.worker_values.get(arm.body_expr.to_string()).unwrap_or(false)
+                    value = merge_view(value, self.view_get(arm.body_expr))
+                    if result != "Never" {
+                        self.view_join_epochs(joined_epochs)
+                        self.view_join_locals(joined_locals)
+                    }
+                    joined_epochs = self.view_clone_map(self.view_epochs)
+                    joined_locals = self.view_clone_locals(self.locals)
+                    result = ty
+                }
+            }
+            self.line = e.line
+            self.exhaustive(scrut, covered)?
+            self.view_epochs = joined_epochs
+            self.locals = joined_locals
+            self.view_record(eid, value)
+            if worker_safe { self.worker_values.set(eid.to_string(), true) }
+            return result
+        }
+        if k == EXPR_LAMBDA {
+            let depth = self.locals.len()
+            let expected_ps = ty_fn_params(hint)
+            let lambda_args = self.view_lambda_args
+            let immediate = self.view_lambda_immediate
+            let capture_depth = self.view_capture_depth
+            self.view_lambda_args = empty_view()
+            self.view_lambda_immediate = false
+            let view_frame = self.view_frame
+            let closure_frame = self.closure_frame
+            let outer_capture = self.closure_capture
+            let outer_heap_possible = self.closure_heap_possible
+            let outer_has_arc = self.closure_has_arc
+            let outer_worker_error = self.closure_worker_error
+            let outer_loans = self.closure_loans
+            let outer_owners = self.closure_owners
+            let outer_defer_loans = self.view_defer_loans
+            self.view_defer_loans = Map.new()
+            let outer_deferred = self.view_deferred
+            self.view_deferred = false
+            let outer_returns = self.view_returns
+            let outer_exit_epochs = self.view_exit_epochs
+            self.view_returns = empty_view()
+            self.view_exit_epochs = Map.new()
+            let epochs = self.view_clone_map(self.view_epochs)
+            let saved_locals = self.view_clone_locals(self.locals)
+            self.view_level += 1
+            self.view_frame = self.view_level
+            self.closure_frame = self.view_level
+            self.closure_capture = self.view_level
+            self.closure_heap_possible = true
+            self.closure_has_arc = false
+            self.closure_worker_error = ""
+            self.closure_loans = empty_view()
+            self.closure_owners = empty_view()
+            self.view_capture_depth = if immediate { self.view_frame } else { -1 }
+            let mut ps: List[String] = List.new()
+            for i in 0..e.strs.len() {
+                let tid = e.kids.get(i)
+                let t = if tid >= 0 { self.resolve(self.current, tid)? } else if i < expected_ps.len() { expected_ps.get(i) } else { "Int" }
+                self.bind(e.strs.get(i), t, false)
+                let i = self.locals.len() - 1
+                self.view_bind(i, lambda_args)
+                let mut binding = self.locals.get(i)
+                binding.affine_param = true
+                self.locals.set(i, binding)
+                ps.push(t)
+            }
+            let ret = self.ret
+            let fall = self.fallible
+            let loops = self.loops
+            self.ret = if ty_is_fn(hint) { ty_fn_ret(hint) } else { "" }
+            self.fallible = false
+            self.loops = 0
+            let t = self.expr(e.a, self.ret)?
+            self.require(self.ret, t, e.a)?
+            self.affine_take(e.a)?
+            self.view_result(self.return_view(self.view_get(e.a), t))?
+            let captured = self.closure_capture
+            let worker_error = self.closure_worker_error
+            if worker_error == "" { self.worker_values.set(eid.to_string(), true) }
+            else { self.prog.lambda_types.set("worker-capture:" + eid.to_string(), worker_error) }
+            self.closure_worker_error = if captured < closure_frame && outer_worker_error == "" { worker_error } else { outer_worker_error }
+            let capturing = captured < self.closure_frame
+            let heap = capturing && !immediate && self.closure_heap_possible && self.closure_has_arc
+            let mut captures = merge_view(self.closure_owners, self.closure_loans)
+            self.view_level -= 1
+            self.view_frame = view_frame
+            self.closure_frame = closure_frame
+            self.closure_capture = shallower(outer_capture, captured)
+            if captured < closure_frame {
+                self.closure_heap_possible = self.closure_heap_possible && outer_heap_possible
+                self.closure_has_arc = self.closure_has_arc || outer_has_arc
+                self.closure_loans = merge_view(self.closure_loans, outer_loans)
+                self.closure_owners = merge_view(self.closure_owners, outer_owners)
+            } else {
+                self.closure_heap_possible = outer_heap_possible
+                self.closure_has_arc = outer_has_arc
+                self.closure_loans = outer_loans
+                self.closure_owners = outer_owners
+            }
+            self.view_defer_loans = outer_defer_loans
+            self.view_deferred = outer_deferred
+            if capturing {
+                let owner = self.view_new_owner("")
+                captures = merge_view(captures, ViewInfo { owners: [owner] })
+                if heap {
+                    self.prog.lambda_types.set("heap-closure:" + eid.to_string(), "yes")
+                    captures.borrows = List.new()
+                } else {
+                    let scope = self.view_new_owner("")
+                    captures = merge_view(captures, ViewInfo { borrows: [ViewBorrow { owner: scope, epoch: 0 }] })
+                }
+                self.view_record(eid, captures)
+            }
+            self.view_capture_depth = capture_depth
+            self.view_returns = outer_returns
+            let callback_exits = self.view_exit_epochs
+            self.view_exit_epochs = outer_exit_epochs
+            if immediate {
+                self.view_join_epochs(epochs)
+                self.view_join_epochs(callback_exits)
+            } else { self.view_epochs = epochs }
+            self.locals = saved_locals
+            let result = if self.ret == "" { t } else { self.ret }
+            self.ret = ret
+            self.fallible = fall
+            self.loops = loops
+            self.restore(depth)
+            return ty_make_fn(ps, result)
+        }
+        Err("unsupported expression")
+    }
+
+    fn check_item(mut self, iid: Int, receiver: String) -> Unit ! String {
+        let it = self.prog.pool.items.get(iid)
+        self.line = it.line
+        self.ret = "Unit"
+        self.fallible = false
+        self.unsafe_context = self.unsafe_fn(it)
+        if it.name == "drop" && receiver != "" {
+            if self.unsafe_context { return Err("automatically invoked drop method must be safe") }
+            if it.params.len() != 1 || self.prog.pool.params.get(it.params.get(0)).name != "self" || self.resolve(self.current, it.ret_ty)? != "Unit" || it.is_fallible {
+                return Err("automatic drop must take only self and return Unit")
+            }
+        }
+        if it.kind == ITEM_EXTERN_FN && !self.unsafe_context { return Err("extern function '" + it.name + "' requires @unsafe") }
+        if it.kind == ITEM_IMPL {
+            let target = self.names.get(scoped(self.current, it.name))
+            if target.is_none() { return Err("unknown impl type " + it.name) }
+            let ty = self.nominal_ty(target.unwrap())
+            for mid in it.methods { self.check_item(mid, ty)? }
+            return
+        }
+        if it.kind == ITEM_STRUCT || it.kind == ITEM_ENUM {
+            let mut fields = it.fields
+            for vid in it.variants {
+                for fid in self.prog.pool.variants.get(vid).fields { fields.push(fid) }
+            }
+            for fid in fields {
+                let f = self.prog.pool.fields.get(fid)
+                let ty = self.resolve(self.current, f.ty_id)?
+                self.validate_concurrent_type(ty)?
+                if f.default_expr >= 0 { let _ = self.expr(f.default_expr, ty)? }
+            }
+            return
+        }
+        if it.kind == ITEM_CONST {
+            let _ = self.expr(it.expr_id, self.value(iid)?)?
+            return
+        }
+        if it.kind != ITEM_FN && it.kind != ITEM_EXTERN_FN && it.kind != ITEM_TEST { return }
+        self.fallible = it.is_fallible
+        for tid in it.err_types { let _ = self.resolve(self.current, tid)? }
+        let s = self.sig(iid, receiver)?
+        self.ret = ty_fn_ret(s)
+        self.validate_concurrent_type(s)?
+        let ps = ty_fn_params(s)
+        self.locals = List.new()
+        self.worker_values = Map.new()
+        self.view_expr = Map.new()
+        self.view_epochs = Map.new()
+        self.view_owner_levels = List.new()
+        self.view_owner_parents = List.new()
+        self.view_owner_roles = List.new()
+        self.view_children = Map.new()
+        self.view_cursor_ids = Map.new()
+        self.view_level = 0
+        self.view_frame = 0
+        self.view_returns = empty_view()
+        self.view_updates = Map.new()
+        self.view_exit_epochs = Map.new()
+        self.view_changed = 0
+        self.view_calls = Map.new()
+        self.view_defer = Map.new()
+        self.view_defer_loans = Map.new()
+        self.view_deferred = false
+        for i in 0..it.params.len() {
+            let p = self.prog.pool.params.get(it.params.get(i))
+            self.bind(p.name, if p.is_inout { ty_inner(ps.get(i)) } else { ps.get(i) }, p.is_mut || p.is_inout)
+            let mut v = self.locals.get(i)
+            v.view_inout = p.is_inout || p.name == "self" && p.is_mut
+            v.affine_param = true
+            self.locals.set(i, v)
+        }
+        if it.block_id >= 0 {
+            let _ = self.block(it.block_id, self.ret)?
+            self.view_result(self.return_view(self.view_block, self.ret))?
+        }
+        self.locals = List.new()
+    }
+}
+
+pub fn check_program(prog: LoadedProgram) -> Map[String, String] ! String {
+    let mut c = TypeChecker {
+        arena_depth: 0, expr_regions: List.filled(prog.pool.exprs.len(), 0), expr_oldest: List.filled(prog.pool.exprs.len(), 0), expr_types: List.filled(prog.pool.exprs.len(), ""),
+        view_expr: Map.new(), view_owner_types: Map.new(), view_value_types: Map.new(), view_loan_types: Map.new(), heap_string_types: Map.new(), affine_types: Map.new(), view_owner_levels: List.new(), view_owner_parents: List.new(), view_owner_roles: List.new(), view_children: Map.new(), view_cursor_ids: Map.new(), view_epochs: Map.new(),
+        view_clock: 0, view_level: 0, view_frame: 0, view_block: empty_view(), view_lambda_args: empty_view(), view_lambda_immediate: false, view_capture_depth: -1, closure_frame: -1, closure_capture: 0, closure_heap_possible: false, closure_has_arc: false, closure_loans: empty_view(), closure_owners: empty_view(),
+        view_calls: Map.new(), view_cache: Map.new(), view_updates: Map.new(), view_returns: empty_view(), view_exit_epochs: Map.new(), view_changed: 0, view_defer: Map.new(), view_defer_loans: Map.new(), view_defer_scope: 0, assign_target: -1, view_deferred: false,
+        prog: prog, names: Map.new(), owners: List.filled(prog.pool.items.len(), -1),
+        nominal: Map.new(), methods: Map.new(), locals: List.new(), current: 0,
+        ret: "Unit", fallible: false, unsafe_context: false, loops: 0, line: 1,
+    }
+    c.index()
+    c.index_affine()
+    c.view_index_owners()
+    for mi in 0..prog.mods.len() {
+        c.current = mi
+        let mn = prog.pool.modules.get(prog.mods.get(mi).mod_id)
+        for iid in mn.items {
+            let r = c.check_item(iid, "")
+            if r.is_err() { return Err(mn.file_path + ":" + c.line.to_string() + ": " + r.error().internal_msg) }
+        }
+    }
+    c.prog.lambda_types
+}

@@ -1,6 +1,7 @@
 module main
 
 import std.os
+import std.net
 import std.http
 import std.json
 import std.sql
@@ -76,7 +77,7 @@ fn handle_queries(db: sql.Db, count: Int) -> http.Response ! Err {
     ok(http.ok_json(out.finish()))
 }
 
-fn sort_fortunes(items: List[Fortune]) {
+fn sort_fortunes(inout items: List[Fortune]) {
     let n = items.len()
     for i in 1..n {
         let key = items.get(i)
@@ -97,7 +98,7 @@ fn handle_fortunes(db: sql.Db) -> http.Response ! Err {
     }
     st.reset()
     fortunes.push(Fortune { id: 0, message: "Additional fortune added at request time." })
-    sort_fortunes(fortunes)
+    sort_fortunes(inout fortunes)
 
     let mut html = Buf.new(2048)
     html.push("<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")
@@ -115,15 +116,13 @@ fn handle_fortunes(db: sql.Db) -> http.Response ! Err {
 
 fn handle_updates(db: sql.Db, count: Int) -> http.Response ! Err {
     let sel = db.prepare_cached("SELECT id, randomNumber FROM World WHERE id = ?")?
-    let mut ids: List[Int] = List.new()
-    let mut nums: List[Int] = List.new()
+    let mut updates: List[(Int, Int)] = List.with_cap(count)
     for i in 0..count {
         let id = os.fast_rand_range(1, 10000)
         sel.bind_int(1, id)
         let rc = sel.step()?
         if rc == 1 {
-            ids.push(sel.col_int(0))
-            nums.push(os.fast_rand_range(1, 10000))
+            updates.push((sel.col_int(0), os.fast_rand_range(1, 10000)))
         }
         sel.reset()
     }
@@ -132,12 +131,11 @@ fn handle_updates(db: sql.Db, count: Int) -> http.Response ! Err {
     let mut tx = db.begin()?
     defer tx.rollback_if_open()
     let upd = tx.prepare_cached("UPDATE World SET randomNumber = ? WHERE id = ?")?
-    let mut out = Buf.new(ids.len() * 36 + 4)
+    let mut out = Buf.new(updates.len() * 36 + 4)
     out.push_byte(91)
-    for i in 0..ids.len() {
+    for i in 0..updates.len() {
         if i > 0 { out.push_byte(44) }
-        let wid = ids.get(i)
-        let rnum = nums.get(i)
+        let (wid, rnum) = updates.get(i)
         upd.bind_int(1, rnum)
         upd.bind_int(2, wid)
         let _ = upd.step()?
@@ -184,44 +182,38 @@ fn dispatch(req: http.ParsedFrame, db: sql.Db) -> http.Response {
 }
 
 fn on_conn(fd: Int) {
-    match sql.thread_db(db_path()) {
-        Ok(db) => serve_conn(fd, db)
-        Err(_) => {}
+    let db_res = sql.thread_db(db_path())
+    let db = match db_res {
+        Ok(d) => d
+        Err(_) => { return }
     }
-}
-
-fn serve_conn(fd: Int, db: sql.Db) {
-    let mut pending = ""
+    let pending = net.bytesbuf(8192)
     while true {
-        let chunk = os.net_read(fd, 8192)
-        if chunk.len() == 0 { break }
-        let buf_in = if pending.len() == 0 { chunk } else { pending + chunk }
-        let mut pos = 0
-        let mut out = Buf.new(512)
-        let mut close_after = false
-        let mut handled = 0
-        while pos < buf_in.len() {
-            let f_opt = http.parse_next(buf_in, pos)
-            if f_opt.is_none() { break }
-            let frame = f_opt.unwrap()
-            let resp = dispatch(frame, db)
-            http.append_response(out, resp, frame.keep_alive)
-            handled += 1
-            pos = frame.next_pos
-            if !frame.keep_alive {
-                close_after = true
-                break
+        arena {
+            if pending.read_fd(fd, 8192) <= 0 { break }
+            let buf_in = pending.view()
+            let mut pos = 0
+            let mut out = Buf.new(512)
+            let mut close_after = false
+            let mut handled = 0
+            while pos < buf_in.len() {
+                let f_opt = http.parse_next(buf_in, pos)
+                if f_opt.is_none() { break }
+                let frame = f_opt.unwrap()
+                let resp = dispatch(frame, db)
+                http.append_response(out, resp, frame.keep_alive)
+                handled += 1
+                pos = frame.next_pos
+                if !frame.keep_alive {
+                    close_after = true
+                    break
+                }
             }
-        }
-        if handled > 0 {
-            if os.net_write(fd, out.finish()) < 0 { break }
-        }
-        if close_after { break }
-        if pos < buf_in.len() {
-            pending = buf_in.slice(pos, buf_in.len())
-        } else {
-            pending = ""
-            os.arena_reset_current()
+            if handled > 0 {
+                if net.write(fd, out.finish()) < 0 { break }
+            }
+            if close_after { break }
+            pending.consume(pos)
         }
     }
 }

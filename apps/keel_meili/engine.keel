@@ -1,7 +1,6 @@
 module engine
 
 import std.os
-import std.sync
 import std.json
 import std.lmdb
 import obkv
@@ -30,14 +29,23 @@ pub struct TaskRecord {
     pub finished_at: String
 }
 
+pub struct TaskStore {
+    pub env: lmdb.Env
+    pub records: Vec[Shared[TaskRecord]]
+    pub by_uid: HeapMap[Int, Shared[TaskRecord]]
+    pub next_uid: Int
+}
+
+impl TaskStore {
+    fn drop(mut self) { unsafe { self.env.close() } }
+}
+
 pub struct Engine {
     pub db_path: String
     pub master_key: String
     pub max_indexing_memory: Int
     pub is_temp: Bool
-    pub rw: sync.RwLock
-    pub tasks_mu: sync.Mutex
-    pub tasks_env: lmdb.Env
+    pub tasks: Mutex[TaskStore]
     pub db_all_tasks: Int
     pub db_all_batches: Int
     pub db_batch_to_tasks: Int
@@ -53,10 +61,7 @@ pub struct Engine {
     pub db_index_mapping: Int
     pub db_index_stats: Int
     pub db_tasks_status: Int
-    pub indexes: SharedMap[String, Shared[lmdb_write.Index]]
-    pub tasks: SharedVec[Shared[TaskRecord]]
-    pub tasks_by_uid: SharedMap[Int, Shared[TaskRecord]]
-    pub next_task_uid: Int
+    pub indexes: RwLock[HeapMap[String, Shared[lmdb_write.Index]]]
 }
 
 const TASKS_MAP_SIZE: Int = 268435456 // 256 MiB sparse mmap for tasks env
@@ -94,7 +99,7 @@ fn init_auth_env(auth_dir: String) {
             eprintln("warning: failed to commit auth LMDB initialization")
         }
     }
-    env.close()
+    unsafe { env.close() }
 }
 
 // Format a task record in Meilisearch 1.59.0 `tasks/all-tasks` JSON format
@@ -185,13 +190,13 @@ fn encode_milli_task_json(t: TaskRecord, content_file: String, pk: String,
         b.push(json.escape(t.index_uid))
         b.push(",\"documents_ids\":[")
         for i in 0..doc_ids.len() {
-            if i > 0 { b.push_byte(b',' as Int) }
+            if i > 0 { b.push_byte(b',') }
             b.push(json.escape(doc_ids.get(i)))
         }
         b.push("]}}")
     }
 
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }
 
@@ -211,7 +216,7 @@ fn encode_batch_json(t: TaskRecord) -> String {
     if t.finished_at.len() > 0 { b.push(json.escape(t.finished_at)) } else { b.push("null") }
     b.push(",\"duration\":")
     b.push(json.escape(t.duration))
-    b.push_byte(b'}' as Int)
+    b.push_byte(b'}')
     b.finish()
 }
 
@@ -284,7 +289,7 @@ fn decode_milli_task_json(raw: String, fallback_uid: Int) -> TaskRecord {
 }
 
 fn update_roaring_key(txn: lmdb.Txn, dbi: Int, key: String, tid: Int, add: Bool) -> Bool {
-    let raw = txn.get_raw(dbi, key)
+    let raw = txn.get(dbi, key) ?? ""
     let mut ids = if raw.len() >= 8 { roaring.roaring_to_ids(raw) } else { List.new() }
     let mut single: List[Int] = List.new()
     single.push(tid)
@@ -311,8 +316,8 @@ fn persist_task_lmdb(eng: Shared[Engine], rec: TaskRecord, prev_status: String,
     single_uid.push(rec.uid)
     let batch_map_val = roaring.encode_roaring(single_uid)
     let mut ok_write = false
-    eng.tasks_mu.lock()
-    let wr = eng.tasks_env.begin_rw()
+    let tasks = eng.tasks.lock()
+    let wr = tasks.env.begin_rw()
     if wr.is_ok() {
         let wtxn = wr.unwrap()
         let mut put_ok = wtxn.put(eng.db_all_tasks, tk, payload) == 0
@@ -357,7 +362,7 @@ fn persist_task_lmdb(eng: Shared[Engine], rec: TaskRecord, prev_status: String,
             wtxn.abort()
         }
     }
-    eng.tasks_mu.unlock()
+    tasks.unlock()
     ok_write
 }
 
@@ -422,15 +427,15 @@ fn recover_pending_update_files(eng: Shared[Engine]) {
         let mut has_task = false
         let mut already_done = false
         let mut orig_enq = os.iso8601_now()
-        eng.rw.rlock()
-        if let Some(existing) = eng.tasks_by_uid.get(tid) {
+        let tasks = eng.tasks.lock()
+        if let Some(existing) = tasks.by_uid.get(tid) {
             has_task = true
-            orig_enq = existing.enqueued_at
+            orig_enq = existing.enqueued_at.copy()
             if existing.status == "succeeded" || existing.status == "failed" {
                 already_done = true
             }
         }
-        eng.rw.runlock()
+        tasks.unlock()
 
         // Never replay orphan pending files that have no matching enqueued task in tasks/all-tasks!
         if !has_task || already_done {
@@ -544,19 +549,21 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
     let db_tasks_status = ttxn.open_db("status", true)
     let db_tasks_version = ttxn.open_db("version", true)
 
-    if ttxn.get_raw(db_tasks_version, "main").len() == 0 {
+    let version = ttxn.get(db_tasks_version, "main")
+    if version.is_some() && version.unwrap().len() == 0 {
         let _ = ttxn.put(db_tasks_version, "main",
             obkv.encode_version_be(lmdb_write.MEILI_MAJOR, lmdb_write.MEILI_MINOR, lmdb_write.MEILI_PATCH))
     }
     let k0s = key_u32_le(STATUS_ENQUEUED)
-    if ttxn.get_raw(db_tasks_status, k0s).len() == 0 {
+    let status = ttxn.get(db_tasks_status, k0s)
+    if status.is_some() && status.unwrap().len() == 0 {
         let empty_ids: List[Int] = List.new()
         let _ = ttxn.put(db_tasks_status, k0s, roaring.encode_roaring(empty_ids))
     }
 
     // Reload persisted task history from `tasks/all-tasks`, tracking true max_uid!
-    let tasks: SharedVec[Shared[TaskRecord]] = SharedVec.new()
-    let tasks_by_uid: SharedMap[Int, Shared[TaskRecord]] = SharedMap.new()
+    let tasks: Vec[Shared[TaskRecord]] = Vec.new()
+    let tasks_by_uid: HeapMap[Int, Shared[TaskRecord]] = HeapMap.new()
     let mut max_uid = -1
     let tcur = ttxn.cursor(db_all_tasks)
     if tcur.first() {
@@ -566,7 +573,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
             let tv = tcur.val()
             if tk.len() == 4 && tv.len() > 2 {
                 let tid = obkv.read_u32_be(tk, 0)
-                let rec = decode_milli_task_json(tv, tid)
+                let rec = decode_milli_task_json(tv.copy(), tid)
                 if rec.uid > max_uid { max_uid = rec.uid }
                 let srec = Shared.new(rec)
                 tasks.push(srec)
@@ -578,7 +585,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
     tcur.close()
 
     // Discover & open all existing indexes from `tasks/index-mapping` in O(1)!
-    let indexes: SharedMap[String, Shared[lmdb_write.Index]] = SharedMap.new()
+    let indexes: HeapMap[String, Shared[lmdb_write.Index]] = HeapMap.new()
     let spill_dir = actual_dir + "/update_files"
     let cur = ttxn.cursor(db_index_mapping)
     if cur.first() {
@@ -590,7 +597,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
                 let uuid_str = obkv.uuid_bytes_to_str(uuid_bytes)
                 let idx_dir = actual_dir + "/indexes/" + uuid_str
                 if os.fs_is_dir(idx_dir) {
-                    let ir = lmdb_write.open_index(idx_dir, spill_dir, eff_mem, uid, uuid_bytes, uuid_str, "", false)
+                    let ir = lmdb_write.open_index(idx_dir, spill_dir, eff_mem, uid.copy(), uuid_bytes.copy(), uuid_str, "", false)
                     if ir.is_ok() {
                         indexes.set(uid, ir.unwrap())
                     }
@@ -609,9 +616,12 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
         master_key: master_key,
         max_indexing_memory: eff_mem,
         is_temp: is_temp,
-        rw: sync.rwlock(),
-        tasks_mu: sync.mutex(),
-        tasks_env: tasks_env,
+        tasks: Mutex.new(TaskStore {
+            env: tasks_env,
+            records: tasks,
+            by_uid: tasks_by_uid,
+            next_uid: max_uid + 1
+        }),
         db_all_tasks: db_all_tasks,
         db_all_batches: db_all_batches,
         db_batch_to_tasks: db_batch_to_tasks,
@@ -627,10 +637,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
         db_index_mapping: db_index_mapping,
         db_index_stats: db_index_stats,
         db_tasks_status: db_tasks_status,
-        indexes: indexes,
-        tasks: tasks,
-        tasks_by_uid: tasks_by_uid,
-        next_task_uid: max_uid + 1
+        indexes: RwLock.new(indexes)
     })
 
     // Replay any unfinished fsync-staged uploads from a prior crash!
@@ -654,21 +661,21 @@ fn format_duration_ns(ns: Int) -> String {
     let mut b = Buf.new(24)
     b.push("PT")
     b.push_int(secs)
-    b.push_byte(b'.' as Int)
+    b.push_byte(b'.')
     let mut div = 100000
     while div >= 1 {
-        b.push_byte(48 + ((rem / div) % 10))
+        b.push_byte((48 + ((rem / div) % 10)) as Byte)
         div = div / 10
     }
-    b.push_byte(b'S' as Int)
+    b.push_byte(b'S')
     b.finish()
 }
 
 fn allocate_enqueued_task(eng: Shared[Engine], index_uid: String, task_type: String,
                           details_json: String, enq: String) -> TaskRecord {
-    eng.rw.wlock()
-    let tid = eng.next_task_uid
-    eng.next_task_uid = tid + 1
+    let mut tasks = eng.tasks.lock()
+    let tid = tasks.next_uid
+    tasks.next_uid = tid + 1
     let rec = TaskRecord {
         uid: tid,
         index_uid: index_uid,
@@ -682,25 +689,25 @@ fn allocate_enqueued_task(eng: Shared[Engine], index_uid: String, task_type: Str
         finished_at: ""
     }
     let srec = Shared.new(rec)
-    eng.tasks.push(srec)
-    eng.tasks_by_uid.set(tid, srec)
-    eng.rw.wunlock()
+    tasks.records.push(srec)
+    tasks.by_uid.set(tid, srec)
+    tasks.unlock()
     rec
 }
 
 fn update_task_in_memory(eng: Shared[Engine], rec: TaskRecord) {
     let srec = Shared.new(rec)
-    eng.rw.wlock()
-    eng.tasks_by_uid.set(rec.uid, srec)
-    let mut i = eng.tasks.len() - 1
+    let mut tasks = eng.tasks.lock()
+    tasks.by_uid.set(rec.uid, srec)
+    let mut i = tasks.records.len() - 1
     while i >= 0 {
-        if eng.tasks[i].uid == rec.uid {
-            eng.tasks.set(i, srec)
+        if tasks.records[i].uid == rec.uid {
+            tasks.records.set(i, srec)
             break
         }
         i -= 1
     }
-    eng.rw.wunlock()
+    tasks.unlock()
 }
 
 fn finalize_task(eng: Shared[Engine], tid: Int, index_uid: String, task_type: String,
@@ -759,10 +766,8 @@ fn format_enqueued_resp(tid: Int, index_uid: String, task_type: String, enqueued
 }
 
 pub fn get_task_by_uid(eng: Shared[Engine], tid: Int) -> Option[Shared[TaskRecord]] {
-    eng.rw.rlock()
-    let rec = eng.tasks_by_uid.get(tid)
-    eng.rw.runlock()
-    rec
+    let tasks = eng.tasks.lock()
+    tasks.by_uid.get(tid)
 }
 
 pub fn task_to_json(t: Shared[TaskRecord]) -> String {
@@ -787,24 +792,21 @@ pub fn task_to_json(t: Shared[TaskRecord]) -> String {
 }
 
 pub fn get_index(eng: Shared[Engine], uid: String) -> Option[Shared[lmdb_write.Index]] {
-    eng.rw.rlock()
-    let idx = eng.indexes.get(uid)
-    eng.rw.runlock()
-    idx
+    let indexes = eng.indexes.read()
+    indexes.get(uid)
 }
 
 fn update_tasks_index_stats(eng: Shared[Engine], idx: Shared[lmdb_write.Index]) {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted { return }
-    let tr = idx.env.begin_ro()
+    let env_state = idx.close_rw.read()
+    if env_state.deleted { return }
+    let tr = env_state.env.begin_ro()
     if tr.is_err() { return }
     let rtxn = tr.unwrap()
     let stats_j = lmdb_write.build_tasks_index_stats_json(idx, rtxn)
     rtxn.abort()
 
-    eng.tasks_mu.lock()
-    let wr = eng.tasks_env.begin_rw()
+    let tasks = eng.tasks.lock()
+    let wr = tasks.env.begin_rw()
     if wr.is_ok() {
         let wtxn = wr.unwrap()
         if wtxn.put(eng.db_index_stats, idx.uuid_bytes, stats_j) == 0 {
@@ -816,13 +818,12 @@ fn update_tasks_index_stats(eng: Shared[Engine], idx: Shared[lmdb_write.Index]) 
             eprintln("warning: failed to put tasks/index-stats update")
         }
     }
-    eng.tasks_mu.unlock()
+    tasks.unlock()
 }
 
 pub fn ensure_index_internal(eng: Shared[Engine], uid: String, primary_key: String) -> Shared[lmdb_write.Index] {
-    eng.rw.wlock()
-    if let Some(existing) = eng.indexes.get(uid) {
-        eng.rw.wunlock()
+    let mut indexes = eng.indexes.write()
+    if let Some(existing) = indexes.get(uid) {
         return existing
     }
     let uuid_bytes = obkv.new_uuid_v4_bytes()
@@ -832,16 +833,14 @@ pub fn ensure_index_internal(eng: Shared[Engine], uid: String, primary_key: Stri
     let _ = os.fs_mkdir_all(idx_dir)
     let idx = lmdb_write.open_index(idx_dir, spill_dir, eng.max_indexing_memory,
         uid, uuid_bytes, uuid_str, primary_key, true).unwrap()
-    eng.indexes.set(uid, idx)
-    eng.rw.wunlock()
-
     // Register in `tasks/index-mapping` and `tasks/index-stats` (ACID LMDB commit!)
-    let rtxn = idx.env.begin_ro().unwrap()
+    let env_state = idx.close_rw.read()
+    let rtxn = env_state.env.begin_ro().unwrap()
     let stats_j = lmdb_write.build_tasks_index_stats_json(idx, rtxn)
     rtxn.abort()
 
-    eng.tasks_mu.lock()
-    let wtxn = eng.tasks_env.begin_rw().unwrap()
+    let tasks = eng.tasks.lock()
+    let wtxn = tasks.env.begin_rw().unwrap()
     let ok1 = wtxn.put(eng.db_index_mapping, uid, uuid_bytes) == 0
     let ok2 = ok1 && wtxn.put(eng.db_index_stats, uuid_bytes, stats_j) == 0
     if ok2 {
@@ -852,8 +851,9 @@ pub fn ensure_index_internal(eng: Shared[Engine], uid: String, primary_key: Stri
         wtxn.abort()
         eprintln("warning: failed to put tasks/index-mapping for " + uid)
     }
-    eng.tasks_mu.unlock()
-
+    tasks.unlock()
+    env_state.unlock()
+    indexes.set(uid, idx)
     idx
 }
 
@@ -863,23 +863,22 @@ pub fn total_db_size_bytes(eng: Shared[Engine]) -> Int {
     if ts > 0 { tot += ts }
     let asz = os.fs_size(eng.db_path + "/auth/data.mdb")
     if asz > 0 { tot += asz }
-    eng.rw.rlock()
-    let keys = eng.indexes.keys()
+    let indexes = eng.indexes.read()
+    let keys = indexes.keys()
     for k in keys {
-        if let Some(idx) = eng.indexes.get(k) {
+        if let Some(idx) = indexes.get(k) {
             let sz = os.fs_size(idx.dir + "/data.mdb")
             if sz > 0 { tot += sz }
         }
     }
-    eng.rw.runlock()
+    indexes.unlock()
     tot
 }
 
 pub fn index_meta_json(idx: Shared[lmdb_write.Index]) -> String {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted { return "{}" }
-    let tr = idx.env.begin_ro()
+    let env_state = idx.close_rw.read()
+    if env_state.deleted { return "{}" }
+    let tr = env_state.env.begin_ro()
     if tr.is_err() { return "{}" }
     let mut txn = tr.unwrap()
     defer txn.abort()
@@ -898,12 +897,11 @@ pub fn index_meta_json(idx: Shared[lmdb_write.Index]) -> String {
 }
 
 pub fn index_stats_json(idx: Shared[lmdb_write.Index]) -> String {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return "{\"numberOfDocuments\":0,\"isIndexing\":false,\"fieldDistribution\":{}}"
     }
-    let tr = idx.env.begin_ro()
+    let tr = env_state.env.begin_ro()
     if tr.is_err() {
         return "{\"numberOfDocuments\":0,\"isIndexing\":false,\"fieldDistribution\":{}}"
     }
@@ -911,7 +909,7 @@ pub fn index_stats_json(idx: Shared[lmdb_write.Index]) -> String {
     defer txn.abort()
 
     let docs = txn.stat_entries(idx.db_documents)
-    let fd_raw = txn.get_raw(idx.db_main, "fields-distribution")
+    let fd_raw = txn.get(idx.db_main, "fields-distribution") ?? ""
     let fd = if fd_raw.len() >= 2 { fd_raw } else { "{}" }
     let mut ob = json.ObjBuilder.new()
     ob.int_field("numberOfDocuments", docs)
@@ -1027,39 +1025,38 @@ pub fn delete_index(eng: Shared[Engine], uid: String) -> String {
     }
 
     let started = os.iso8601_now()
-    eng.rw.wlock()
-    let idx_opt = eng.indexes.get(uid)
+    let mut indexes = eng.indexes.write()
+    let idx_opt = indexes.get(uid)
     if idx_opt.is_none() {
-        eng.rw.wunlock()
+        indexes.unlock()
         let err_j = meili_err_json("index_not_found", "Index `" + uid + "` not found.", "invalid_request")
         let _ = finalize_task(eng, tid, uid, "indexDeletion", "failed", "{\"deletedDocuments\":0}", err_j, enq, started,
             os.clock_mono_ns() - t0, "", "", false, 0, 0, "", empty_ids)
         return format_enqueued_resp(tid, uid, "indexDeletion", enq)
     }
-    let idx = idx_opt.unwrap()
+    let idx = idx_opt.unwrap().clone()
     let uuid_bytes = idx.uuid_bytes
     let idx_dir = idx.dir
-    eng.indexes.del(uid)
-    eng.rw.wunlock()
+    indexes.del(uid)
 
     // Drain all concurrent readers/writers before closing MDB_env (eliminates UAF!)
-    idx.close_rw.wlock()
+    let mut env_state = idx.close_rw.write()
     let mut del_cnt = 0
-    if !idx.deleted {
-        idx.deleted = true
-        let tr = idx.env.begin_ro()
+    if !env_state.deleted {
+        env_state.deleted = true
+        let tr = env_state.env.begin_ro()
         if tr.is_ok() {
             let rtxn = tr.unwrap()
             del_cnt = rtxn.stat_entries(idx.db_documents)
             rtxn.abort()
         }
-        idx.env.close()
+        unsafe { env_state.env.close() }
     }
-    idx.close_rw.wunlock()
+    env_state.unlock()
     let _ = os.fs_remove_all(idx_dir)
 
-    eng.tasks_mu.lock()
-    let wr = eng.tasks_env.begin_rw()
+    let tasks = eng.tasks.lock()
+    let wr = tasks.env.begin_rw()
     if wr.is_ok() {
         let wtxn = wr.unwrap()
         let _ = wtxn.del(eng.db_index_mapping, uid)
@@ -1068,7 +1065,8 @@ pub fn delete_index(eng: Shared[Engine], uid: String) -> String {
             eprintln("warning: failed to commit index deletion metadata for " + uid)
         }
     }
-    eng.tasks_mu.unlock()
+    tasks.unlock()
+    indexes.unlock()
 
     let det = "{\"deletedDocuments\":" + del_cnt.to_string() + "}"
     let _ = finalize_task(eng, tid, uid, "indexDeletion", "succeeded", det, "null", enq, started,
@@ -1168,7 +1166,7 @@ pub fn add_or_update_documents(eng: Shared[Engine], uid: String, raw_json: Strin
             db.push_int(ur.received)
             db.push(",\"indexedDocuments\":")
             db.push_int(ur.indexed)
-            db.push_byte(b'}' as Int)
+            db.push_byte(b'}')
             if finalize_task(eng, tid, uid, "documentAdditionOrUpdate", "succeeded",
                 db.finish(), "null", enq, started, dur_ns,
                 content_uuid, primary_key, is_partial, ur.received, ur.indexed, "", empty_ids) {
@@ -1325,20 +1323,19 @@ pub fn delete_all_docs(eng: Shared[Engine], uid: String) -> String {
 
 fn str_list_to_json(items: List[String]) -> String {
     let mut b = Buf.new(64)
-    b.push_byte(b'[' as Int)
+    b.push_byte(b'[')
     for i in 0..items.len() {
-        if i > 0 { b.push_byte(b',' as Int) }
+        if i > 0 { b.push_byte(b',') }
         b.push(json.escape(items.get(i)))
     }
-    b.push_byte(b']' as Int)
+    b.push_byte(b']')
     b.finish()
 }
 
 pub fn settings_to_json(idx: Shared[lmdb_write.Index]) -> String {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted { return "{}" }
-    let tr = idx.env.begin_ro()
+    let env_state = idx.close_rw.read()
+    if env_state.deleted { return "{}" }
+    let tr = env_state.env.begin_ro()
     if tr.is_err() { return "{}" }
     let mut txn = tr.unwrap()
     defer txn.abort()
@@ -1347,14 +1344,14 @@ pub fn settings_to_json(idx: Shared[lmdb_write.Index]) -> String {
     let sw_words = if meta.stop_words_fst.len() >= 36 { fst.fst_all_words(meta.stop_words_fst) } else { List.new() }
 
     let mut syn_buf = Buf.new(64)
-    syn_buf.push_byte(b'{' as Int)
+    syn_buf.push_byte(b'{')
     for i in 0..meta.syn_keys.len() {
-        if i > 0 { syn_buf.push_byte(b',' as Int) }
+        if i > 0 { syn_buf.push_byte(b',') }
         syn_buf.push(json.escape(meta.syn_keys.get(i)))
-        syn_buf.push_byte(b':' as Int)
+        syn_buf.push_byte(b':')
         syn_buf.push(str_list_to_json(meta.syn_vals.get(i)))
     }
-    syn_buf.push_byte(b'}' as Int)
+    syn_buf.push_byte(b'}')
 
     let mut tt_buf = Buf.new(128)
     tt_buf.push("{\"enabled\":")
@@ -1367,7 +1364,7 @@ pub fn settings_to_json(idx: Shared[lmdb_write.Index]) -> String {
     tt_buf.push(str_list_to_json(meta.disable_on_words))
     tt_buf.push(",\"disableOnAttributes\":")
     tt_buf.push(str_list_to_json(meta.disable_on_attrs))
-    tt_buf.push_byte(b'}' as Int)
+    tt_buf.push_byte(b'}')
 
     let mut ob = json.ObjBuilder.new()
     ob.raw_field("displayedAttributes", str_list_to_json(meta.displayed_attrs))

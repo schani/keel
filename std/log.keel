@@ -19,7 +19,7 @@ fn json_esc(s: String) -> String {
         } else if ch == 9 {
             b.push("\\t")
         } else {
-            b.push_byte(ch as Int)
+            b.push_byte(ch)
         }
     }
     b.push_byte(34)

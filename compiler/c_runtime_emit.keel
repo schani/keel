@@ -27,17 +27,18 @@ pub fn escape_c_str(s: String) -> String {
         let ch = s.byte_at(i) as Int
         if ch == 92 { b.push("\\\\") }
         else if ch == 34 { b.push("\\\"") }
+        else if ch == 63 { b.push("\\?") }
         else if ch == 10 { b.push("\\n") }
         else if ch == 13 { b.push("\\r") }
         else if ch == 9 { b.push("\\t") }
         else if ch == 0 { b.push("\\000") }
         else if ch < 32 || ch > 126 {
             b.push_byte(92)
-            b.push_byte(48 + ((ch >> 6) & 7))
-            b.push_byte(48 + ((ch >> 3) & 7))
-            b.push_byte(48 + (ch & 7))
+            b.push_byte((48 + ((ch >> 6) & 7)) as Byte)
+            b.push_byte((48 + ((ch >> 3) & 7)) as Byte)
+            b.push_byte((48 + (ch & 7)) as Byte)
         } else {
-            b.push_byte(ch)
+            b.push_byte(ch as Byte)
         }
         i += 1
     }
@@ -50,7 +51,7 @@ pub fn mangle_c(ct: String) -> String {
     while i < ct.len() {
         let ch = ct.byte_at(i) as Int
         if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 {
-            b.push_byte(ch)
+            b.push_byte(ch as Byte)
         } else if ch == 42 {
             b.push("_ptr")
         } else {
@@ -72,18 +73,20 @@ pub fn ty_is_set(t: String) -> Bool { t.starts_with("Set:") }
 pub fn ty_is_opt(t: String) -> Bool { t.starts_with("Option:") }
 pub fn ty_is_res(t: String) -> Bool { t.starts_with("Result:") }
 pub fn ty_is_box(t: String) -> Bool { t.starts_with("Box:") }
+pub fn ty_is_own(t: String) -> Bool { t.starts_with("Own:") }
+pub fn ty_is_weak(t: String) -> Bool { t.starts_with("Weak:") }
 pub fn ty_is_shared(t: String) -> Bool { t.starts_with("Shared:") }
-pub fn ty_is_shared_vec(t: String) -> Bool { t.starts_with("SharedVec:") }
-pub fn ty_is_shared_map(t: String) -> Bool { t.starts_with("SharedMap:") }
-pub fn ty_is_shared_int_map(t: String) -> Bool { t.starts_with("SharedIntMap:") }
-pub fn ty_is_shared_set(t: String) -> Bool { t.starts_with("SharedSet:") }
+pub fn ty_is_guard(t: String) -> Bool { t.starts_with("MutexGuard:") || t.starts_with("RwReadGuard:") || t.starts_with("RwWriteGuard:") }
+pub fn ty_is_lock(t: String) -> Bool { t.starts_with("Mutex:") || t.starts_with("RwLock:") }
+pub fn ty_is_frozen(t: String) -> Bool { t.starts_with("Frozen:") }
+pub fn ty_is_protected_view(t: String) -> Bool { ty_is_guard(t) || ty_is_frozen(t) }
 pub fn ty_is_vec(t: String) -> Bool { t.starts_with("Vec:") }
 pub fn ty_is_heap_map(t: String) -> Bool { t.starts_with("HeapMap:") }
 pub fn ty_is_heap_int_map(t: String) -> Bool { t.starts_with("HeapIntMap:") }
 pub fn ty_is_heap_set(t: String) -> Bool { t.starts_with("HeapSet:") }
-pub fn ty_is_vec_like(t: String) -> Bool { ty_is_shared_vec(t) || ty_is_vec(t) }
-pub fn ty_is_hmap_like(t: String) -> Bool { ty_is_shared_map(t) || ty_is_shared_int_map(t) || ty_is_heap_map(t) || ty_is_heap_int_map(t) }
-pub fn ty_is_hset_like(t: String) -> Bool { ty_is_shared_set(t) || ty_is_heap_set(t) }
+pub fn ty_is_vec_like(t: String) -> Bool { ty_is_vec(t) }
+pub fn ty_is_hmap_like(t: String) -> Bool { ty_is_heap_map(t) || ty_is_heap_int_map(t) }
+pub fn ty_is_hset_like(t: String) -> Bool { ty_is_heap_set(t) }
 
 pub fn ty_inner(t: String) -> String {
     let idx = t.index_of(":", 0)
@@ -91,7 +94,12 @@ pub fn ty_inner(t: String) -> String {
     t.slice(idx + 1, t.len())
 }
 
-pub fn ty_is_opt_shared(t: String) -> Bool { ty_is_opt(t) && ty_is_shared(ty_inner(t)) }
+pub fn ty_is_handle(t: String) -> Bool { ty_is_shared(t) || ty_is_weak(t) || ty_is_own(t) }
+pub fn ty_is_opt_handle(t: String) -> Bool {
+    if !ty_is_opt(t) { return false }
+    let inner = ty_inner(t)
+    ty_is_handle(inner) || ty_is_lock(inner) || ty_is_protected_view(inner) || ty_is_vec(inner) || ty_is_hmap_like(inner) || ty_is_heap_set(inner)
+}
 
 pub fn ty_split_top_commas(s: String) -> List[String] {
     let mut out: List[String] = List.new()
@@ -174,11 +182,9 @@ pub fn ty_mangle(t: String) -> String {
     if ty_is_opt(t) { return "Opt_" + ty_mangle(ty_inner(t)) }
     if ty_is_res(t) { return "Res_" + ty_mangle(ty_inner(t)) }
     if ty_is_box(t) { return "Box_" + ty_mangle(ty_inner(t)) }
+    if ty_is_own(t) { return "Ow_" + ty_mangle(ty_inner(t)) }
+    if ty_is_weak(t) { return "Wk_" + ty_mangle(ty_inner(t)) }
     if ty_is_shared(t) { return "Sh_" + ty_mangle(ty_inner(t)) }
-    if ty_is_shared_vec(t) { return "SV_" + ty_mangle(ty_inner(t)) }
-    if ty_is_shared_map(t) { return "SM_" + ty_mangle(ty_inner(t)) }
-    if ty_is_shared_int_map(t) { return "SIM_" + ty_mangle(ty_inner(t)) }
-    if ty_is_shared_set(t) { return "SS_" + ty_mangle(ty_inner(t)) }
     if ty_is_vec(t) { return "V_" + ty_mangle(ty_inner(t)) }
     if ty_is_heap_map(t) { return "HM_" + ty_mangle(ty_inner(t)) }
     if ty_is_heap_int_map(t) { return "HIM_" + ty_mangle(ty_inner(t)) }
@@ -211,6 +217,17 @@ pub fn emit_c_prelude() -> String {
     b.push("    KeelStr internal_msg;\n")
     b.push("    int64_t payload;\n")
     b.push("} KeelErr;\n\n")
+
+    b.push("static inline void keel_err_preserve(KeelErr *e) {\n")
+    b.push("    e->code = keel_str_persist(e->code);\n")
+    b.push("    e->public_msg = keel_str_persist(e->public_msg);\n")
+    b.push("    e->internal_msg = keel_str_persist(e->internal_msg);\n}\n")
+    b.push("static inline KeelStr keel_rehome_str(KeelStr s) {\n")
+    b.push("    KeelStr r = keel_str_copy(s); keel_str_free_persist(s); return r;\n}\n")
+    b.push("static inline void keel_err_rehome(KeelErr *e) {\n")
+    b.push("    e->code = keel_rehome_str(e->code);\n")
+    b.push("    e->public_msg = keel_rehome_str(e->public_msg);\n")
+    b.push("    e->internal_msg = keel_rehome_str(e->internal_msg);\n}\n\n")
 
     b.push("static inline KeelErr keel_err_simple(KeelStr msg) {\n")
     b.push("    return (KeelErr){ .kind = 1, .http_status = 500, .code = KEEL_STR(\"ERR\"), .public_msg = msg, .internal_msg = msg, .payload = 0 };\n")

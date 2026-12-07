@@ -5,95 +5,129 @@ import std.os
 // High-performance non-blocking TCP networking, RAII TcpConn, and thread-safe coalescing OutBuf writer.
 
 pub struct OutBuf {
-    handle: Int
+    handle: OutBufHandle
 }
 
 pub fn outbuf(fd: Int, max_pending: Int) -> OutBuf {
-    OutBuf { handle: os.net_outbuf_new(fd, max_pending) }
+    OutBuf { handle: unsafe { os.net_outbuf_new(fd, max_pending) } }
 }
 
-pub fn outbuf_from_handle(h: Int) -> OutBuf {
-    OutBuf { handle: h }
+pub fn closed_outbuf() -> OutBuf {
+    OutBuf { handle: unsafe { os.make_OutBufHandle(0) } }
 }
 
 impl OutBuf {
+    pub fn is_valid(self) -> Bool { unsafe { os.raw_OutBufHandle(self.handle) } != 0 }
+
+    pub fn same(self, other: OutBuf) -> Bool { self.handle == other.handle }
+
     pub fn append(self, data: String) -> Bool {
-        os.net_outbuf_append(self.handle, data)
+        unsafe { os.net_outbuf_append(self.handle, data) }
     }
 
     pub fn append2(self, a: String, b: String) -> Bool {
-        os.net_outbuf_append2(self.handle, a, b)
+        unsafe { os.net_outbuf_append2(self.handle, a, b) }
     }
 
     pub fn append3(self, a: String, b: String, c: String) -> Bool {
-        os.net_outbuf_append3(self.handle, a, b, c)
+        unsafe { os.net_outbuf_append3(self.handle, a, b, c) }
     }
 
     pub fn write_now(self, data: String) -> Bool {
-        os.net_outbuf_write_now(self.handle, data)
+        unsafe { os.net_outbuf_write_now(self.handle, data) }
     }
 
     pub fn flush(self) -> Bool {
-        os.net_outbuf_flush(self.handle)
+        unsafe { os.net_outbuf_flush(self.handle) }
     }
 
+    // Returns -1 for a closed buffer.
+    pub fn pending_if_open(self) -> Int { unsafe { os.net_outbuf_pending_if_open(self.handle) } }
+
     pub fn pending(self) -> Int {
-        os.net_outbuf_pending(self.handle)
+        unsafe { os.net_outbuf_pending(self.handle) }
     }
 
     pub fn is_closed(self) -> Bool {
-        os.net_outbuf_is_closed(self.handle)
+        unsafe { os.net_outbuf_is_closed(self.handle) }
     }
 
     pub fn close(self) {
-        os.net_outbuf_close(self.handle)
+        unsafe { os.net_outbuf_close(self.handle) }
+    }
+}
+
+pub struct BytesBuf {
+    handle: BytesBufHandle
+}
+
+pub fn bytesbuf(cap: Int) -> BytesBuf {
+    BytesBuf { handle: unsafe { os.bytesbuf_new(cap) } }
+}
+
+impl BytesBuf {
+    pub fn new(cap: Int) -> BytesBuf { bytesbuf(cap) }
+
+    pub fn append(self, data: String) { unsafe { os.bytesbuf_append(self.handle, data) } }
+    pub fn read_fd(self, fd: Int, max_bytes: Int) -> Int { unsafe { os.bytesbuf_read_fd(self.handle, fd, max_bytes) } }
+    pub fn read_fd_timed(self, fd: Int, max_bytes: Int, timeout_ms: Int) -> Int {
+        unsafe { os.bytesbuf_read_fd_timed(self.handle, fd, max_bytes, timeout_ms) }
+    }
+    pub fn view(self) -> String { unsafe { os.bytesbuf_view(self.handle) } }
+    pub fn consume(self, n: Int) { unsafe { os.bytesbuf_consume(self.handle, n) } }
+    pub fn len(self) -> Int { unsafe { os.bytesbuf_len(self.handle) } }
+    pub fn clear(self) { unsafe { os.bytesbuf_clear(self.handle) } }
+
+    pub fn drop(mut self) {
+        unsafe { os.bytesbuf_free(self.handle) }
+        self.handle = unsafe { os.make_BytesBufHandle(0) }
     }
 }
 
 // RAII TCP client/server socket handle. Automatically closes fd on scope exit.
 pub struct TcpConn {
-    pub fd: Int
+    fd: FileDescriptor
 }
 
 impl TcpConn {
     pub fn connect(host: String, port: Int) -> TcpConn ! Err {
-        let fd = os.net_connect(host, port)
+        let fd = unsafe { os.net_connect(host, port) }
         if fd < 0 {
             return err(http_err(502, "NET_CONNECT_FAILED", "connection failed", "failed to connect to " + host + ":" + port.to_string()))
         }
-        ok(TcpConn { fd: fd })
+        ok(TcpConn { fd: unsafe { os.make_FileDescriptor(fd) } })
     }
 
-    pub fn from_fd(fd: Int) -> TcpConn {
-        TcpConn { fd: fd }
+    pub @unsafe fn from_fd(fd: Int) -> TcpConn {
+        TcpConn { fd: unsafe { os.make_FileDescriptor(fd) } }
     }
 
     pub fn read(self, max_bytes: Int) -> String {
-        if self.fd < 0 { return "" }
-        os.net_read(self.fd, max_bytes)
+        if unsafe { os.raw_FileDescriptor(self.fd) } < 0 { return "" }
+        unsafe { os.net_read(os.raw_FileDescriptor(self.fd), max_bytes) }
     }
 
     pub fn read_append(self, prefix: String, max_bytes: Int) -> String {
-        if self.fd < 0 { return prefix }
-        os.net_read_append(self.fd, prefix, max_bytes)
+        if unsafe { os.raw_FileDescriptor(self.fd) } < 0 { return prefix }
+        unsafe { os.net_read_append(os.raw_FileDescriptor(self.fd), prefix, max_bytes) }
     }
 
     pub fn write(self, data: String) -> Int {
-        if self.fd < 0 { return -1 }
-        os.net_write(self.fd, data)
+        if unsafe { os.raw_FileDescriptor(self.fd) } < 0 { return -1 }
+        unsafe { os.net_write(os.raw_FileDescriptor(self.fd), data) }
     }
 
     pub fn close(mut self) {
-        if self.fd >= 0 {
-            os.net_close(self.fd)
-            self.fd = -1
+        if unsafe { os.raw_FileDescriptor(self.fd) } >= 0 {
+            unsafe { os.net_close(os.raw_FileDescriptor(self.fd)) }
+            self.fd = unsafe { os.make_FileDescriptor(-1) }
         }
     }
 
     pub fn drop(mut self) {
-        if self.fd >= 0 {
-            os.net_close(self.fd)
-            self.fd = -1
+        if unsafe { os.raw_FileDescriptor(self.fd) } >= 0 {
+            unsafe { os.net_close(os.raw_FileDescriptor(self.fd)) }
+            self.fd = unsafe { os.make_FileDescriptor(-1) }
         }
     }
 }
@@ -115,45 +149,45 @@ pub fn parse_host_port(addr: String, default_host: String, default_port: Int) ->
 }
 
 pub fn serve(host: String, port: Int, workers: Int, handler: fn(Int) -> Unit) -> Int {
-    os.net_serve_fn(host, port, workers, handler)
+    unsafe { os.net_serve_fn(host, port, workers, handler) }
 }
 
 pub fn stop_all() {
-    os.net_stop_all()
+    unsafe { os.net_stop_all() }
 }
 
 pub fn connect(host: String, port: Int) -> Int {
-    os.net_connect(host, port)
+    unsafe { os.net_connect(host, port) }
 }
 
 pub fn read(fd: Int, max_bytes: Int) -> String {
-    os.net_read(fd, max_bytes)
+    unsafe { os.net_read(fd, max_bytes) }
 }
 
 pub fn read_append(fd: Int, prefix: String, max_bytes: Int) -> String {
-    os.net_read_append(fd, prefix, max_bytes)
+    unsafe { os.net_read_append(fd, prefix, max_bytes) }
 }
 
 pub fn read_timed(fd: Int, max_bytes: Int, timeout_ms: Int) -> String {
-    os.net_read_timed(fd, max_bytes, timeout_ms)
+    unsafe { os.net_read_timed(fd, max_bytes, timeout_ms) }
 }
 
 pub fn last_timed_out() -> Bool {
-    os.net_last_timed_out()
+    unsafe { os.net_last_timed_out() }
 }
 
 pub fn read_into_buf(fd: Int, buf: Buf, max_bytes: Int, timeout_ms: Int) -> Int {
-    os.net_read_into_buf(fd, buf, max_bytes, timeout_ms)
+    unsafe { os.net_read_into_buf(fd, buf, max_bytes, timeout_ms) }
 }
 
 pub fn write(fd: Int, data: String) -> Int {
-    os.net_write(fd, data)
+    unsafe { os.net_write(fd, data) }
 }
 
 pub fn close(fd: Int) {
-    os.net_close(fd)
+    unsafe { os.net_close(fd) }
 }
 
 pub fn shutdown_read(fd: Int) {
-    os.net_shutdown_read(fd)
+    unsafe { os.net_shutdown_read(fd) }
 }

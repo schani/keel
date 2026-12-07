@@ -16,6 +16,7 @@ pub const ITEM_ENUM: Int = 5
 pub const ITEM_IMPL: Int = 6
 pub const ITEM_CONST: Int = 8
 pub const ITEM_TEST: Int = 9
+pub const ITEM_OPAQUE_TYPE: Int = 10
 
 // StmtNode kinds
 pub const STMT_LET: Int = 1       // name, is_mut, ty_id, expr_id
@@ -56,6 +57,7 @@ pub const EXPR_INOUT: Int = 28    // a (inner lvalue expr)
 pub const EXPR_IF_LET: Int = 29   // i1 (ArmNode id), a (scrutinee), b (then block), c (else block or -1)
 pub const EXPR_ARENA: Int = 30    // a (block_id)
 pub const EXPR_TUPLE_LIT: Int = 31 // kids (elem expr ids)
+pub const EXPR_UNSAFE: Int = 32   // a (block_id)
 
 // Binary op codes
 pub const BOP_ADD: Int = 1

@@ -46,45 +46,52 @@ impl Query {
     }
 }
 
-fn bind_params(stmt: Int, params: List[Param]) {
+fn bind_params(stmt: SqlStmt, params: List[Param]) {
     let mut i = 0
     while i < params.len() {
         let p = params.get(i)
         let idx = i + 1
         match p {
-            Param.Int(v) => os.sql_bind_int(stmt, idx, v)
-            Param.Float(v) => os.sql_bind_float(stmt, idx, v)
-            Param.Text(s) => os.sql_bind_text(stmt, idx, s)
-            Param.Null => os.sql_bind_null(stmt, idx)
+            Param.Int(v) => unsafe { os.sql_bind_int(stmt, idx, v) }
+            Param.Float(v) => unsafe { os.sql_bind_float(stmt, idx, v) }
+            Param.Text(s) => unsafe { os.sql_bind_text(stmt, idx, s) }
+            Param.Null => unsafe { os.sql_bind_null(stmt, idx) }
         }
         i += 1
     }
 }
 
-fn prepare_bound(db: Int, q: Query) -> Int {
-    let stmt = os.sql_prepare(db, q.text)
-    if stmt == 0 {
-        return 0
+fn prepare_bound(db: SqlDb, q: Query) -> SqlStmt {
+    let stmt = unsafe { os.sql_prepare(db, q.text) }
+    if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+        return stmt
     }
     bind_params(stmt, q.params)
     stmt
 }
 
-fn prepare_bound_cached(db: Int, q: Query) -> Int {
-    let stmt = os.sql_prepare_cached(db, q.text)
-    if stmt == 0 {
-        return 0
+fn prepare_bound_cached(db: SqlDb, q: Query) -> SqlStmt {
+    let stmt = unsafe { os.sql_prepare_cached(db, q.text) }
+    if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+        return stmt
     }
     bind_params(stmt, q.params)
     stmt
+}
+
+struct DbOwner { handle: SqlDb }
+
+impl DbOwner {
+    fn drop(mut self) { unsafe { os.sql_close(self.handle) } }
 }
 
 pub struct Db {
-    handle: Int
+    owner: Option[Shared[DbOwner]]
+    handle: SqlDb
 }
 
 pub struct Tx {
-    db: Int
+    db: SqlDb
     open: Bool
 }
 
@@ -109,89 +116,90 @@ impl Row {
 }
 
 pub struct Stmt {
-    handle: Int
-    db: Int
+    handle: SqlStmt
+    db: SqlDb
 }
 
 impl Stmt {
     pub fn bind_int(self, idx: Int, val: Int) {
-        os.sql_bind_int(self.handle, idx, val)
+        unsafe { os.sql_bind_int(self.handle, idx, val) }
     }
 
     pub fn bind_float(self, idx: Int, val: Float) {
-        os.sql_bind_float(self.handle, idx, val)
+        unsafe { os.sql_bind_float(self.handle, idx, val) }
     }
 
     pub fn bind_str(self, idx: Int, val: String) {
-        os.sql_bind_text(self.handle, idx, val)
+        unsafe { os.sql_bind_text(self.handle, idx, val) }
     }
 
     pub fn bind_null(self, idx: Int) {
-        os.sql_bind_null(self.handle, idx)
+        unsafe { os.sql_bind_null(self.handle, idx) }
     }
 
     pub fn step(self) -> Int ! Err {
-        let rc = os.sql_step(self.handle)
+        let rc = unsafe { os.sql_step(self.handle) }
         if rc < 0 {
-            let msg = os.sql_last_error(self.db)
+            let msg = unsafe { os.sql_last_error(self.db) }
             return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
         }
         ok(rc)
     }
 
     pub fn col_int(self, idx: Int) -> Int {
-        os.sql_col_int(self.handle, idx)
+        unsafe { os.sql_col_int(self.handle, idx) }
     }
 
     pub fn col_float(self, idx: Int) -> Float {
-        os.sql_col_float(self.handle, idx)
+        unsafe { os.sql_col_float(self.handle, idx) }
     }
 
     pub fn col_text(self, idx: Int) -> String {
-        os.sql_col_text_fast(self.handle, idx)
+        unsafe { os.sql_col_text_fast(self.handle, idx) }
     }
 
     pub fn reset(self) {
-        os.sql_reset(self.handle)
+        unsafe { os.sql_reset(self.handle) }
     }
 }
 
 pub fn open(path: String) -> Db ! Err {
-    let h = os.sql_open(path)
-    if h == 0 {
+    let h = unsafe { os.sql_open(path) }
+    if unsafe { os.raw_SqlDb(h) } == 0 {
         return err(http_err(500, "DB_OPEN_FAILED", "database unavailable", "failed to open sqlite db: " + path))
     }
-    ok(Db { handle: h })
+    ok(Db { handle: h, owner: Some(Shared.new(DbOwner { handle: h })) })
 }
 
 pub fn open_worker(path: String) -> Db ! Err {
-    let h = os.sql_open_worker(path)
-    if h == 0 {
+    let h = unsafe { os.sql_open_worker(path) }
+    if unsafe { os.raw_SqlDb(h) } == 0 {
         return err(http_err(500, "DB_OPEN_FAILED", "database unavailable", "failed to open worker sqlite db: " + path))
     }
-    ok(Db { handle: h })
+    ok(Db { handle: h, owner: Some(Shared.new(DbOwner { handle: h })) })
 }
 
 pub fn thread_db(path: String) -> Db ! Err {
-    let h = os.sql_thread_db(path)
-    if h == 0 {
+    let h = unsafe { os.sql_thread_db(path) }
+    if unsafe { os.raw_SqlDb(h) } == 0 {
         return err(http_err(500, "DB_OPEN_FAILED", "database unavailable", "failed to open thread sqlite db: " + path))
     }
     ok(Db { handle: h })
 }
 
 impl Db {
-    pub fn close(self) {
-        os.sql_close(self.handle)
+    pub fn close(mut self) {
+        self.owner = None
+        self.handle = unsafe { os.make_SqlDb(0) }
     }
 
     pub fn exec_raw(self, raw_sql: String) -> Int ! Err {
-        let rc = os.sql_exec(self.handle, raw_sql)
+        let rc = unsafe { os.sql_exec(self.handle, raw_sql) }
         if rc != 0 {
-            let msg = os.sql_last_error(self.handle)
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_ERROR", "database error", msg))
         }
-        ok(os.sql_changes(self.handle))
+        ok(unsafe { os.sql_changes(self.handle) })
     }
 
     pub fn run_migrations(self, dir: String) -> Int ! Err {
@@ -211,59 +219,59 @@ impl Db {
 
     pub fn exec(self, q: Query) -> Int ! Err {
         let stmt = prepare_bound(self.handle, q)
-        if stmt == 0 {
-            let msg = os.sql_last_error(self.handle)
+        if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
-        defer os.sql_finalize(stmt)
-        let step = os.sql_step(stmt)
+        defer unsafe { os.sql_finalize(stmt) }
+        let step = unsafe { os.sql_step(stmt) }
         if step < 0 {
-            let msg = os.sql_last_error(self.handle)
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_EXEC_ERROR", "database execution error", msg))
         }
-        ok(os.sql_changes(self.handle))
+        ok(unsafe { os.sql_changes(self.handle) })
     }
 
     pub fn exec_cached(self, q: Query) -> Int ! Err {
         let stmt = prepare_bound_cached(self.handle, q)
-        if stmt == 0 {
-            let msg = os.sql_last_error(self.handle)
+        if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
-        let step = os.sql_step(stmt)
-        os.sql_reset(stmt)
+        let step = unsafe { os.sql_step(stmt) }
+        unsafe { os.sql_reset(stmt) }
         if step < 0 {
-            let msg = os.sql_last_error(self.handle)
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_EXEC_ERROR", "database execution error", msg))
         }
-        ok(os.sql_changes(self.handle))
+        ok(unsafe { os.sql_changes(self.handle) })
     }
 
     pub fn query(self, q: Query) -> List[Row] ! Err {
         let stmt = prepare_bound(self.handle, q)
-        if stmt == 0 {
-            let msg = os.sql_last_error(self.handle)
+        if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
-        defer os.sql_finalize(stmt)
+        defer unsafe { os.sql_finalize(stmt) }
         let mut rows: List[Row] = List.new()
-        let ncols = os.sql_col_count(stmt)
+        let ncols = unsafe { os.sql_col_count(stmt) }
         while true {
-            let step = os.sql_step(stmt)
+            let step = unsafe { os.sql_step(stmt) }
             if step == 1 {
                 let mut cols: List[String] = List.new()
                 let mut ivals: List[Int] = List.new()
                 let mut svals: List[String] = List.new()
                 for c in 0..ncols {
-                    cols.push(os.sql_col_name(stmt, c))
-                    ivals.push(os.sql_col_int(stmt, c))
-                    svals.push(os.sql_col_text(stmt, c))
+                    cols.push(unsafe { os.sql_col_name(stmt, c) })
+                    ivals.push(unsafe { os.sql_col_int(stmt, c) })
+                    svals.push(unsafe { os.sql_col_text(stmt, c) })
                 }
                 rows.push(Row { cols: cols, int_vals: ivals, str_vals: svals })
             } else if step == 0 {
                 break
             } else {
-                let msg = os.sql_last_error(self.handle)
+                let msg = unsafe { os.sql_last_error(self.handle) }
                 return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
             }
         }
@@ -272,32 +280,32 @@ impl Db {
 
     pub fn query_cached(self, q: Query) -> List[Row] ! Err {
         let stmt = prepare_bound_cached(self.handle, q)
-        if stmt == 0 {
-            let msg = os.sql_last_error(self.handle)
+        if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
         let mut rows: List[Row] = List.new()
-        let ncols = os.sql_col_count(stmt)
+        let ncols = unsafe { os.sql_col_count(stmt) }
         while true {
-            let step = os.sql_step(stmt)
+            let step = unsafe { os.sql_step(stmt) }
             if step == 1 {
                 let cols: List[String] = List.new()
                 let mut ivals: List[Int] = List.new()
                 let mut svals: List[String] = List.new()
                 for c in 0..ncols {
-                    ivals.push(os.sql_col_int(stmt, c))
-                    svals.push(os.sql_col_text_fast(stmt, c))
+                    ivals.push(unsafe { os.sql_col_int(stmt, c) })
+                    svals.push(unsafe { os.sql_col_text_fast(stmt, c) })
                 }
                 rows.push(Row { cols: cols, int_vals: ivals, str_vals: svals })
             } else if step == 0 {
                 break
             } else {
-                os.sql_reset(stmt)
-                let msg = os.sql_last_error(self.handle)
+                unsafe { os.sql_reset(stmt) }
+                let msg = unsafe { os.sql_last_error(self.handle) }
                 return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
             }
         }
-        os.sql_reset(stmt)
+        unsafe { os.sql_reset(stmt) }
         ok(rows)
     }
 
@@ -311,44 +319,44 @@ impl Db {
 
     pub fn query_one_cached(self, q: Query) -> Option[Row] ! Err {
         let stmt = prepare_bound_cached(self.handle, q)
-        if stmt == 0 {
-            let msg = os.sql_last_error(self.handle)
+        if unsafe { os.raw_SqlStmt(stmt) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
-        let step = os.sql_step(stmt)
+        let step = unsafe { os.sql_step(stmt) }
         if step == 1 {
-            let ncols = os.sql_col_count(stmt)
+            let ncols = unsafe { os.sql_col_count(stmt) }
             let cols: List[String] = List.new()
             let mut ivals: List[Int] = List.new()
             let mut svals: List[String] = List.new()
             for c in 0..ncols {
-                ivals.push(os.sql_col_int(stmt, c))
-                svals.push(os.sql_col_text_fast(stmt, c))
+                ivals.push(unsafe { os.sql_col_int(stmt, c) })
+                svals.push(unsafe { os.sql_col_text_fast(stmt, c) })
             }
-            os.sql_reset(stmt)
+            unsafe { os.sql_reset(stmt) }
             return ok(Some(Row { cols: cols, int_vals: ivals, str_vals: svals }))
         }
-        os.sql_reset(stmt)
+        unsafe { os.sql_reset(stmt) }
         if step < 0 {
-            let msg = os.sql_last_error(self.handle)
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_QUERY_ERROR", "database query error", msg))
         }
         ok(None)
     }
 
     pub fn prepare_cached(self, raw_sql: String) -> Stmt ! Err {
-        let h = os.sql_prepare_cached(self.handle, raw_sql)
-        if h == 0 {
-            let msg = os.sql_last_error(self.handle)
+        let h = unsafe { os.sql_prepare_cached(self.handle, raw_sql) }
+        if unsafe { os.raw_SqlStmt(h) } == 0 {
+            let msg = unsafe { os.sql_last_error(self.handle) }
             return err(http_err(500, "DB_PREPARE_ERROR", "database query error", msg))
         }
         ok(Stmt { handle: h, db: self.handle })
     }
 
     pub fn begin(self) -> Tx ! Err {
-        let rc = os.sql_tx_begin(self.handle)
+        let rc = unsafe { os.sql_tx_begin(self.handle) }
         if rc != 0 {
-            return err(http_err(500, "DB_BEGIN_ERROR", "database transaction error", os.sql_last_error(self.handle)))
+            return err(http_err(500, "DB_BEGIN_ERROR", "database transaction error", unsafe { os.sql_last_error(self.handle) }))
         }
         ok(Tx { db: self.handle, open: true })
     }
@@ -382,10 +390,10 @@ impl Tx {
 
     pub fn commit(mut self) -> Unit ! Err {
         if self.open {
-            let rc = os.sql_tx_commit(self.db)
+            let rc = unsafe { os.sql_tx_commit(self.db) }
             self.open = false
             if rc != 0 {
-                return err(http_err(500, "DB_COMMIT_ERROR", "transaction commit failed", os.sql_last_error(self.db)))
+                return err(http_err(500, "DB_COMMIT_ERROR", "transaction commit failed", unsafe { os.sql_last_error(self.db) }))
             }
         }
         ok(())
@@ -393,14 +401,14 @@ impl Tx {
 
     pub fn rollback_if_open(mut self) {
         if self.open {
-            os.sql_tx_rollback(self.db)
+            unsafe { os.sql_tx_rollback(self.db) }
             self.open = false
         }
     }
 
     pub fn drop(mut self) {
         if self.open {
-            os.sql_tx_rollback(self.db)
+            unsafe { os.sql_tx_rollback(self.db) }
             self.open = false
         }
     }

@@ -23,12 +23,16 @@ typedef struct {
 
 #define KEEL_STR(lit) ((KeelStr){ .ptr = (lit), .len = (int64_t)(sizeof(lit) - 1) })
 
+typedef void (*KeelListElemFn)(void *elem);
+
 typedef struct {
     uint8_t *data;
     int64_t len;
     int64_t cap;
-    int32_t rc;
+    uint32_t rc;
     int32_t elem_size;
+    KeelListElemFn retain_elem;
+    KeelListElemFn release_elem;
 } KeelListHdr;
 
 typedef struct {
@@ -46,7 +50,9 @@ typedef struct {
     KeelMapEntry *entries;
     int64_t len;
     int64_t cap;
-    int32_t rc;
+    int64_t used;
+    uint32_t rc;
+    bool owns_values;
 } KeelMapHdr;
 
 typedef struct {
@@ -64,6 +70,8 @@ typedef struct {
     int64_t len;
     int64_t used;
     int64_t cap;
+    uint32_t rc;
+    bool owns_values;
 } KeelIntMapHdr;
 
 typedef struct {
@@ -116,8 +124,209 @@ static inline void keel_bounds_check(int64_t idx, int64_t len) {
     }
 }
 
-int64_t keel_div_i64(int64_t a, int64_t b);
-int64_t keel_mod_i64(int64_t a, int64_t b);
+static inline int64_t keel_div_i64(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) keel_trap("division by zero");
+    if (__builtin_expect(a == INT64_MIN && b == -1, 0)) keel_trap("integer overflow");
+    return a / b;
+}
+
+static inline int64_t keel_mod_i64(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) keel_trap("modulo by zero");
+    if (__builtin_expect(a == INT64_MIN && b == -1, 0)) return 0;
+    return a % b;
+}
+
+static inline int64_t keel_add_i64(int64_t a, int64_t b) {
+    int64_t result;
+    if (__builtin_expect(__builtin_add_overflow(a, b, &result), 0)) keel_trap("integer overflow");
+    return result;
+}
+
+static inline int64_t keel_sub_i64(int64_t a, int64_t b) {
+    int64_t result;
+    if (__builtin_expect(__builtin_sub_overflow(a, b, &result), 0)) keel_trap("integer overflow");
+    return result;
+}
+
+static inline int64_t keel_mul_i64(int64_t a, int64_t b) {
+    int64_t result;
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &result), 0)) keel_trap("integer overflow");
+    return result;
+}
+
+static inline int64_t keel_neg_i64(int64_t a) {
+    if (__builtin_expect(a == INT64_MIN, 0)) keel_trap("integer overflow");
+    return -a;
+}
+
+static inline int64_t keel_wrapping_add_i64(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a + (uint64_t)b);
+}
+
+static inline int64_t keel_wrapping_sub_i64(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a - (uint64_t)b);
+}
+
+static inline int64_t keel_wrapping_mul_i64(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a * (uint64_t)b);
+}
+
+static inline int64_t keel_wrapping_neg_i64(int64_t a) {
+    return (int64_t)(-(uint64_t)a);
+}
+
+static inline int64_t keel_shl_i64(int64_t a, int64_t n) {
+    return (int64_t)((uint64_t)a << ((uint64_t)n & 63ULL));
+}
+
+static inline int64_t keel_shr_i64(int64_t a, int64_t n) {
+    _Static_assert((-2LL >> 1) == -1, "Keel requires arithmetic signed right shift");
+    return a >> ((uint64_t)n & 63ULL);
+}
+
+/* Probe one native guard page before acquiring resources. A fault here
+   precedes allocator side effects and uses the fiber's guard-page handler. */
+static inline void keel_stack_probe(void) {
+#if defined(__aarch64__)
+    uintptr_t address;
+    __asm__ volatile("sub %0, sp, #4, lsl #12\n\tldrb wzr, [%0]"
+                     : "=&r"(address) : : "memory");
+#endif
+}
+
+typedef void (*KeelCleanupFn)(void *arg);
+typedef struct {
+    KeelCleanupFn fn;
+    KeelCleanupFn moved_fn;
+    void *arg;
+    bool frame, moved, stored, boxed;
+    _Alignas(max_align_t) unsigned char value[24];
+} KeelCleanupNode;
+
+#define KEEL_INLINE_CLEANUPS 64
+typedef struct {
+    KeelCleanupNode nodes[KEEL_INLINE_CLEANUPS];
+    struct KeelCleanupPage *spill;
+    int32_t count, disposing;
+    bool failed_drop;
+} KeelCleanupStack;
+
+extern _Thread_local KeelCleanupStack *keel_active_cleanups;
+KeelCleanupStack *keel_root_cleanups(void);
+KeelCleanupNode *keel_cleanup_spill_push(KeelCleanupStack *s);
+KeelCleanupNode *keel_cleanup_spill_top(KeelCleanupStack *s);
+KeelCleanupNode keel_cleanup_spill_take(KeelCleanupStack *s);
+
+static inline KeelCleanupStack *keel_cleanup_stack(void) {
+    return keel_active_cleanups ? keel_active_cleanups : keel_root_cleanups();
+}
+
+typedef void (*KeelUserDropFn)(void *, bool);
+void keel_user_drop(KeelUserDropFn fn, void *arg, bool persistent);
+
+static inline KeelCleanupStack *keel_dispose_begin(void) {
+    KeelCleanupStack *s = keel_cleanup_stack();
+    ++s->disposing;
+    return s;
+}
+
+static inline void keel_dispose_end(KeelCleanupStack *s) {
+    if (!--s->disposing && __builtin_expect(s->failed_drop, 0)) {
+        s->failed_drop = false;
+        keel_trap("trap in destructor");
+    }
+}
+
+static inline void keel_own_dispose(void *p, KeelCleanupFn drop) {
+    if (p) {
+        KeelCleanupStack *s = keel_dispose_begin();
+        drop(p);
+        free(p);
+        keel_dispose_end(s);
+    }
+}
+
+static inline int32_t keel_cleanup_mark(void) { return keel_cleanup_stack()->count; }
+
+static inline KeelCleanupNode *keel_cleanup_register(KeelCleanupFn fn, void *arg, bool frame) {
+    KeelCleanupStack *s = keel_cleanup_stack();
+    KeelCleanupNode *n = s->count < KEEL_INLINE_CLEANUPS
+        ? &s->nodes[s->count++] : keel_cleanup_spill_push(s);
+    n->fn = fn;
+    n->moved_fn = NULL;
+    n->arg = arg;
+    n->stored = n->moved = n->boxed = false;
+    n->frame = frame;
+    return n;
+}
+
+static inline void keel_cleanup_push(KeelCleanupFn fn, void *arg) {
+    keel_cleanup_register(fn, arg, false);
+}
+
+/* Small values have stable task-owned addresses, including across spill growth. */
+static inline KeelCleanupNode *keel_cleanup_bind(KeelCleanupFn fn, KeelCleanupFn moved_fn,
+                                                 void *value, size_t size) {
+    KeelCleanupNode *n = keel_cleanup_register(fn, value, !size || size > sizeof(n->value));
+    if (size && size <= sizeof(n->value)) {
+        memcpy(n->value, value, size);
+        n->stored = true;
+        n->arg = n->value;
+    }
+    if (size > sizeof(n->value)) {
+        void *box = malloc(size);
+        if (!box) keel_trap("out of memory");
+        memcpy(box, value, size);
+        n->arg = box;
+        n->boxed = true;
+        n->frame = false;
+    }
+    n->moved_fn = moved_fn;
+    return n;
+}
+
+static inline KeelCleanupNode keel_cleanup_take(void) {
+    KeelCleanupStack *s = keel_cleanup_stack();
+    if (__builtin_expect(!s->count, 0)) keel_trap("empty cleanup stack");
+    return s->count <= KEEL_INLINE_CLEANUPS
+        ? s->nodes[--s->count] : keel_cleanup_spill_take(s);
+}
+
+static inline void keel_cleanup_cancel(KeelCleanupNode *slot) {
+    if (__builtin_expect(slot->boxed, 0)) { free(slot->arg); slot->boxed = false; }
+    slot->fn = slot->moved_fn = NULL;
+    KeelCleanupStack *s = keel_cleanup_stack();
+    while (s->count) {
+        KeelCleanupNode *top = s->count <= KEEL_INLINE_CLEANUPS
+            ? &s->nodes[s->count - 1] : keel_cleanup_spill_top(s);
+        if (top->fn) break;
+        (void)keel_cleanup_take();
+    }
+}
+
+void keel_cleanup_call_boxed(KeelCleanupFn fn, void *arg);
+static inline void keel_cleanup_call(KeelCleanupNode *n) {
+    KeelCleanupFn fn = n->moved ? n->moved_fn : n->fn;
+    if (__builtin_expect(n->boxed, 0)) keel_cleanup_call_boxed(fn, n->arg);
+    else if (fn) fn(n->stored ? n->value : n->arg);
+}
+
+static inline void keel_cleanup_pop(void) {
+    KeelCleanupNode n = keel_cleanup_take();
+    if (__builtin_expect(n.boxed, 0)) free(n.arg);
+}
+
+/* A return value may still be armed above the scope being left. */
+static inline void keel_cleanup_run_slot(KeelCleanupNode *slot) {
+    KeelCleanupNode n = *slot;
+    slot->boxed = false;
+    keel_cleanup_cancel(slot);
+    KeelCleanupStack *s = keel_dispose_begin();
+    keel_cleanup_call(&n);
+    keel_dispose_end(s);
+}
+
+void keel_cleanup_unwind_to(int32_t mark);
 
 /* Deadlines & Cancellation */
 int64_t keel_deadline_get(void);
@@ -130,6 +339,7 @@ void    keel_check_cancelled(void);
  * ========================================================================= */
 
 KeelStr keel_str_from_cstr(const char *s);
+static inline int64_t keel_handle_identity(int64_t h) { return h; }
 KeelStr keel_str_copy(KeelStr s);
 KeelStr keel_str_persist(KeelStr s);
 void    keel_str_free_persist(KeelStr s);
@@ -375,10 +585,27 @@ static inline KeelStr keel_buf_finish(KeelBuf *b) {
     return (KeelStr){ .ptr = b->buf, .len = b->len };
 }
 
+/* Copy backing storage; generated callers fix up and dispose of nested values. */
+KeelList keel_snapshot_list(KeelList source, bool heap);
+KeelMap keel_snapshot_map(KeelMap source, bool heap);
+KeelIntMap keel_snapshot_intmap(KeelIntMap source, bool heap);
+void *keel_snapshot_alloc(size_t size, bool heap);
+
 /* CoW Lists (inlined unique-owner fast path, out-of-line CoW clone / grow) */
 KeelList keel_list_new(int32_t elem_size, int64_t initial_cap);
 KeelList keel_list_filled(int32_t elem_size, int64_t count, const void *elem);
-KeelList keel_list_clone_shallow(KeelList l);
+static inline KeelList keel_list_clone_shallow(KeelList l) {
+    if (l.hdr && l.hdr->rc != UINT32_MAX) l.hdr->rc++;
+    return l;
+}
+void keel_list_release_slow(KeelListHdr *h);
+static inline void keel_list_release(KeelList l) {
+    KeelListHdr *h = l.hdr;
+    if (h && h->rc != UINT32_MAX && --h->rc == 0 && h->release_elem) keel_list_release_slow(h);
+}
+void     keel_list_make_unique(KeelList *l);
+/* Register ownership hooks and retain existing elements in a fresh list. */
+KeelList keel_list_track_elements(KeelList l, KeelListElemFn retain_elem, KeelListElemFn release_elem);
 void     keel_list_push_slow(KeelList *l, const void *elem);
 void     keel_list_set_slow(KeelList *l, int64_t idx, const void *elem);
 void     keel_list_pop_slow(KeelList *l, void *out_elem);
@@ -416,7 +643,19 @@ static inline void keel_list_push_sized(KeelList *l, const void *elem, int32_t e
         h->len++;
         return;
     }
+    if (!h) {
+        *l = keel_list_new(esz, 8);
+        memcpy(l->hdr->data, elem, (size_t)esz);
+        l->hdr->len = 1;
+        return;
+    }
     keel_list_push_slow(l, elem);
+}
+
+static inline void keel_list_push_tracked(KeelList *l, const void *elem, int32_t esz,
+                                          KeelListElemFn retain, KeelListElemFn release) {
+    if (!l->hdr) *l = keel_list_track_elements(keel_list_new(esz, 8), retain, release);
+    keel_list_push_sized(l, elem, esz);
 }
 
 static inline void keel_list_push(KeelList *l, const void *elem) {
@@ -429,11 +668,15 @@ static inline void keel_list_push(KeelList *l, const void *elem) {
     keel_list_push_slow(l, elem);
 }
 
+void keel_list_replace_tracked(KeelListHdr *h, void *dst, const void *elem);
+
 static inline void keel_list_set_sized(KeelList *l, int64_t idx, const void *elem, int32_t esz) {
     KeelListHdr *h = l->hdr;
     if (__builtin_expect(h && h->rc == 1, 1)) {
         keel_bounds_check(idx, h->len);
-        memcpy(h->data + (size_t)idx * (size_t)esz, elem, (size_t)esz);
+        void *dst = h->data + (size_t)idx * (size_t)esz;
+        if (h->release_elem) keel_list_replace_tracked(h, dst, elem);
+        else memcpy(dst, elem, (size_t)esz);
         return;
     }
     keel_list_set_slow(l, idx, elem);
@@ -443,7 +686,9 @@ static inline void keel_list_set(KeelList *l, int64_t idx, const void *elem) {
     KeelListHdr *h = l->hdr;
     if (__builtin_expect(h && h->rc == 1, 1)) {
         keel_bounds_check(idx, h->len);
-        memcpy(h->data + (size_t)idx * (size_t)h->elem_size, elem, (size_t)h->elem_size);
+        void *dst = h->data + (size_t)idx * (size_t)h->elem_size;
+        if (h->release_elem) keel_list_replace_tracked(h, dst, elem);
+        else memcpy(dst, elem, (size_t)h->elem_size);
         return;
     }
     keel_list_set_slow(l, idx, elem);
@@ -455,6 +700,8 @@ static inline void keel_list_pop(KeelList *l, void *out_elem) {
         h->len--;
         if (out_elem) {
             memcpy(out_elem, h->data + (size_t)h->len * (size_t)h->elem_size, (size_t)h->elem_size);
+        } else if (h->release_elem) {
+            h->release_elem(h->data + (size_t)h->len * (size_t)h->elem_size);
         }
         return;
     }
@@ -463,17 +710,47 @@ static inline void keel_list_pop(KeelList *l, void *out_elem) {
 
 /* CoW Maps (KeelStr -> int64_t / boxed pointer) */
 KeelMap  keel_map_new(int64_t initial_cap);
+static inline KeelMap keel_map_clone_shallow(KeelMap m) {
+    if (m.hdr && m.hdr->rc != UINT32_MAX) m.hdr->rc++;
+    return m;
+}
+/* Owned values are payload pointers from keel_map_value_alloc. Setting consumes one reference. */
+KeelMap  keel_map_own_values(KeelMap m);
+void    *keel_map_value_alloc(size_t size, KeelListElemFn release);
+void keel_map_release_slow(KeelMapHdr *h);
+static inline void keel_map_release(KeelMap m) {
+    KeelMapHdr *h = m.hdr;
+    if (h && h->rc != UINT32_MAX && --h->rc == 0 && h->owns_values) keel_map_release_slow(h);
+}
 int64_t  keel_map_len(KeelMap m);
 void     keel_map_set(KeelMap *m, KeelStr key, int64_t val);
+static inline void keel_map_set_owned(KeelMap *m, KeelStr key, int64_t val) {
+    if (!m->hdr) *m = keel_map_own_values(keel_map_new(8));
+    keel_map_set(m, key, val);
+}
 bool     keel_map_get(KeelMap m, KeelStr key, int64_t *out_val);
 bool     keel_map_has(KeelMap m, KeelStr key);
 bool     keel_map_remove(KeelMap *m, KeelStr key);
 KeelList keel_map_keys(KeelMap m);
 
-/* Arena Int Maps (int64_t -> int64_t / boxed pointer) */
+/* CoW Int Maps (int64_t -> int64_t / boxed pointer) */
 KeelIntMap keel_intmap_new(int64_t initial_cap);
+static inline KeelIntMap keel_intmap_clone_shallow(KeelIntMap m) {
+    if (m.hdr && m.hdr->rc != UINT32_MAX) m.hdr->rc++;
+    return m;
+}
+KeelIntMap keel_intmap_own_values(KeelIntMap m);
+void keel_intmap_release_slow(KeelIntMapHdr *h);
+static inline void keel_intmap_release(KeelIntMap m) {
+    KeelIntMapHdr *h = m.hdr;
+    if (h && h->rc != UINT32_MAX && --h->rc == 0 && h->owns_values) keel_intmap_release_slow(h);
+}
 int64_t    keel_intmap_len(KeelIntMap m);
 void       keel_intmap_set(KeelIntMap *m, int64_t key, int64_t val);
+static inline void keel_intmap_set_owned(KeelIntMap *m, int64_t key, int64_t val) {
+    if (!m->hdr) *m = keel_intmap_own_values(keel_intmap_new(8));
+    keel_intmap_set(m, key, val);
+}
 bool       keel_intmap_get(KeelIntMap m, int64_t key, int64_t *out_val);
 bool       keel_intmap_has(KeelIntMap m, int64_t key);
 bool       keel_intmap_remove(KeelIntMap *m, int64_t key);
@@ -493,6 +770,7 @@ void    keel_net_stop_all(void);
 typedef struct {
     void *fn;
     void *env;
+    bool managed_env;
 } KeelClosure;
 
 typedef int64_t (*KeelNetConnFn)(void *env, int64_t fd);
@@ -597,6 +875,12 @@ int64_t keel_arena_used(void);
 bool    keel_fs_append(KeelStr path, KeelStr data);
 
 /* Thread-safe synchronization & persistent shared collections (std.sync) */
+typedef struct KeelProtect KeelProtect;
+KeelProtect *keel_protect_new(bool rw, size_t size, void (*drop)(void *));
+void *keel_protect_value(KeelProtect *lock);
+KeelProtect *keel_protect_lock(KeelProtect *lock, bool write);
+void keel_protect_unlock(KeelProtect *lock);
+
 int64_t keel_mutex_new(void);
 void    keel_mutex_lock(int64_t h);
 void    keel_mutex_unlock(int64_t h);
@@ -641,9 +925,11 @@ typedef struct {
     int64_t *data;
     int64_t len;
     int64_t cap;
+    void (*drop_elem)(int64_t);
 } KeelIntVec;
 
 int64_t keel_intvec_new(void);
+int64_t keel_intvec_track(int64_t h, void (*drop_elem)(int64_t));
 int64_t keel_intvec_new_cap(int64_t cap);
 int64_t keel_intvec_filled(int64_t count, int64_t val);
 void    keel_intvec_push_slow(KeelIntVec *v, int64_t val);
@@ -668,8 +954,13 @@ static inline int64_t keel_intvec_get(int64_t h, int64_t idx) {
 static inline void keel_intvec_set(int64_t h, int64_t idx, int64_t val) {
     if (!h) return;
     KeelIntVec *v = (KeelIntVec *)(uintptr_t)h;
-    keel_bounds_check(idx, v->len);
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)v->len, 0)) {
+        if (v->drop_elem) v->drop_elem(val);
+        keel_bounds_trap();
+    }
+    int64_t old = v->data[idx];
     v->data[idx] = val;
+    if (v->drop_elem) v->drop_elem(old);
 }
 
 static inline int64_t *keel_intvec_get_ptr_mut(int64_t h, int64_t idx) {
@@ -684,26 +975,92 @@ static inline int64_t keel_intvec_len(int64_t h) {
     return ((KeelIntVec *)(uintptr_t)h)->len;
 }
 
+typedef struct {
+    uint32_t strong_rc;
+    uint32_t weak_rc; /* Includes one reference until the payload has been dropped. */
+    void (*drop_fn)(void *);
+} KeelSharedHdr;
+
+_Static_assert(sizeof(KeelSharedHdr) == 16, "Shared payload requires a 16-byte header");
+
+static inline void *keel_shared_alloc_drop(size_t sz, void (*drop_fn)(void *)) {
+    if (sz > SIZE_MAX - sizeof(KeelSharedHdr)) abort();
+    KeelSharedHdr *hdr = (KeelSharedHdr *)calloc(1, sizeof(*hdr) + sz);
+    if (!hdr) abort();
+    hdr->strong_rc = hdr->weak_rc = 1;
+    hdr->drop_fn = drop_fn;
+    return hdr + 1;
+}
+
 static inline void *keel_shared_alloc(size_t sz) {
-    char *raw = (char *)calloc(1, sz + 16);
-    if (!raw) abort();
-    __atomic_store_n((int64_t *)raw, 1, __ATOMIC_RELAXED);
-    return (void *)(raw + 16);
+    return keel_shared_alloc_drop(sz, NULL);
 }
 
 static inline void keel_shared_retain(void *p) {
     if (!p) return;
-    __atomic_add_fetch((int64_t *)((char *)p - 16), 1, __ATOMIC_RELAXED);
+    KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+    if (__atomic_fetch_add(&hdr->strong_rc, 1, __ATOMIC_RELAXED) >= INT32_MAX) abort();
 }
 
 static inline bool keel_shared_dec(void *p) {
     if (!p) return false;
-    return __atomic_sub_fetch((int64_t *)((char *)p - 16), 1, __ATOMIC_ACQ_REL) == 0;
+    KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+    return __atomic_sub_fetch(&hdr->strong_rc, 1, __ATOMIC_ACQ_REL) == 0;
+}
+
+static inline void keel_weak_retain(void *p) {
+    if (!p) return;
+    KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+    if (__atomic_fetch_add(&hdr->weak_rc, 1, __ATOMIC_RELAXED) >= INT32_MAX) abort();
+}
+
+static inline void *keel_weak_downgrade(void *p) {
+    keel_weak_retain(p);
+    return p;
+}
+
+static inline void keel_weak_release(void *p) {
+    if (!p) return;
+    KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+    if (__atomic_sub_fetch(&hdr->weak_rc, 1, __ATOMIC_ACQ_REL) == 0) free(hdr);
 }
 
 static inline void keel_shared_free_raw(void *p) {
-    if (!p) return;
-    free((char *)p - 16);
+    keel_weak_release(p);
+}
+
+static inline void keel_shared_release(void *p) {
+    if (keel_shared_dec(p)) {
+        KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+        if (hdr->drop_fn) {
+            KeelCleanupStack *s = keel_dispose_begin();
+            hdr->drop_fn(p);
+            keel_shared_free_raw(p);
+            keel_dispose_end(s);
+        } else {
+            keel_shared_free_raw(p);
+        }
+    }
+}
+
+static inline void *keel_weak_upgrade(void *p) {
+    if (!p) return NULL;
+    KeelSharedHdr *hdr = (KeelSharedHdr *)p - 1;
+    uint32_t count = __atomic_load_n(&hdr->strong_rc, __ATOMIC_RELAXED);
+    while (count != 0) {
+        if (count >= INT32_MAX) abort();
+        if (__atomic_compare_exchange_n(&hdr->strong_rc, &count, count + 1, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return p;
+    }
+    return NULL;
+}
+
+static inline void keel_closure_retain(KeelClosure closure) {
+    if (closure.managed_env) keel_shared_retain(closure.env);
+}
+
+static inline void keel_closure_release(KeelClosure closure) {
+    if (closure.managed_env) keel_shared_release(closure.env);
 }
 
 static inline bool keel_intvec_remove_val(int64_t h, int64_t val) {
@@ -713,6 +1070,7 @@ static inline bool keel_intvec_remove_val(int64_t h, int64_t val) {
         if (v->data[i] == val) {
             v->len--;
             if (i < v->len) v->data[i] = v->data[v->len];
+            if (v->drop_elem) v->drop_elem(val);
             return true;
         }
     }
@@ -759,7 +1117,13 @@ void    keel_strvec_remove_swap(int64_t h, int64_t idx);
 void    keel_strvec_clear(int64_t h);
 void    keel_strvec_free(int64_t h);
 
+void keel_strmap_set_str(int64_t h, KeelStr key, KeelStr value);
+KeelStr keel_strmap_get_str(int64_t h, KeelStr key, KeelStr fallback);
+void keel_strmap_del_str(int64_t h, KeelStr key);
+void keel_strmap_clear_str(int64_t h);
+void keel_strmap_free_str(int64_t h);
 int64_t keel_strmap_new(void);
+int64_t keel_strmap_track(int64_t h, void (*drop_elem)(int64_t));
 void    keel_strmap_set(int64_t h, KeelStr key, int64_t val);
 int64_t keel_strmap_get(int64_t h, KeelStr key, int64_t fallback);
 bool    keel_strmap_has(int64_t h, KeelStr key);
@@ -769,7 +1133,13 @@ KeelList keel_strmap_keys(int64_t h);
 void    keel_strmap_clear(int64_t h);
 void    keel_strmap_free(int64_t h);
 
+void keel_hintmap_set_str(int64_t h, int64_t key, KeelStr value);
+KeelStr keel_hintmap_get_str(int64_t h, int64_t key, KeelStr fallback);
+void keel_hintmap_del_str(int64_t h, int64_t key);
+void keel_hintmap_clear_str(int64_t h);
+void keel_hintmap_free_str(int64_t h);
 int64_t keel_hintmap_new(void);
+int64_t keel_hintmap_track(int64_t h, void (*drop_elem)(int64_t));
 void    keel_hintmap_set(int64_t h, int64_t key, int64_t val);
 int64_t keel_hintmap_get(int64_t h, int64_t key, int64_t fallback);
 bool    keel_hintmap_has(int64_t h, int64_t key);
@@ -778,6 +1148,19 @@ int64_t keel_hintmap_len(int64_t h);
 KeelList keel_hintmap_keys(int64_t h);
 void    keel_hintmap_clear(int64_t h);
 void    keel_hintmap_free(int64_t h);
+
+/* Heap-owned carry buffer. Views borrow storage until the next mutation. */
+typedef struct KeelBytesBuf KeelBytesBuf;
+int64_t keel_bytesbuf_new(int64_t cap);
+void    keel_bytesbuf_free(int64_t h);
+void    keel_bytesbuf_append(int64_t h, KeelStr data);
+/* Return bytes read, 0 on EOF/error, or -2 on timeout. Use nonblocking fds on fibers. */
+int64_t keel_bytesbuf_read_fd(int64_t h, int64_t fd, int64_t max_bytes);
+int64_t keel_bytesbuf_read_fd_timed(int64_t h, int64_t fd, int64_t max_bytes, int64_t timeout_ms);
+KeelStr keel_bytesbuf_view(int64_t h);
+void    keel_bytesbuf_consume(int64_t h, int64_t n);
+int64_t keel_bytesbuf_len(int64_t h);
+void    keel_bytesbuf_clear(int64_t h);
 
 /* Thread-safe coalescing async-drain socket writer (std.net.OutBuf) & trap hooks */
 void    keel_task_set_trap_cleanup(KeelClosure cleanup, int64_t arg);
@@ -793,6 +1176,7 @@ bool    keel_net_outbuf_append3(int64_t h, KeelStr a, KeelStr b, KeelStr c);
 bool    keel_net_outbuf_write_now(int64_t h, KeelStr data);
 bool    keel_net_outbuf_flush(int64_t h);
 int64_t keel_net_outbuf_pending(int64_t h);
+int64_t keel_net_outbuf_pending_if_open(int64_t h);
 bool    keel_net_outbuf_is_closed(int64_t h);
 void    keel_net_outbuf_close(int64_t h);
 void    keel_net_shutdown_read(int64_t fd);
@@ -811,7 +1195,7 @@ int64_t keel_lmdb_txn_begin(int64_t env, bool readonly);
 int64_t keel_lmdb_txn_commit(int64_t txn);
 void    keel_lmdb_txn_abort(int64_t txn);
 int64_t keel_lmdb_dbi_open(int64_t txn, KeelStr name, bool create);
-KeelStr keel_lmdb_get(int64_t txn, int64_t dbi, KeelStr key);
+bool keel_lmdb_get(int64_t txn, int64_t dbi, KeelStr key, KeelStr *out);
 int64_t keel_lmdb_put(int64_t txn, int64_t dbi, KeelStr key, KeelStr val, bool append);
 int64_t keel_lmdb_del(int64_t txn, int64_t dbi, KeelStr key);
 int64_t keel_lmdb_drop(int64_t txn, int64_t dbi, bool delete_db);

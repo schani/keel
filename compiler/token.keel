@@ -7,6 +7,7 @@ pub const TK_INT: Int = 2
 pub const TK_FLOAT: Int = 3
 pub const TK_STR: Int = 5
 pub const TK_INTERP_STR: Int = 6
+pub const TK_INT_MIN_MAGNITUDE: Int = 7
 
 // Keywords
 pub const TK_MODULE: Int = 10
@@ -39,6 +40,9 @@ pub const TK_OR: Int = 43
 pub const TK_NOT: Int = 44
 pub const TK_INOUT: Int = 45
 pub const TK_ARENA: Int = 46
+pub const TK_UNSAFE: Int = 47
+pub const TK_OPAQUE: Int = 48
+pub const TK_TYPE: Int = 49
 
 // Punctuation & operators
 pub const TK_LPAREN: Int = 50
@@ -145,13 +149,16 @@ fn keyword_kind(w: String) -> Int {
     if w == "or" { return TK_OR }
     if w == "not" { return TK_NOT }
     if w == "arena" { return TK_ARENA }
+    if w == "unsafe" { return TK_UNSAFE }
+    if w == "opaque" { return TK_OPAQUE }
+    if w == "type" { return TK_TYPE }
     TK_IDENT
 }
 
 pub fn token_name(k: Int) -> String {
     if k == TK_EOF { return "EOF" }
     if k == TK_IDENT { return "IDENT" }
-    if k == TK_INT { return "INT" }
+    if k == TK_INT || k == TK_INT_MIN_MAGNITUDE { return "INT" }
     if k == TK_FLOAT { return "FLOAT" }
     if k == TK_STR { return "STRING" }
     if k == TK_INTERP_STR { return "INTERP_STR" }
@@ -168,6 +175,9 @@ pub fn token_name(k: Int) -> String {
     if k == TK_ARROW { return "->" }
     if k == TK_FATARROW { return "=>" }
     if k == TK_EQ { return "=" }
+    if k == TK_UNSAFE { return "unsafe" }
+    if k == TK_OPAQUE { return "opaque" }
+    if k == TK_TYPE { return "type" }
     "TOK(" + k.to_string() + ")"
 }
 
@@ -250,7 +260,7 @@ pub fn lex(src: String) -> List[Token] ! String {
                     else if esc == 48 { sb.push_byte(0) }
                     else if esc == 123 { sb.push_byte(123) }
                     else if esc == 125 { sb.push_byte(125) }
-                    else { sb.push_byte(esc) }
+                    else { sb.push_byte(esc as Byte) }
                     i += 2
                     col += 2
                     continue
@@ -278,7 +288,7 @@ pub fn lex(src: String) -> List[Token] ! String {
                 } else {
                     col += 1
                 }
-                sb.push_byte(ch)
+                sb.push_byte(ch as Byte)
                 i += 1
             }
             if !closed {
@@ -327,15 +337,30 @@ pub fn lex(src: String) -> List[Token] ! String {
                 col += 2
                 let mut v = 0
                 let hs = i
+                let mut has_digits = false
                 while i < n {
                     let hc = src.byte_at(i) as Int
                     if hc == 95 { i += 1; col += 1; continue }
                     if !is_hex(hc) { break }
-                    v = (v << 4) | hex_val(hc)
+                    let d = hex_val(hc)
+                    // Accumulate negatively to represent the magnitude of Int.MIN.
+                    if v < -576460752303423488 || (v == -576460752303423488 && d > 0) {
+                        return Err("line " + start_line.to_string() + ": integer literal out of range")
+                    }
+                    v = v * 16 - d
+                    has_digits = true
                     i += 1
                     col += 1
                 }
-                out.push(Token { kind: TK_INT, text: "0x" + src.slice(hs, i), int_val: v, float_val: 0.0, line: start_line, col: start_col })
+                if !has_digits {
+                    return Err("line " + start_line.to_string() + ": expected hexadecimal digits")
+                }
+                let text = "0x" + src.slice(hs, i)
+                if v == -9223372036854775807 - 1 {
+                    out.push(Token { kind: TK_INT_MIN_MAGNITUDE, text: text, int_val: v, float_val: 0.0, line: start_line, col: start_col })
+                } else {
+                    out.push(Token { kind: TK_INT, text: text, int_val: -v, float_val: 0.0, line: start_line, col: start_col })
+                }
                 continue
             }
             let mut nb = Buf.new(24)
@@ -345,7 +370,7 @@ pub fn lex(src: String) -> List[Token] ! String {
                 let nc = src.byte_at(i) as Int
                 if nc == 95 { i += 1; col += 1; continue }
                 if is_digit(nc) {
-                    nb.push_byte(nc)
+                    nb.push_byte(nc as Byte)
                     i += 1
                     col += 1
                 } else if nc == 46 && !prev_is_dot && !is_float && i + 1 < n && is_digit(src.byte_at(i + 1) as Int) {
@@ -362,8 +387,13 @@ pub fn lex(src: String) -> List[Token] ! String {
                 let fv = num_s.to_float() ?? 0.0
                 out.push(Token { kind: TK_FLOAT, text: num_s, int_val: 0, float_val: fv, line: start_line, col: start_col })
             } else {
-                let iv = num_s.to_int() ?? 0
-                out.push(Token { kind: TK_INT, text: num_s, int_val: iv, float_val: 0.0, line: start_line, col: start_col })
+                if let Some(iv) = num_s.to_int() {
+                    out.push(Token { kind: TK_INT, text: num_s, int_val: iv, float_val: 0.0, line: start_line, col: start_col })
+                } else if let Some(iv) = ("-" + num_s).to_int() {
+                    out.push(Token { kind: TK_INT_MIN_MAGNITUDE, text: num_s, int_val: iv, float_val: 0.0, line: start_line, col: start_col })
+                } else {
+                    return Err("line " + start_line.to_string() + ": integer literal out of range")
+                }
             }
             continue
         }

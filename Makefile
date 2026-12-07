@@ -33,6 +33,7 @@ bootstrap: stage0
 	cp $(BUILD)/keel2 $(BUILD)/keel
 
 test: bootstrap test-runtime
+	python3 tests/safety_test.py
 	./$(BUILD)/keel2 test tests/lang_test.keel
 	./$(BUILD)/keel2 test tests/stdlib_test.keel
 	./$(BUILD)/keel2 test examples/orders_api/main.keel

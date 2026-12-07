@@ -192,6 +192,9 @@ fn check_program(prog: &LoadedProgram) -> Result<(), String> {
                 Item::Fn(f) => {
                     check_block(&f.body, &m.file.path, &f.name, !f.err_union.is_empty())?;
                 }
+                Item::ExternFn(f) if !f.attrs.iter().any(|a| a.name == "unsafe") => {
+                    return Err(format!("{}:{}: extern function '{}' requires @unsafe", m.file.path, f.line, f.name));
+                }
                 Item::Impl(imp) => {
                     for f in &imp.methods {
                         check_block(
@@ -324,7 +327,7 @@ fn check_expr(expr: &Expr, file: &str, fn_name: &str, is_fallible: bool) -> Resu
                 check_expr(&a.body, file, fn_name, is_fallible)?;
             }
         }
-        Expr::Block(b) => check_block(b, file, fn_name, is_fallible)?,
+        Expr::Block(b) | Expr::Unsafe(b) => check_block(b, file, fn_name, is_fallible)?,
         Expr::Catch { expr: e, body, .. } => {
             check_expr(e, file, fn_name, is_fallible)?;
             check_block(body, file, fn_name, is_fallible)?;
@@ -340,4 +343,56 @@ fn check_expr(expr: &Expr, file: &str, fn_name: &str, is_fallible: bool) -> Resu
         _ => {}
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Concurrency {
+    Sendable,
+    Syncable,
+    Freezable,
+    PersistentCopy,
+}
+
+pub(crate) fn concurrency_safe(
+    ty: &crate::codegen::Ty,
+    property: Concurrency,
+    fields: &impl Fn(&crate::codegen::Ty) -> Vec<crate::codegen::Ty>,
+) -> bool {
+    use crate::codegen::{Protection, Ty};
+    use Concurrency::*;
+
+    fn visit(
+        ty: &Ty,
+        property: Concurrency,
+        fields: &impl Fn(&Ty) -> Vec<Ty>,
+        visiting: &mut HashSet<(String, Concurrency)>,
+    ) -> bool {
+        match ty {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Byte | Ty::Unit | Ty::Err | Ty::Str | Ty::Bytes => true,
+            Ty::Option(t) | Ty::Result(t) => visit(t, property, fields, visiting),
+            Ty::Tuple(ts) => ts.iter().all(|t| visit(t, property, fields, visiting)),
+            Ty::Struct(n) | Ty::Enum(n) | Ty::Newtype(n) => {
+                match n.as_str() {
+                    "m_std_net__OutBuf" | "m_std_sync__AtomicInt" | "m_std_lmdb__Env" | "m_std_sql__Db" | "m_std_sql__DbOwner" => return matches!(property, Sendable | Syncable),
+                    "m_std_net__BytesBuf" => return property == Sendable,
+                    "m_std_fs__File" | "m_std_fs__BufWriter" | "m_std_lmdb__Txn" | "m_std_lmdb__Cursor" | "m_std_sql__Tx" => return false,
+                    _ => {}
+                }
+                let key = (n.clone(), property);
+                if !visiting.insert(key.clone()) { return true; }
+                let ok = fields(ty).iter().all(|f| visit(f, property, fields, visiting));
+                visiting.remove(&key);
+                ok
+            }
+            Ty::Own(t) => matches!(property, Sendable | Freezable) && visit(t, property, fields, visiting),
+            Ty::Vec(t) | Ty::HeapMap(t, _) | Ty::HeapSet(t) => property == Sendable && visit(t, Sendable, fields, visiting),
+            Ty::Shared(t) | Ty::Weak(t) => property != Freezable && visit(t, Syncable, fields, visiting),
+            Ty::Protected(Protection::Mutex | Protection::RwLock, t) => matches!(property, Sendable | Syncable) && visit(t, Sendable, fields, visiting),
+            Ty::Protected(Protection::Frozen, t) => visit(t, Freezable, fields, visiting),
+            Ty::Set(_) => property == Freezable,
+            Ty::List(t) | Ty::Map(t, _) => property == Freezable && visit(t, Freezable, fields, visiting),
+            _ => false,
+        }
+    }
+    visit(ty, property, fields, &mut HashSet::new())
 }

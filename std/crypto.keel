@@ -203,7 +203,7 @@ fn b64_val(ch: Int) -> Int {
     if ch >= 48 && ch <= 57 { return ch - 48 + 52 }
     if ch == 45 { return 62 }
     if ch == 95 { return 63 }
-    -1
+    return -1
 }
 
 pub fn base64url_decode(s: String) -> String {
@@ -216,12 +216,12 @@ pub fn base64url_decode(s: String) -> String {
         let v2 = if i + 2 < n { b64_val(s.byte_at(i + 2) as Int) } else { -1 }
         let v3 = if i + 3 < n { b64_val(s.byte_at(i + 3) as Int) } else { -1 }
         if v0 < 0 || v1 < 0 { break }
-        b.push_byte(((v0 << 2) | (v1 >> 4)) & 0xFF)
+        b.push_byte((((v0 << 2) | (v1 >> 4)) & 0xFF) as Byte)
         if v2 >= 0 {
-            b.push_byte((((v1 & 15) << 4) | (v2 >> 2)) & 0xFF)
+            b.push_byte(((((v1 & 15) << 4) | (v2 >> 2)) & 0xFF) as Byte)
         }
         if v3 >= 0 {
-            b.push_byte((((v2 & 3) << 6) | v3) & 0xFF)
+            b.push_byte(((((v2 & 3) << 6) | v3) & 0xFF) as Byte)
         }
         i += 4
     }

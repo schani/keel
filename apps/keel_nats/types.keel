@@ -3,32 +3,38 @@ module types
 import std.sync
 import std.net
 
-// Shared heap-allocated domain entities for the NATS broker.
-// Owned fields (String, SharedVec, SharedMap, AtomicInt) are freed automatically
-// when a Shared[T] is released or freed.
+pub struct Delivery {
+    flags: sync.AtomicInt
+    max_pending: Int
+    out_msgs: sync.AtomicInt
+    out_bytes: sync.AtomicInt
+}
+
+pub struct ClientSubs {
+    subs: Vec[Shared[Sub]]
+    by_sid: HeapMap[String, Shared[Sub]]
+}
 
 pub struct Client {
     cid: Int
     fd: Int
+    delivery: Shared[Delivery]
     out: net.OutBuf
-    max_pending: Int
-    flags: Int
     in_msgs: sync.AtomicInt
-    out_msgs: sync.AtomicInt
     in_bytes: sync.AtomicInt
-    out_bytes: sync.AtomicInt
-    subs: SharedVec[Shared[Sub]]
-    by_sid: SharedMap[String, Shared[Sub]]
+    subs: Mutex[ClientSubs]
 }
 
 pub struct Sub {
-    client: Shared[Client]
+    client: Weak[Client]
+    client_id: Int
+    delivery: Shared[Delivery]
     out: net.OutBuf
     sid: String
     subject: String
     queue: String
     prefix: String            // Pre-built "MSG <subject> <sid> " for exact subs ("" for wildcards)
     delivered: sync.AtomicInt
-    max_msgs: Int             // -1 = unlimited; mutated under wlock, read under rlock
-    active: Bool
+    max_msgs: sync.AtomicInt  // -1 = unlimited
+    active: sync.AtomicInt
 }

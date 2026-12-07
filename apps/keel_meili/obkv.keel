@@ -47,7 +47,7 @@ pub fn key_str_u16_be(s: String, v: Int) -> String {
 
 pub fn key_u8_str_str(d: Int, w1: String, w2: String) -> String {
     let mut b = Buf.new(w1.len() + w2.len() + 2)
-    b.push_byte(d & 255)
+    b.push_byte((d & 255) as Byte)
     b.push(w1)
     b.push_byte(0)
     b.push(w2)
@@ -57,7 +57,7 @@ pub fn key_u8_str_str(d: Int, w1: String, w2: String) -> String {
 pub fn key_u16_be_u8(fid: Int, wc: Int) -> String {
     let mut b = Buf.new(3)
     b.put_u16_be(fid)
-    b.push_byte(wc & 255)
+    b.push_byte((wc & 255) as Byte)
     b.finish()
 }
 
@@ -116,7 +116,7 @@ pub fn decode_ordered_f64(raw: String, off: Int) -> Float {
 
 pub fn push_facet_f64_group_key(inout b: Buf, fid: Int, level: Int, v: Float) {
     b.put_u16_be(fid)
-    b.push_byte(level & 255)
+    b.push_byte((level & 255) as Byte)
     push_ordered_f64(inout b, v)
 }
 
@@ -129,7 +129,7 @@ pub fn key_facet_f64_group(fid: Int, level: Int, v: Float) -> String {
 pub fn key_facet_str_group(fid: Int, level: Int, norm_val: String) -> String {
     let mut b = Buf.new(3 + norm_val.len())
     b.put_u16_be(fid)
-    b.push_byte(level & 255)
+    b.push_byte((level & 255) as Byte)
     b.push(norm_val)
     b.finish()
 }

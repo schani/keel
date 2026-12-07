@@ -79,29 +79,28 @@ pub fn default_search_params() -> SearchParams {
 // ============================================================================
 
 pub fn get_document_json(idx: Shared[lmdb_write.Index], ext_id: String) -> Option[String] {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted { return None }
-    let tr = idx.env.begin_ro()
+    let env_state = idx.close_rw.read()
+    if env_state.deleted { return None }
+    let tr = env_state.env.begin_ro()
     if tr.is_err() { return None }
     let mut txn = tr.unwrap()
     defer txn.abort()
 
-    let ex_v = txn.get_raw(idx.db_external_ids, ext_id)
+    let ex_v = txn.get(idx.db_external_ids, ext_id) ?? ""
     if ex_v.len() != 4 { return None }
-    let obkv_val = txn.get_raw(idx.db_documents, ex_v)
-    if obkv_val.len() < 0 { return None }
+    let obkv_opt = txn.get(idx.db_documents, ex_v)
+    if obkv_opt.is_none() { return None }
+    let obkv_val = obkv_opt.unwrap()
     let meta = lmdb_write.load_meta(idx, txn)
     Some(lmdb_write.obkv_to_raw_json(obkv_val, meta.id_to_name))
 }
 
 pub fn list_documents_json(idx: Shared[lmdb_write.Index], off: Int, lim: Int) -> String {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return "{\"results\":[],\"offset\":0,\"limit\":20,\"total\":0}"
     }
-    let tr = idx.env.begin_ro()
+    let tr = env_state.env.begin_ro()
     if tr.is_err() {
         return "{\"results\":[],\"offset\":0,\"limit\":20,\"total\":0}"
     }
@@ -119,7 +118,7 @@ pub fn list_documents_json(idx: Shared[lmdb_write.Index], off: Int, lim: Int) ->
         let mut ok_c = true
         while ok_c {
             if seen >= off && emitted < lim {
-                if emitted > 0 { out.push_byte(b',' as Int) }
+                if emitted > 0 { out.push_byte(b',') }
                 out.push(lmdb_write.obkv_to_raw_json(cur.val(), meta.id_to_name))
                 emitted += 1
             }
@@ -134,7 +133,7 @@ pub fn list_documents_json(idx: Shared[lmdb_write.Index], off: Int, lim: Int) ->
     out.push_int(lim)
     out.push(",\"total\":")
     out.push_int(total)
-    out.push_byte(b'}' as Int)
+    out.push_byte(b'}')
     out.finish()
 }
 
@@ -169,7 +168,6 @@ fn collect_f64_subtree(cur: lmdb.Cursor, fid: Int, lvl: Int, start_k: String, ma
                        has_lo: Bool, lo_f: Float, lo_inc: Bool,
                        has_hi: Bool, hi_f: Float, hi_inc: Bool,
                        inout words: List[Int]) {
-    let mut keys: List[String] = List.new()
     let mut vals: List[String] = List.new()
     let mut floats: List[Float] = List.new()
     let mut sizes: List[Int] = List.new()
@@ -190,8 +188,7 @@ fn collect_f64_subtree(cur: lmdb.Cursor, fid: Int, lvl: Int, start_k: String, ma
             }
         }
         let v = cur.val()
-        keys.push(k)
-        vals.push(v)
+        vals.push(v.copy())
         floats.push(fv)
         sizes.push(if v.len() > 0 { v[0] as Int } else { 1 })
         cnt += 1
@@ -208,7 +205,7 @@ fn collect_f64_subtree(cur: lmdb.Cursor, fid: Int, lvl: Int, start_k: String, ma
         }
     }
 
-    let n = keys.len()
+    let n = vals.len()
     for i in 0..n {
         let fv = floats.get(i)
         if lvl == 0 {
@@ -251,7 +248,7 @@ fn facet_f64_range_words(txn: lmdb.Txn, dbi: Int, fid: Int,
     let cur = txn.cursor(dbi)
     let mut start_b = Buf.new(3)
     obkv.push_u16_be(inout start_b, fid)
-    start_b.push_byte(max_lvl & 255)
+    start_b.push_byte((max_lvl & 255) as Byte)
     collect_f64_subtree(cur, fid, max_lvl, start_b.finish(), 0,
         has_lo, lo_f, lo_inc, has_hi, hi_f, hi_inc, inout words)
     words
@@ -298,14 +295,14 @@ fn eval_filter_eq(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, fid: Int,
     let mut out: List[Int] = List.new()
     // Check string facet level 0 (truncated to MAX_FACET_KEY_NORM to match LMDB storage)
     let norm_s = lmdb_write.truncate_facet_norm(str_val)
-    let sv = txn.get_raw(idx.db_facet_str, obkv.key_facet_str_group(fid, 0, norm_s))
+    let sv = txn.get(idx.db_facet_str, obkv.key_facet_str_group(fid, 0, norm_s)) ?? ""
     if sv.len() > 1 {
         out = roaring.cbo_to_ids(facet_group_cbo(sv))
     }
     // Check f64 facet level 0
     if has_num {
         let fv = (num_val as Float) / (docjson.NUM_SCALE as Float)
-        let nv = txn.get_raw(idx.db_facet_f64, obkv.key_facet_f64_group(fid, 0, fv))
+        let nv = txn.get(idx.db_facet_f64, obkv.key_facet_f64_group(fid, 0, fv)) ?? ""
         if nv.len() > 1 {
             out = roaring.union_sorted(out, roaring.cbo_to_ids(facet_group_cbo(nv)))
         }
@@ -313,11 +310,15 @@ fn eval_filter_eq(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, fid: Int,
     out
 }
 
+fn read_all_doc_ids(idx: Shared[lmdb_write.Index], txn: lmdb.Txn) -> List[Int] {
+    roaring.roaring_to_ids(txn.get(idx.db_main, "documents-ids") ?? "")
+}
+
 fn eval_filter_node(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_write.IndexMeta,
-                    all_docs_raw: String, plan: filter.FilterPlan, nid: Int) -> List[Int] {
+                    plan: filter.FilterPlan, nid: Int) -> List[Int] {
     let node = plan.nodes.get(nid)
     if node.kind == filter.NODE_AND {
-        let l = eval_filter_node(idx, txn, meta, all_docs_raw, plan, node.left)
+        let l = eval_filter_node(idx, txn, meta, plan, node.left)
         if l.len() == 0 { return l }
         // Fast path: if right child is a numeric range, filter `l` directly against its 4KB bitset
         // without unpacking tens of thousands of doc IDs into a temporary List[Int]!
@@ -346,17 +347,17 @@ fn eval_filter_node(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_wri
             }
             return filter_cands_by_words(l, words)
         }
-        let r = eval_filter_node(idx, txn, meta, all_docs_raw, plan, node.right)
+        let r = eval_filter_node(idx, txn, meta, plan, node.right)
         return roaring.intersect_sorted(l, r)
     }
     if node.kind == filter.NODE_OR {
-        let l = eval_filter_node(idx, txn, meta, all_docs_raw, plan, node.left)
-        let r = eval_filter_node(idx, txn, meta, all_docs_raw, plan, node.right)
+        let l = eval_filter_node(idx, txn, meta, plan, node.left)
+        let r = eval_filter_node(idx, txn, meta, plan, node.right)
         return roaring.union_sorted(l, r)
     }
     if node.kind == filter.NODE_NOT {
-        let child = eval_filter_node(idx, txn, meta, all_docs_raw, plan, node.left)
-        let all_ids = roaring.roaring_to_ids(all_docs_raw)
+        let child = eval_filter_node(idx, txn, meta, plan, node.left)
+        let all_ids = read_all_doc_ids(idx, txn)
         return roaring.difference_sorted(all_ids, child)
     }
 
@@ -365,44 +366,44 @@ fn eval_filter_node(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_wri
         if node.kind == filter.NODE_NE || node.kind == filter.NODE_NOT_IN ||
            node.kind == filter.NODE_NOT_EXISTS || node.kind == filter.NODE_IS_NOT_NULL ||
            node.kind == filter.NODE_IS_NOT_EMPTY {
-            return roaring.roaring_to_ids(all_docs_raw)
+            return read_all_doc_ids(idx, txn)
         }
         return List.new()
     }
 
     if node.kind == filter.NODE_EXISTS {
-        let v = txn.get_raw(idx.db_facet_exists, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_exists, obkv.key_u16_be(fid)) ?? ""
         return if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
     }
     if node.kind == filter.NODE_NOT_EXISTS {
-        let v = txn.get_raw(idx.db_facet_exists, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_exists, obkv.key_u16_be(fid)) ?? ""
         let ex = if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
-        return roaring.difference_sorted(roaring.roaring_to_ids(all_docs_raw), ex)
+        return roaring.difference_sorted(read_all_doc_ids(idx, txn), ex)
     }
     if node.kind == filter.NODE_IS_NULL {
-        let v = txn.get_raw(idx.db_facet_is_null, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_is_null, obkv.key_u16_be(fid)) ?? ""
         return if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
     }
     if node.kind == filter.NODE_IS_NOT_NULL {
-        let v = txn.get_raw(idx.db_facet_is_null, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_is_null, obkv.key_u16_be(fid)) ?? ""
         let nl = if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
-        return roaring.difference_sorted(roaring.roaring_to_ids(all_docs_raw), nl)
+        return roaring.difference_sorted(read_all_doc_ids(idx, txn), nl)
     }
     if node.kind == filter.NODE_IS_EMPTY {
-        let v = txn.get_raw(idx.db_facet_is_empty, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_is_empty, obkv.key_u16_be(fid)) ?? ""
         return if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
     }
     if node.kind == filter.NODE_IS_NOT_EMPTY {
-        let v = txn.get_raw(idx.db_facet_is_empty, obkv.key_u16_be(fid))
+        let v = txn.get(idx.db_facet_is_empty, obkv.key_u16_be(fid)) ?? ""
         let em = if v.len() > 0 { roaring.cbo_to_ids(v) } else { List.new() }
-        return roaring.difference_sorted(roaring.roaring_to_ids(all_docs_raw), em)
+        return roaring.difference_sorted(read_all_doc_ids(idx, txn), em)
     }
     if node.kind == filter.NODE_EQ {
         return eval_filter_eq(idx, txn, fid, node.str_val, node.has_num, node.num_val)
     }
     if node.kind == filter.NODE_NE {
         let eq = eval_filter_eq(idx, txn, fid, node.str_val, node.has_num, node.num_val)
-        return roaring.difference_sorted(roaring.roaring_to_ids(all_docs_raw), eq)
+        return roaring.difference_sorted(read_all_doc_ids(idx, txn), eq)
     }
     if node.kind == filter.NODE_IN || node.kind == filter.NODE_NOT_IN {
         let mut out: List[Int] = List.new()
@@ -413,7 +414,7 @@ fn eval_filter_node(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_wri
             out = roaring.union_sorted(out, part)
         }
         if node.kind == filter.NODE_NOT_IN {
-            return roaring.difference_sorted(roaring.roaring_to_ids(all_docs_raw), out)
+            return roaring.difference_sorted(read_all_doc_ids(idx, txn), out)
         }
         return out
     }
@@ -442,7 +443,7 @@ fn eval_filter_node(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_wri
 }
 
 fn eval_search_filters(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_write.IndexMeta,
-                       all_docs_raw: String, p: SearchParams) -> List[Int] ! Err {
+                       p: SearchParams) -> List[Int] ! Err {
     if p.filter_str.len() > 0 {
         let plan = filter.parse(p.filter_str)?
         for uf in plan.used_fields {
@@ -451,7 +452,7 @@ fn eval_search_filters(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_
                     "Attribute `" + uf + "` is not filterable."))
             }
         }
-        return ok(eval_filter_node(idx, txn, meta, all_docs_raw, plan, plan.root))
+        return ok(eval_filter_node(idx, txn, meta, plan, plan.root))
     }
     if p.has_filter_groups {
         let plan = filter.parse_groups(p.filter_groups)?
@@ -461,7 +462,7 @@ fn eval_search_filters(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_
                     "Attribute `" + uf + "` is not filterable."))
             }
         }
-        return ok(eval_filter_node(idx, txn, meta, all_docs_raw, plan, plan.root))
+        return ok(eval_filter_node(idx, txn, meta, plan, plan.root))
     }
     ok(List.new())
 }
@@ -488,7 +489,7 @@ struct ResolvedTerm {
 }
 
 fn lookup_word_docs(txn: lmdb.Txn, dbi: Int, w: String) -> List[Int] {
-    let raw = txn.get_raw(dbi, w)
+    let raw = txn.get(dbi, w) ?? ""
     if raw.len() <= 0 { return List.new() }
     roaring.cbo_to_ids(raw)
 }
@@ -578,7 +579,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
     // 0-typo prefix matches (last query token)
     if is_last_prefix {
         if prefixes_fst.len() >= 36 && fst.fst_contains(prefixes_fst, q_tok) {
-            let praw = txn.get_raw(idx.db_word_prefix_docids, q_tok)
+            let praw = txn.get(idx.db_word_prefix_docids, q_tok) ?? ""
             if praw.len() > 0 {
                 is_prefix_mat = true
                 if defer_mat_prefix && !has_syn_docs {
@@ -601,7 +602,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                     let k = cur.key()
                     if !k.starts_with(q_tok) { break }
                     if k != q_tok {
-                        prefix_words.push(k)
+                        prefix_words.push(k.copy())
                         let v = cur.val()
                         if v.len() > 0 {
                             roaring.cbo_or_into_list_bitset(v, inout p_bs)
@@ -617,7 +618,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                     for d in exact_docs {
                         let wi = d >> 6
                         while p_bs.len() <= wi { p_bs.push(0) }
-                        p_bs[wi] |= 1 << (d & 63)
+                        p_bs.set(wi, p_bs.get(wi) | (1 << (d & 63)))
                     }
                 }
                 zero_typo_docs = roaring.list_bitset_to_ids(p_bs)
@@ -652,15 +653,15 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                 }
                 let mut added = false
                 if !has_disable_attrs {
-                    let raw = txn.get_raw(idx.db_word_docids, m.word)
+                    let raw = txn.get(idx.db_word_docids, m.word) ?? ""
                     if raw.len() > 0 {
                         roaring.cbo_or_into_list_bitset(raw, inout t1_bs)
                         added = true
                     }
                 } else {
-                    let ex_raw = txn.get_raw(idx.db_exact_word_docids, m.word)
+                    let ex_raw = txn.get(idx.db_exact_word_docids, m.word) ?? ""
                     if ex_raw.len() <= 0 {
-                        let raw = txn.get_raw(idx.db_word_docids, m.word)
+                        let raw = txn.get(idx.db_word_docids, m.word) ?? ""
                         if raw.len() > 0 {
                             roaring.cbo_or_into_list_bitset(raw, inout t1_bs)
                             added = true
@@ -668,7 +669,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                     } else {
                         for fid in 0..meta.id_to_name.len() {
                             if !attr_in_list(meta.disable_on_attrs, meta.id_to_name.get(fid)) {
-                                let fraw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid))
+                                let fraw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid)) ?? ""
                                 if fraw.len() > 0 {
                                     roaring.cbo_or_into_list_bitset(fraw, inout t1_bs)
                                     added = true
@@ -690,15 +691,15 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                     }
                     let mut added = false
                     if !has_disable_attrs {
-                        let raw = txn.get_raw(idx.db_word_docids, m.word)
+                        let raw = txn.get(idx.db_word_docids, m.word) ?? ""
                         if raw.len() > 0 {
                             roaring.cbo_or_into_list_bitset(raw, inout t2_bs)
                             added = true
                         }
                     } else {
-                        let ex_raw = txn.get_raw(idx.db_exact_word_docids, m.word)
+                        let ex_raw = txn.get(idx.db_exact_word_docids, m.word) ?? ""
                         if ex_raw.len() <= 0 {
-                            let raw = txn.get_raw(idx.db_word_docids, m.word)
+                            let raw = txn.get(idx.db_word_docids, m.word) ?? ""
                             if raw.len() > 0 {
                                 roaring.cbo_or_into_list_bitset(raw, inout t2_bs)
                                 added = true
@@ -706,7 +707,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                         } else {
                             for fid in 0..meta.id_to_name.len() {
                                 if !attr_in_list(meta.disable_on_attrs, meta.id_to_name.get(fid)) {
-                                    let fraw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid))
+                                    let fraw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(m.word, fid)) ?? ""
                                     if fraw.len() > 0 {
                                         roaring.cbo_or_into_list_bitset(fraw, inout t2_bs)
                                         added = true
@@ -749,7 +750,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                                                 any_t1 = true
                                                 if !docjson.list_contains(split_words, left) { split_words.push(left) }
                                                 let rw = pk.slice(2 + left.len(), pk.len())
-                                                if !docjson.list_contains(split_words, rw) { split_words.push(rw) }
+                                                if !docjson.list_contains(split_words, rw) { split_words.push(rw.copy()) }
                                             }
                                             pcnt += 1
                                             pok = pcur.next()
@@ -757,7 +758,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
                                     }
                                 }
                             } else if fst.fst_contains(words_fst, right) {
-                                let pv = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, left, right))
+                                let pv = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, left, right)) ?? ""
                                 if pv.len() > 0 {
                                     roaring.cbo_or_into_list_bitset(pv, inout t1_bs)
                                     any_t1 = true
@@ -789,7 +790,7 @@ fn resolve_query_term(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta: lmdb_w
         query_word: q_tok,
         is_prefix_query: is_last_prefix,
         is_prefix_mat: is_prefix_mat,
-        lazy_prefix_raw: mat_praw,
+        lazy_prefix_raw: mat_praw.copy(),
         exact_docs: exact_docs,
         zero_typo_docs: zero_typo_docs,
         typo1_docs: typo1_docs,
@@ -903,7 +904,7 @@ fn lookup_doc_str_dir(cur: lmdb.Cursor, fid: Int, did: Int, desc: Bool) -> Optio
         if cur.set_range(pref) {
             let k = cur.key()
             if k.len() >= 6 && k.starts_with(pref) {
-                return Some(k.slice(6, k.len()))
+                return Some(k.slice(6, k.len()).copy())
             }
         }
         return None
@@ -924,7 +925,7 @@ fn lookup_doc_str_dir(cur: lmdb.Cursor, fid: Int, did: Int, desc: Bool) -> Optio
     if found {
         let k = cur.key()
         if k.len() >= 6 && k.starts_with(pref) {
-            return Some(k.slice(6, k.len()))
+            return Some(k.slice(6, k.len()).copy())
         }
     }
     None
@@ -1294,7 +1295,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
             out.push(w)
             return out
         }
-        let raw = txn.get_raw(idx.db_word_docids, w)
+        let raw = txn.get(idx.db_word_docids, w) ?? ""
         if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
             out.push(w)
         }
@@ -1313,7 +1314,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
                     if k != tm.query_word {
                         let v = cur.val()
                         if v.len() > 0 && roaring.cbo_intersects_bitset(v, bbs) {
-                            out.push(k)
+                            out.push(k.copy())
                         }
                     }
                     ok_c = cur.next()
@@ -1323,7 +1324,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
             for i in 0..tm.prefix_words.len() {
                 if max_words > 0 && out.len() >= max_words { return out }
                 let w = tm.prefix_words.get(i)
-                let raw = txn.get_raw(idx.db_word_docids, w)
+                let raw = txn.get(idx.db_word_docids, w) ?? ""
                 if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
                     out.push(w)
                 }
@@ -1334,7 +1335,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
         for i in 0..tm.typo1_words.len() {
             if max_words > 0 && out.len() >= max_words { return out }
             let w = tm.typo1_words.get(i)
-            let raw = txn.get_raw(idx.db_word_docids, w)
+            let raw = txn.get(idx.db_word_docids, w) ?? ""
             if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
                 out.push(w)
             }
@@ -1342,7 +1343,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
         for i in 0..tm.typo2_words.len() {
             if max_words > 0 && out.len() >= max_words { return out }
             let w = tm.typo2_words.get(i)
-            let raw = txn.get_raw(idx.db_word_docids, w)
+            let raw = txn.get(idx.db_word_docids, w) ?? ""
             if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
                 out.push(w)
             }
@@ -1351,7 +1352,7 @@ fn bucket_active_words(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: Resolve
     for i in 0..tm.split_words.len() {
         if max_words > 0 && out.len() >= max_words { return out }
         let w = tm.split_words.get(i)
-        let raw = txn.get_raw(idx.db_word_docids, w)
+        let raw = txn.get(idx.db_word_docids, w) ?? ""
         if raw.len() > 0 && roaring.cbo_intersects_bitset(raw, bbs) {
             out.push(w)
         }
@@ -1422,7 +1423,7 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             for d in cdocs {
                 let wi = d >> 6
                 while bs0.len() <= wi { bs0.push(0) }
-                bs0[wi] |= 1 << (d & 63)
+                bs0.set(wi, bs0.get(wi) | (1 << (d & 63)))
             }
         }
         if tm2.is_prefix_mat && tm2.query_word.len() > 0 {
@@ -1432,7 +1433,7 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                 prox_scan_forward_prefix(txn, idx.db_word_pair_prox, 1, w1, pref2, inout bs0)
                 for w2 in ws2 {
                     if !w2.starts_with(pref2) {
-                        let rf1 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w1, w2))
+                        let rf1 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w1, w2)) ?? ""
                         if rf1.len() > 0 { roaring.cbo_or_into_list_bitset(rf1, inout bs0) }
                     }
                 }
@@ -1456,9 +1457,9 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                 prox_scan_forward_prefix(txn, idx.db_word_pair_prox, 3, w1, pref2, inout bs2)
                 for w2 in ws2 {
                     if !w2.starts_with(pref2) {
-                        let rf2 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w1, w2))
+                        let rf2 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w1, w2)) ?? ""
                         if rf2.len() > 0 { roaring.cbo_or_into_list_bitset(rf2, inout bs1) }
-                        let rf3 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w1, w2))
+                        let rf3 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w1, w2)) ?? ""
                         if rf3.len() > 0 { roaring.cbo_or_into_list_bitset(rf3, inout bs2) }
                     }
                 }
@@ -1476,11 +1477,11 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                     for w1 in ws1 {
                         for w2 in ws2_full {
                             if w1 != w2 {
-                                let rb1 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w2, w1))
+                                let rb1 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w2, w1)) ?? ""
                                 if rb1.len() > 0 { roaring.cbo_or_into_list_bitset(rb1, inout bs1) }
-                                let rb2 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w2, w1))
+                                let rb2 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w2, w1)) ?? ""
                                 if rb2.len() > 0 { roaring.cbo_or_into_list_bitset(rb2, inout bs2) }
-                                let rb3 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w2, w1))
+                                let rb3 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w2, w1)) ?? ""
                                 if rb3.len() > 0 { roaring.cbo_or_into_list_bitset(rb3, inout bs3) }
                             }
                         }
@@ -1491,19 +1492,19 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             for w1 in ws1 {
                 for w2 in ws2 {
                     // Forward (w1 -> w2): cost d - 1
-                    let rf1 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w1, w2))
+                    let rf1 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w1, w2)) ?? ""
                     if rf1.len() > 0 { roaring.cbo_or_into_list_bitset(rf1, inout bs0) }
-                    let rf2 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w1, w2))
+                    let rf2 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w1, w2)) ?? ""
                     if rf2.len() > 0 { roaring.cbo_or_into_list_bitset(rf2, inout bs1) }
-                    let rf3 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w1, w2))
+                    let rf3 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w1, w2)) ?? ""
                     if rf3.len() > 0 { roaring.cbo_or_into_list_bitset(rf3, inout bs2) }
                     // Backward (w2 -> w1): cost d (skip when w1 == w2 since forward strictly dominates)
                     if w1 != w2 {
-                        let rb1 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w2, w1))
+                        let rb1 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, w2, w1)) ?? ""
                         if rb1.len() > 0 { roaring.cbo_or_into_list_bitset(rb1, inout bs1) }
-                        let rb2 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w2, w1))
+                        let rb2 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(2, w2, w1)) ?? ""
                         if rb2.len() > 0 { roaring.cbo_or_into_list_bitset(rb2, inout bs2) }
-                        let rb3 = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w2, w1))
+                        let rb3 = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(3, w2, w1)) ?? ""
                         if rb3.len() > 0 { roaring.cbo_or_into_list_bitset(rb3, inout bs3) }
                     }
                 }
@@ -1531,20 +1532,20 @@ fn split_bucket_by_proximity(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
 fn term_fid_cands_active(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, tm: ResolvedTerm,
                          active_ws: List[String], fid: Int, bucket: List[Int]) -> List[Int] {
     if !tm.is_prefix_mat && active_ws.len() == 1 {
-        let raw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(active_ws.get(0), fid))
+        let raw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(active_ws.get(0), fid)) ?? ""
         return if raw.len() > 0 { roaring.cbo_intersect_cands(raw, bucket) } else { List.new() }
     }
     let mut words: List[Int] = List.new()
     let mut any = false
     if tm.is_prefix_mat {
-        let raw = txn.get_raw(idx.db_word_prefix_fid, obkv.key_str_u16_be(tm.query_word, fid))
+        let raw = txn.get(idx.db_word_prefix_fid, obkv.key_str_u16_be(tm.query_word, fid)) ?? ""
         if raw.len() > 0 {
             roaring.cbo_or_into_list_bitset(raw, inout words)
             any = true
         }
     }
     for w in active_ws {
-        let raw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(w, fid))
+        let raw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(w, fid)) ?? ""
         if raw.len() > 0 {
             roaring.cbo_or_into_list_bitset(raw, inout words)
             any = true
@@ -1657,11 +1658,11 @@ fn split_bucket_by_word_position(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
             let mut bs: List[Int] = List.new()
             let mut any = false
             if tm.is_prefix_mat {
-                let raw = txn.get_raw(idx.db_word_prefix_pos, obkv.key_str_u16_be(tm.query_word, bp))
+                let raw = txn.get(idx.db_word_prefix_pos, obkv.key_str_u16_be(tm.query_word, bp)) ?? ""
                 if raw.len() > 0 { roaring.cbo_or_into_list_bitset(raw, inout bs); any = true }
             }
             for w in active_ws {
-                let raw = txn.get_raw(idx.db_word_pos, obkv.key_str_u16_be(w, bp))
+                let raw = txn.get(idx.db_word_pos, obkv.key_str_u16_be(w, bp)) ?? ""
                 if raw.len() > 0 { roaring.cbo_or_into_list_bitset(raw, inout bs); any = true }
             }
             if !any { continue }
@@ -1710,7 +1711,7 @@ fn split_bucket_by_exactness(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta:
         let mut exact_wc_docs: List[Int] = List.new()
         for fid in 0..meta.fid_weights.len() {
             if meta.fid_weights.get(fid) >= 0 {
-                let raw = txn.get_raw(idx.db_fid_wc, obkv.key_u16_be_u8(fid, active_t))
+                let raw = txn.get(idx.db_fid_wc, obkv.key_u16_be_u8(fid, active_t)) ?? ""
                 if raw.len() > 0 {
                     let mut wc_cands = roaring.cbo_intersect_cands(raw, bucket)
                     for ti in 0..active_t {
@@ -1720,7 +1721,7 @@ fn split_bucket_by_exactness(idx: Shared[lmdb_write.Index], txn: lmdb.Txn, meta:
                         if wc_cands.len() == 0 { break }
                         let mut fid_ex: List[Int] = List.new()
                         for w in tm.exact_words {
-                            let fraw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(w, fid))
+                            let fraw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(w, fid)) ?? ""
                             if fraw.len() > 0 {
                                 fid_ex = roaring.union_sorted(fid_ex, roaring.cbo_intersect_cands(fraw, wc_cands))
                             }
@@ -1865,7 +1866,7 @@ fn append_facets_json(inout out: Buf, idx: Shared[lmdb_write.Index], txn: lmdb.T
 
     for fi in 0..fields.len() {
         let fname = fields.get(fi)
-        if fi > 0 { out.push_byte(b',' as Int) }
+        if fi > 0 { out.push_byte(b',') }
         out.push(json.escape(fname))
         out.push(":{")
         let fid = lmdb_write.field_id_of(meta, fname)
@@ -1904,12 +1905,12 @@ fn append_facets_json(inout out: Buf, idx: Shared[lmdb_write.Index], txn: lmdb.T
                             obkv.push_u16_be(inout ok_k, fid)
                             obkv.push_u32_be(inout ok_k, first_id)
                             ok_k.push(norm)
-                            let orig_v = txn.get_raw(idx.db_fid_doc_str, ok_k.finish())
+                            let orig_v = txn.get(idx.db_fid_doc_str, ok_k.finish()) ?? ""
                             if orig_v.len() > 0 { display = orig_v }
                         }
-                        if emitted > 0 { out.push_byte(b',' as Int) }
+                        if emitted > 0 { out.push_byte(b',') }
                         out.push(json.escape(display))
-                        out.push_byte(b':' as Int)
+                        out.push_byte(b':')
                         out.push_int(cnt)
                         emitted += 1
                     }
@@ -1944,9 +1945,9 @@ fn append_facets_json(inout out: Buf, idx: Shared[lmdb_write.Index], txn: lmdb.T
                         } else {
                             if fv > max_f { max_f = fv }
                         }
-                        if emitted > 0 { out.push_byte(b',' as Int) }
+                        if emitted > 0 { out.push_byte(b',') }
                         out.push(json.escape(format_facet_f64(fv)))
-                        out.push_byte(b':' as Int)
+                        out.push_byte(b':')
                         out.push_int(cnt)
                         emitted += 1
                         if emitted >= 100 {
@@ -1981,23 +1982,23 @@ fn append_facets_json(inout out: Buf, idx: Shared[lmdb_write.Index], txn: lmdb.T
                 }
             }
         }
-        out.push_byte(b'}' as Int)
+        out.push_byte(b'}')
 
         if has_num_stat {
-            if stats_count > 0 { stats_b.push_byte(b',' as Int) }
+            if stats_count > 0 { stats_b.push_byte(b',') }
             stats_b.push(json.escape(fname))
             stats_b.push(":{\"min\":")
             stats_b.push(format_facet_f64(min_f))
             stats_b.push(",\"max\":")
             stats_b.push(format_facet_f64(max_f))
-            stats_b.push_byte(b'}' as Int)
+            stats_b.push_byte(b'}')
             stats_count += 1
         }
     }
-    out.push_byte(b'}' as Int)
+    out.push_byte(b'}')
     out.push(",\"facetStats\":{")
     out.push(stats_b.finish())
-    out.push_byte(b'}' as Int)
+    out.push_byte(b'}')
 }
 
 // ============================================================================
@@ -2176,7 +2177,7 @@ fn enforce_phrase_prox(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
         let ti = rem_idxs.get(ri)
         let prev_ti = rem_idxs.get(ri - 1)
         if ti == prev_ti + 1 && q_phrase_cont.get(ti) {
-            let praw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(prev_ti), q_toks.get(ti)))
+            let praw = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(1, q_toks.get(prev_ti), q_toks.get(ti))) ?? ""
             if praw.len() > 0 {
                 cur = roaring.cbo_intersect_cands(praw, cur)
             } else {
@@ -2195,7 +2196,7 @@ fn enforce_phrase_prox(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                 if !contiguous { break }
                 let mut outer_ok: List[Int] = List.new()
                 for d in 1..(back + 1) {
-                    let oraw = txn.get_raw(idx.db_word_pair_prox, obkv.key_u8_str_str(d, q_toks.get(st_ti), q_toks.get(ti)))
+                    let oraw = txn.get(idx.db_word_pair_prox, obkv.key_u8_str_str(d, q_toks.get(st_ti), q_toks.get(ti))) ?? ""
                     if oraw.len() > 0 {
                         let m = roaring.cbo_intersect_cands(oraw, cur)
                         if m.len() > 0 {
@@ -2217,19 +2218,16 @@ fn enforce_phrase_prox(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
 // ============================================================================
 
 pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! Err {
-    idx.close_rw.rlock()
-    defer idx.close_rw.runlock()
-    if idx.deleted {
+    let env_state = idx.close_rw.read()
+    if env_state.deleted {
         return err(http_err(404, "index_not_found", "Index `" + idx.uid + "` not found."))
     }
 
     let t0_ms = (os.clock_mono_ns() / 1000000)
-    let mut txn = idx.env.begin_ro()?
+    let mut txn = env_state.env.begin_ro()?
     defer txn.abort()
 
     let meta = lmdb_write.load_meta(idx, txn)
-    let all_docs_raw = txn.get_raw(idx.db_main, "documents-ids")
-    let total_index_docs = if all_docs_raw.len() >= 8 { roaring.roaring_cardinality(all_docs_raw) } else { 0 }
 
     // Validate sort specs upfront
     let mut sort_specs: List[SortSpec] = List.new()
@@ -2241,8 +2239,11 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
     let has_filter = p.filter_str.len() > 0 || p.has_filter_groups
     let mut filter_docs: List[Int] = List.new()
     if has_filter {
-        filter_docs = eval_search_filters(idx, txn, meta, all_docs_raw, p)?
+        filter_docs = eval_search_filters(idx, txn, meta, p)?
     }
+
+    let all_docs_raw = txn.get(idx.db_main, "documents-ids") ?? ""
+    let total_index_docs = if all_docs_raw.len() >= 8 { roaring.roaring_cardinality(all_docs_raw) } else { 0 }
 
     // Effective searchable attributes (`attributesToSearchOn` per-query override)
     let restrict_attrs = p.search_attrs.len() > 0 && !docjson.list_contains(p.search_attrs, "*")
@@ -2385,8 +2386,8 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
         }
     } else {
         // Full-text query with QueryGraph (phrases, word splitting, 2-word concatenation)!
-        let words_fst = txn.get_raw(idx.db_main, "words-fst")
-        let prefixes_fst = txn.get_raw(idx.db_main, "words-prefixes-fst")
+        let words_fst = txn.get(idx.db_main, "words-fst") ?? ""
+        let prefixes_fst = txn.get(idx.db_main, "words-prefixes-fst") ?? ""
         let nt = q_toks.len()
         let mut terms: List[ResolvedTerm] = List.new()
         for ti in 0..nt {
@@ -2431,7 +2432,7 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                             if v.len() > 0 {
                                 roaring.cbo_or_into_list_bitset(v, inout c_bs)
                                 any_c = true
-                                if cw.len() == 0 { cw = k }
+                                if cw.len() == 0 { cw = k.copy() }
                             }
                             scanned += 1
                             ok_c = cur.next()
@@ -2442,7 +2443,7 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                 if cdocs.len() > 0 && restrict_attrs {
                     let mut c_allowed: List[Int] = List.new()
                     for fid in search_fids {
-                        let raw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(cw, fid))
+                        let raw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(cw, fid)) ?? ""
                         if raw.len() > 0 {
                             c_allowed = roaring.union_sorted(c_allowed, roaring.cbo_intersect_cands(raw, cdocs))
                         }
@@ -2485,7 +2486,7 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                                 if v.len() > 0 {
                                     roaring.cbo_or_into_list_bitset(v, inout c_bs)
                                     any_c = true
-                                    if cw.len() == 0 { cw = k }
+                                    if cw.len() == 0 { cw = k.copy() }
                                 }
                                 scanned += 1
                                 ok_c = cur.next()
@@ -2496,7 +2497,7 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
                     if cdocs.len() > 0 && restrict_attrs {
                         let mut c_allowed: List[Int] = List.new()
                         for fid in search_fids {
-                            let raw = txn.get_raw(idx.db_word_fid, obkv.key_str_u16_be(cw, fid))
+                            let raw = txn.get(idx.db_word_fid, obkv.key_str_u16_be(cw, fid)) ?? ""
                             if raw.len() > 0 {
                                 c_allowed = roaring.union_sorted(c_allowed, roaring.cbo_intersect_cands(raw, cdocs))
                             }
@@ -2804,9 +2805,8 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
         if end_i > final_dids.len() { end_i = final_dids.len() }
         for i in eff_offset..end_i {
             let did = final_dids.get(i)
-            let obkv_val = txn.get_raw(idx.db_documents, obkv.key_u32_be(did))
-            if obkv_val.len() >= 0 {
-                if emitted > 0 { out.push_byte(b',' as Int) }
+            if let Some(obkv_val) = txn.get(idx.db_documents, obkv.key_u32_be(did)) {
+                if emitted > 0 { out.push_byte(b',') }
                 let raw_json = lmdb_write.obkv_to_raw_json(obkv_val, meta.id_to_name)
                 let hscore = if i < final_scores.len() { final_scores.get(i) } else { 1.0 }
                 docjson.append_hit_json(out, raw_json,
@@ -2852,6 +2852,6 @@ pub fn search_json(idx: Shared[lmdb_write.Index], p: SearchParams) -> String ! E
         append_facets_json(inout out, idx, txn, meta, p.facets, facet_is_all, facet_cands)
     }
 
-    out.push_byte(b'}' as Int)
+    out.push_byte(b'}')
     ok(out.finish())
 }
