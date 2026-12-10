@@ -1,1138 +1,1260 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Keel — The Safe Backend Language Without Compromises</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Inter+Tight:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: 0;
-    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif);
-    color: var(--foreground, #eef1f6);
-    line-height: 1.48;
-  }
+:root {
+  --page: #08090b;
+  --bg: #101216;
+  --surface: #161920;
+  --surface-2: #1c2029;
+  --code-bg: #0c0e12;
+  --border: rgba(255,255,255,.08);
+  --border-2: rgba(255,255,255,.14);
+  --text: #eceef2;
+  --dim: #a3aab6;
+  --faint: #6b7280;
+  --keel: #ec7a2a;
+  --keel-soft: rgba(236,122,42,.13);
+  --keel-line: rgba(236,122,42,.8);
+  --other: #338ced;
+  --other-soft: rgba(51,140,237,.13);
+  --bad: #f85149;
+  --bad-soft: rgba(248,81,73,.07);
+  --good: #3fb950;
+  --f-head: "Inter Tight", "Inter", system-ui, sans-serif;
+  --f-body: "Inter", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  /* syntax */
+  --sy-k: #c792ea; --sy-t: #7fd1c7; --sy-f: #e6c07b; --sy-s: #a8d08d;
+  --sy-n: #f78c6c; --sy-c: #5f6673; --sy-at: #ff9e64; --sy-q: #ff9e64; --sy-lt: #f07178;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--page); color: var(--text); font-family: var(--f-body); overflow: hidden; }
+#stage {
+  position: fixed; left: 50%; top: 50%; width: 1600px; height: 900px;
+  transform-origin: 50% 50%; background: var(--bg); overflow: hidden;
+  border-radius: 6px; box-shadow: 0 30px 80px rgba(0,0,0,.6);
+}
 
-  .deck {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
+/* ---------- slides ---------- */
+.slide {
+  position: absolute; inset: 0; padding: 60px 88px 92px;
+  display: flex; flex-direction: column;
+  opacity: 0; visibility: hidden; transform: translateX(28px);
+  transition: opacity .38s cubic-bezier(.2,.7,.2,1), transform .38s cubic-bezier(.2,.7,.2,1), visibility 0s .38s;
+}
+.slide.past { transform: translateX(-28px); }
+.slide.active { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+.slide.active .rv { animation: rise .55s cubic-bezier(.2,.7,.2,1) both; animation-delay: calc(var(--i, 0) * 70ms + 80ms); }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+@media (prefers-reduced-motion: reduce) {
+  .slide, .slide.active .rv { transition: none !important; animation: none !important; transform: none !important; }
+}
+.kicker { font: 600 14px/1 var(--f-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--keel); margin-bottom: 16px; }
+.kicker b { color: var(--faint); font-weight: 600; margin-right: 10px; }
+h1, h2, h3 { font-family: var(--f-head); margin: 0; letter-spacing: -.02em; }
+h2 { font-size: 48px; line-height: 1.08; font-weight: 700; max-width: 1340px; text-wrap: balance; }
+h2 em { font-style: normal; color: var(--keel); }
+.sub { margin-top: 14px; font-size: 22px; line-height: 1.45; color: var(--dim); max-width: 1200px; }
+.body { flex: 1; min-height: 0; margin-top: 34px; display: flex; gap: 28px; }
+.col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.grow { flex: 1; }
+.note { font-size: 15px; color: var(--faint); line-height: 1.5; }
+.note code, .sub code { font-family: var(--f-mono); font-size: .9em; color: var(--dim); }
+.label { font: 600 13px/1 var(--f-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--faint); }
 
-  /* Navigation bar */
-  .nav-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    background: var(--card, #141821);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: var(--radius, 10px);
-    padding: 10px 14px;
-  }
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-weight: 700;
-    font-size: 12.5px;
-    letter-spacing: 0.02em;
-    white-space: nowrap;
-  }
-  .brand-mark {
-    width: 21px;
-    height: 21px;
-    border-radius: 6px;
-    background: var(--chart-1, #4f8cff);
-    color: #0b0e14;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-weight: 800;
-    font-size: 12px;
-  }
-  .pills {
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    flex-wrap: wrap;
-  }
-  .pill {
-    appearance: none;
-    border: 1px solid var(--border, #262c3a);
-    background: var(--secondary, #1c2230);
-    color: var(--muted-foreground, #9aa4b8);
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 3px 6px;
-    border-radius: 5px;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-  .pill:hover {
-    color: var(--foreground, #eef1f6);
-    border-color: var(--chart-1, #4f8cff);
-  }
-  .pill.active {
-    background: var(--chart-1, #4f8cff);
-    color: #0b0e14;
-    border-color: var(--chart-1, #4f8cff);
-  }
-  .pill.safety-pill:not(.active) {
-    border-color: rgba(52, 211, 153, 0.35);
-    color: var(--success, #34d399);
-  }
-  .nav-controls {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .btn {
-    appearance: none;
-    border: 1px solid var(--border, #262c3a);
-    background: var(--secondary, #1c2230);
-    color: var(--foreground, #eef1f6);
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 4px 8px;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    white-space: nowrap;
-  }
-  .btn:hover:not(:disabled) {
-    border-color: var(--chart-1, #4f8cff);
-  }
-  .btn:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-  .btn.primary {
-    background: var(--chart-1, #4f8cff);
-    color: #0b0e14;
-    border-color: var(--chart-1, #4f8cff);
-  }
-  .progress-track {
-    height: 3px;
-    background: var(--secondary, #1c2230);
-    border-radius: 99px;
-    overflow: hidden;
-  }
-  .progress-fill {
-    height: 100%;
-    background: var(--chart-1, #4f8cff);
-    width: 8.3%;
-    transition: width 0.2s ease;
-  }
+/* ---------- chrome ---------- */
+.chrome { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; padding: 0 88px; display: flex; align-items: center; gap: 24px; z-index: 5; font: 500 13px/1 var(--f-mono); color: var(--faint); }
+.chrome .sec { min-width: 220px; letter-spacing: .08em; text-transform: uppercase; }
+.chrome .bar { flex: 1; height: 2px; background: var(--border); border-radius: 2px; overflow: hidden; }
+.chrome .bar i { display: block; height: 100%; background: var(--keel); width: 0; transition: width .35s ease; }
+.chrome .hint { opacity: .8; }
+.chrome .num { font-variant-numeric: tabular-nums; color: var(--dim); min-width: 64px; text-align: right; }
+.chrome button { all: unset; cursor: pointer; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: var(--dim); border: 1px solid var(--border); }
+.chrome button:hover { color: var(--text); border-color: var(--border-2); }
+.chrome button:focus-visible { outline: 2px solid var(--keel); outline-offset: 2px; }
 
-  /* Slide container */
-  .slides {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  .slide {
-    display: none;
-    background: var(--card, #141821);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: var(--radius, 10px);
-    padding: 20px;
-  }
-  .slide.active {
-    display: block;
-  }
-  .deck.all-mode .slide {
-    display: block;
-  }
+/* ---------- code ---------- */
+.code { background: var(--code-bg); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
+.code .hd { display: flex; align-items: center; gap: 10px; padding: 11px 18px; border-bottom: 1px solid var(--border); font: 500 13px/1 var(--f-mono); color: var(--faint); }
+.code .hd .lang { padding: 4px 8px; border-radius: 6px; font-weight: 700; letter-spacing: .04em; }
+.code[data-lang="keel"] .hd .lang { background: var(--keel-soft); color: var(--keel); }
+.code[data-lang="rust"] .hd .lang, .code[data-lang="go"] .hd .lang { background: var(--other-soft); color: var(--other); }
+.code .hd .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code pre { margin: 0; padding: 16px 22px 18px; font: 400 15.5px/1.58 var(--f-mono); color: #d7dbe2; white-space: pre; overflow: hidden; tab-size: 4; }
+.code.sm pre { font-size: 13.5px; line-height: 1.5; padding: 12px 18px 14px; }
+.code.lg pre { font-size: 17px; line-height: 1.62; }
+.code.xs pre { font-size: 12.5px; line-height: 1.42; padding: 10px 16px 12px; }
+.code.xs .hd { padding: 8px 16px; }
+.code.dimmed pre { color: #b8bec8; }
+.k { color: var(--sy-k); } .t { color: var(--sy-t); } .f { color: var(--sy-f); } .s { color: var(--sy-s); }
+.n { color: var(--sy-n); } .c { color: var(--sy-c); font-style: italic; } .at { color: var(--sy-at); }
+.q { color: var(--sy-q); font-weight: 700; } .lt { color: var(--sy-lt); } .cst { color: var(--sy-n); }
+.interp { color: #f6d58e; background: rgba(246,213,142,.08); border-radius: 3px; }
+.ann {
+  cursor: help; border-radius: 4px; outline: none;
+  background: var(--keel-soft); box-shadow: inset 0 -1.5px 0 var(--keel-line);
+  transition: background .12s;
+}
+.ann:hover, .ann:focus-visible, .ann.on { background: rgba(236,122,42,.32); }
+.ann.pain { background: var(--other-soft); box-shadow: inset 0 -1.5px 0 rgba(51,140,237,.8); }
+.ann.pain:hover, .ann.pain:focus-visible, .ann.pain.on { background: rgba(51,140,237,.32); }
 
-  .slide-kicker {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--chart-1, #4f8cff);
-    margin-bottom: 6px;
-  }
-  .slide-kicker.safety-kicker {
-    color: var(--success, #34d399);
-  }
-  .slide-num {
-    color: var(--muted-foreground, #9aa4b8);
-  }
-  h1, h2 {
-    margin: 0 0 8px 0;
-    line-height: 1.22;
-    letter-spacing: -0.015em;
-  }
-  h1 { font-size: 23px; font-weight: 800; }
-  h2 { font-size: 18.5px; font-weight: 700; }
-  .lead {
-    margin: 0 0 14px 0;
-    font-size: 13px;
-    color: var(--muted-foreground, #9aa4b8);
-  }
+/* rejected programs */
+.rej { border: 1px solid rgba(248,81,73,.25); background: var(--bad-soft); border-radius: 12px; padding: 12px 16px 12px; }
+.rej pre { margin: 0; font: 400 14px/1.5 var(--f-mono); color: #c9ced6; white-space: pre-wrap; }
+.rej .err { margin-top: 8px; font: 500 13.5px/1.4 var(--f-mono); color: #ff8a80; display: flex; gap: 8px; }
+.rej .err::before { content: "✗"; font-weight: 700; color: var(--bad); }
+.rejs { display: flex; flex-direction: column; gap: 12px; }
+.rejs-h { display: flex; align-items: baseline; justify-content: space-between; }
 
-  /* Layout primitives */
-  .grid-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-  }
-  .grid-3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .grid-4 {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-  }
-  @media (max-width: 580px) {
-    .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
-  }
+/* tooltip */
+.tip {
+  position: fixed; z-index: 100; max-width: 380px; pointer-events: none;
+  background: #1d212b; border: 1px solid var(--border-2); border-top: 3px solid var(--keel);
+  border-radius: 10px; padding: 12px 15px 13px; box-shadow: 0 16px 40px rgba(0,0,0,.55);
+  opacity: 0; transform: translateY(4px); transition: opacity .12s, transform .12s;
+}
+.tip.on { opacity: 1; transform: none; }
+.tip.pain { border-top-color: var(--other); }
+.tip .tt { font: 700 14px/1.35 var(--f-mono); color: var(--keel); margin-bottom: 5px; }
+.tip.pain .tt { color: #6fb0f5; }
+.tip .tb { font: 400 15px/1.5 var(--f-body); color: #d9dde4; }
+.tip .tb code { font-family: var(--f-mono); font-size: 13.5px; color: #f3c08f; }
+.tip .row { display: flex; justify-content: space-between; gap: 18px; font: 500 14px/1.7 var(--f-mono); color: #d9dde4; }
+.tip .row b { font-weight: 700; }
+.tip .row .kk { color: var(--keel); }
 
-  .panel {
-    background: var(--secondary, #1c2230);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: 8px;
-    padding: 12px;
-  }
-  .panel-title {
-    font-size: 12.5px;
-    font-weight: 700;
-    margin: 0 0 6px 0;
-    color: var(--foreground, #eef1f6);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-  .panel p {
-    margin: 0;
-    font-size: 12px;
-    color: var(--muted-foreground, #9aa4b8);
-  }
+/* ---------- cards ---------- */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px 26px; }
+.card h3 { font-size: 26px; font-weight: 700; }
+.card .lbl { font: 600 12.5px/1 var(--f-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--faint); margin-bottom: 14px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { font: 500 15px/1 var(--f-mono); padding: 7px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+.chip.k { color: var(--keel); background: var(--keel-soft); border-color: rgba(236,122,42,.3); }
+.big { font-family: var(--f-head); font-weight: 800; letter-spacing: -.035em; line-height: .95; font-variant-numeric: tabular-nums; }
 
-  .tag {
-    display: inline-block;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background: var(--card, #141821);
-    border: 1px solid var(--border, #262c3a);
-    color: var(--chart-1, #4f8cff);
-    white-space: nowrap;
-  }
-  .tag.good { color: var(--success, #34d399); }
-  .tag.warn { color: var(--warning, #fbbf24); }
-  .tag.bad { color: var(--destructive, #f87171); }
+/* ---------- title ---------- */
+.s-title { justify-content: center; padding-left: 120px; background:
+  radial-gradient(900px 520px at 78% 30%, rgba(236,122,42,.13), transparent 62%),
+  radial-gradient(700px 500px at 10% 110%, rgba(51,140,237,.08), transparent 60%); }
+.s-title h1 { font-size: 220px; font-weight: 800; letter-spacing: -.055em; line-height: .85; }
+.s-title h1 span { color: var(--keel); }
+.s-title .tag { margin-top: 34px; font: 600 40px/1.25 var(--f-head); letter-spacing: -.015em; max-width: 1000px; }
+.s-title .tag i { font-style: normal; color: var(--dim); }
+.s-title .meta { margin-top: 30px; font: 500 17px/1 var(--f-mono); color: var(--faint); display: flex; gap: 22px; }
+.s-title .meta span::before { content: "▸ "; color: var(--keel); }
+.hull { position: absolute; right: 70px; bottom: 120px; width: 560px; opacity: .9; }
 
-  .stat-card {
-    background: var(--secondary, #1c2230);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: 8px;
-    padding: 10px 11px;
-  }
-  .stat-val {
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 17px;
-    font-weight: 800;
-    color: var(--chart-1, #4f8cff);
-  }
-  .stat-val.good { color: var(--success, #34d399); }
-  .stat-lbl {
-    font-size: 11px;
-    color: var(--muted-foreground, #9aa4b8);
-    margin-top: 2px;
-  }
+/* ---------- KPI ---------- */
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; margin-top: 48px; flex: 1; max-height: 400px; }
+.kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 30px 28px 28px; display: flex; flex-direction: column; min-height: 300px; }
+.kpi .big { font-size: 120px; color: var(--keel); }
+.kpi .what { margin-top: 18px; font: 600 22px/1.3 var(--f-head); }
+.kpi .vs { margin-top: auto; padding-top: 18px; font: 500 14.5px/1.5 var(--f-mono); color: var(--faint); border-top: 1px solid var(--border); }
 
-  /* Code blocks */
-  pre {
-    margin: 0;
-    padding: 11px;
-    background: var(--code-background, #0d1017);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: 8px;
-    overflow-x: auto;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 11px;
-    line-height: 1.48;
-    color: var(--foreground, #eef1f6);
-  }
-  code {
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 0.92em;
-  }
-  .kw { color: var(--chart-1, #60a5fa); font-weight: 600; }
-  .ty { color: var(--chart-2, #34d399); }
-  .st { color: var(--chart-3, #fbbf24); }
-  .cm { color: var(--muted-foreground, #7c879d); }
-  .at { color: var(--chart-4, #c084fc); font-weight: 600; }
-  .er { color: var(--destructive, #f87171); font-weight: 600; }
+/* agenda */
+.agenda { margin-top: 56px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+.agenda .a { border-top: 2px solid var(--border-2); padding-top: 20px; }
+.agenda .a .no { font: 700 15px/1 var(--f-mono); color: var(--keel); }
+.agenda .a h3 { font-size: 30px; margin-top: 14px; }
+.agenda .a p { margin: 12px 0 0; color: var(--dim); font-size: 18px; line-height: 1.45; }
 
-  /* Flow diagram */
-  .flow {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
-    margin: 10px 0 12px 0;
-  }
-  @media (max-width: 580px) {
-    .flow { grid-template-columns: 1fr; }
-  }
-  .flow-step {
-    background: var(--code-background, #0d1017);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: 8px;
-    padding: 10px;
-  }
-  .flow-step .step-n {
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    font-weight: 700;
-    color: var(--chart-2, #34d399);
-    margin-bottom: 3px;
-  }
-  .flow-step .step-t {
-    font-size: 12px;
-    font-weight: 700;
-    margin-bottom: 3px;
-  }
-  .flow-step .step-d {
-    font-size: 11px;
-    color: var(--muted-foreground, #9aa4b8);
-  }
+/* problem */
+.tax { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 60px; }
+.tax .card { padding: 34px 34px 38px; }
+.tax .card h3 { font-size: 40px; }
+.tax .pays { margin-top: 18px; display: flex; flex-direction: column; gap: 10px; }
+.tax .pays div { font-size: 23px; color: var(--dim); padding-left: 22px; position: relative; }
+.tax .pays div::before { content: ""; position: absolute; left: 0; top: 14px; width: 10px; height: 2px; background: var(--other); }
+.verdict { margin-top: auto; margin-bottom: 30px; font: 700 50px/1.15 var(--f-head); letter-spacing: -.02em; }
+.verdict span { color: var(--keel); }
 
-  /* Safety tier cards */
-  .tier-card {
-    background: var(--code-background, #0d1017);
-    border: 1px solid var(--border, #262c3a);
-    border-top: 2px solid var(--chart-1, #4f8cff);
-    border-radius: 8px;
-    padding: 11px;
-  }
-  .tier-card.t2 { border-top-color: var(--chart-2, #34d399); }
-  .tier-card.t3 { border-top-color: var(--chart-4, #c084fc); }
-  .tier-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 5px;
-    font-size: 12px;
-    font-weight: 700;
-  }
-  .tier-types {
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10.5px;
-    color: var(--chart-2, #34d399);
-    margin-bottom: 6px;
-  }
-  .tier-card p {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--muted-foreground, #9aa4b8);
-  }
+/* tiers */
+.tiers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; flex: 1; }
+.tier { display: flex; flex-direction: column; gap: 16px; }
+.tier .no { font: 700 15px/1 var(--f-mono); color: var(--keel); }
+.tier h3 { font-size: 34px; }
+.tier .life { font-size: 19px; color: var(--dim); line-height: 1.45; }
+.tier svg { width: 100%; height: 170px; margin-top: auto; }
+.tier .cost { font: 500 15px/1.4 var(--f-mono); color: var(--text); border-top: 1px solid var(--border); padding-top: 14px; }
+.tier .cost b { color: var(--keel); font-weight: 700; }
 
-  /* Rule list / compile-reject boxes */
-  .rule-list {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-  .rule-item {
-    background: var(--code-background, #0d1017);
-    border: 1px solid var(--border, #262c3a);
-    border-radius: 7px;
-    padding: 8px 10px;
-    font-size: 11.5px;
-  }
-  .rule-item strong {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    color: var(--foreground, #eef1f6);
-    margin-bottom: 2px;
-    font-size: 11.5px;
-  }
-  .rule-item span.desc {
-    color: var(--muted-foreground, #9aa4b8);
-    display: block;
-    font-size: 11px;
-  }
+/* tables */
+table.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 19px; }
+table.grid th { font: 600 13px/1.3 var(--f-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--faint); text-align: center; padding: 0 12px 14px; }
+table.grid th:first-child { text-align: left; }
+table.grid td { padding: 13px 12px; border-top: 1px solid var(--border); text-align: center; }
+table.grid td:first-child { text-align: left; }
+table.grid.tall td { padding: 19px 12px; }
+table.grid td.ty { font: 500 17px/1.3 var(--f-mono); }
+table.grid .y, table.grid .x, table.grid .m { font: 700 20px/1 var(--f-mono); }
+table.grid .y { color: var(--good); } table.grid .x { color: #8b5555; } table.grid .m { color: #c9a227; font: 500 17px/1 var(--f-body); }
+table.grid .kcol { background: var(--keel-soft); }
+table.grid tr:first-child th.kcol { border-radius: 10px 10px 0 0; color: var(--keel); }
+table.grid tr:last-child td.kcol { border-radius: 0 0 10px 10px; }
+.legend { display: flex; gap: 22px; font: 500 14px/1 var(--f-mono); color: var(--faint); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.sw.k { background: var(--keel); } .sw.o { background: var(--other); }
 
-  /* Comparison tables */
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 11.5px;
-  }
-  th {
-    text-align: left;
-    font-weight: 700;
-    color: var(--muted-foreground, #9aa4b8);
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border, #262c3a);
-    white-space: nowrap;
-  }
-  td {
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border, #262c3a);
-    vertical-align: top;
-  }
-  tr:last-child td { border-bottom: none; }
-  .col-keel {
-    color: var(--chart-1, #60a5fa);
-    font-weight: 700;
-    background: rgba(79, 140, 255, 0.08);
-  }
-  .good-txt { color: var(--success, #34d399); font-weight: 600; }
-  .warn-txt { color: var(--warning, #fbbf24); }
-  .bad-txt { color: var(--destructive, #f87171); }
+/* charts */
+.chart { position: relative; }
+.hb { display: grid; grid-template-columns: var(--lw, 190px) 1fr var(--vw, 86px); align-items: center; gap: 0 14px; }
+.hb .lab { font-size: 16px; color: var(--dim); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hb .lab.kl { color: var(--text); font-weight: 600; }
+.hb .trk { position: relative; height: 100%; display: flex; align-items: center; }
+.hb .br { height: 18px; border-radius: 0 4px 4px 0; background: var(--other); min-width: 2px; transform-origin: left; }
+.hb .br.kb { background: var(--keel); }
+.slide.active .hb .br { animation: grow .7s cubic-bezier(.2,.7,.2,1) both; animation-delay: calc(var(--i,0) * 70ms + 200ms); }
+@keyframes grow { from { transform: scaleX(0); } }
+.hb .val { font: 600 15px/1 var(--f-mono); color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hb .val.dimv { color: var(--dim); font-weight: 500; }
+.hb > .hit { display: contents; }
+.hrow { display: contents; }
+.hrow:hover .br { filter: brightness(1.18); }
+.hrow:hover .lab { color: var(--text); }
+.axis { position: absolute; top: 0; bottom: 0; pointer-events: none; }
+.axis .gl { position: absolute; top: 0; bottom: 22px; width: 1px; background: var(--border); }
+.axis .gl.ref { background: rgba(255,255,255,.45); width: 1.5px; }
+.axis .tk { position: absolute; bottom: 0; transform: translateX(-50%); font: 500 12.5px/1 var(--f-mono); color: var(--faint); white-space: nowrap; }
+.sm-grid { display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: 1fr; gap: 18px 20px; flex: 1; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px 20px 18px; display: flex; flex-direction: column; }
+.panel .hb { flex: 1; align-content: space-evenly; }
+.panel .ph { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+.panel .ph h4 { margin: 0; font: 700 19px/1 var(--f-head); }
+.panel .ph .u { font: 500 12.5px/1 var(--f-mono); color: var(--faint); }
+.panel .ph .delta { font: 700 15px/1 var(--f-mono); color: var(--keel); }
+.panel .ph .delta.tie { color: var(--dim); }
+.panel .hb { --lw: 96px; --vw: 62px; row-gap: 10px; }
+.panel .hb .lab { font-size: 15px; }
+.panel .hb .br { height: 20px; }
+.panel .hb .val { font-size: 14px; }
+.stat-col { display: flex; flex-direction: column; gap: 14px; width: 330px; flex: none; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; }
+.stat .v { font: 800 40px/1 var(--f-head); letter-spacing: -.03em; color: var(--keel); }
+.stat .v small { font-size: 22px; font-weight: 700; color: var(--dim); margin-left: 6px; letter-spacing: -.01em; }
+.stat .d { margin-top: 8px; font-size: 15.5px; color: var(--dim); line-height: 1.4; }
+.stat .d b { color: var(--text); font-weight: 600; }
+.stat.warn { border-color: rgba(201,162,39,.35); }
+.stat.warn .v { color: #d9b23a; }
+.foot { margin-top: auto; padding-top: 14px; font: 400 13.5px/1.5 var(--f-mono); color: var(--faint); overflow-wrap: anywhere; }
 
-  /* Benchmark bars */
-  .bar-group { margin-bottom: 9px; }
-  .bar-group:last-child { margin-bottom: 0; }
-  .bar-head {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11px;
-    font-weight: 600;
-    margin-bottom: 3px;
-  }
-  .bar-row {
-    display: grid;
-    grid-template-columns: 86px 1fr 72px;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 3px;
-    font-size: 10.5px;
-  }
-  .bar-track {
-    height: 9px;
-    background: var(--code-background, #0d1017);
-    border-radius: 4px;
-    overflow: hidden;
-  }
-  .bar-fill { height: 100%; border-radius: 4px; }
-  .f-keel { background: var(--chart-1, #4f8cff); }
-  .f-rust { background: var(--chart-2, #34d399); }
-  .f-go { background: var(--chart-3, #fbbf24); }
-  .f-gonet { background: var(--chart-4, #c084fc); }
-  .mono { font-family: var(--font-mono, ui-monospace, monospace); }
-  .right { text-align: right; }
 
-  .bullets {
-    margin: 0;
-    padding-left: 16px;
-    font-size: 12px;
-    color: var(--muted-foreground, #9aa4b8);
-  }
-  .bullets li { margin-bottom: 5px; }
-  .bullets li:last-child { margin-bottom: 0; }
-  .bullets strong { color: var(--foreground, #eef1f6); }
+/* checklist */
+.checks { display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: 1fr; gap: 20px; margin-top: 8px; flex: 1; }
+.check { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 26px 26px 24px; display: flex; flex-direction: column; }
+.check .big { font-size: 64px; color: var(--keel); }
+.check h3 { font-size: 23px; margin-top: 14px; line-height: 1.25; }
+.check p { margin: 10px 0 0; font-size: 16.5px; color: var(--dim); line-height: 1.45; }
+.check code { font-family: var(--f-mono); font-size: 14px; color: var(--faint); }
 
-  .callout {
-    margin-top: 12px;
-    padding: 10px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--border, #262c3a);
-    background: var(--code-background, #0d1017);
-    font-size: 12px;
-    color: var(--foreground, #eef1f6);
-  }
-  .callout strong { color: var(--chart-1, #60a5fa); }
-  .callout.good-callout strong { color: var(--success, #34d399); }
+/* unwind stack */
+.stack { display: flex; flex-direction: column; gap: 6px; }
+.stack .it { display: flex; align-items: center; gap: 12px; padding: 9px 14px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border); font: 500 15px/1.2 var(--f-mono); }
+.stack .it .o { font: 700 12.5px/1 var(--f-mono); color: var(--keel); width: 22px; }
+.stack .it .w { color: var(--faint); margin-left: auto; font-size: 13px; }
+.slide.active .stack .it { animation: unwind 3.6s linear infinite; animation-delay: calc(var(--u) * 260ms + 900ms); }
+@keyframes unwind { 0%, 6% { background: var(--surface); } 8%, 16% { background: rgba(236,122,42,.22); border-color: rgba(236,122,42,.5); } 22%, 100% { background: var(--surface); } }
+@media (prefers-reduced-motion: reduce) { .slide.active .stack .it { animation: none; } }
 
-  .badge-strip {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 10px;
-  }
-  .badge {
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 4px 8px;
-    border-radius: 6px;
-    background: var(--secondary, #1c2230);
-    border: 1px solid var(--border, #262c3a);
-    color: var(--success, #34d399);
-  }
-
-  .footer-hint {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 11px;
-    color: var(--muted-foreground, #9aa4b8);
-    padding: 0 4px;
-  }
+* { font-variant-ligatures: none !important; }
+code, pre, .chip, .stack .it, .kicker, .label, .val, .tk { font-feature-settings: "calt" 0, "liga" 0 !important; }
+.statement { font: 700 64px/1.1 var(--f-head); letter-spacing: -.03em; max-width: 1300px; }
+.statement span { color: var(--keel); }
 </style>
 </head>
 <body>
-<div class="deck" id="deck">
-  <!-- Top Bar -->
-  <div class="nav-bar">
-    <div class="brand">
-      <span class="brand-mark">K</span>
-      <span>Keel Deck</span>
+<div id="stage">
+
+<!-- ======================================================= 1 TITLE -->
+<section class="slide s-title" data-sec="Keel">
+  <h1 class="rv">Keel<span>.</span></h1>
+  <div class="tag rv">Rust-grade safety. Go-grade code.<br><i>No GC. No lifetimes. No data races.</i></div>
+  <div class="meta rv"><span>self-hosted compiler</span><span>native via C11</span><span>zero dependencies</span></div>
+  <svg class="hull rv" viewBox="0 0 560 220" fill="none" aria-hidden="true">
+    <path d="M10 60 H550" stroke="rgba(255,255,255,.14)" stroke-width="2"/>
+    <path d="M40 60 C 120 150, 440 150, 520 60" stroke="#ec7a2a" stroke-width="3" stroke-linecap="round"/>
+    <path d="M280 128 V 205" stroke="#ec7a2a" stroke-width="3" stroke-linecap="round"/>
+    <path d="M255 205 H305" stroke="#ec7a2a" stroke-width="3" stroke-linecap="round"/>
+    <g stroke="rgba(51,140,237,.35)" stroke-width="2" stroke-linecap="round">
+      <path d="M10 85 q 25 -10 50 0 t 50 0"/><path d="M460 85 q 25 -10 50 0 t 50 0"/>
+    </g>
+  </svg>
+</section>
+
+<!-- ======================================================= 23 MATRIX -->
+<section class="slide" data-sec="Summary">
+  <div class="kicker rv">Summary</div>
+  <h2 class="rv">Where Keel sits.</h2>
+  <div class="body" style="flex-direction:column">
+    <table class="grid rv tall" style="font-size:21px">
+      <tr><th style="width:40%"></th><th class="kcol">Keel</th><th>Rust</th><th>Go</th><th>Node</th></tr>
+      <tr><td>Memory-safe without a GC</td><td class="kcol y">✓</td><td class="y">✓</td><td class="x">✗</td><td class="x">✗</td></tr>
+      <tr><td>No lifetime annotations</td><td class="kcol y">✓</td><td class="x">✗</td><td class="y">✓</td><td class="y">✓</td></tr>
+      <tr><td>Data races rejected at compile time</td><td class="kcol y">✓</td><td class="y">✓</td><td class="x">✗</td><td style="color:var(--faint)">single-threaded</td></tr>
+      <tr><td>No async / sync split</td><td class="kcol y">✓</td><td class="x">✗</td><td class="y">✓</td><td class="x">✗</td></tr>
+      <tr><td>Integer overflow traps in release</td><td class="kcol y">✓</td><td class="x">✗</td><td class="x">✗</td><td class="x">✗</td></tr>
+      <tr><td>Request validation from the type</td><td class="kcol y">✓</td><td class="m">macros</td><td class="m">tags</td><td class="m">libs</td></tr>
+      <tr><td>Server binary under 1 MB</td><td class="kcol y">✓</td><td class="m">~</td><td class="x">✗</td><td class="x">✗</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ======================================================= 17 TECHEMPOWER -->
+<section class="slide" data-sec="Performance">
+  <div class="kicker rv">Performance</div>
+  <h2 class="rv">TechEmpower: <em>fastest in 5 of 6 tests</em>, tied in the sixth.</h2>
+  <div class="body">
+    <div class="col grow">
+      <div class="sm-grid rv" id="te"></div>
+      <div class="legend rv"><span><i class="sw k"></i>Keel</span><span><i class="sw o"></i>Rust Axum · Go fasthttp · Go net/http</span><span style="margin-left:auto">requests / s · hover for p99</span></div>
     </div>
-    <div class="pills" id="pills" aria-label="Slides"></div>
-    <div class="nav-controls">
-      <button class="btn" id="modeBtn" title="Toggle single slide vs scroll all">All Slides</button>
-      <button class="btn" id="prevBtn">← Prev</button>
-      <button class="btn primary" id="nextBtn">Next →</button>
+    <div class="stat-col" style="width:290px">
+      <div class="stat rv"><div class="v">227<small>KB</small></div><div class="d">Keel binary<br><b>Axum 1.4 MB · Go 8.4 MB</b></div></div>
+      <div class="stat rv"><div class="v">9.2<small>MB</small></div><div class="d">peak RSS under load<br><b>Axum 15 MB · Go 33–35 MB</b></div></div>
+      <div class="stat rv"><div class="v">229<small>LOC</small></div><div class="d">server source<br><b>Axum 270 · Go 291</b></div></div>
+      <div class="foot">4 threads × 64 connections, 5 s per test; plaintext pipelined ×16; SQLite WAL. <code>benchmarks/techempower/results.json</code></div>
     </div>
   </div>
-  <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+</section>
 
-  <div class="slides" id="slides">
-    <!-- SLIDE 1: OVERVIEW -->
-    <section class="slide active" data-title="Overview">
-      <div class="slide-kicker"><span>01 · The Problem &amp; Thesis</span><span class="slide-num">1 / 12</span></div>
-      <h1>Keel: Memory-Safe, Race-Free Backends Without Compromises</h1>
-      <p class="lead">Mainstream backend languages force an ugly trade-off between native speed, static safety, memory footprint, compile time, and readability. Keel proves you can have full memory + concurrency safety at native speed — with zero GC and zero <code>'a</code> lifetimes.</p>
+<!-- ======================================================= 18 NATS -->
+<section class="slide" data-sec="Performance">
+  <div class="kicker rv">Performance</div>
+  <h2 class="rv">keel-nats vs Go nats-server: <em>faster in all 13 scenarios</em>.</h2>
+  <div class="body">
+    <div class="col grow">
+      <div class="label rv">Delivered messages / s · Keel ÷ Go · hover for raw numbers</div>
+      <div class="chart rv" id="nats"></div>
+    </div>
+    <div class="stat-col" style="width:300px">
+      <div class="stat rv"><div class="v">248<small>KB</small></div><div class="d">binary<br><b>Go nats-server 16.5 MB</b></div></div>
+      <div class="stat rv"><div class="v">1.1<small>ms</small></div><div class="d">request/reply p99<br><b>Go 4.9 ms</b></div></div>
+      <div class="stat rv"><div class="v">1.9<small>k LOC</small></div><div class="d">whole server, pure Keel</div></div>
+      <div class="stat warn rv"><div class="v">5.1<small>ms</small></div><div class="d">fan-out latency p99<br><b>Go 4.6 ms</b> — the one metric Go wins</div></div>
+      <div class="foot">Median of 3 rounds per scenario. <code>benchmarks/nats_go/results.json</code></div>
+    </div>
+  </div>
+</section>
 
-      <div class="grid-3" style="margin-bottom: 12px;">
-        <div class="panel">
-          <div class="panel-title"><span>Go</span><span class="tag warn">GC &amp; Data Races</span></div>
-          <p>Simple &amp; fast builds, but GC pauses spike p99, unprotected shared state allows races, nil panics &amp; <code>if err != nil</code> noise, 8–20 MB binaries.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Rust</span><span class="tag warn">Async &amp; Lifetime Tax</span></div>
-          <p>Peak speed &amp; safety, but colored <code>async</code>, <code>&lt;'a&gt;</code> &amp; <code>Pin</code> friction, 13–40s compiles, and 69–200+ crates for basic HTTP + SQL.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Node / Python / JVM</span><span class="tag bad">Runtime Overhead</span></div>
-          <p>High velocity, but 10–100× lower throughput, 100–400 MB RSS, runtime schema/SQL errors, and heavy frameworks.</p>
-        </div>
-      </div>
+<!-- ======================================================= 19 MEILI -->
+<section class="slide" data-sec="Performance">
+  <div class="kicker rv">Performance</div>
+  <h2 class="rv">keel-meili vs Meilisearch: <em style="white-space:nowrap">2.6–7.5× the queries</em>.</h2>
+  <div class="body">
+    <div class="col grow">
+      <div class="label rv">Queries / s with 16 concurrent clients · Keel ÷ Meilisearch 1.59 · hover for QPS and p99</div>
+      <div class="chart rv" id="meili"></div>
+      <div class="foot rv">31,944 movies · same LMDB on-disk format · keel-meili implements the API subset covered by 14 conformance tests. <code>benchmarks/meilisearch/results.json</code></div>
+    </div>
+    <div class="stat-col" style="width:300px">
+      <div class="stat rv"><div class="v">1.9×</div><div class="d">faster indexing<br><b>1.16 s vs 2.20 s</b></div></div>
+      <div class="stat rv"><div class="v">6.4×</div><div class="d">less memory while indexing<br><b>422 MB vs 2.71 GB</b></div></div>
+      <div class="stat rv"><div class="v">6<small>ms</small></div><div class="d">restart to ready<br><b>Meilisearch 190 ms</b></div></div>
+      <div class="stat rv"><div class="v">0.74<small>MB</small></div><div class="d">binary<br><b>Meilisearch 333 MB</b></div></div>
+    </div>
+  </div>
+</section>
 
-      <div class="grid-4">
-        <div class="stat-card">
-          <div class="stat-val">2.50M/s</div>
-          <div class="stat-lbl">Pipelined HTTP/1.1 on M2 Max</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-val good">0 Races</div>
-          <div class="stat-lbl">0 leaks · ASan/UBSan/TSan clean</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-val">6.44M/s</div>
-          <div class="stat-lbl">NATS fanout (3.8× Go nats-server)</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-val">246 KB–1 MB</div>
-          <div class="stat-lbl">Self-contained native binaries</div>
-        </div>
-      </div>
+<!-- ======================================================= 21 FOOTPRINT -->
+<section class="slide" data-sec="Performance">
+  <div class="kicker rv">Performance</div>
+  <h2 class="rv">Binaries in <em>kilobytes</em>, not megabytes.</h2>
+  <div class="sub rv">Release builds of each server. Log scale — every gridline is 10×.</div>
+  <div class="body" style="flex-direction:column">
+    <div class="chart rv" id="bin"></div>
+    <div class="legend rv"><span><i class="sw k"></i>Keel</span><span><i class="sw o"></i>Comparison server</span></div>
+  </div>
+</section>
 
-      <div class="callout">
-        <strong>Design principle:</strong> Combine <strong>Rust-grade static safety &amp; speed</strong>, <strong>Go-grade direct-style clarity</strong>, and <strong>Erlang-grade per-task fault isolation</strong> — verified end-to-end across a full NATS 2.x broker and a Meilisearch-compatible LMDB search engine.
-      </div>
-    </section>
+<!-- ======================================================= 2 PROBLEM -->
+<section class="slide" data-sec="Why">
+  <div class="kicker rv">Why another language</div>
+  <h2 class="rv">Every backend language makes you pay somewhere.</h2>
+  <div class="tax">
+    <div class="card rv"><div class="lbl">Go</div><h3>Pays at runtime</h3>
+      <div class="pays"><div>GC pauses in p99</div><div>Data races found in prod</div><div><code style="font-family:var(--f-mono)">if err != nil</code> everywhere</div></div></div>
+    <div class="card rv"><div class="lbl">Rust</div><h3>Pays at the keyboard</h3>
+      <div class="pays"><div>Lifetime annotations</div><div>async / sync split</div><div>Slow builds, deep crate trees</div></div></div>
+    <div class="card rv"><div class="lbl">Node · Python · JVM</div><h3>Pays in hardware</h3>
+      <div class="pays"><div>Interpreter / JIT / VM overhead</div><div>100s of MB resident</div><div>Types erased at the wire</div></div></div>
+  </div>
+  <div class="verdict rv">Keel: <span>no GC, no lifetimes, no data races.</span></div>
+</section>
 
-    <!-- SLIDE 2: MEMORY MODEL & LEXICAL ARENAS -->
-    <section class="slide" data-title="Arenas">
-      <div class="slide-kicker"><span>02 · Memory Model</span><span class="slide-num">2 / 12</span></div>
-      <h2>Lexical Bump Arenas: Zero GC, Zero Dangling References</h2>
-      <p class="lead">99% of backend allocations die when the response flushes. Keel makes bump arenas a first-class, compiler-checked lexical construct — replacing manual arena resets with static region escape analysis.</p>
+<!-- ======================================================= 3 KPIs -->
+<section class="slide" data-sec="Results first">
+  <div class="kicker rv">Results first</div>
+  <h2 class="rv">Real servers, measured head-to-head.</h2>
+  <div class="kpis">
+    <div class="kpi rv"><div class="big">3.8×</div><div class="what">NATS fan-out throughput</div><div class="vs">keel-nats vs Go nats-server<br>1 publisher → 64 subscribers</div></div>
+    <div class="kpi rv"><div class="big">4.1×</div><div class="what">Search queries / s with filter + sort</div><div class="vs">keel-meili vs Meilisearch 1.59 (Rust)<br>16 concurrent clients</div></div>
+    <div class="kpi rv"><div class="big">5<small style="font-size:56px;color:var(--dim)">/6</small></div><div class="what">TechEmpower tests won</div><div class="vs">vs Rust Axum, Go fasthttp, Go net/http<br>6th: tie with Axum (−0.2%)</div></div>
+    <div class="kpi rv"><div class="big">248<small style="font-size:44px;color:var(--dim)"> KB</small></div><div class="what">Entire NATS server binary</div><div class="vs">Go nats-server: 16.5 MB</div></div>
+  </div>
+  <div class="foot rv">Apple M2 Max · loopback · same load generator for both sides</div>
+</section>
 
-      <div class="flow">
-        <div class="flow-step">
-          <div class="step-n">STEP 1</div>
-          <div class="step-t">Connection Fiber</div>
-          <div class="step-d">Each connection runs on a lightweight ARM64 fiber with a dedicated bump arena and guard page.</div>
-        </div>
-        <div class="flow-step">
-          <div class="step-n">STEP 2</div>
-          <div class="step-t">~2 ns Allocation</div>
-          <div class="step-d">HTTP headers, JSON ASTs, CoW <code>List</code>/<code>Map</code>, and HTML buffers allocate via pointer bump.</div>
-        </div>
-        <div class="flow-step">
-          <div class="step-n">STEP 3</div>
-          <div class="step-t">Scoped <code>arena { }</code></div>
-          <div class="step-d">Compiler tracks lexical region depth — arena values cannot escape to outer scopes or return.</div>
-        </div>
-        <div class="flow-step">
-          <div class="step-n">STEP 4</div>
-          <div class="step-t">O(1) Rewind</div>
-          <div class="step-d">Leaving <code>arena { }</code> runs inner RAII cleanups first, then rewinds the arena pointer in O(1).</div>
-        </div>
-      </div>
+<!-- ======================================================= 4 AGENDA -->
+<section class="slide" data-sec="Outline">
+  <div class="kicker rv">Outline</div>
+  <h2 class="rv">How it gets there.</h2>
+  <div class="agenda">
+    <div class="a rv"><div class="no">01</div><h3>Language</h3><p>Errors, wire types, SQL, value semantics</p></div>
+    <div class="a rv"><div class="no">02</div><h3>Memory</h3><p>Arenas, owners, refcounts — no GC, no lifetimes</p></div>
+    <div class="a rv"><div class="no">03</div><h3>Concurrency</h3><p>Data races rejected by the type checker</p></div>
+    <div class="a rv"><div class="no">04</div><h3>Failure</h3><p>Traps, unsafe quarantine, leak-free unwinding</p></div>
+  </div>
+  <div class="foot rv">All Keel code in this deck is copied from the repository. Hover <span class="ann" tabindex="0" data-tt="Like this" data-tb="Highlighted code has a note. Orange = Keel feature, blue = the other language's cost." data-tip>highlighted code</span> for notes.</div>
+</section>
 
-      <div class="grid-2">
-        <div class="panel">
-          <div class="panel-title"><span>Safe Zero-Copy Views &amp; CoW</span><span class="tag good">Compile-Checked</span></div>
-          <ul class="bullets">
-            <li><strong>Scoped views without <code>'a</code>:</strong> Zero-copy slices from <code>lmdb.Txn</code>, <code>Vec[String].get()</code>, and <code>BytesBuf</code> are tracked to their source binding and rejected if they outlive a mutation, close, or scope.</li>
-            <li><strong>Real Copy-on-Write:</strong> <code>List</code>, <code>Map</code>, and <code>IntMap</code> share buffers cheaply and detach on mutation so aliasing never corrupts snapshots.</li>
-          </ul>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Zero GC Pauses, Zero Lifetime Noise</span><span class="tag good">Flat Tail Latency</span></div>
-          <ul class="bullets">
-            <li><strong>No stop-the-world GC</strong> or heap-scanning CPU burn under load.</li>
-            <li><strong>3×–6× lower RSS</strong> than Go and official Rust Meilisearch (422 MB vs 2.71 GB indexing RSS).</li>
-            <li>Raw <code>os.arena_reset_current()</code> is quarantined in <code>@unsafe</code> — safe code only uses lexical <code>arena { }</code>.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <!-- SLIDE 3: SAFETY DEEP DIVE 1 — MEMORY & OWNERSHIP -->
-    <section class="slide" data-title="Memory Safety" data-safety="1">
-      <div class="slide-kicker safety-kicker"><span>03 · How Safety Works (1/3) · Memory &amp; Ownership</span><span class="slide-num">3 / 12</span></div>
-      <h2>Three-Tier Memory Safety — Without Rust <code>&lt;'a&gt;</code> Lifetimes</h2>
-      <p class="lead">Instead of making every developer prove arbitrary pointer lifetimes, Keel separates memory into three explicit tiers — each checked statically before C11 code generation.</p>
-
-      <div class="grid-3" style="margin-bottom: 12px;">
-        <div class="tier-card">
-          <div class="tier-head"><span>1. Lexical Arena</span><span class="tag">~2 ns · O(1) free</span></div>
-          <div class="tier-types">String · Bytes · List · Map · Set · Buf</div>
-          <p>Request-local values with CoW semantics. Compiler enforces lexical depth rules so nothing allocated inside <code>arena { }</code> can escape past the rewind.</p>
-        </div>
-        <div class="tier-card t2">
-          <div class="tier-head"><span>2. Affine Heap</span><span class="tag good">Single Owner</span></div>
-          <div class="tier-types">Own[T] · Vec · HeapMap · HeapSet · BytesBuf</div>
-          <p>Cross-reset heap ownership with compile-time move tracking (rejects use-after-move), null-niche <code>Option[Own[T]]</code>, and automatic <code>fn drop</code>.</p>
-        </div>
-        <div class="tier-card t3">
-          <div class="tier-head"><span>3. Borrow-Elided ARC</span><span class="tag">Shared + Weak</span></div>
-          <div class="tier-types">Shared[T] · Weak[T] · Frozen[T]</div>
-          <p>Compiler-managed reference counting with <code>Weak[T]</code> to break cycles. Borrowed parameters emit <strong>zero</strong> atomic retain/release traffic.</p>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Valid: cross-reset heap ownership + cycle-free Weak</span>
-<span class="kw">let</span> bucket = <span class="ty">Own</span>.new(<span class="ty">ExactBucket</span> { subs: <span class="ty">Vec</span>.new() })
-table.set(subj, bucket)  <span class="cm">// Ownership moves cleanly</span>
-
-<span class="kw">let</span> client = <span class="ty">Shared</span>.new(new_client())
-<span class="kw">let</span> weak: <span class="ty">Weak</span>[<span class="ty">Client</span>] = client.downgrade()
-<span class="kw">if let</span> <span class="ty">Some</span>(live) = weak.upgrade() { deliver(live) }
-
-<span class="cm">// Compile-time REJECTIONS (zero runtime overhead):</span>
-<span class="er">✗</span> <span class="kw">let</span> leaked = <span class="kw">arena</span> { <span class="st">"a"</span> + <span class="st">"b"</span> }       <span class="cm">// arena escape</span>
-<span class="er">✗</span> bucket.subs.len()                      <span class="cm">// use after move</span>
-<span class="er">✗</span> <span class="kw">let</span> s = vec.get(<span class="st">0</span>); vec.push(<span class="st">"x"</span>); use(s) <span class="cm">// stale view</span></pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Why Borrow-Elided ARC Stays Fast</span><span class="tag good">Zero Hot-Path RC</span></div>
-          <ul class="bullets">
-            <li><strong>Borrowed by default:</strong> Passing <code>Shared[T]</code> or <code>Frozen[T]</code> to a function borrows the caller's reference — no atomic <code>fetch_add</code> / <code>fetch_sub</code> unless the callee stores or returns it.</li>
-            <li><strong>Zero unsafe hatches:</strong> Legacy <code>Shared.from_handle</code>, <code>Shared.null</code>, and manual <code>.retain()</code> / <code>.release()</code> / <code>.free()</code> are deleted from safe Keel.</li>
-            <li><strong>Null-niche options:</strong> <code>Option[Own[T]]</code>, <code>Option[Shared[T]]</code>, and <code>Option[Weak[T]]</code> compile to a single nullable pointer — zero tag byte overhead.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <!-- SLIDE 4: SAFETY DEEP DIVE 2 — CONCURRENCY & DATA-RACE FREEDOM -->
-    <section class="slide" data-title="Race Freedom" data-safety="1">
-      <div class="slide-kicker safety-kicker"><span>04 · How Safety Works (2/3) · Compile-Time Race Freedom</span><span class="slide-num">4 / 12</span></div>
-      <h2>Static Data-Race Freedom: <code>Syncable</code>, <code>RwLock[T]</code> &amp; <code>Frozen[T]</code></h2>
-      <p class="lead">Keel automatically derives <code>Sendable</code> and <code>Syncable</code> structurally from types — eliminating data races across multi-worker event loops without manual trait boilerplate.</p>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Shared across all worker threads: compiler verifies Syncable!</span>
-<span class="kw">pub struct</span> <span class="ty">Broker</span> {
-    cfg:    <span class="ty">Frozen</span>[<span class="ty">BrokerConfig</span>]   <span class="cm">// deeply immutable, lock-free</span>
-    state:  <span class="ty">RwLock</span>[<span class="ty">BrokerState</span>]    <span class="cm">// data-owning lock</span>
-    in_msg: sync.<span class="ty">AtomicInt</span>         <span class="cm">// lock-free counter</span>
-}
-
-<span class="kw">fn</span> route(b: <span class="ty">Shared</span>[<span class="ty">Broker</span>], subj: <span class="ty">String</span>) {
-    <span class="kw">let</span> g = b.state.read()         <span class="cm">// stack-only RwReadGuard</span>
-    <span class="kw">let</span> sub = g.sl.lookup(subj)    <span class="cm">// scoped view tied to `g`</span>
-    <span class="cm">// `g` unlocks automatically on exit, return, `?`, or trap!</span>
-}
-
-<span class="cm">// Compile-time REJECTIONS in typecheck.keel:</span>
-<span class="er">✗</span> <span class="ty">Shared</span>.new(<span class="ty">Bad</span> { xs: <span class="ty">Vec</span>.new() }) <span class="cm">// Vec is !Syncable</span>
-<span class="er">✗</span> g.sl.insert(s)                    <span class="cm">// mutate via RwReadGuard</span>
-<span class="er">✗</span> <span class="kw">let</span> v = g.sl; g.unlock(); use(v)  <span class="cm">// view outlives guard</span>
-<span class="er">✗</span> http.serve(..., |fd| use(arena_list)) <span class="cm">// !Syncable capture</span></pre>
-        </div>
-        <div class="rule-list">
-          <div class="rule-item">
-            <strong><span>Auto-Derived <code>Sendable</code> / <code>Syncable</code></span><span class="tag good">Zero Annotations</span></strong>
-            <span class="desc">Primitives, <code>AtomicInt</code>, <code>Mutex[T]</code>, <code>RwLock[T]</code>, <code>Frozen[T]</code>, <code>net.OutBuf</code>, <code>lmdb.Env</code>, and <code>sql.Db</code> are <code>Syncable</code>. Naked mutable containers (<code>Vec</code>, <code>HeapMap</code>, <code>List</code>, <code>Own</code>) are not.</span>
-          </div>
-          <div class="rule-item">
-            <strong><span>Read-Only <code>Shared[T]</code> + Worker Boundary</span><span class="tag good">Enforced</span></strong>
-            <span class="desc">Direct field writes or <code>mut self</code> calls through <code>Shared[T]</code> are rejected. Worker closures passed to <code>http.serve</code> / <code>net.serve</code> may only capture immutable <code>Syncable</code> values.</span>
-          </div>
-          <div class="rule-item">
-            <strong><span>Data-Owning <code>Mutex[T]</code> &amp; <code>RwLock[T]</code></span><span class="tag good">0 Alloc Lock</span></strong>
-            <span class="desc">Locks own their payload; bare unprotected mutexes are retired. Stack guards enforce read-only access on <code>RwReadGuard</code> and prevent borrowed views from escaping <code>unlock()</code>.</span>
-          </div>
-          <div class="rule-item">
-            <strong><span>Deeply Immutable <code>Frozen[T]</code></span><span class="tag good">Lock-Free</span></strong>
-            <span class="desc"><code>Frozen.new(val)</code> recursively persists arena <code>List</code>/<code>Map</code>/<code>String</code> to immutable ARC memory for O(1) lock-free reads across all workers.</span>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SLIDE 5: SAFETY DEEP DIVE 3 — ARITHMETIC, FFI & LEAK-FREE TRAPS -->
-    <section class="slide" data-title="Traps & FFI" data-safety="1">
-      <div class="slide-kicker safety-kicker"><span>05 · How Safety Works (3/3) · Arithmetic, FFI &amp; Unwinding</span><span class="slide-num">5 / 12</span></div>
-      <h2>UB-Free Math, <code>@unsafe</code> Quarantine &amp; Leak-Free Trap Unwinding</h2>
-      <p class="lead">Memory and race safety mean little if integer overflow causes C UB, FFI lets anyone forge raw pointers, or panics leak locks and heap allocations. Keel closes all three.</p>
-
-      <div class="grid-3" style="margin-bottom: 11px;">
-        <div class="panel">
-          <div class="panel-title"><span>Trapping Integer Math</span><span class="tag good">UB-Free C11</span></div>
-          <p><code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, and unary <code>-</code> trap on signed overflow or div-by-zero via <code>static inline</code> helpers. Shifts mask counts; modular hashes opt in with <code>.wrapping_sub()</code>.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span><code>@unsafe</code> + <code>opaque type</code></span><span class="tag good">Quarantined</span></div>
-          <p>Every <code>extern "C"</code> call requires <code>@unsafe</code> / <code>unsafe { }</code>. Raw OS, LMDB, and SQLite handles are nominal <code>opaque type</code>s that cannot be forged from integers or mutated in safe code.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>LIFO Trap Unwinding</span><span class="tag good">~4.4 ns/pair</span></div>
-          <p>Inline 64-slot per-task cleanup stack (0 ns on pure arena code!) unwinds <code>defer</code>, <code>Own</code>, <code>Vec</code>, <code>Shared</code>, <code>Frozen</code>, guards, files &amp; DB txns in LIFO order before arena reset.</p>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Even if a handler panics, overflows, or hits guard-page stack overflow:</span>
-<span class="kw">fn</span> handle(state: <span class="ty">Shared</span>[<span class="ty">State</span>], fd: <span class="ty">Int</span>) {
-    <span class="kw">let</span> g = state.lock.lock()         <span class="cm">// auto-unlocked on trap</span>
-    <span class="kw">let</span> tx = db.begin().unwrap()       <span class="cm">// auto-rolled-back on trap</span>
-    <span class="kw">let</span> items = <span class="ty">Vec</span>.filled(<span class="st">16</span>, <span class="st">0</span>)      <span class="cm">// auto-freed on trap</span>
-    <span class="kw">defer</span> state.active.add(<span class="st">-1</span>)         <span class="cm">// runs LIFO before rewind</span>
-    process(fd, items)                 <span class="cm">// traps here? 0 leaks, 0 deadlocks!</span>
-}</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Verified Across All Sanitizers</span><span class="tag good">Zero Diagnostics</span></div>
-          <ul class="bullets">
-            <li><strong>Guard-page stack overflow:</strong> Each fiber stack has an <code>mprotect</code> guard page + <code>sigaltstack</code> handler that catches infinite recursion, frees stack-independent handles &amp; locks, and keeps sibling connections alive.</li>
-            <li><strong>LSan + ASan + UBSan:</strong> Repeated panics, nested traps inside <code>defer</code>/<code>drop</code>, and stack overflows report <strong>0 leaked bytes</strong>.</li>
-            <li><strong>TSan fiber annotations:</strong> Full NATS (11/11) &amp; Meili (14/14) conformance suites run under ThreadSanitizer with <strong>0 data races</strong>.</li>
-          </ul>
-        </div>
-      </div>
-
-      <div class="badge-strip">
-        <span class="badge">✓ Stage 1 == Stage 2 (1.85 MB identical C11)</span>
-        <span class="badge">✓ 67/67 Keel Unit Tests</span>
-        <span class="badge">✓ 25/25 Go Conformance Tests</span>
-        <span class="badge">✓ Phase 1–6 Safety Rejection Suite</span>
-        <span class="badge">✓ ASan + UBSan + LSan + TSan Clean</span>
-      </div>
-    </section>
-
-    <!-- SLIDE 6: FIBERS & STRUCTURED CONCURRENCY -->
-    <section class="slide" data-title="Concurrency">
-      <div class="slide-kicker"><span>06 · Concurrency Without Function Coloring</span><span class="slide-num">6 / 12</span></div>
-      <h2>Direct-Style Fibers &amp; Structured <code>scope</code></h2>
-      <p class="lead">Write plain synchronous-looking code that scales across all CPU cores on persistent edge-triggered <code>kqueue</code> — with compiler-enforced task lifetimes and <code>Syncable</code> worker boundaries.</p>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Keel: parallel fan-out with guaranteed join</span>
-<span class="cm">// No async/await coloring, no leaked goroutines!</span>
-<span class="kw">fn</span> fetch_order_view(id: <span class="ty">String</span>) -> <span class="ty">OrderView</span> ! <span class="ty">Err</span> {
-    <span class="kw">scope</span> { s ->
-        <span class="kw">let</span> order_h = s.spawn(|| load_order(id))
-        <span class="kw">let</span> inv_h   = s.spawn(|| check_inventory(id))
-        <span class="kw">let</span> ship_h  = s.spawn(|| estimate_shipping(id))
-
-        <span class="kw">ok</span>(<span class="ty">OrderView</span> {
-            order: order_h.await()?,
-            stock: inv_h.await()?,
-            eta:   ship_h.await()?,
-        })
-    } <span class="cm">// Compiler guarantees all 3 fibers finish here</span>
-}</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>How Keel improves on every model</span><span class="tag good">Uncolored</span></div>
-          <ul class="bullets">
-            <li><strong>vs Rust / TS / Python <code>async</code>:</strong> Zero function coloring. No sync-vs-async ecosystem split, no <code>Pin&lt;Box&lt;dyn Future&gt;&gt;</code>, no blocking-the-executor footguns.</li>
-            <li><strong>vs Go goroutines:</strong> <code>scope</code> prevents fire-and-forget goroutine leaks — and <code>Syncable</code> checking prevents shared-state data races at compile time.</li>
-            <li><strong>Native kqueue + pipelining:</strong> Persistent <code>EV_ADD | EV_CLEAR</code> registration eliminates per-request syscall re-arming and hits <strong>2.50M req/s</strong>.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <!-- SLIDE 7: FAULT ISOLATION & CAPABILITIES -->
-    <section class="slide" data-title="Isolation">
-      <div class="slide-kicker"><span>07 · Reliability &amp; Testability</span><span class="slide-num">7 / 12</span></div>
-      <h2>Erlang-Grade Fault Isolation + Zero-DI Capabilities</h2>
-      <p class="lead">Contain traps, stack overflows, and memory spikes at the connection or request boundary — and swap databases or clocks in tests without DI containers or mock frameworks.</p>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Per-request trap &amp; 4 MB memory budget sandbox</span>
-<span class="kw">let</span> resp = <span class="kw">try_task</span>(<span class="st">4</span>) {
-    handle_request(req)
-} <span class="kw">catch</span> {
-    e => http.err_resp(e)
-}
-
-<span class="cm">// Lexical capability override — zero DI boilerplate</span>
-<span class="kw">test</span> <span class="st">"deterministic order timestamp"</span> {
-    <span class="kw">with</span> <span class="ty">Clock</span> = <span class="ty">FixedClock</span> { now_ms: <span class="st">1700000000000</span> } {
-        <span class="kw">let</span> order = create_order(db, req).unwrap()
-        assert_eq(order.created_at_ms, <span class="st">1700000000000</span>)
+<!-- ======================================================= 5 ERRORS -->
+<section class="slide" data-sec="01 · Language">
+  <div class="kicker rv"><b>01</b>Language</div>
+  <h2 class="rv">Errors are values. Propagating one is a single <em>?</em></h2>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.4">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">TechEmpower /updates · benchmarks/techempower/keel/main.keel</span></div>
+      <script type="text/plain">
+fn handle_updates(db: sql.Db, count: Int) -> http.Response ⟦errunion|! Err⟧ {
+    …
+    let mut tx = db.begin()⟦qmark|?⟧
+    ⟦defer|defer tx.rollback_if_open()⟧
+    let upd = tx.prepare_cached("UPDATE World SET randomNumber = ? WHERE id = ?")?
+    for i in 0..updates.len() {
+        let (wid, rnum) = updates.get(i)
+        upd.bind_int(1, rnum)
+        upd.bind_int(2, wid)
+        let _ = upd.step()?
+        upd.reset()
     }
-}</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Why this beats traditional stacks</span><span class="tag good">Production-First</span></div>
-          <ul class="bullets">
-            <li><strong>Leak-free isolation vs Go/Rust/Node:</strong> A faulting request hitting overflow, bounds check, OOM, or recursion overflow unwinds every held lock, file, DB txn, and heap object in LIFO order — sibling traffic never notices.</li>
-            <li><strong>vs Elixir/BEAM:</strong> Gives you Erlang's fault-isolation semantics at <strong>10×–30× higher native CPU speed</strong> with static typing.</li>
-            <li><strong><code>with</code> vs Java Spring / Go <code>context.Context</code>:</strong> Lexically scoped capabilities replace reflection DI containers and untyped <code>c.MustGet("user").(User)</code> casts.</li>
-          </ul>
-        </div>
+    ⟦commit|tx.commit()?⟧
+    …
+}</script>
+    </div>
+    <div class="col" style="flex:1">
+      <div class="code xs dimmed rv" data-lang="go">
+        <div class="hd"><span class="lang">GO</span><span class="path">benchmarks/techempower/go/main.go</span></div>
+        <script type="text/plain">
+⟦goerr|tx, err := db.Begin()
+if err != nil {
+    return nil, err
+}⟧
+txStmt := tx.Stmt(stmtUpdate)
+for _, w := range worlds {
+    if _, err := txStmt.Exec(w.RandomNumber, w.ID); err != nil {
+        ⟦gorollback|_ = tx.Rollback()⟧
+        return nil, err
+    }
+}
+if err := tx.Commit(); err != nil {
+    return nil, err
+}</script>
       </div>
-    </section>
-
-    <!-- SLIDE 8: COMPILE-TIME SQL -->
-    <section class="slide" data-title="Checked SQL">
-      <div class="slide-kicker"><span>08 · Database Layer</span><span class="slide-num">8 / 12</span></div>
-      <h2>Compile-Time Checked <code>sql"""..."""</code> &amp; Safe Transactions</h2>
-      <p class="lead">Your compiler reads <code>migrations/*.sql</code> directly — catching schema typos at build time, binding every parameter safely, and rolling back uncommitted transactions even across runtime traps.</p>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="cm">// Automatically parameterized — SQL injection is impossible</span>
-<span class="kw">let</span> <span class="kw">mut</span> tx = db.begin()?
-<span class="kw">defer</span> tx.rollback_if_open()  <span class="cm">// runs on return, `?`, OR trap!</span>
-
-tx.exec_cached(<span class="kw">sql</span><span class="st">"""
-    INSERT INTO articles (slug, title, body, author_id)
-    VALUES ({slug}, {input.title}, {input.body}, {u.id})
-"""</span>)?
-
-tx.commit()?
-
-<span class="cm">// Per-worker NOMUTEX handle + 32-slot stmt cache</span>
-<span class="kw">let</span> rows = db.query_cached(<span class="kw">sql</span><span class="st">"""
-    SELECT a.slug, a.title, u.username
-    FROM articles a JOIN users u ON u.id = a.author_id
-    ORDER BY a.id DESC LIMIT {limit} OFFSET {offset}
-"""</span>)?</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Real-world impact vs ORMs</span><span class="tag good">Zero Reflection</span></div>
-          <ul class="bullets">
-            <li><strong>vs Go GORM / JPA / Prisma:</strong> Zero runtime reflection, zero N+1 hidden queries. Plus safe <code>std.lmdb</code> with scoped zero-copy <code>Txn</code>/<code>Cursor</code> views powering <code>keel-meili</code>.</li>
-            <li><strong>vs Rust <code>sqlx</code>:</strong> No live database required during build and no proc-macro compile tax — checks against local migration SQL in milliseconds.</li>
-            <li><strong>Built-in WAL write mutex:</strong> Serializes concurrent SQLite writers in ~2 µs instead of 100 ms <code>SQLITE_BUSY</code> backoffs, winning TechEmpower <code>/updates20</code>.</li>
-          </ul>
-        </div>
+      <div class="code xs dimmed rv" data-lang="rust">
+        <div class="hd"><span class="lang">RUST</span><span class="path">benchmarks/techempower/rust/src/main.rs</span></div>
+        <script type="text/plain">
+conn.execute_batch("BEGIN IMMEDIATE")?;
+let res = ⟦rsclosure|(|| -> rusqlite::Result<()> {⟧
+    let mut upd = conn.prepare_cached(
+        "UPDATE World SET randomNumber = ?1 WHERE id = ?2",
+    )?;
+    for w in &worlds {
+        upd.execute([w.random_number, w.id])?;
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok(())
+})();
+⟦rsrollback|if res.is_err() {
+    let _ = conn.execute_batch("ROLLBACK");
+}⟧
+res?;</script>
       </div>
-    </section>
+    </div>
+  </div>
+</section>
 
-    <!-- SLIDE 9: SCHEMAS, DECIMAL & SECRETS -->
-    <section class="slide" data-title="Backend Types">
-      <div class="slide-kicker"><span>09 · Built-In Backend Types</span><span class="slide-num">9 / 12</span></div>
-      <h2>Declarative <code>schema</code>, Exact <code>Decimal</code> &amp; <code>Secret[T]</code></h2>
-      <p class="lead">The most common API bugs — bad input validation, floating-point money drift, and leaked credentials — are addressed directly in the language and zero-dep standard library.</p>
-
-      <div class="grid-2">
-        <div>
-          <pre><span class="kw">schema</span> <span class="ty">CreateOrderReq</span> {
-    sku:           <span class="ty">String</span> <span class="at">@min_len(2) @max_len(32)</span>
-    qty:           <span class="ty">Int</span>    <span class="at">@range(1..=100)</span>
-    email:         <span class="ty">String</span> <span class="at">@format(email)</span>
-    unit_price:    <span class="ty">Decimal</span>          <span class="cm">// exact fixed-point</span>
-    payment_token: <span class="ty">Secret</span>[<span class="ty">String</span>]   <span class="cm">// auto-redacted!</span>
+<!-- ======================================================= 6 SCHEMA + SQL -->
+<section class="slide" data-sec="01 · Language">
+  <div class="kicker rv"><b>01</b>Language</div>
+  <h2 class="rv">Wire types and SQL are <em>checked by the compiler</em>.</h2>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">benchmarks/realworld_go_gin/keel/main.keel</span></div>
+      <script type="text/plain">
+⟦schema|schema⟧ RegisterInput {
+    username: String ⟦minlen|@min_len(3) @max_len(40)⟧
+    email: String ⟦format|@format(email)⟧
+    password: ⟦secret|Secret[String]⟧ @min_len(6)
 }
 
-<span class="cm">// Auto-parses JSON &amp; returns HTTP 422 on violation</span>
-<span class="kw">let</span> req = <span class="ty">CreateOrderReq</span>.from_json(frame.body)?
+fn hash_password(pw: Secret[String]) -> String {
+    crypto.sha256_hex("keel-salt:" + pw.⟦expose|expose()⟧)
+}
 
-<span class="cm">// Logs "[REDACTED]" — impossible to leak by accident</span>
-log.info(<span class="st">"charge"</span>, req.payment_token.to_string())
-
-<span class="cm">// Must opt-in explicitly to read raw secret value</span>
-<span class="kw">let</span> raw = req.payment_token.expose()</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Batteries-Included Pure-Keel Stdlib</span><span class="tag good">Zero Deps</span></div>
-          <ul class="bullets">
-            <li><strong>Safe error boundaries:</strong> <code>http_err(500, "DB_ERR", "public", internal_msg)</code> logs internal diagnostics while guaranteeing clients never see raw SQL or stack traces.</li>
-            <li><strong>Built-in pure-Keel crypto:</strong> SHA-256, HMAC-SHA256, constant-time compare, and HS256 JWT in <code>std.crypto</code> with zero external packages.</li>
-            <li><strong>Full production stack:</strong> <code>std.http</code>, <code>std.net</code>, <code>std.sql</code>, <code>std.lmdb</code>, <code>std.json</code>, <code>std.fs</code>, <code>std.sync</code>, <code>std.utf8</code>, <code>std.bytes</code>, <code>std.uuid</code>, <code>std.cli</code> — ~2.7K LOC total.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <!-- SLIDE 10: COMPARISON MATRIX -->
-    <section class="slide" data-title="vs All Languages">
-      <div class="slide-kicker"><span>10 · Ecosystem Comparison</span><span class="slide-num">10 / 12</span></div>
-      <h2>How Keel Compares to Every Major Backend Language</h2>
-      <p class="lead">Keel closes the historical gap across memory safety, race freedom, tail latency, binary size, and developer velocity simultaneously.</p>
-
-      <div style="overflow-x: auto;">
-        <table>
-          <thead>
-            <tr>
-              <th>Capability</th>
-              <th class="col-keel">Keel</th>
-              <th>Rust</th>
-              <th>Go</th>
-              <th>TS / Node</th>
-              <th>Java / Kotlin</th>
-              <th>Elixir</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Memory Safety</strong></td>
-              <td class="col-keel">Arena + Own + ARC (no <code>'a</code>)</td>
-              <td class="good-txt">Borrow checker (<code>'a</code>)</td>
-              <td class="warn-txt">Tracing GC</td>
-              <td class="bad-txt">V8 GC</td>
-              <td class="warn-txt">JVM GC</td>
-              <td class="good-txt">Per-proc GC</td>
-            </tr>
-            <tr>
-              <td><strong>Data-Race Safety</strong></td>
-              <td class="col-keel">Auto <code>Syncable</code> + <code>RwLock[T]</code></td>
-              <td class="good-txt"><code>Send</code>/<code>Sync</code> + <code>Mutex&lt;T&gt;</code></td>
-              <td class="bad-txt">Runtime <code>-race</code> only</td>
-              <td class="good-txt">Single-thread</td>
-              <td class="bad-txt">Unchecked shared</td>
-              <td class="good-txt">Immutable msgs</td>
-            </tr>
-            <tr>
-              <td><strong>Integer Overflow</strong></td>
-              <td class="col-keel">Traps by default (UB-free)</td>
-              <td class="warn-txt">Wraps in <code>--release</code></td>
-              <td class="warn-txt">Silent wrap</td>
-              <td class="warn-txt">Float53</td>
-              <td class="warn-txt">Silent wrap</td>
-              <td class="good-txt">BigInt</td>
-            </tr>
-            <tr>
-              <td><strong>Concurrency</strong></td>
-              <td class="col-keel">Uncolored Fibers + <code>scope</code></td>
-              <td class="warn-txt">Colored <code>async</code></td>
-              <td class="warn-txt">Unstructured goroutines</td>
-              <td class="warn-txt">Single-thread <code>async</code></td>
-              <td>Virtual threads</td>
-              <td class="good-txt">BEAM actors</td>
-            </tr>
-            <tr>
-              <td><strong>Fault Isolation</strong></td>
-              <td class="col-keel">Leak-free traps + guard page</td>
-              <td class="warn-txt"><code>catch_unwind</code></td>
-              <td class="warn-txt">Manual <code>recover</code></td>
-              <td class="bad-txt">Shared heap</td>
-              <td class="warn-txt">Shared heap</td>
-              <td class="good-txt">Supervisors</td>
-            </tr>
-            <tr>
-              <td><strong>Binary Size</strong></td>
-              <td class="col-keel">246 KB – 1.0 MB</td>
-              <td>1.4 – 332 MB</td>
-              <td>8 – 20 MB</td>
-              <td class="bad-txt">90+ MB</td>
-              <td class="bad-txt">JVM + JARs</td>
-              <td class="warn-txt">BEAM release</td>
-            </tr>
-            <tr>
-              <td><strong>HTTP+SQL+JWT Deps</strong></td>
-              <td class="col-keel">0 external deps</td>
-              <td class="bad-txt">69–200+ crates</td>
-              <td class="warn-txt">7–16 modules</td>
-              <td class="bad-txt">100–500+ npm</td>
-              <td class="bad-txt">50+ JARs</td>
-              <td class="warn-txt">15+ Hex pkgs</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- SLIDE 11: REAL MEASURED BENCHMARKS + ZERO-REGRESSION PROOF -->
-    <section class="slide" data-title="Benchmarks">
-      <div class="slide-kicker"><span>11 · Verified Evidence</span><span class="slide-num">11 / 12</span></div>
-      <h2>Real Production Benchmarks &amp; Zero-Regression Safety Gate</h2>
-      <p class="lead">Measured head-to-head on Apple M2 Max against official upstream Rust and Go production binaries — and verified with matched pairs across all 6 safety phases.</p>
-
-      <div class="grid-2">
-        <div class="panel">
-          <div class="panel-title"><span>Keel NATS 2.x vs Go <code>nats-server</code></span><span class="tag good">11/11 Conformant</span></div>
-          <div class="bar-group">
-            <div class="bar-head"><span>1P → 64S Fanout (128B)</span><span class="good-txt mono">3.77× Go</span></div>
-            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>6.44M/s</strong></span></div>
-            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:26.5%"></div></div><span class="mono right">1.71M/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>1P → 1S Pub/Sub (128B)</span><span class="good-txt mono">1.49× Go</span></div>
-            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>2.57M/s</strong></span></div>
-            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:67%"></div></div><span class="mono right">1.72M/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>Wildcard 1P → 4S (128B)</span><span class="good-txt mono">1.80× Go</span></div>
-            <div class="bar-row"><span><strong>Keel NATS</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>3.62M/s</strong></span></div>
-            <div class="bar-row"><span>Go nats</span><div class="bar-track"><div class="bar-fill f-go" style="width:55.5%"></div></div><span class="mono right">2.01M/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>TechEmpower /plaintext (×16)</span><span class="good-txt mono">2.50M/s</span></div>
-            <div class="bar-row"><span><strong>Keel</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>2,508k</strong></span></div>
-            <div class="bar-row"><span>Rust Axum</span><div class="bar-track"><div class="bar-fill f-rust" style="width:43.7%"></div></div><span class="mono right">1,095k</span></div>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-title"><span>Keel Meili vs Rust Meilisearch 1.59</span><span class="tag good">14/14 Conformant</span></div>
-          <div class="bar-group">
-            <div class="bar-head"><span>Exact Search QPS (32K movies)</span><span class="good-txt mono">5.62× Rust</span></div>
-            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>7,630/s</strong></span></div>
-            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:17.8%"></div></div><span class="mono right">1,358/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>Filter + Sort Search QPS</span><span class="good-txt mono">4.90× Rust</span></div>
-            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>3,422/s</strong></span></div>
-            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:20.4%"></div></div><span class="mono right">698/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>Bulk Index 31,944 Movies (LMDB)</span><span class="good-txt mono">1.90× faster</span></div>
-            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:100%"></div></div><span class="mono right"><strong>27.6k/s</strong></span></div>
-            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:52.6%"></div></div><span class="mono right">14.5k/s</span></div>
-          </div>
-          <div class="bar-group">
-            <div class="bar-head"><span>Binary Size &amp; Cold Restart</span><span class="good-txt mono">330× smaller</span></div>
-            <div class="bar-row"><span><strong>Keel Meili</strong></span><div class="bar-track"><div class="bar-fill f-keel" style="width:5%"></div></div><span class="mono right"><strong>1 MB · 6ms</strong></span></div>
-            <div class="bar-row"><span>Meili Rust</span><div class="bar-track"><div class="bar-fill f-rust" style="width:100%"></div></div><span class="mono right">333 MB · 190ms</span></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="callout good-callout">
-        <strong>Zero-Regression Safety Proof (Phase 6 Matched Pairs, 21/21 Workloads):</strong> Turning on full static type/region/ownership/race checks, trapping integer math, and leak-free LIFO trap unwinding stayed flat across every single benchmark — TechEmpower <strong>−0.67% to +0.87%</strong>, Meili <strong>−0.22% to +0.15%</strong>, NATS <strong>−1.53% to +0.58%</strong>.
-      </div>
-    </section>
-
-    <!-- SLIDE 12: SELF-HOSTED ARCHITECTURE & TAKEAWAY -->
-    <section class="slide" data-title="Summary">
-      <div class="slide-kicker"><span>12 · Architecture &amp; Conclusion</span><span class="slide-num">12 / 12</span></div>
-      <h2>Self-Hosted, Proven Safe, Zero Bloat</h2>
-      <p class="lead">Keel isn't a paper design — its self-hosted compiler bootstraps bit-for-bit identically (<code>Stage 1 == Stage 2</code>) and powers production-grade HTTP, NATS, and LMDB search servers today.</p>
-
-      <div class="grid-3" style="margin-bottom: 12px;">
-        <div class="panel">
-          <div class="panel-title"><span>Self-Hosted Compiler</span><span class="tag good">Bit-Identical</span></div>
-          <p><strong>11.6K LOC</strong> in <code>compiler/*.keel</code> (including full static type, region, ownership &amp; race checker) bootstrapping identical 1.85 MB C11 in ~6.8s.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>Pure-Keel Stdlib</span><span class="tag good">0 Deps</span></div>
-          <p><strong>2.7K LOC</strong> across <code>std.http</code>, <code>std.net</code>, <code>std.sql</code>, <code>std.lmdb</code>, <code>std.sync</code>, <code>std.json</code>, <code>std.crypto</code>, <code>std.fs</code>, <code>std.uuid</code>, <code>std.utf8</code>, and <code>std.bytes</code>.</p>
-        </div>
-        <div class="panel">
-          <div class="panel-title"><span>ARM64 Fiber Runtime</span><span class="tag good">Sanitizer-Clean</span></div>
-          <p>Minimal <code>libkeel_rt.a</code> with assembly context switching, persistent <code>kqueue</code>, guard-page stack recovery, LIFO cleanup unwinding, and TSan fiber hooks.</p>
-        </div>
-      </div>
-
-      <div class="callout">
-        <strong>The Bottom Line:</strong> Keel gives backend teams <strong>Rust-class throughput &amp; compile-time memory/race safety</strong> (with zero <code>'a</code> lifetimes), <strong>Go-class direct-style readability</strong>, and <strong>Erlang-class leak-free fault isolation</strong> — verified with zero ASan/UBSan/LSan/TSan findings and zero performance tax.
-      </div>
-    </section>
+fn handle_register(req: http.ParsedFrame) -> http.Response ! Err {
+    …
+    let input = RegisterInput.⟦fromjson|from_json(payload_str)?⟧
+    let pwhash = hash_password(input.password)
+    let mut tx = db.begin()?
+    defer tx.rollback_if_open()
+    let _ = tx.exec_cached(⟦sql|sql"""
+        INSERT INTO users (username, email, bio, image, password_hash)
+        VALUES ({input.username}, {input.email}, '', '', {pwhash})
+    """⟧)?
+    tx.commit()?</script>
+    </div>
+    <div class="stat-col" style="width:360px">
+      <div class="label rv" style="margin-bottom:2px">The compiler derives</div>
+      <div class="stat rv"><div class="d"><b>JSON decoder + validator</b><br>one call, typed result or <code>Err</code></div></div>
+      <div class="stat rv"><div class="d"><b>Field-level 422 errors</b><br>from the <code>@</code> constraints</div></div>
+      <div class="stat rv"><div class="d"><b>Redaction</b><br><code>Secret</code> prints as <code>[REDACTED]</code></div></div>
+      <div class="stat rv"><div class="d"><b>Bound SQL parameters</b><br>checked against <code>migrations/*.sql</code></div></div>
+      <div class="note rv">No reflection, no macros, no ORM.</div>
+    </div>
   </div>
+</section>
 
-  <div class="footer-hint">
-    <span id="slideStatus">Slide 1 of 12 · Overview</span>
-    <span>Click slide numbers (green = Safety deep dive), Next/Prev, or use ← / → keys</span>
+<!-- ======================================================= 7 VALUE SEMANTICS -->
+<section class="slide" data-sec="01 · Language">
+  <div class="kicker rv"><b>01</b>Language</div>
+  <h2 class="rv">Values don't alias. Mutation is <em>visible at the call site</em>.</h2>
+  <div class="body">
+    <div class="col" style="flex:1.25">
+      <div class="code lg rv" data-lang="keel">
+        <div class="hd"><span class="lang">KEEL</span><span class="path">benchmarks/techempower/keel/main.keel</span></div>
+        <script type="text/plain">
+fn sort_fortunes(⟦inoutparam|inout items: List[Fortune]⟧) { … }
+
+let mut fortunes: List[Fortune] = List.new()
+while st.step()? == 1 {
+    fortunes.push(Fortune { id: st.col_int(0), message: st.col_text(1) })
+}
+sort_fortunes(⟦inoutcall|inout fortunes⟧)</script>
+      </div>
+      <div class="code lg rv" data-lang="keel">
+        <div class="hd"><span class="lang">KEEL</span><span class="path">tests/safety_test.py · check_arena_and_views</span></div>
+        <script type="text/plain">
+let mut a = [1]
+let mut b = ⟦cowcopy|a⟧
+b.⟦cowpush|push(99)⟧
+assert_eq(a.len(), 1)</script>
+      </div>
+    </div>
+    <div class="col" style="flex:.8">
+      <div class="code sm dimmed rv" data-lang="go">
+        <div class="hd"><span class="lang">GO</span><span class="path">illustrative</span></div>
+        <script type="text/plain">
+a := make([]int, 1, 4)
+b := ⟦goappend|append(a, 99)⟧
+b[0] = 7
+// a[0] is now 7</script>
+      </div>
+      <div class="code sm dimmed rv" data-lang="rust">
+        <div class="hd"><span class="lang">RUST</span><span class="path">illustrative</span></div>
+        <script type="text/plain">
+fn sort_fortunes(items: ⟦rsmut|&mut Vec<Fortune>⟧) { … }
+
+let b = ⟦rsclone|a.clone()⟧; // explicit deep copy
+sort_fortunes(&mut fortunes);</script>
+      </div>
+      <div class="note rv">Keel: copies are O(1) and safe by default; the first write detaches.</div>
+    </div>
   </div>
+</section>
+
+<!-- ======================================================= 8 MEMORY TIERS -->
+<section class="slide" data-sec="02 · Memory">
+  <div class="kicker rv"><b>02</b>Memory</div>
+  <h2 class="rv">Three kinds of memory. <em>No garbage collector.</em></h2>
+  <div class="sub rv">Each value lives in exactly one tier. The type checker enforces the boundaries.</div>
+  <div class="body">
+    <div class="tiers">
+      <div class="card tier rv">
+        <div class="no">1 · ARENA</div><h3>Request scratch</h3>
+        <div class="chips"><span class="chip k">String</span><span class="chip k">List</span><span class="chip k">Map</span><span class="chip k">Buf</span></div>
+        <div class="life">Bump-allocated. Freed all at once when the <code style="font-family:var(--f-mono)">arena { }</code> block exits.</div>
+        <svg viewBox="0 0 400 120" aria-hidden="true">
+          <rect x="0" y="40" width="400" height="34" rx="6" fill="rgba(255,255,255,.05)"/>
+          <rect x="0" y="40" width="70" height="34" rx="6" fill="#ec7a2a" opacity=".55"/>
+          <rect x="74" y="40" width="40" height="34" rx="6" fill="#ec7a2a" opacity=".55"/>
+          <rect x="118" y="40" width="96" height="34" rx="6" fill="#ec7a2a" opacity=".55"/>
+          <rect x="218" y="40" width="30" height="34" rx="6" fill="#ec7a2a" opacity=".55"/>
+          <path d="M252 30 V84" stroke="#ec7a2a" stroke-width="2.5"/>
+          <path d="M250 98 C 180 118, 70 118, 4 98" stroke="#ec7a2a" stroke-width="2" fill="none" stroke-dasharray="5 5"/>
+          <path d="M4 98 l 10 -6 M4 98 l 10 6" stroke="#ec7a2a" stroke-width="2"/>
+          <text x="258" y="24" fill="#a3aab6" font-family="JetBrains Mono" font-size="14">bump ptr</text>
+        </svg>
+        <div class="cost"><b>O(1)</b> free · no per-object header</div>
+      </div>
+      <div class="card tier rv">
+        <div class="no">2 · OWNED HEAP</div><h3>One owner</h3>
+        <div class="chips"><span class="chip k">Own</span><span class="chip k">Vec</span><span class="chip k">HeapMap</span><span class="chip k">HeapSet</span></div>
+        <div class="life">Outlives arenas. Moves are tracked; freed when the owner goes out of scope.</div>
+        <svg viewBox="0 0 400 120" aria-hidden="true">
+          <rect x="10" y="30" width="110" height="50" rx="10" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="2"/>
+          <text x="65" y="61" fill="#a3aab6" font-family="JetBrains Mono" font-size="15" text-anchor="middle">x</text>
+          <rect x="270" y="30" width="110" height="50" rx="10" fill="rgba(236,122,42,.18)" stroke="#ec7a2a" stroke-width="2"/>
+          <text x="325" y="61" fill="#eceef2" font-family="JetBrains Mono" font-size="15" text-anchor="middle">y</text>
+          <path d="M126 55 H262" stroke="#ec7a2a" stroke-width="2.5"/><path d="M252 47 l10 8 -10 8" stroke="#ec7a2a" stroke-width="2.5" fill="none"/>
+          <text x="194" y="44" fill="#a3aab6" font-family="JetBrains Mono" font-size="14" text-anchor="middle">move</text>
+          <text x="65" y="108" fill="#f85149" font-family="JetBrains Mono" font-size="13" text-anchor="middle">✗ x unusable</text>
+        </svg>
+        <div class="cost"><b>malloc/free</b> · no refcount</div>
+      </div>
+      <div class="card tier rv">
+        <div class="no">3 · SHARED</div><h3>Many readers</h3>
+        <div class="chips"><span class="chip k">Shared</span><span class="chip k">Weak</span><span class="chip k">Frozen</span><span class="chip k">Mutex</span><span class="chip k">RwLock</span></div>
+        <div class="life">Atomically refcounted, read-only. Mutation only through a lock.</div>
+        <svg viewBox="0 0 400 120" aria-hidden="true">
+          <circle cx="200" cy="60" r="28" fill="rgba(236,122,42,.18)" stroke="#ec7a2a" stroke-width="2"/>
+          <text x="200" y="65" fill="#eceef2" font-family="JetBrains Mono" font-size="15" text-anchor="middle">rc 3</text>
+          <g stroke="rgba(255,255,255,.3)" stroke-width="2"><path d="M60 22 L172 50"/><path d="M60 98 L172 70"/><path d="M340 22 L228 50"/></g>
+          <path d="M340 98 L228 70" stroke="#338ced" stroke-width="2" stroke-dasharray="5 5"/>
+          <g fill="#a3aab6" font-family="JetBrains Mono" font-size="13"><text x="20" y="20">thread A</text><text x="20" y="114">thread B</text><text x="318" y="20">thread C</text><text x="330" y="114">weak</text></g>
+        </svg>
+        <div class="cost"><b>Borrowed</b> params: zero refcount traffic</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 9 ARENA -->
+<section class="slide" data-sec="02 · Memory">
+  <div class="kicker rv"><b>02</b>Memory</div>
+  <h2 class="rv">One arena per request batch. <em>Freed in O(1).</em></h2>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.3">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">benchmarks/techempower/keel/main.keel · on_conn</span></div>
+      <script type="text/plain">
+let pending = net.bytesbuf(8192)
+while true {
+    ⟦arena|arena {⟧
+        if pending.read_fd(fd, 8192) <= 0 { break }
+        let buf_in = pending.⟦view|view()⟧
+        let mut pos = 0
+        let mut out = ⟦buf|Buf.new(512)⟧
+        while pos < buf_in.len() {
+            let f_opt = ⟦parse|http.parse_next(buf_in, pos)⟧
+            if f_opt.is_none() { break }
+            let frame = f_opt.unwrap()
+            let resp = dispatch(frame, db)
+            http.append_response(out, resp, frame.keep_alive)
+            pos = frame.next_pos
+            …
+        }
+        if net.write(fd, out.finish()) < 0 { break }
+        pending.⟦consume|consume(pos)⟧
+    ⟦arenaend|}⟧
+}</script>
+    </div>
+    <div class="col" style="flex:1">
+      <div class="rejs-h rv"><div class="label">Rejected at compile time</div><div class="note">real compiler output</div></div>
+      <div class="rejs">
+        <div class="rej rv"><script type="text/plain">fn bad() -> String { arena { return "a" + "b" } }</script><div class="err">arena value escapes through return</div></div>
+        <div class="rej rv"><script type="text/plain">let mut xs = [1]
+arena { xs.push(2) }</script><div class="err">cannot mutate outer List:Int in an inner arena</div></div>
+        <div class="rej rv"><script type="text/plain">let s = v.get(0).slice(0, 1)
+v.set(0, "y")
+println(s)</script><div class="err">borrowed view used after its owner was invalidated. Use .copy() before invalidation</div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 10 OWNERSHIP -->
+<section class="slide" data-sec="02 · Memory">
+  <div class="kicker rv"><b>02</b>Memory</div>
+  <h2 class="rv">Long-lived state: <em>owners, refcounts, weak links</em>.</h2>
+  <div class="sub rv">The real data model of keel-nats. Every pointer kind says what it may do.</div>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.2">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">apps/keel_nats/types.keel · sublist.keel</span></div>
+      <script type="text/plain">
+pub struct Client {
+    cid: Int
+    delivery: ⟦shared|Shared[Delivery]⟧
+    out: net.OutBuf
+    in_msgs: ⟦atomic|sync.AtomicInt⟧
+    subs: ⟦mutex|Mutex[ClientSubs]⟧
+}
+
+pub struct Sub {
+    client: ⟦weak|Weak[Client]⟧
+    delivery: Shared[Delivery]
+    sid: String
+    …
+}
+
+pub struct Sublist {
+    exact_map: HeapMap[String, Int]
+    buckets: Vec[⟦own|Own[ExactBucket]⟧]
+    nodes: Vec[⟦niche|Option[Own[TrieNode]]⟧]
+}</script>
+    </div>
+    <div class="col" style="flex:1">
+      <div class="label rv">Rejected at compile time</div>
+      <div class="rejs">
+        <div class="rej rv"><script type="text/plain">let x = Own.new(1)
+let y = x
+assert_eq(x.get(), 1)</script><div class="err">use of moved value 'x'</div></div>
+        <div class="rej rv"><script type="text/plain">struct S { text: String }
+fn bad(s: Mutex[S]) -> String { let g = s.lock(); g.text }</script><div class="err">borrowed view from 'g' used after its owner was invalidated. Use .copy() before invalidation</div></div>
+        <div class="rej rv"><script type="text/plain">fn bad(xs: Vec[Int]) { let f = Frozen.new(xs) }</script><div class="err">Vec:Int is not freezable</div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 11 SCOPED VIEWS -->
+<section class="slide" data-sec="02 · Memory">
+  <div class="kicker rv"><b>02</b>Memory</div>
+  <h2 class="rv">Zero-copy reads <em>without lifetime annotations</em>.</h2>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.45">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">apps/keel_meili/index.keel · get_document_json</span></div>
+      <script type="text/plain">
+let env_state = idx.close_rw.⟦rlock|read()⟧
+if env_state.deleted { return None }
+let tr = env_state.env.begin_ro()
+if tr.is_err() { return None }
+let mut txn = tr.unwrap()
+⟦abort|defer txn.abort()⟧
+
+let ex_v = txn.⟦txnget|get(idx.db_external_ids, ext_id)⟧ ⟦coalesce|?? ""⟧
+if ex_v.len() != 4 { return None }
+let obkv_opt = txn.get(idx.db_documents, ex_v)
+if obkv_opt.is_none() { return None }
+let obkv_val = obkv_opt.unwrap()
+let meta = lmdb_write.load_meta(idx, txn)
+Some(lmdb_write.obkv_to_raw_json(obkv_val, meta.id_to_name))</script>
+    </div>
+    <div class="col" style="flex:1">
+      <div class="code sm dimmed rv" data-lang="rust">
+        <div class="hd"><span class="lang">RUST</span><span class="path">equivalent signature (heed)</span></div>
+        <script type="text/plain">
+fn get_document⟦rslt|<'txn>⟧(
+    txn: &'txn RoTxn<'_>,
+    db: Database<Bytes, Bytes>,
+    id: &[u8],
+) -> heed::Result<Option<&'txn [u8]>></script>
+      </div>
+      <div class="label rv" style="margin-top:6px">Rejected at compile time</div>
+      <div class="rejs">
+        <div class="rej rv"><script type="text/plain">if let Some(v) = t.get(1, "k") {
+    t.commit()
+    println(v)
+}</script><div class="err">borrowed view from 't' used after its owner was invalidated. Use .copy() before invalidation</div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 12 RACE FREEDOM -->
+<section class="slide" data-sec="03 · Concurrency">
+  <div class="kicker rv"><b>03</b>Concurrency</div>
+  <h2 class="rv">Shared state is <em>locked by construction</em>.</h2>
+  <div class="sub rv">Subscribing a client in keel-nats — called concurrently from every worker thread.</div>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.3">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">apps/keel_nats/broker.keel · subscribe</span></div>
+      <script type="text/plain">
+pub fn subscribe(b: ⟦sharedb|Shared[Broker]⟧, cli: Shared[types.Client],
+                 subject: String, queue: String, sid: String) {
+    …
+    let mut state = b.state.⟦write|write()⟧
+    let mut subs = cli.subs.⟦lock|lock()⟧
+    if subs.by_sid.has(sid) { ⟦ret|return⟧ }
+    let sub = Shared.new(types.Sub {
+        client: cli.⟦downgrade|downgrade()⟧,
+        …
+    })
+    subs.by_sid.set(sid, sub)
+    subs.subs.push(sub)
+    state.sl.insert(sub)
+    let _ = b.active_subs.add_relaxed(1)
+⟦scopeend|}⟧</script>
+    </div>
+    <div class="col" style="flex:1">
+      <div class="label rv">Rejected at compile time</div>
+      <div class="rejs">
+        <div class="rej rv"><script type="text/plain">struct S { items: Vec[Int] }
+fn bad(x: Shared[S]) {}</script><div class="err">S is not Syncable</div></div>
+        <div class="rej rv"><script type="text/plain">fn bad(m: RwLock[S]) { let g = m.read(); g.items.push(1) }</script><div class="err">cannot mutate a read-only projection</div></div>
+        <div class="rej rv"><script type="text/plain">let xs: Vec[Int] = Vec.new()
+let handler = |fd: Int| { assert_eq(fd, xs.len()) }
+let _ = http.serve("127.0.0.1", 0, 2, handler)</script><div class="err">cannot capture an affine owner in a closure</div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 13 SYNCABLE TABLE -->
+<section class="slide" data-sec="03 · Concurrency">
+  <div class="kicker rv"><b>03</b>Concurrency</div>
+  <h2 class="rv">Thread safety is <em>derived from the type</em>. No annotations.</h2>
+  <div class="sub rv">Structs and enums inherit the rules field by field. From <code>compiler/typecheck.keel</code>.</div>
+  <div class="body" style="flex-direction:column;gap:18px">
+    <table class="grid rv">
+      <tr><th style="width:38%">Type</th><th>Share across threads<br><span style="color:var(--dim);text-transform:none;letter-spacing:0">inside Shared[…]</span></th><th>Protect with a lock<br><span style="color:var(--dim);text-transform:none;letter-spacing:0">inside Mutex / RwLock</span></th><th>Freeze<br><span style="color:var(--dim);text-transform:none;letter-spacing:0">inside Frozen[…]</span></th></tr>
+      <tr><td class="ty">Int · Bool · String · Bytes</td><td class="y">✓</td><td class="y">✓</td><td class="y">✓</td></tr>
+      <tr><td class="ty">AtomicInt · sql.Db · lmdb.Env · OutBuf</td><td class="y">✓</td><td class="y">✓</td><td class="x">✗</td></tr>
+      <tr><td class="ty">Mutex[T] · RwLock[T]</td><td class="y">✓</td><td class="y">✓</td><td class="x">✗</td></tr>
+      <tr><td class="ty">Shared[T] · Weak[T]  <span style="color:var(--faint)">(T shareable)</span></td><td class="y">✓</td><td class="y">✓</td><td class="x">✗</td></tr>
+      <tr><td class="ty">Frozen[T]</td><td class="y">✓</td><td class="y">✓</td><td class="y">✓</td></tr>
+      <tr><td class="ty">Own[T] · Vec · HeapMap · HeapSet</td><td class="x">✗</td><td class="y">✓</td><td style="font:500 15px/1.2 var(--f-mono);color:var(--dim)">Own ✓ · others ✗</td></tr>
+      <tr><td class="ty">List · Map · Set  <span style="color:var(--faint)">(arena, CoW)</span></td><td class="x">✗</td><td class="x">✗</td><td class="y">✓</td></tr>
+      <tr><td class="ty">Lock guards · borrowed views</td><td class="x">✗</td><td class="x">✗</td><td class="x">✗</td></tr>
+    </table>
+    <div class="note rv">Mutable containers can never be reached by two threads without a lock — so a data race has nothing to race on.</div>
+  </div>
+</section>
+
+<!-- ======================================================= 14 ARITH + FFI -->
+<section class="slide" data-sec="04 · Failure">
+  <div class="kicker rv"><b>04</b>Failure</div>
+  <h2 class="rv">No undefined behaviour: <em>math traps, FFI is fenced</em>.</h2>
+  <div class="body">
+    <div class="col" style="flex:1">
+      <div class="code rv" data-lang="keel">
+        <div class="hd"><span class="lang">KEEL</span><span class="path">overflow.keel · actual output in comments</span></div>
+        <script type="text/plain">
+fn bump(n: Int) -> Int { ⟦plus|n + 1⟧ }
+
+println(9223372036854775807.⟦wrap|wrapping_add(1)⟧.to_string())
+// -9223372036854775808
+println(bump(9223372036854775807).to_string())
+// keel unhandled panic: integer overflow</script>
+      </div>
+      <table class="grid rv" style="font-size:17px">
+        <tr><th>i64::MAX + 1, release build</th><th>Result</th></tr>
+        <tr><td>C</td><td style="color:var(--bad)">undefined behaviour</td></tr>
+        <tr><td>Go · Rust <span style="color:var(--faint)">(release)</span></td><td style="color:#d9b23a">silently wraps</td></tr>
+        <tr><td class="kcol" style="border-radius:8px 0 0 8px"><b style="color:var(--keel)">Keel</b></td><td class="kcol" style="border-radius:0 8px 8px 0;color:var(--good)">traps · <code style="font-family:var(--f-mono);font-size:15px">wrapping_*</code> to opt out</td></tr>
+      </table>
+    </div>
+    <div class="col" style="flex:1.1">
+      <div class="code sm rv" data-lang="keel">
+        <div class="hd"><span class="lang">KEEL</span><span class="path">std/os.keel · std/lmdb.keel</span></div>
+        <script type="text/plain">
+pub ⟦opaque|opaque type LmdbEnv⟧
+pub ⟦unsafeext|@unsafe extern "C"⟧ fn raw_LmdbEnv(h: LmdbEnv) -> Int = "keel_handle_identity"
+
+pub fn open(path: String, max_dbs: Int, map_size: Int) -> Env ! Err {
+    let h = ⟦unsafeblk|unsafe { os.lmdb_env_open(path, max_dbs, map_size) }⟧
+    …
+}
+
+impl Env {
+    // All users and transactions of this environment must have finished.
+    pub ⟦unsafefn|@unsafe fn close(self)⟧ { … }
+}</script>
+      </div>
+      <div class="label rv">Rejected at compile time</div>
+      <div class="rejs">
+        <div class="rej rv"><script type="text/plain">let d = sql.Db { handle: 12345 }</script><div class="err">private opaque field 'handle'</div></div>
+        <div class="rej rv"><script type="text/plain">@unsafe extern "C" fn foreign() -> Int = "keel_cpu_count"
+fn main() { println(foreign().to_string()) }</script><div class="err">call to @unsafe function 'foreign' requires unsafe block</div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 15 TRAPS -->
+<section class="slide" data-sec="04 · Failure">
+  <div class="kicker rv"><b>04</b>Failure</div>
+  <h2 class="rv">A request crashes. <em>Nothing leaks. Nobody else notices.</em></h2>
+  <div class="body">
+    <div class="code rv" data-lang="keel" style="flex:1.35">
+      <div class="hd"><span class="lang">KEEL</span><span class="path">tests/trap_cleanup.keel · handle (excerpt)</span></div>
+      <script type="text/plain">
+fn handle(state: Shared[State], fd: Int) {
+    let g = state.lock.lock()
+    let rw = state.rw.write()
+    …
+    defer record(state, digit)
+    let owner = Own.new(Probe { state: state, digit: 2 })
+    let values: Vec[Int] = Vec.filled(3, 17)
+    let share = Shared.new(7)
+    let file = fs.File.open_ro("/dev/null").unwrap()
+    let db = sql.open(":memory:").unwrap()
+    let tx = db.begin().unwrap()
+    defer record(state, 4)
+    let _ = use_args(⟦tmpown|Own.new(Probe { state: state, digit: 5 })⟧, ⟦later|later()⟧)
+}</script>
+    </div>
+    <div class="col" style="flex:.75">
+      <div class="label rv">Unwound in reverse order</div>
+      <div class="stack rv">
+        <div class="it" style="--u:0"><span class="o">1</span>Own (argument temp)<span class="w">drop</span></div>
+        <div class="it" style="--u:1"><span class="o">2</span>defer record(state, 4)<span class="w">run</span></div>
+        <div class="it" style="--u:2"><span class="o">3</span>tx<span class="w">rollback</span></div>
+        <div class="it" style="--u:3"><span class="o">4</span>db · file<span class="w">close</span></div>
+        <div class="it" style="--u:4"><span class="o">5</span>share<span class="w">release</span></div>
+        <div class="it" style="--u:5"><span class="o">6</span>values · owner<span class="w">free · drop</span></div>
+        <div class="it" style="--u:6"><span class="o">7</span>defer record(state, digit)<span class="w">run</span></div>
+        <div class="it" style="--u:7"><span class="o">8</span>rw · g<span class="w">unlock</span></div>
+        <div class="it" style="--u:8"><span class="o">9</span>arena<span class="w">reset O(1)</span></div>
+      </div>
+      <div class="note rv"><b style="color:var(--text)">4.4 ns</b> per cleanup push/pop · stack overflow caught by a per-fiber guard page · other connections keep running</div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 16 VERIFIED -->
+<section class="slide" data-sec="04 · Failure">
+  <div class="kicker rv"><b>04</b>Failure</div>
+  <h2 class="rv">The claims are tested, not asserted.</h2>
+  <div class="body" style="flex-direction:column">
+    <div class="checks">
+      <div class="check rv"><div class="big">188</div><h3>programs the compiler must reject</h3><p>Escapes, moves, stale views, races, unsafe calls — each with its diagnostic.</p><p><code>tests/safety_test.py</code></p></div>
+      <div class="check rv"><div class="big">0 B</div><h3>diff between stage 1 and stage 2</h3><p>The self-hosted compiler rebuilds itself to byte-identical C.</p><p><code>make test</code></p></div>
+      <div class="check rv"><div class="big">11 + 14</div><h3>protocol conformance tests</h3><p>Official nats.go client against keel-nats; Meilisearch API suite against keel-meili.</p><p><code>benchmarks/*/conformance</code></p></div>
+      <div class="check rv"><div class="big" style="font-size:44px;line-height:1.1">ASan · UBSan · LSan</div><h3>clean on apps, stdlib and unit tests</h3><p>Includes repeated panics, nested traps in cleanup, stack overflow.</p></div>
+      <div class="check rv"><div class="big" style="font-size:44px;line-height:1.1">TSan</div><h3>clean on keel-nats and keel-meili</h3><p>Fiber-aware instrumentation of the runtime scheduler.</p></div>
+      <div class="check rv"><div class="big" style="font-size:44px;line-height:1.1">A/B</div><h3>every safety phase benchmarked</h3><p>Matched pairs against the previous build; medians mostly within ±2%.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 24 CLOSE -->
+<section class="slide" data-sec="Keel" style="justify-content:center;background:radial-gradient(900px 520px at 85% 40%, rgba(236,122,42,.10), transparent 62%)">
+  <div class="statement rv">Safety you <span>don't write down</span>.<br>Speed you <span>don't tune for</span>.</div>
+  <div style="display:flex;gap:40px;margin-top:56px" class="rv">
+    <div><div class="big" style="font-size:52px">11.6k</div><div class="note">LOC self-hosted compiler</div></div>
+    <div><div class="big" style="font-size:52px">3.3k</div><div class="note">LOC standard library</div></div>
+    <div><div class="big" style="font-size:52px">0</div><div class="note">external dependencies</div></div>
+    <div><div class="big" style="font-size:52px">5</div><div class="note">servers benchmarked vs Go &amp; Rust</div></div>
+  </div>
+  <div class="foot rv" style="margin-top:56px">Today: macOS · ARM64 · kqueue. No user-defined generic functions. SQLite and LMDB storage.</div>
+</section>
+
+<div class="chrome">
+  <span class="sec" id="sec"></span>
+  <span class="bar"><i id="prog"></i></span>
+  <span class="hint">← → · hover highlighted code</span>
+  <button id="prev" aria-label="Previous slide">‹</button>
+  <span class="num" id="num"></span>
+  <button id="next" aria-label="Next slide">›</button>
+</div>
 </div>
 
 <script>
-  (function () {
-    const deck = document.getElementById("deck");
-    const slides = Array.from(document.querySelectorAll(".slide"));
-    const pillsEl = document.getElementById("pills");
-    const prevBtn = document.getElementById("prevBtn");
-    const nextBtn = document.getElementById("nextBtn");
-    const modeBtn = document.getElementById("modeBtn");
-    const progressFill = document.getElementById("progressFill");
-    const statusEl = document.getElementById("slideStatus");
+/* ===================================================== notes */
+const NOTES = {
+  errunion: ["T ! E — error union", "The function returns an <code>http.Response</code> or an <code>Err</code>. No exceptions, no <code>(T, error)</code> tuples."],
+  qmark: ["? — propagate", "On error, return it from the enclosing function. Only allowed in functions that can fail; checked by the compiler."],
+  defer: ["defer", "Runs on every exit path: normal return, <code>?</code>, or a runtime trap. After <code>commit()</code> the rollback is a no-op."],
+  commit: ["commit()?", "The happy path reads straight down. Cleanup and error paths are not written by hand."],
+  goerr: ["Go: manual propagation", "Every fallible call is three lines of <code>if err != nil</code>.", "pain"],
+  gorollback: ["Go: manual rollback", "Rollback must be repeated on each error path. Forget one and the transaction leaks.", "pain"],
+  rsclosure: ["Rust: immediately-invoked closure", "Needed so <code>?</code> can short-circuit while the caller still gets a chance to roll back.", "pain"],
+  rsrollback: ["Rust: manual rollback", "rusqlite's raw BEGIN/COMMIT has no guard here; the error path rolls back explicitly.", "pain"],
 
-    let idx = 0;
-    let allMode = false;
+  schema: ["schema", "A struct plus a wire contract. The compiler generates <code>from_json</code>, <code>to_json</code> and validators — no reflection, no derive macros."],
+  minlen: ["Constraints", "Checked during decoding. Violations come back as a field-level error, mapped to HTTP 422."],
+  format: ["@format(email)", "Built-in format validators run as part of <code>from_json</code>."],
+  secret: ["Secret[T]", "Prints as <code>[REDACTED]</code> in logs and JSON. Cannot leak by accident."],
+  expose: [".expose()", "The only way to read a secret. Explicit and greppable — every use is auditable."],
+  fromjson: ["from_json(…)?", "Generated decoder: parse + validate in one call. Failure is an <code>Err</code>, propagated by <code>?</code>."],
+  sql: ["sql\"\"\" … \"\"\"", "Checked at compile time against <code>migrations/*.sql</code>: unknown tables fail the build. Each <code>{…}</code> becomes a bound parameter — SQL injection cannot be written."],
 
-    slides.forEach((s, i) => {
-      const btn = document.createElement("button");
-      btn.className = "pill" + (i === 0 ? " active" : "") + (s.dataset.safety ? " safety-pill" : "");
-      btn.textContent = String(i + 1);
-      btn.title = s.dataset.title || ("Slide " + (i + 1));
-      btn.addEventListener("click", () => {
-        if (allMode) toggleAll(false);
-        show(i);
-      });
-      pillsEl.appendChild(btn);
-    });
+  inoutparam: ["inout parameter", "The callee may modify the caller's variable. Everything else is passed by value."],
+  inoutcall: ["inout at the call site", "Mutation must be spelled where it happens. Reading the caller tells you what can change."],
+  cowcopy: ["O(1) copy", "Assignment shares the buffer and bumps a refcount. No deep copy."],
+  cowpush: ["Copy-on-write", "The first write to <code>b</code> detaches it. <code>a</code> is untouched — no spooky action at a distance."],
+  goappend: ["Go: hidden aliasing", "<code>append</code> reuses the backing array when capacity allows, so <code>b</code> and <code>a</code> share memory — or not, depending on capacity.", "pain"],
+  rsmut: ["Rust: &mut", "Explicit like Keel's <code>inout</code> — but comes with borrow rules and lifetimes on every reference type.", "pain"],
+  rsclone: ["Rust: .clone()", "Value semantics require explicit deep copies, O(n).", "pain"],
 
-    const pills = Array.from(pillsEl.querySelectorAll(".pill"));
+  arena: ["arena { … }", "Everything allocated inside is freed in O(1) when the block exits — normally, via <code>break</code>, or by a trap. One batch of pipelined requests = one arena."],
+  arenaend: ["Arena reset", "Pointer rewinds to where the block started. No free(), no GC, no per-object work."],
+  view: ["Borrowed view", "Zero-copy slice of the socket buffer. The compiler tracks which owner it came from."],
+  buf: ["Arena Buf", "Output buffer allocated by pointer bump; gone at block exit."],
+  parse: ["Zero-copy parse", "The returned frame's path and headers are slices of <code>buf_in</code>, not copies."],
+  consume: ["Invalidates views", "<code>consume</code> mutates <code>pending</code>. Using <code>buf_in</code> after this line is a compile error."],
 
-    function show(nextIdx) {
-      idx = Math.max(0, Math.min(slides.length - 1, nextIdx));
-      slides.forEach((s, i) => s.classList.toggle("active", i === idx));
-      pills.forEach((p, i) => p.classList.toggle("active", i === idx));
-      prevBtn.disabled = !allMode && idx === 0;
-      nextBtn.disabled = !allMode && idx === slides.length - 1;
-      progressFill.style.width = (((idx + 1) / slides.length) * 100).toFixed(1) + "%";
-      const title = slides[idx].dataset.title || "";
-      statusEl.textContent = allMode
-        ? "Showing all " + slides.length + " slides"
-        : "Slide " + (idx + 1) + " of " + slides.length + " · " + title;
+  shared: ["Shared[T]", "Atomically refcounted, read-only. Passing it to a function borrows — no refcount traffic unless the callee stores it."],
+  atomic: ["sync.AtomicInt", "Lock-free counter. Safe to share across threads."],
+  mutex: ["Mutex[T]", "The lock owns its data. The only path to <code>subs</code> is <code>.lock()</code>, which returns a scoped guard."],
+  weak: ["Weak[T]", "Non-owning back-reference. Sub → Client would otherwise be a refcount cycle. <code>.upgrade()</code> returns an Option."],
+  own: ["Own[T]", "Single owner on the heap. Survives arena resets; dropped with its owner. Moves are tracked."],
+  niche: ["Option[Own[T]]", "Null-niche layout: compiles to one nullable pointer, no tag byte."],
+
+  rlock: ["RwLock read guard", "Shared lock, released automatically at scope exit."],
+  abort: ["defer txn.abort()", "The read transaction ends on every exit path — including traps."],
+  txnget: ["Zero-copy LMDB read", "Returns a slice straight into the memory-mapped page. Valid until the transaction ends; the compiler tracks that without any annotation."],
+  coalesce: ["?? — Option fallback", "Unwraps <code>Some</code> or uses the default."],
+  rslt: ["Rust: lifetime parameter", "The programmer must name and thread <code>'txn</code> through every signature that returns borrowed data.", "pain"],
+
+  sharedb: ["Shared[Broker]", "Shared by all worker threads. Allowed only because <code>Broker</code> is Syncable — derived from its fields, not declared."],
+  write: ["Write guard", "Exclusive access to <code>BrokerState</code>. The guard lives on the stack."],
+  lock: ["Mutex guard", "Second lock, same rules. Fields reached through a guard cannot outlive it."],
+  ret: ["Early return", "Both guards are released here automatically."],
+  downgrade: [".downgrade()", "Creates a <code>Weak[Client]</code> so the subscription doesn't keep its client alive."],
+  scopeend: ["Scope exit", "Guards unlock in reverse order. Also on <code>?</code> and on traps."],
+
+  plus: ["Checked arithmetic", "<code>+ - * / %</code> and negation trap on signed overflow and division by zero."],
+  wrap: ["Opt-in wrapping", "<code>wrapping_add/sub/mul/neg</code> for hashes and checksums. Shifts mask their count."],
+  opaque: ["opaque type", "A nominal handle. Cannot be created from an Int, cast, or confused with another handle type."],
+  unsafeext: ["@unsafe extern \"C\"", "Every foreign function is marked unsafe. Safe code cannot call it."],
+  unsafeblk: ["unsafe { … }", "The only place unsafe calls may appear. The stdlib wraps them in safe APIs."],
+  unsafefn: ["@unsafe fn", "Closing an env while transactions are live is unsafe, so safe code can't call <code>close</code>."],
+
+  tmpown: ["Argument temporary", "Created before <code>later()</code> runs. Still freed when <code>later()</code> panics."],
+  later: ["later() panics", "Trap: the fiber unwinds its cleanup stack in LIFO order, resets the arena, and the server keeps serving other connections."],
+};
+
+/* ===================================================== highlighter */
+const KW = {
+  keel: new Set("fn pub let mut if else while for in return match struct enum impl import module arena defer unsafe schema extern opaque type const break continue inout self as".split(" ")),
+  rust: new Set("fn pub let mut if else for in return match struct impl use async await move dyn where as const static".split(" ")),
+  go: new Set("func if else return for range var type struct defer go package import".split(" ")),
+};
+const CONSTS = new Set(["Some","None","Ok","Err","true","false","nil"]);
+function lex(src, lang) {
+  const out = []; let i = 0; const n = src.length;
+  const kw = KW[lang] || KW.keel;
+  while (i < n) {
+    const c = src[i], rest = src.slice(i, i + 64);
+    if (src.startsWith("//", i)) { let j = src.indexOf("\n", i); if (j < 0) j = n; out.push([src.slice(i, j), "c"]); i = j; continue; }
+    if (c === "…") { out.push([c, "c"]); i++; continue; }
+    if (lang === "keel" && src.startsWith('"""', i)) {
+      let j = src.indexOf('"""', i + 3); j = j < 0 ? n : j + 3;
+      const s = src.slice(i, j), re = /\{[^{}\n]*\}/g; let k = 0, m;
+      while ((m = re.exec(s))) { if (m.index > k) out.push([s.slice(k, m.index), "s"]); out.push([m[0], "interp"]); k = m.index + m[0].length; }
+      if (k < s.length) out.push([s.slice(k), "s"]);
+      i = j; continue;
     }
-
-    function toggleAll(force) {
-      allMode = typeof force === "boolean" ? force : !allMode;
-      deck.classList.toggle("all-mode", allMode);
-      modeBtn.textContent = allMode ? "Slide View" : "All Slides";
-      prevBtn.style.display = allMode ? "none" : "";
-      nextBtn.style.display = allMode ? "none" : "";
-      show(idx);
+    if (c === '"') { let j = i + 1; while (j < n && src[j] !== '"' && src[j] !== "\n") { if (src[j] === "\\") j++; j++; } j = Math.min(n, j + 1); out.push([src.slice(i, j), "s"]); i = j; continue; }
+    if (c === "'" ) {
+      const m = /^'(\\.|[^'\\])'/.exec(rest); if (m) { out.push([m[0], "s"]); i += m[0].length; continue; }
+      const m2 = /^'[A-Za-z_]\w*/.exec(rest); if (m2) { out.push([m2[0], "lt"]); i += m2[0].length; continue; }
     }
+    if (/[0-9]/.test(c) && !/\w/.test(src[i - 1] || "")) { const m = /^[0-9][0-9_]*(\.[0-9]+)?/.exec(rest); out.push([m[0], "n"]); i += m[0].length; continue; }
+    if (c === "@" && /[A-Za-z]/.test(src[i + 1] || "")) { const m = /^@\w+/.exec(rest); out.push([m[0], "at"]); i += m[0].length; continue; }
+    if (/[A-Za-z_]/.test(c)) {
+      const m = /^[A-Za-z_]\w*/.exec(rest), w = m[0], nx = src[i + w.length];
+      let cls = "";
+      if (kw.has(w)) cls = "k";
+      else if (CONSTS.has(w)) cls = "cst";
+      else if (/^[A-Z]/.test(w)) cls = "t";
+      else if (nx === "(") cls = "f";
+      out.push([w, cls]); i += w.length; continue;
+    }
+    if (lang === "keel" && c === "?") { const t = src[i + 1] === "?" ? "??" : "?"; out.push([t, "q"]); i += t.length; continue; }
+    if (lang === "keel" && c === "!" && src[i - 1] === " " && src[i + 1] === " ") { out.push([c, "q"]); i++; continue; }
+    out.push([c, ""]); i++;
+  }
+  return out;
+}
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function renderCode(raw, lang) {
+  let plain = "", last = 0, m; const anns = [], re = /⟦(\w+)\|([\s\S]*?)⟧/g;
+  while ((m = re.exec(raw))) { plain += raw.slice(last, m.index); const st = plain.length; plain += m[2]; anns.push([st, plain.length, m[1]]); last = m.index + m[0].length; }
+  plain += raw.slice(last);
+  const cls = new Array(plain.length).fill(""); let p = 0;
+  for (const [t, c] of lex(plain, lang)) { for (let k = 0; k < t.length; k++) cls[p + k] = c; p += t.length; }
+  const annAt = new Array(plain.length).fill(-1);
+  anns.forEach((a, ix) => { for (let k = a[0]; k < a[1]; k++) annAt[k] = ix; });
+  const runs = (s, e) => { let h = "", k = s; while (k < e) { let j = k; while (j < e && cls[j] === cls[k]) j++; const t = esc(plain.slice(k, j)); h += cls[k] ? `<span class="${cls[k]}">${t}</span>` : t; k = j; } return h; };
+  let html = "", i = 0;
+  while (i < plain.length) {
+    const a = annAt[i];
+    if (a >= 0) { const [s, e, key] = anns[a]; const nt = NOTES[key]; if (!nt) console.warn("missing note", key);
+      html += `<span class="ann${nt && nt[2] === "pain" ? " pain" : ""}" tabindex="0" data-k="${key}">${runs(s, e)}</span>`; i = e; }
+    else { let j = i; while (j < plain.length && annAt[j] < 0) j++; html += runs(i, j); i = j; }
+  }
+  return html;
+}
+function dedent(s) {
+  const lines = s.replace(/\t/g, "    ").split("\n");
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  const ind = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
+  return lines.map(l => l.slice(ind)).join("\n");
+}
+document.querySelectorAll(".code, .rej").forEach(box => {
+  const src = box.querySelector('script[type="text/plain"]'); if (!src) return;
+  const lang = box.dataset.lang || "keel";
+  const pre = document.createElement("pre"); pre.innerHTML = renderCode(dedent(src.textContent), lang);
+  src.replaceWith(pre);
+});
 
-    prevBtn.addEventListener("click", () => show(idx - 1));
-    nextBtn.addEventListener("click", () => show(idx + 1));
-    modeBtn.addEventListener("click", () => toggleAll());
+/* ===================================================== tooltip */
+const tip = document.createElement("div"); tip.className = "tip"; document.body.appendChild(tip);
+let tipEl = null;
+function showTip(el, anchor, ev) {
+  let title, body, pain = false;
+  if (el.dataset.k) { const nt = NOTES[el.dataset.k] || ["", ""]; title = nt[0]; body = nt[1]; pain = nt[2] === "pain"; }
+  else { title = el.dataset.tt || ""; body = el.dataset.tb || ""; }
+  tip.innerHTML = (title ? `<div class="tt">${title}</div>` : "") + `<div class="tb">${body}</div>`;
+  tip.classList.toggle("pain", pain);
+  if (tipEl) tipEl.classList.remove("on");
+  tipEl = el; el.classList.add("on");
+  tip.style.left = "0px"; tip.style.top = "0px"; tip.classList.add("on");
+  let r = el.getBoundingClientRect();
+  if (!r.width && ev) r = { left: ev.clientX + 14, top: ev.clientY - 6, bottom: ev.clientY + 14 };
+  else if (!r.width && anchor) r = anchor.getBoundingClientRect();
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+  let y = r.bottom + 10; if (y + h > innerHeight - 8) y = r.top - h - 10;
+  tip.style.left = x + "px"; tip.style.top = Math.max(8, y) + "px";
+}
+function hideTip() { tip.classList.remove("on"); if (tipEl) tipEl.classList.remove("on"); tipEl = null; }
+const TIPSEL = ".ann, [data-tip]";
+document.addEventListener("mouseover", e => { const el = e.target.closest(TIPSEL); if (el && el !== tipEl) showTip(el, e.target, e); });
+document.addEventListener("mouseout", e => { const el = e.target.closest(TIPSEL); if (el && !el.contains(e.relatedTarget)) hideTip(); });
+document.addEventListener("focusin", e => { const el = e.target.closest(TIPSEL); if (el) showTip(el); });
+document.addEventListener("focusout", hideTip);
 
-    document.addEventListener("keydown", (e) => {
-      if (allMode) return;
-      if (e.key === "ArrowRight" || e.key === "PageDown") {
-        e.preventDefault();
-        show(idx + 1);
-      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
-        e.preventDefault();
-        show(idx - 1);
-      }
+/* ===================================================== charts */
+const fmt = v => v >= 1e6 ? (v / 1e6).toFixed(2) + "M" : v >= 1e4 ? Math.round(v / 1e3) + "k" : v >= 1e3 ? (v / 1e3).toFixed(1) + "k" : String(Math.round(v));
+const fmtB = kb => kb >= 1000 ? (kb / 1000 >= 100 ? Math.round(kb / 1000) : (kb / 1000).toFixed(1)) + " MB" : Math.round(kb) + " KB";
+const tipAttr = (t, b) => `data-tip data-tt="${t.replace(/"/g, "&quot;")}" data-tb="${b.replace(/"/g, "&quot;")}"`;
+const rowsHTML = rows => rows.map(r => `<div class="trow" style="display:flex;justify-content:space-between;gap:18px;font:500 14px/1.7 var(--f-mono)"><span${r[2] ? ' style="color:var(--keel)"' : ""}>${r[0]}</span><b>${r[1]}</b></div>`).join("");
+
+// TechEmpower small multiples
+(function () {
+  const S = ["Keel", "Axum", "fasthttp", "net/http"];
+  const T = [
+    ["plaintext", [2002101, 987408, 1668752, 230633], [2.56, 2.88, 6.61, 19.93]],
+    ["json", [134065, 130204, 123849, 108304], [3.2, 2.31, 4.36, 3.95]],
+    ["db", [125707, 114663, 116474, 86856], [2.67, 3.67, 4.66, 5.75]],
+    ["queries ×20", [24199, 24244, 14373, 11446], [7.49, 5.93, 6.83, 10.9]],
+    ["fortunes", [126569, 96520, 97281, 55204], [2.46, 5.75, 3.33, 5.96]],
+    ["updates ×20", [7002, 4703, 6632, 6822], [16.73, 348.03, 14.68, 14.82]],
+  ];
+  const el = document.getElementById("te");
+  el.innerHTML = T.map(([name, v, p]) => {
+    const max = Math.max(...v), best = Math.max(...v.slice(1)), d = (v[0] / best - 1) * 100;
+    const delta = Math.abs(d) < 1 ? `<span class="delta tie">tie</span>` : `<span class="delta">${d > 0 ? "+" : ""}${d.toFixed(0)}%</span>`;
+    const tb = rowsHTML(S.map((s, i) => [s, `${fmt(v[i])} req/s · p99 ${p[i]} ms`, i === 0]));
+    return `<div class="panel"><div class="ph"><h4>${name}</h4>${delta}</div><div class="hb">` +
+      S.map((s, i) => `<div class="hrow" ${tipAttr(name, tb)}><div class="lab${i === 0 ? " kl" : ""}">${s}</div><div class="trk"><div class="br${i === 0 ? " kb" : ""}" style="width:${(v[i] / max * 100).toFixed(1)}%;--i:${i}"></div></div><div class="val${i === 0 ? "" : " dimv"}">${fmt(v[i])}</div></div>`).join("") +
+      `</div></div>`;
+  }).join("");
+})();
+
+// ratio chart (linear or log)
+function ratioChart(id, rows, opt) {
+  const el = document.getElementById(id), max = opt.max, log = opt.log;
+  const pos = r => log ? Math.log(r) / Math.log(max) * 100 : r / max * 100;
+  const ticks = opt.ticks;
+  const lw = opt.lw || 230, vw = 70;
+  let html = `<div class="hb" style="--lw:${lw}px;--vw:${vw}px;row-gap:${opt.gap || 9}px;padding-bottom:28px;position:relative">`;
+  rows.forEach((r, i) => {
+    const [label, ratio, tb] = r;
+    const w = Math.max(0.5, pos(ratio));
+    html += `<div class="hrow" ${tipAttr(label, tb)}><div class="lab">${label}</div><div class="trk" style="height:${opt.h || 22}px"><div class="br kb" style="width:${w.toFixed(2)}%;--i:${i}"></div></div><div class="val">${ratio.toFixed(ratio >= 10 ? 0 : 2)}×</div></div>`;
+  });
+  html += `</div>`;
+  el.innerHTML = html;
+  const hb = el.firstChild;
+  const axis = document.createElement("div"); axis.className = "axis";
+  axis.style.left = `calc(${lw}px + 14px)`; axis.style.right = `calc(${vw}px + 14px)`;
+  axis.innerHTML = ticks.map(t => `<div class="gl${t === 1 ? " ref" : ""}" style="left:${pos(t)}%"></div><div class="tk" style="left:${pos(t)}%">${t}×${t === 1 ? " parity" : ""}</div>`).join("");
+  hb.appendChild(axis);
+}
+const two = (a, b, unit, an, bn, extra) => rowsHTML([[an, `${fmt(a)} ${unit}`, true], [bn, `${fmt(b)} ${unit}`], ...(extra || [])]);
+
+ratioChart("nats", [
+  ["pub/sub · 128 B", 2566927 / 1719200, two(2566927, 1719200, "msg/s", "Keel", "Go")],
+  ["pub/sub · 1 KB", 1025915 / 739114, two(1025915, 739114, "msg/s", "Keel", "Go")],
+  ["pub/sub · 4 KB", 322574 / 224277, two(322574, 224277, "msg/s", "Keel", "Go")],
+  ["fan-out → 4", 3827190 / 2568426, two(3827190, 2568426, "msg/s", "Keel", "Go")],
+  ["fan-out → 8", 4412700 / 2220570, two(4412700, 2220570, "msg/s", "Keel", "Go")],
+  ["fan-out → 16", 4947285 / 1984127, two(4947285, 1984127, "msg/s", "Keel", "Go")],
+  ["fan-out → 64", 6443869 / 1708525, two(6443869, 1708525, "msg/s", "Keel", "Go")],
+  ["wildcard → 4", 3616544 / 2005729, two(3616544, 2005729, "msg/s", "Keel", "Go")],
+  ["queue group 2 → 4", 2958848 / 1123795, two(2958848, 1123795, "msg/s", "Keel", "Go")],
+  ["4 pub × 4 sub", 3702459 / 2255696, two(3702459, 2255696, "msg/s", "Keel", "Go")],
+  ["fan-out → 8, latency", 1695179 / 880079, two(1695179, 880079, "msg/s", "Keel", "Go", [["p99 Keel / Go", "5.1 / 4.6 ms"]])],
+  ["request / reply", 24740 / 13832, two(24740, 13832, "req/s", "Keel", "Go", [["p99 Keel / Go", "1.1 / 4.9 ms"]])],
+  ["subscription churn", 1679 / 707, two(1679, 707, "ops/s", "Keel", "Go")],
+], { max: 4, ticks: [0, 1, 2, 3, 4], gap: 10, h: 26, lw: 210 });
+
+const mrow = (name, k, r, kp, rp) => [name, k / r, rowsHTML([["Keel", `${fmt(k)} q/s · p99 ${kp} ms`, true], ["Meilisearch", `${fmt(r)} q/s · p99 ${rp} ms`]])];
+ratioChart("meili", [
+  mrow("exact word", 26045, 9322, 1.91, 10.81),
+  mrow("prefix", 26407, 10304, 1.91, 8.87),
+  mrow("1 typo", 27953, 9971, 1.55, 11.69),
+  mrow("multi-word", 20404, 6347, 3.23, 19.2),
+  mrow("filter + sort", 19476, 4778, 3.26, 24.28),
+  mrow("facets", 20367, 2709, 2.95, 55.39),
+  mrow("highlight", 24103, 6645, 2.98, 18.26),
+  mrow("multi-search ×4", 13436, 4332, 3.08, 34.01),
+], { max: 8, ticks: [0, 1, 2, 4, 6, 8], gap: 18, h: 34, lw: 170 });
+
+// binary footprint, log scale
+(function () {
+  const G = [
+    ["TechEmpower", [["Keel", 227.4, 1], ["Rust Axum", 1408.3], ["Go fasthttp", 8418.8]]],
+    ["NATS server", [["Keel", 247.9, 1], ["Go nats-server", 16538.3]]],
+    ["RealWorld API", [["Keel", 145.6, 1], ["Go Gin + GORM", 20031.9]]],
+    ["File server", [["Keel", 95.7, 1], ["Rust miniserve", 5394.4]]],
+    ["Search engine", [["Keel", 740, 1], ["Meilisearch", 332536]]],
+  ];
+  const lo = 50, hi = 500000, pos = kb => Math.log(kb / lo) / Math.log(hi / lo) * 100;
+  const lw = 330, vw = 90;
+  let html = `<div class="hb" style="--lw:${lw}px;--vw:${vw}px;row-gap:8px;padding-bottom:30px;position:relative">`;
+  let idx = 0;
+  G.forEach(([g, rows], gi) => {
+    rows.forEach(([n, kb, k], ri) => {
+      const tb = rowsHTML(rows.map(r => [r[0], fmtB(r[1]), !!r[2]]));
+      html += `<div class="hrow" ${tipAttr(g, tb)}><div class="lab${k ? " kl" : ""}">${ri === 0 ? `<span style="color:var(--faint);font:600 12.5px var(--f-mono);letter-spacing:.08em;text-transform:uppercase;margin-right:12px">${g}</span>` : ""}${n}</div><div class="trk" style="height:28px"><div class="br${k ? " kb" : ""}" style="height:24px;width:${pos(kb).toFixed(2)}%;--i:${idx++}"></div></div><div class="val${k ? "" : " dimv"}">${fmtB(kb)}</div></div>`;
     });
+    if (gi < G.length - 1) html += `<div style="grid-column:1/-1;height:14px"></div>`;
+  });
+  html += `</div>`;
+  const el = document.getElementById("bin"); el.innerHTML = html;
+  const axis = document.createElement("div"); axis.className = "axis";
+  axis.style.left = `calc(${lw}px + 14px)`; axis.style.right = `calc(${vw}px + 14px)`;
+  axis.innerHTML = [[100, "100 KB"], [1000, "1 MB"], [10000, "10 MB"], [100000, "100 MB"]].map(([v, t]) => `<div class="gl" style="left:${pos(v)}%"></div><div class="tk" style="left:${pos(v)}%">${t}</div>`).join("");
+  el.firstChild.appendChild(axis);
+})();
 
-    show(0);
-  })();
+/* ===================================================== deck engine */
+const stage = document.getElementById("stage");
+const slides = [...document.querySelectorAll(".slide")];
+slides.forEach(s => s.querySelectorAll(".rv").forEach((el, i) => el.style.setProperty("--i", i)));
+let cur = -1;
+function fit() { const s = Math.min(innerWidth / 1600, innerHeight / 900); stage.style.transform = `translate(-50%, -50%) scale(${s})`; }
+function go(n) {
+  n = Math.max(0, Math.min(slides.length - 1, n));
+  if (n === cur) return;
+  hideTip();
+  slides.forEach((s, i) => { s.classList.toggle("active", i === n); s.classList.toggle("past", i < n); });
+  cur = n;
+  document.getElementById("num").textContent = `${String(n + 1).padStart(2, "0")} / ${slides.length}`;
+  document.getElementById("prog").style.width = ((n + 1) / slides.length * 100) + "%";
+  document.getElementById("sec").textContent = slides[n].dataset.sec || "";
+  history.replaceState(null, "", "#" + (n + 1));
+}
+addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (["ArrowRight", "ArrowDown", "PageDown", " ", "l", "j"].includes(e.key)) { e.preventDefault(); go(cur + 1); }
+  else if (["ArrowLeft", "ArrowUp", "PageUp", "h", "k"].includes(e.key)) { e.preventDefault(); go(cur - 1); }
+  else if (e.key === "Home") go(0);
+  else if (e.key === "End") go(slides.length - 1);
+  else if (e.key === "f") { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.(); }
+});
+document.getElementById("prev").onclick = () => go(cur - 1);
+document.getElementById("next").onclick = () => go(cur + 1);
+let tx0 = null;
+addEventListener("touchstart", e => { tx0 = e.touches[0].clientX; }, { passive: true });
+addEventListener("touchend", e => { if (tx0 == null) return; const dx = e.changedTouches[0].clientX - tx0; if (Math.abs(dx) > 50) go(cur + (dx < 0 ? 1 : -1)); tx0 = null; });
+addEventListener("resize", () => { fit(); hideTip(); });
+addEventListener("hashchange", () => go((parseInt(location.hash.slice(1)) || 1) - 1));
+fit();
+go((parseInt(location.hash.slice(1)) || 1) - 1);
 </script>
 </body>
 </html>
