@@ -1,3 +1,5 @@
+![Keel](docs/social-preview.png)
+
 # Keel (`.keel`)
 
 **Keel** is a statically typed, compiled, **self-hosting** backend programming language engineered specifically for production web APIs and services.
