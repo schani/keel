@@ -1,0 +1,6 @@
+("(" @open ")" @close)
+("[" @open "]" @close)
+("{" @open "}" @close)
+(string_literal "\"" @open "\"" @close)
+(raw_string_literal "\"\"\"" @open "\"\"\"" @close)
+(sql_literal "sql\"\"\"" @open "\"\"\"" @close)

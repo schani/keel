@@ -1,0 +1,12 @@
+id = "keel"
+name = "Keel"
+version = "0.1.0"
+schema_version = 1
+description = "Keel syntax highlighting for Zed."
+authors = ["Mark Probst"]
+repository = "https://github.com/schani/keel"
+
+[grammars.keel]
+repository = "https://github.com/schani/keel"
+rev = "08bb7d8179851779fba4d3594434671a962af0da"
+path = "tools/zed-keel/grammar"
