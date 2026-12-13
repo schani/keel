@@ -1,0 +1,640 @@
+module accounts
+
+import std.bytes
+import std.fs
+import std.os
+import u128
+import types
+import storage
+
+// Bounded disk-backed Account storage with fixed-capacity LRU/clock page cache
+// (`--cache-accounts`, default 128 MiB = 8,192 x 16 KiB pages = 1,040,384 hot accounts).
+//
+// Each 16 KiB Grid page holds `ACCOUNTS_PER_BLOCK = 127` accounts in exact 128-byte
+// wire format. Modified pages are marked dirty and flushed copy-on-write only on
+// cache eviction or incremental checkpoint (reclaiming superseded blocks via
+// `disk.defer_free_block`).
+//
+// Memory is strictly bounded even with 100M+ accounts!
+
+const POOL_PAGES_PER_CHUNK: Int = 256 // 256 * 16 KiB = 4 MiB per slab chunk
+const POOL_CHUNK_BYTES: Int = 4194304
+
+pub struct AccountStore {
+    pub account_count: Int
+    pub max_pages: Int
+    pub resident_count: Int
+    pub clock_hand: Int
+    // Bounded 4 MiB slab chunks holding resident 16 KiB account pages
+    pub chunks: Vec[bytes.ByteSlab]
+    pub slot_page_id: Vec[Int]       // page_id resident in cache slot i (-1 if empty)
+    pub slot_ref: Vec[Int]           // clock second-chance bit
+    pub slot_dirty: Vec[Int]         // 1 if modified since last flush to disk
+    pub page_to_slot: HeapMap[Int, Int] // page_id -> cache slot index
+    // Paginated on-disk account page directory (reuses PagedBlockDir!)
+    pub page_dir: storage.PagedBlockDir
+    // Offset-independent 128-bit XOR digest of all persisted account page contents
+    // (each page's content-only AEGIS-128L digest is stored in its dir entry's min_ts/max_ts slots!)
+    pub content_hash_lo: Int
+    pub content_hash_hi: Int
+    // Cache-size- and restart-independent dirty page set + ephemeral unlinked spill file (P1-4 FIX!):
+    // Dirty evictions between checkpoints spill privately to an anonymous unlinked fd instead of
+    // touching `disk.alloc_grid_offset()`. At checkpoint, ALL replicas flush the exact same sorted
+    // `dirty_pids` in ascending order -> 100% bit-for-bit identical physical Grid offsets for peer repair!
+    pub dirty_pids: Vec[Int]
+    pub dirty_set: HeapMap[Int, Int]
+    pub spill_files: Vec[fs.DirectFile]
+    pub spill_slots: HeapMap[Int, Int]
+    pub spill_csum_lo: HeapMap[Int, Int]
+    pub spill_csum_hi: HeapMap[Int, Int]
+    pub spill_count: Int
+    pub dirty_sort_tmp: Vec[Int]
+    pub sort_stage: Int
+    pub sort_w: Int
+    pub sort_pos: Int
+    pub sort_ma: Int
+    pub sort_mb: Int
+    pub sort_mout: Int
+    pub sort_mcopy: Int
+    pub flush_cursor: Int
+    // Reusable scratch slab for page reads/writes
+    pub io_slab: bytes.ByteSlab
+}
+
+impl AccountStore {
+    pub fn new(cache_accounts_bytes: Int) -> AccountStore {
+        let mut max_p = cache_accounts_bytes / storage.GRID_BLOCK_SIZE
+        if max_p < 16 { max_p = 16 }
+        if max_p > 32768 { max_p = 32768 } // up to 512 MiB
+        AccountStore {
+            account_count: 0,
+            max_pages: max_p,
+            resident_count: 0,
+            clock_hand: 0,
+            chunks: Vec.with_cap((max_p + POOL_PAGES_PER_CHUNK - 1) / POOL_PAGES_PER_CHUNK),
+            slot_page_id: Vec.with_cap(max_p),
+            slot_ref: Vec.with_cap(max_p),
+            slot_dirty: Vec.with_cap(max_p),
+            page_to_slot: HeapMap.new(),
+            page_dir: storage.PagedBlockDir.new(),
+            content_hash_lo: 0,
+            content_hash_hi: 0,
+            dirty_pids: Vec.new(),
+            dirty_set: HeapMap.new(),
+            spill_files: Vec.with_cap(1),
+            spill_slots: HeapMap.new(),
+            spill_csum_lo: HeapMap.new(),
+            spill_csum_hi: HeapMap.new(),
+            spill_count: 0,
+            dirty_sort_tmp: Vec.new(),
+            sort_stage: 0,
+            sort_w: 1,
+            sort_pos: 0,
+            sort_ma: 0,
+            sort_mb: 0,
+            sort_mout: -1,
+            sort_mcopy: -1,
+            flush_cursor: 0,
+            io_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.account_count = 0
+        self.resident_count = 0
+        self.clock_hand = 0
+        self.slot_page_id.clear()
+        self.slot_ref.clear()
+        self.slot_dirty.clear()
+        self.page_to_slot.clear()
+        self.page_dir.clear()
+        self.content_hash_lo = 0
+        self.content_hash_hi = 0
+        self.dirty_pids.clear()
+        // O(1) fresh hash-table reset (avoids zeroing a previously-large bucket table under lock!)
+        self.dirty_set = HeapMap.new()
+        self.spill_slots = HeapMap.new()
+        self.spill_csum_lo = HeapMap.new()
+        self.spill_csum_hi = HeapMap.new()
+        self.spill_count = 0
+        self.dirty_sort_tmp.clear()
+        self.sort_stage = 0
+        self.flush_cursor = 0
+        if self.spill_files.len() > 0 {
+            let _ = self.spill_files[0].truncate(0)
+        }
+    }
+
+    fn mark_page_dirty(mut self, pid: Int) {
+        if self.dirty_set.get_or(pid, 0) == 0 {
+            self.dirty_set.set(pid, 1)
+            self.dirty_pids.push(pid)
+        }
+    }
+
+    fn spill_cache_slot(mut self, disk_path: String, cslot: Int) {
+        if self.slot_dirty[cslot] == 0 { return }
+        let pid = self.slot_page_id[cslot]
+        if pid < 0 { self.slot_dirty[cslot] = 0; return }
+        if self.spill_files.len() == 0 {
+            let spath = disk_path + ".acctspill." + os.rand_hex(8)
+            match fs.DirectFile.create(spath, 0, false) {
+                Ok(df) => {
+                    // Unlink immediately: anonymous kernel-backed spill fd leaves ZERO files even on SIGKILL!
+                    let _ = fs.remove(spath)
+                    self.spill_files.push(df)
+                }
+                Err(_) => {
+                    storage.fatal("fatal: failed to create anonymous account spill file")
+                    return
+                }
+            }
+        }
+        let mut sslot = self.spill_slots.get_or(pid, -1)
+        if sslot < 0 {
+            sslot = self.spill_count
+            self.spill_count += 1
+            self.spill_slots.set(pid, sslot)
+        }
+        let ci = cslot >> 8
+        let base = (cslot & 255) * storage.GRID_BLOCK_SIZE
+        let (sclo, schi) = self.chunks[ci].aegis128l(base, storage.GRID_BLOCK_SIZE)
+        if !self.chunks[ci].pwrite_fd(self.spill_files[0].raw_fd(), sslot * storage.GRID_BLOCK_SIZE, base, storage.GRID_BLOCK_SIZE) {
+            storage.fatal("fatal: failed to spill evicted dirty account page")
+        }
+        self.spill_csum_lo.set(pid, sclo)
+        self.spill_csum_hi.set(pid, schi)
+        self.slot_dirty[cslot] = 0
+    }
+
+    // Lookup disk descriptor (disk_off, clo, chi) for page_id (0 if brand-new unflushed page).
+    fn get_page_disk_loc(self, inout disk: storage.DiskStorage, page_id: Int) -> (Int, Int, Int) {
+        if page_id >= self.page_dir.total_blocks { return (0, 0, 0) }
+        let p_idx = page_id / storage.DIR_ENTRIES_PER_PAGE
+        let in_p = page_id - p_idx * storage.DIR_ENTRIES_PER_PAGE
+        let full_pages = self.page_dir.page_offsets.len()
+        if p_idx == full_pages {
+            return (
+                self.page_dir.tail_offsets[in_p],
+                self.page_dir.tail_clo[in_p],
+                self.page_dir.tail_chi[in_p]
+            )
+        }
+        let poff = self.page_dir.page_offsets[p_idx]
+        let pclo = self.page_dir.page_clo[p_idx]
+        let pchi = self.page_dir.page_chi[p_idx]
+        let cslot = disk.ensure_grid_block(poff, pclo, pchi)
+        let eo = storage.GRID_BLOCK_HEADER_SIZE + in_p * storage.DIR_ENTRY_SIZE
+        (
+            disk.cache.get_u64_le(cslot, eo),
+            disk.cache.get_u64_le(cslot, eo + 8),
+            disk.cache.get_u64_le(cslot, eo + 16)
+        )
+    }
+
+    // Update disk descriptor & offset-free content hash for an existing or newly appended account page.
+    fn set_page_disk_loc(mut self, inout disk: storage.DiskStorage, page_id: Int,
+                         new_off: Int, new_clo: Int, new_chi: Int, acct_cnt: Int,
+                         new_hlo: Int, new_hhi: Int) {
+        while self.page_dir.total_blocks <= page_id {
+            self.page_dir.tail_offsets.push(0)
+            self.page_dir.tail_clo.push(0)
+            self.page_dir.tail_chi.push(0)
+            self.page_dir.tail_min_ts.push(0)
+            self.page_dir.tail_max_ts.push(0)
+            self.page_dir.tail_counts.push(0)
+            self.page_dir.total_blocks += 1
+            self.page_dir.tail_dirty = true
+            if self.page_dir.tail_offsets.len() == storage.DIR_ENTRIES_PER_PAGE {
+                self.flush_dir_page(inout disk)
+            }
+        }
+        let p_idx = page_id / storage.DIR_ENTRIES_PER_PAGE
+        let in_p = page_id - p_idx * storage.DIR_ENTRIES_PER_PAGE
+        let full_pages = self.page_dir.page_offsets.len()
+        if p_idx == full_pages {
+            let old_off = self.page_dir.tail_offsets[in_p]
+            if old_off > 0 && old_off != new_off { disk.defer_free_block(old_off) }
+            let old_hlo = self.page_dir.tail_min_ts[in_p]
+            let old_hhi = self.page_dir.tail_max_ts[in_p]
+            self.content_hash_lo = self.content_hash_lo ^ old_hlo ^ new_hlo
+            self.content_hash_hi = self.content_hash_hi ^ old_hhi ^ new_hhi
+            self.page_dir.tail_offsets[in_p] = new_off
+            self.page_dir.tail_clo[in_p] = new_clo
+            self.page_dir.tail_chi[in_p] = new_chi
+            self.page_dir.tail_min_ts[in_p] = new_hlo
+            self.page_dir.tail_max_ts[in_p] = new_hhi
+            self.page_dir.tail_counts[in_p] = acct_cnt
+            self.page_dir.tail_dirty = true
+            return
+        }
+        // Copy-on-write update of a full directory page
+        let poff = self.page_dir.page_offsets[p_idx]
+        let pclo = self.page_dir.page_clo[p_idx]
+        let pchi = self.page_dir.page_chi[p_idx]
+        let cslot = disk.ensure_grid_block(poff, pclo, pchi)
+        let s = self.io_slab
+        disk.cache.copy_slice_to(cslot, 0, s, 0, storage.GRID_BLOCK_SIZE)
+        let eo = storage.GRID_BLOCK_HEADER_SIZE + in_p * storage.DIR_ENTRY_SIZE
+        let old_off = s.get_u64_le(eo)
+        if old_off > 0 && old_off != new_off { disk.defer_free_block(old_off) }
+        let old_hlo = s.get_u64_le(eo + 24)
+        let old_hhi = s.get_u64_le(eo + 32)
+        self.content_hash_lo = self.content_hash_lo ^ old_hlo ^ new_hlo
+        self.content_hash_hi = self.content_hash_hi ^ old_hhi ^ new_hhi
+        s.set_u64_le(eo, new_off)
+        s.set_u64_le(eo + 8, new_clo)
+        s.set_u64_le(eo + 16, new_chi)
+        s.set_u64_le(eo + 24, new_hlo)
+        s.set_u64_le(eo + 32, new_hhi)
+        s.set_u64_le(eo + 40, acct_cnt)
+        let (npoff, npclo, npchi) = disk.write_grid_block(storage.BLOCK_KIND_BLOCKDIR, p_idx, storage.DIR_ENTRIES_PER_PAGE, 0, 0, s)
+        disk.defer_free_block(poff)
+        self.page_dir.page_offsets[p_idx] = npoff
+        self.page_dir.page_clo[p_idx] = npclo
+        self.page_dir.page_chi[p_idx] = npchi
+    }
+
+    fn flush_dir_page(mut self, inout disk: storage.DiskStorage) {
+        let n = self.page_dir.tail_offsets.len()
+        let s = self.io_slab
+        s.zero(0, storage.GRID_BLOCK_SIZE)
+        for i in 0..n {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + i * storage.DIR_ENTRY_SIZE
+            s.set_u64_le(eo, self.page_dir.tail_offsets[i])
+            s.set_u64_le(eo + 8, self.page_dir.tail_clo[i])
+            s.set_u64_le(eo + 16, self.page_dir.tail_chi[i])
+            s.set_u64_le(eo + 24, self.page_dir.tail_min_ts[i])
+            s.set_u64_le(eo + 32, self.page_dir.tail_max_ts[i])
+            s.set_u64_le(eo + 40, self.page_dir.tail_counts[i])
+        }
+        let old = self.page_dir.tail_disk_off
+        let (poff, pclo, pchi) = disk.write_grid_block(storage.BLOCK_KIND_BLOCKDIR, self.page_dir.page_offsets.len(), n, 0, 0, s)
+        if old > 0 { disk.defer_free_block(old) }
+        self.page_dir.page_offsets.push(poff)
+        self.page_dir.page_clo.push(pclo)
+        self.page_dir.page_chi.push(pchi)
+        self.page_dir.page_min_ts.push(0)
+        self.page_dir.page_max_ts.push(0)
+        self.page_dir.tail_offsets.clear()
+        self.page_dir.tail_clo.clear()
+        self.page_dir.tail_chi.clear()
+        self.page_dir.tail_min_ts.clear()
+        self.page_dir.tail_max_ts.clear()
+        self.page_dir.tail_counts.clear()
+        self.page_dir.tail_disk_off = 0
+        self.page_dir.tail_disk_clo = 0
+        self.page_dir.tail_disk_chi = 0
+        self.page_dir.tail_dirty = false
+    }
+
+    // Flush one dirty account page (from resident cache OR anonymous spill fd) to Grid copy-on-write,
+    // updating the offset-independent content digest (`content_hash_lo/hi`) over exact canonical bytes!
+    fn flush_page_by_id(mut self, inout disk: storage.DiskStorage, pid: Int) {
+        let hit = self.page_to_slot.get_or(pid, -1)
+        if hit >= 0 {
+            let ci = hit >> 8
+            let base = (hit & 255) * storage.GRID_BLOCK_SIZE
+            self.io_slab.copy_from_slab(0, self.chunks[ci], base, storage.GRID_BLOCK_SIZE)
+            self.slot_dirty[hit] = 0
+        } else {
+            let sp = self.spill_slots.get_or(pid, -1)
+            if sp < 0 { return }
+            if self.spill_files.len() > 0 {
+                if !self.io_slab.pread_fd(self.spill_files[0].raw_fd(), sp * storage.GRID_BLOCK_SIZE, 0, storage.GRID_BLOCK_SIZE) {
+                    storage.fatal("fatal: failed to read spilled dirty account page")
+                }
+                let (rlo, rhi) = self.io_slab.aegis128l(0, storage.GRID_BLOCK_SIZE)
+                if rlo != self.spill_csum_lo.get_or(pid, 0) || rhi != self.spill_csum_hi.get_or(pid, 0) {
+                    storage.fatal("fatal: account spill page AEGIS-128L checksum mismatch on checkpoint flush")
+                }
+            } else {
+                return
+            }
+        }
+        let first_slot = pid * storage.ACCOUNTS_PER_BLOCK
+        let mut cnt = self.account_count - first_slot
+        if cnt > storage.ACCOUNTS_PER_BLOCK { cnt = storage.ACCOUNTS_PER_BLOCK }
+        if cnt < 0 { cnt = 0 }
+        let used_end = storage.GRID_BLOCK_HEADER_SIZE + cnt * types.SIZE_ACCOUNT
+        if used_end < storage.GRID_BLOCK_SIZE {
+            self.io_slab.zero(used_end, storage.GRID_BLOCK_SIZE - used_end)
+        }
+        let mut hlo = 0
+        let mut hhi = 0
+        if cnt > 0 {
+            let (cl, ch) = storage.content_hash_grid_block(
+                self.io_slab, storage.BLOCK_KIND_ACCOUNTS, first_slot, cnt, 0, 0
+            )
+            hlo = cl; hhi = ch
+        }
+        let (doff, clo, chi) = disk.write_grid_block(
+            storage.BLOCK_KIND_ACCOUNTS, first_slot, cnt, 0, 0, self.io_slab
+        )
+        self.set_page_disk_loc(inout disk, pid, doff, clo, chi, cnt, hlo, hhi)
+    }
+
+    // Ensure `page_id` is resident in the bounded account cache (loading from private spill fd or
+    // Grid on miss, spilling evicted dirty pages privately so `disk.alloc_grid_offset()` is 100%
+    // independent of cache residency and restarts — P1-4 FIX!).
+    fn ensure_page(mut self, inout disk: storage.DiskStorage, page_id: Int, is_new: Bool) -> Int {
+        let hit = self.page_to_slot.get_or(page_id, -1)
+        if hit >= 0 {
+            self.slot_ref[hit] = 1
+            return hit
+        }
+        // Allocate or evict a cache slot
+        let mut slot = -1
+        if self.resident_count < self.max_pages {
+            slot = self.resident_count
+            let ci = slot >> 8
+            while self.chunks.len() <= ci {
+                self.chunks.push(bytes.ByteSlab.new(POOL_CHUNK_BYTES))
+            }
+            self.slot_page_id.push(page_id)
+            self.slot_ref.push(1)
+            self.slot_dirty.push(0)
+            self.resident_count += 1
+        } else {
+            while true {
+                let h = self.clock_hand
+                self.clock_hand += 1
+                if self.clock_hand >= self.max_pages { self.clock_hand = 0 }
+                if self.slot_ref[h] == 0 {
+                    let old_pid = self.slot_page_id[h]
+                    if old_pid >= 0 {
+                        if self.slot_dirty[h] != 0 {
+                            self.spill_cache_slot(disk.path, h)
+                        }
+                        self.page_to_slot.del(old_pid)
+                    }
+                    self.slot_page_id[h] = page_id
+                    self.slot_ref[h] = 1
+                    self.slot_dirty[h] = 0
+                    slot = h
+                    break
+                }
+                self.slot_ref[h] = 0
+            }
+        }
+        let ci = slot >> 8
+        let base = (slot & 255) * storage.GRID_BLOCK_SIZE
+        let sp = self.spill_slots.get_or(page_id, -1)
+        if sp >= 0 {
+            if self.spill_files.len() > 0 {
+                if !self.chunks[ci].pread_fd(self.spill_files[0].raw_fd(), sp * storage.GRID_BLOCK_SIZE, base, storage.GRID_BLOCK_SIZE) {
+                    storage.fatal("fatal: failed to reload spilled dirty account page")
+                }
+                let (rlo, rhi) = self.chunks[ci].aegis128l(base, storage.GRID_BLOCK_SIZE)
+                if rlo != self.spill_csum_lo.get_or(page_id, 0) || rhi != self.spill_csum_hi.get_or(page_id, 0) {
+                    storage.fatal("fatal: account spill page AEGIS-128L checksum mismatch on cache reload")
+                }
+            }
+            self.slot_dirty[slot] = 1
+        } else if is_new {
+            self.chunks[ci].zero(base, storage.GRID_BLOCK_SIZE)
+            self.slot_dirty[slot] = 0
+        } else {
+            let (doff, clo, chi) = self.get_page_disk_loc(inout disk, page_id)
+            if doff > 0 {
+                let gslot = disk.ensure_grid_block(doff, clo, chi)
+                disk.cache.copy_slice_to(gslot, 0, self.chunks[ci], base, storage.GRID_BLOCK_SIZE)
+            } else {
+                self.chunks[ci].zero(base, storage.GRID_BLOCK_SIZE)
+            }
+        }
+        self.page_to_slot.set(page_id, slot)
+        slot
+    }
+
+    pub fn load(mut self, inout disk: storage.DiskStorage, acct_slot: Int) -> types.Account {
+        let pid = acct_slot / storage.ACCOUNTS_PER_BLOCK
+        let in_p = acct_slot - pid * storage.ACCOUNTS_PER_BLOCK
+        let cslot = self.ensure_page(inout disk, pid, false)
+        let ci = cslot >> 8
+        let off = (cslot & 255) * storage.GRID_BLOCK_SIZE + storage.GRID_BLOCK_HEADER_SIZE + in_p * types.SIZE_ACCOUNT
+        types.decode_account_slab(self.chunks[ci], off)
+    }
+
+    pub fn copy_to_slab(mut self, inout disk: storage.DiskStorage, acct_slot: Int,
+                        dst: bytes.ByteSlab, dst_off: Int) {
+        let pid = acct_slot / storage.ACCOUNTS_PER_BLOCK
+        let in_p = acct_slot - pid * storage.ACCOUNTS_PER_BLOCK
+        let cslot = self.ensure_page(inout disk, pid, false)
+        let ci = cslot >> 8
+        let off = (cslot & 255) * storage.GRID_BLOCK_SIZE + storage.GRID_BLOCK_HEADER_SIZE + in_p * types.SIZE_ACCOUNT
+        dst.copy_from_slab(dst_off, self.chunks[ci], off, types.SIZE_ACCOUNT)
+    }
+
+    pub fn store(mut self, inout disk: storage.DiskStorage, acct_slot: Int, a: types.Account) {
+        let pid = acct_slot / storage.ACCOUNTS_PER_BLOCK
+        let in_p = acct_slot - pid * storage.ACCOUNTS_PER_BLOCK
+        let cslot = self.ensure_page(inout disk, pid, false)
+        let ci = cslot >> 8
+        let off = (cslot & 255) * storage.GRID_BLOCK_SIZE + storage.GRID_BLOCK_HEADER_SIZE + in_p * types.SIZE_ACCOUNT
+        types.encode_account_slab(self.chunks[ci], off, a)
+        if self.slot_dirty[cslot] == 0 {
+            self.slot_dirty[cslot] = 1
+            self.mark_page_dirty(pid)
+        }
+    }
+
+    pub fn append(mut self, inout disk: storage.DiskStorage, a: types.Account) -> Int {
+        let acct_slot = self.account_count
+        let pid = acct_slot / storage.ACCOUNTS_PER_BLOCK
+        let in_p = acct_slot - pid * storage.ACCOUNTS_PER_BLOCK
+        let is_new = in_p == 0 && pid >= self.page_dir.total_blocks && self.spill_slots.get_or(pid, -1) < 0
+        let cslot = self.ensure_page(inout disk, pid, is_new)
+        let ci = cslot >> 8
+        let off = (cslot & 255) * storage.GRID_BLOCK_SIZE + storage.GRID_BLOCK_HEADER_SIZE + in_p * types.SIZE_ACCOUNT
+        types.encode_account_slab(self.chunks[ci], off, a)
+        if self.slot_dirty[cslot] == 0 {
+            self.slot_dirty[cslot] = 1
+            self.mark_page_dirty(pid)
+        }
+        self.account_count += 1
+        acct_slot
+    }
+
+    pub fn truncate(mut self, inout disk: storage.DiskStorage, target_count: Int) {
+        let old_pages = (self.account_count + storage.ACCOUNTS_PER_BLOCK - 1) / storage.ACCOUNTS_PER_BLOCK
+        let new_pages = (target_count + storage.ACCOUNTS_PER_BLOCK - 1) / storage.ACCOUNTS_PER_BLOCK
+        self.account_count = target_count
+        // Ensure any truncated partial/emptied page updates its content hash cleanly on flush
+        if target_count > 0 {
+            let last_pid = (target_count - 1) / storage.ACCOUNTS_PER_BLOCK
+            let cslot = self.ensure_page(inout disk, last_pid, false)
+            self.slot_dirty[cslot] = 1
+            self.mark_page_dirty(last_pid)
+        }
+        let mut pid = new_pages
+        while pid < old_pages {
+            let hit = self.page_to_slot.get_or(pid, -1)
+            if hit >= 0 {
+                let ci = hit >> 8
+                let base = (hit & 255) * storage.GRID_BLOCK_SIZE
+                self.chunks[ci].zero(base, storage.GRID_BLOCK_SIZE)
+                self.slot_dirty[hit] = 0
+            }
+            self.dirty_set.set(pid, 0)
+            self.spill_slots.del(pid)
+            self.spill_csum_lo.del(pid)
+            self.spill_csum_hi.del(pid)
+            if pid < self.page_dir.total_blocks {
+                self.set_page_disk_loc(inout disk, pid, 0, 0, 0, 0, 0, 0)
+            }
+            pid += 1
+        }
+    }
+
+    // P1-2 / P1-4 FIX: Strictly bounded incremental checkpoint flush of dirty account pages:
+    //   Stage 0 -> 1: Bounded bottom-up merge-sort of `dirty_pids` (<= 16,384 element steps/slice,
+    //                 yielding mid-merge and mid-copy regardless of dirty page count!).
+    //   Stage 2: Flush <= 32 dirty pages per slice in canonical ascending `page_id` order!
+    pub fn step_flush_dirty_pages(mut self, inout disk: storage.DiskStorage, sync_all: Bool) -> Bool {
+        let dn = self.dirty_pids.len()
+        if self.sort_stage == 0 {
+            self.flush_cursor = 0
+            if dn > 1 {
+                self.dirty_sort_tmp.clear()
+                self.sort_w = 1
+                self.sort_pos = 0
+                self.sort_mout = -1
+                self.sort_mcopy = -1
+                self.sort_stage = 1
+            } else {
+                self.sort_stage = 2
+            }
+        }
+        if self.sort_stage == 1 {
+            let mut work = 0
+            while self.dirty_sort_tmp.len() < dn {
+                self.dirty_sort_tmp.push(0)
+                work += 1
+                if !sync_all && work >= 16384 { return false }
+            }
+            let mut w = self.sort_w
+            let mut pos = self.sort_pos
+            while w < dn {
+                while pos < dn {
+                    let mid = if pos + w < dn { pos + w } else { dn }
+                    let right = if pos + 2 * w < dn { pos + 2 * w } else { dn }
+                    if self.sort_mout < 0 {
+                        self.sort_ma = pos
+                        self.sort_mb = mid
+                        self.sort_mout = pos
+                        self.sort_mcopy = -1
+                    }
+                    if self.sort_mcopy < 0 {
+                        let mut a = self.sort_ma
+                        let mut b = self.sort_mb
+                        let mut out = self.sort_mout
+                        while a < mid && b < right && (sync_all || work < 16384) {
+                            if self.dirty_pids[a] <= self.dirty_pids[b] {
+                                self.dirty_sort_tmp[out] = self.dirty_pids[a]; a += 1
+                            } else {
+                                self.dirty_sort_tmp[out] = self.dirty_pids[b]; b += 1
+                            }
+                            out += 1
+                            work += 1
+                        }
+                        while a < mid && b >= right && (sync_all || work < 16384) {
+                            self.dirty_sort_tmp[out] = self.dirty_pids[a]; a += 1; out += 1; work += 1
+                        }
+                        while b < right && a >= mid && (sync_all || work < 16384) {
+                            self.dirty_sort_tmp[out] = self.dirty_pids[b]; b += 1; out += 1; work += 1
+                        }
+                        self.sort_ma = a
+                        self.sort_mb = b
+                        self.sort_mout = out
+                        if a < mid || b < right {
+                            self.sort_w = w
+                            self.sort_pos = pos
+                            return false
+                        }
+                        self.sort_mcopy = pos
+                    }
+                    let mut ci = self.sort_mcopy
+                    while ci < right && (sync_all || work < 16384) {
+                        self.dirty_pids[ci] = self.dirty_sort_tmp[ci]
+                        ci += 1
+                        work += 1
+                    }
+                    self.sort_mcopy = ci
+                    if ci < right {
+                        self.sort_w = w
+                        self.sort_pos = pos
+                        return false
+                    }
+                    self.sort_mout = -1
+                    self.sort_mcopy = -1
+                    pos = right
+                }
+                w = w * 2
+                pos = 0
+            }
+            self.dirty_sort_tmp.clear()
+            self.sort_stage = 2
+            self.flush_cursor = 0
+            if !sync_all { return false }
+        }
+        let end_i = if sync_all || (dn - self.flush_cursor) <= 32 {
+            dn
+        } else {
+            self.flush_cursor + 32
+        }
+        for i in self.flush_cursor..end_i {
+            let pid = self.dirty_pids[i]
+            if self.dirty_set.get_or(pid, 0) != 0 {
+                self.dirty_set.set(pid, 0)
+                self.flush_page_by_id(inout disk, pid)
+            }
+        }
+        self.flush_cursor = end_i
+        if self.flush_cursor < dn { return false }
+        self.dirty_pids.clear()
+        // O(1) fresh hash-table reset (avoids zeroing a previously-large bucket table under lock!)
+        self.dirty_set = HeapMap.new()
+        self.spill_slots = HeapMap.new()
+        self.spill_csum_lo = HeapMap.new()
+        self.spill_csum_hi = HeapMap.new()
+        self.spill_count = 0
+        self.sort_stage = 0
+        self.flush_cursor = 0
+        if self.spill_files.len() > 0 {
+            let _ = self.spill_files[0].truncate(0)
+        }
+        true
+    }
+
+    // Flush the single 16 KiB partial tail directory page after `step_flush_dirty_pages` completes.
+    pub fn flush_dirty_pages(mut self, inout disk: storage.DiskStorage) -> (Int, Int, Int) {
+        if self.dirty_pids.len() > 0 || self.sort_stage > 0 {
+            let _ = self.step_flush_dirty_pages(inout disk, true)
+        }
+        let n = self.page_dir.tail_offsets.len()
+        if n == 0 { return (0, 0, 0) }
+        if !self.page_dir.tail_dirty && self.page_dir.tail_disk_off > 0 {
+            return (self.page_dir.tail_disk_off, self.page_dir.tail_disk_clo, self.page_dir.tail_disk_chi)
+        }
+        let s = self.io_slab
+        s.zero(0, storage.GRID_BLOCK_SIZE)
+        for i in 0..n {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + i * storage.DIR_ENTRY_SIZE
+            s.set_u64_le(eo, self.page_dir.tail_offsets[i])
+            s.set_u64_le(eo + 8, self.page_dir.tail_clo[i])
+            s.set_u64_le(eo + 16, self.page_dir.tail_chi[i])
+            s.set_u64_le(eo + 24, self.page_dir.tail_min_ts[i])
+            s.set_u64_le(eo + 32, self.page_dir.tail_max_ts[i])
+            s.set_u64_le(eo + 40, self.page_dir.tail_counts[i])
+        }
+        let old = self.page_dir.tail_disk_off
+        let (doff, clo, chi) = disk.write_grid_block(storage.BLOCK_KIND_BLOCKDIR, self.page_dir.page_offsets.len(), n, 0, 0, s)
+        if old > 0 { disk.defer_free_block(old) }
+        self.page_dir.tail_disk_off = doff
+        self.page_dir.tail_disk_clo = clo
+        self.page_dir.tail_disk_chi = chi
+        self.page_dir.tail_dirty = false
+        (doff, clo, chi)
+    }
+}

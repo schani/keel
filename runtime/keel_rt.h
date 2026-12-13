@@ -1207,6 +1207,133 @@ bool    keel_lmdb_cursor_op(int64_t cur, int64_t op, KeelStr key);
 KeelStr keel_lmdb_cursor_key(int64_t cur);
 KeelStr keel_lmdb_cursor_val(int64_t cur);
 
+/* Hardware-accelerated AEGIS-128L-128 MAC/checksum (zero key, zero nonce) */
+int64_t keel_crypto_aegis128l(KeelStr data, int64_t *out_hi);
+
+/* 4 KiB-aligned RAII mutable byte slab (std.bytes.ByteSlab) */
+typedef struct {
+    uint8_t *ptr;
+    int64_t len;
+    int64_t cap;
+} KeelByteSlab;
+
+int64_t keel_slab_new(int64_t cap);
+void    keel_slab_free(int64_t h);
+void    keel_slab_zero(int64_t h, int64_t off, int64_t len);
+void    keel_slab_copy_from(int64_t h, int64_t dst_off, KeelStr src);
+void    keel_slab_copy_slab(int64_t dst_h, int64_t dst_off, int64_t src_h, int64_t src_off, int64_t len);
+bool    keel_slab_pwrite_fd(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len);
+bool    keel_slab_pread_fd(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len);
+
+static inline int64_t keel_slab_cap(int64_t h) {
+    return h ? ((KeelByteSlab *)(uintptr_t)h)->cap : 0;
+}
+
+static inline int64_t keel_slab_len(int64_t h) {
+    return h ? ((KeelByteSlab *)(uintptr_t)h)->len : 0;
+}
+
+static inline void keel_slab_set_len(int64_t h, int64_t n) {
+    if (!h) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(n < 0 || n > s->cap, 0)) keel_bounds_trap();
+    s->len = n;
+}
+
+static inline int64_t keel_slab_get_u8(int64_t h, int64_t off) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect((uint64_t)off >= (uint64_t)s->cap, 0)) keel_bounds_trap();
+    return (int64_t)s->ptr[off];
+}
+
+static inline void keel_slab_set_u8(int64_t h, int64_t off, int64_t v) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect((uint64_t)off >= (uint64_t)s->cap, 0)) keel_bounds_trap();
+    s->ptr[off] = (uint8_t)(v & 0xFF);
+}
+
+static inline int64_t keel_slab_get_u16_le(int64_t h, int64_t off) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 2 > s->cap, 0)) keel_bounds_trap();
+    uint16_t v;
+    memcpy(&v, s->ptr + off, 2);
+    return (int64_t)v;
+}
+
+static inline void keel_slab_set_u16_le(int64_t h, int64_t off, int64_t v) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 2 > s->cap, 0)) keel_bounds_trap();
+    uint16_t u = (uint16_t)v;
+    memcpy(s->ptr + off, &u, 2);
+}
+
+static inline int64_t keel_slab_get_u32_le(int64_t h, int64_t off) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 4 > s->cap, 0)) keel_bounds_trap();
+    uint32_t v;
+    memcpy(&v, s->ptr + off, 4);
+    return (int64_t)v;
+}
+
+static inline void keel_slab_set_u32_le(int64_t h, int64_t off, int64_t v) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 4 > s->cap, 0)) keel_bounds_trap();
+    uint32_t u = (uint32_t)v;
+    memcpy(s->ptr + off, &u, 4);
+}
+
+static inline int64_t keel_slab_get_u64_le(int64_t h, int64_t off) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 8 > s->cap, 0)) keel_bounds_trap();
+    uint64_t v;
+    memcpy(&v, s->ptr + off, 8);
+    return (int64_t)v;
+}
+
+static inline void keel_slab_set_u64_le(int64_t h, int64_t off, int64_t v) {
+    if (!h) keel_bounds_trap();
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || off + 8 > s->cap, 0)) keel_bounds_trap();
+    uint64_t u = (uint64_t)v;
+    memcpy(s->ptr + off, &u, 8);
+}
+
+static inline KeelStr keel_slab_view(int64_t h, int64_t off, int64_t len) {
+    if (!h || len <= 0) return (KeelStr){ .ptr = "", .len = 0 };
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (__builtin_expect(off < 0 || len < 0 || off + len > s->cap, 0)) keel_bounds_trap();
+    return (KeelStr){ .ptr = (const char *)(s->ptr + off), .len = len };
+}
+
+static inline int64_t keel_slab_aegis128l(int64_t h, int64_t off, int64_t len, int64_t *out_hi) {
+    return keel_crypto_aegis128l(keel_slab_view(h, off, len), out_hi);
+}
+
+/* Direct positioned block file I/O (F_NOCACHE, F_FULLFSYNC, flock, F_PREALLOCATE) */
+int64_t keel_fs_direct_open(KeelStr path, bool create, int64_t size_min, bool direct_io);
+bool    keel_fs_direct_pwrite_zeros(int64_t fd, int64_t offset, int64_t len);
+bool    keel_fs_direct_full_fsync(int64_t fd);
+int64_t keel_fs_direct_fsize(int64_t fd);
+bool    keel_fs_direct_ftruncate(int64_t fd, int64_t size);
+void    keel_fs_direct_close(int64_t fd);
+KeelStr keel_fs_direct_pread_str(int64_t fd, int64_t offset, int64_t len);
+bool    keel_fs_direct_pwrite_str(int64_t fd, int64_t offset, KeelStr data);
+
+/* Bound-port fiber server, timed connect, background OS thread, stdout flush */
+int64_t keel_net_serve_bound(KeelStr host, int64_t port, int64_t workers,
+                             KeelClosure on_ready, KeelClosure handler, bool watch_stdin);
+int64_t keel_net_connect_timeout(KeelStr host, int64_t port, int64_t timeout_ms);
+void    keel_net_set_sockbuf(int64_t fd, int64_t bytes);
+void    keel_os_spawn_thread(KeelClosure fn, int64_t arg);
+void    keel_stdout_flush(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,284 @@
+module u128
+
+import std.bytes
+
+// Exact 128-bit unsigned arithmetic, unsigned 64-bit comparisons, and a flat
+// open-addressing 128-bit key hash table (Hash128) backed by contiguous Vec[Int].
+
+pub const SIGN_BIT: Int = 1 << 63
+pub const U64_MAX: Int = -1
+pub const HASH_EMPTY: Int = -1
+pub const HASH_ORPHANED: Int = -2
+
+pub fn u64_lt(a: Int, b: Int) -> Bool { (a ^ SIGN_BIT) < (b ^ SIGN_BIT) }
+pub fn u64_le(a: Int, b: Int) -> Bool { (a ^ SIGN_BIT) <= (b ^ SIGN_BIT) }
+pub fn u64_gt(a: Int, b: Int) -> Bool { (a ^ SIGN_BIT) > (b ^ SIGN_BIT) }
+pub fn u64_ge(a: Int, b: Int) -> Bool { (a ^ SIGN_BIT) >= (b ^ SIGN_BIT) }
+
+pub fn u64_add_overflow(a: Int, b: Int) -> (Int, Bool) {
+    let s = a.wrapping_add(b)
+    (s, u64_lt(s, a))
+}
+
+pub struct U128 {
+    pub lo: Int
+    pub hi: Int
+}
+
+impl U128 {
+    pub fn zero() -> U128 { U128 { lo: 0, hi: 0 } }
+    pub fn max() -> U128 { U128 { lo: -1, hi: -1 } }
+    pub fn from_u64(v: Int) -> U128 { U128 { lo: v, hi: 0 } }
+    pub fn new(lo: Int, hi: Int) -> U128 { U128 { lo: lo, hi: hi } }
+
+    pub fn is_zero(self) -> Bool { self.lo == 0 && self.hi == 0 }
+    pub fn is_max(self) -> Bool { self.lo == -1 && self.hi == -1 }
+    pub fn eq(self, other: U128) -> Bool { self.lo == other.lo && self.hi == other.hi }
+    pub fn ne(self, other: U128) -> Bool { self.lo != other.lo || self.hi != other.hi }
+
+    pub fn lt(self, other: U128) -> Bool {
+        if self.hi != other.hi { return u64_lt(self.hi, other.hi) }
+        u64_lt(self.lo, other.lo)
+    }
+
+    pub fn le(self, other: U128) -> Bool {
+        if self.hi != other.hi { return u64_lt(self.hi, other.hi) }
+        u64_le(self.lo, other.lo)
+    }
+
+    pub fn gt(self, other: U128) -> Bool { other.lt(self) }
+    pub fn ge(self, other: U128) -> Bool { other.le(self) }
+
+    pub fn min(self, other: U128) -> U128 {
+        if self.le(other) { self } else { other }
+    }
+
+    pub fn add_checked(self, other: U128) -> (U128, Bool) {
+        let lo = self.lo.wrapping_add(other.lo)
+        let carry = if u64_lt(lo, self.lo) { 1 } else { 0 }
+        let hi0 = self.hi.wrapping_add(other.hi)
+        let ov1 = u64_lt(hi0, self.hi)
+        let hi = hi0.wrapping_add(carry)
+        let ov2 = carry != 0 && hi == 0
+        (U128 { lo: lo, hi: hi }, ov1 || ov2)
+    }
+
+    pub fn add_wrapping(self, other: U128) -> U128 {
+        let lo = self.lo.wrapping_add(other.lo)
+        let carry = if u64_lt(lo, self.lo) { 1 } else { 0 }
+        let hi = self.hi.wrapping_add(other.hi).wrapping_add(carry)
+        U128 { lo: lo, hi: hi }
+    }
+
+    pub fn sub_checked(self, other: U128) -> (U128, Bool) {
+        let lo = self.lo.wrapping_sub(other.lo)
+        let borrow = if u64_lt(self.lo, other.lo) { 1 } else { 0 }
+        let under = u64_lt(self.hi, other.hi) || (self.hi == other.hi && borrow != 0)
+        let hi = self.hi.wrapping_sub(other.hi).wrapping_sub(borrow)
+        (U128 { lo: lo, hi: hi }, under)
+    }
+
+    pub fn sub_sat(self, other: U128) -> U128 {
+        let (res, under) = self.sub_checked(other)
+        if under { U128.zero() } else { res }
+    }
+
+    pub fn hash64(self) -> Int {
+        hash128(self.lo, self.hi)
+    }
+}
+
+pub fn hash128(lo: Int, hi: Int) -> Int {
+    let mut x = lo ^ hi.wrapping_mul(-7046029254386353131)
+    x = (x ^ (x >>> 30)).wrapping_mul(-4658895280553007687)
+    x = (x ^ (x >>> 27)).wrapping_mul(-7723592293110705685)
+    x ^ (x >>> 31)
+}
+
+pub fn hash64_mix(v: Int) -> Int {
+    let mut x = v.wrapping_add(-7046029254386353131)
+    x = (x ^ (x >>> 30)).wrapping_mul(-4658895280553007687)
+    x = (x ^ (x >>> 27)).wrapping_mul(-7723592293110705685)
+    x ^ (x >>> 31)
+}
+
+pub fn read_u128_le(s: String, off: Int) -> U128 {
+    let bs = s.as_bytes()
+    U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) }
+}
+
+pub fn write_u128_le(inout b: Buf, v: U128) {
+    b.put_u64_le(v.lo)
+    b.put_u64_le(v.hi)
+}
+
+pub fn slab_get_u128_le(s: bytes.ByteSlab, off: Int) -> U128 {
+    U128 { lo: s.get_u64_le(off), hi: s.get_u64_le(off + 8) }
+}
+
+pub fn slab_set_u128_le(s: bytes.ByteSlab, off: Int, v: U128) {
+    s.set_u64_le(off, v.lo)
+    s.set_u64_le(off + 8, v.hi)
+}
+
+// Parse unsigned 128-bit decimal integer (e.g. --cluster=<integer>).
+pub fn parse_dec(s: String) -> Option[U128] {
+    let n = s.len()
+    if n == 0 { return None }
+    let mut acc = U128.zero()
+    for i in 0..n {
+        let ch = s[i] as Int
+        if ch < 48 || ch > 57 { return None }
+        let d = ch - 48
+        // acc * 10 = acc * 8 + acc * 2
+        let (a2, ov2) = acc.add_checked(acc)
+        if ov2 { return None }
+        let (a4, ov4) = a2.add_checked(a2)
+        if ov4 { return None }
+        let (a8, ov8) = a4.add_checked(a4)
+        if ov8 { return None }
+        let (a10, ov10) = a8.add_checked(a2)
+        if ov10 { return None }
+        let (next, ovd) = a10.add_checked(U128.from_u64(d))
+        if ovd { return None }
+        acc = next
+    }
+    Some(acc)
+}
+
+// Flat open-addressing hash map from 128-bit key (lo, hi) -> Int value.
+// Sentinel value -1 (HASH_EMPTY) denotes an empty slot; callers store >= 0
+// or -2 (HASH_ORPHANED). Zero string allocations, ~5ns lookup in L1/L2 cache.
+pub struct Hash128 {
+    pub k_lo: Vec[Int]
+    pub k_hi: Vec[Int]
+    pub vals: Vec[Int]
+    pub mask: Int
+    pub count: Int
+    pub grow_at: Int
+}
+
+impl Hash128 {
+    pub fn with_capacity(min_cap: Int) -> Hash128 {
+        let mut cap = 16
+        while cap < min_cap { cap = cap << 1 }
+        Hash128 {
+            k_lo: Vec.filled(cap, 0),
+            k_hi: Vec.filled(cap, 0),
+            vals: Vec.filled(cap, HASH_EMPTY),
+            mask: cap - 1,
+            count: 0,
+            grow_at: (cap * 7) / 10
+        }
+    }
+
+    pub fn new() -> Hash128 { Hash128.with_capacity(64) }
+
+    pub fn len(self) -> Int { self.count }
+
+    pub fn get(self, lo: Int, hi: Int) -> Int {
+        let m = self.mask
+        let mut idx = hash128(lo, hi) & m
+        while true {
+            let v = self.vals[idx]
+            if v == HASH_EMPTY { return HASH_EMPTY }
+            if self.k_lo[idx] == lo && self.k_hi[idx] == hi { return v }
+            idx = (idx + 1) & m
+        }
+        HASH_EMPTY
+    }
+
+    pub fn get_u128(self, k: U128) -> Int { self.get(k.lo, k.hi) }
+
+    pub fn grow(mut self) {
+        let old_cap = self.mask + 1
+        let new_cap = old_cap << 1
+        let new_mask = new_cap - 1
+        let n_lo: Vec[Int] = Vec.filled(new_cap, 0)
+        let n_hi: Vec[Int] = Vec.filled(new_cap, 0)
+        let n_vals: Vec[Int] = Vec.filled(new_cap, HASH_EMPTY)
+        for i in 0..old_cap {
+            let v = self.vals[i]
+            if v != HASH_EMPTY {
+                let lo = self.k_lo[i]
+                let hi = self.k_hi[i]
+                let mut idx = hash128(lo, hi) & new_mask
+                while n_vals[idx] != HASH_EMPTY {
+                    idx = (idx + 1) & new_mask
+                }
+                n_lo[idx] = lo
+                n_hi[idx] = hi
+                n_vals[idx] = v
+            }
+        }
+        self.k_lo = n_lo
+        self.k_hi = n_hi
+        self.vals = n_vals
+        self.mask = new_mask
+        self.grow_at = (new_cap * 7) / 10
+    }
+
+    pub fn set(mut self, lo: Int, hi: Int, val: Int) {
+        if self.count >= self.grow_at {
+            self.grow()
+        }
+        let m = self.mask
+        let mut idx = hash128(lo, hi) & m
+        while true {
+            let cur = self.vals[idx]
+            if cur == HASH_EMPTY {
+                self.k_lo[idx] = lo
+                self.k_hi[idx] = hi
+                self.vals[idx] = val
+                self.count += 1
+                return
+            }
+            if self.k_lo[idx] == lo && self.k_hi[idx] == hi {
+                self.vals[idx] = val
+                return
+            }
+            idx = (idx + 1) & m
+        }
+    }
+
+    pub fn set_u128(mut self, k: U128, val: Int) { self.set(k.lo, k.hi, val) }
+
+    // Backward-shift deletion (keeps open-addressing probe chains intact without tombstones).
+    pub fn remove(mut self, lo: Int, hi: Int) -> Bool {
+        let m = self.mask
+        let mut idx = hash128(lo, hi) & m
+        while true {
+            let cur = self.vals[idx]
+            if cur == HASH_EMPTY { return false }
+            if self.k_lo[idx] == lo && self.k_hi[idx] == hi {
+                self.count -= 1
+                let mut hole = idx
+                let mut scan = (hole + 1) & m
+                while self.vals[scan] != HASH_EMPTY {
+                    let nat = hash128(self.k_lo[scan], self.k_hi[scan]) & m
+                    let dist_scan = (scan - nat) & m
+                    let dist_hole = (hole - nat) & m
+                    if dist_hole < dist_scan {
+                        self.k_lo[hole] = self.k_lo[scan]
+                        self.k_hi[hole] = self.k_hi[scan]
+                        self.vals[hole] = self.vals[scan]
+                        hole = scan
+                    }
+                    scan = (scan + 1) & m
+                }
+                self.vals[hole] = HASH_EMPTY
+                return true
+            }
+            idx = (idx + 1) & m
+        }
+        false
+    }
+
+    pub fn clear(mut self) {
+        let cap = self.mask + 1
+        for i in 0..cap {
+            self.vals[i] = HASH_EMPTY
+        }
+        self.count = 0
+    }
+}

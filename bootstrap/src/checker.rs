@@ -374,7 +374,7 @@ pub(crate) fn concurrency_safe(
             Ty::Struct(n) | Ty::Enum(n) | Ty::Newtype(n) => {
                 match n.as_str() {
                     "m_std_net__OutBuf" | "m_std_sync__AtomicInt" | "m_std_lmdb__Env" | "m_std_sql__Db" | "m_std_sql__DbOwner" => return matches!(property, Sendable | Syncable),
-                    "m_std_net__BytesBuf" => return property == Sendable,
+                    "m_std_net__BytesBuf" | "m_std_bytes__ByteSlab" | "m_std_fs__DirectFile" => return property == Sendable,
                     "m_std_fs__File" | "m_std_fs__BufWriter" | "m_std_lmdb__Txn" | "m_std_lmdb__Cursor" | "m_std_sql__Tx" => return false,
                     _ => {}
                 }

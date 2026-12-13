@@ -1,0 +1,2997 @@
+module lsm
+
+import std.bytes
+import u128
+import storage
+
+// Bounded, disk-backed, copy-on-write LSM-tree engine built on 16 KiB AEGIS-128L
+// checksummed Grid blocks (`storage.DiskStorage`) with free-block reclamation.
+//
+// Provides two core bounded structures:
+//   1. `LsmMap`     : 128-bit key -> i64 value (point lookup, upsert, tombstone delete,
+//                     10-bit/key Bloom filter per run -> ~0.8% FP rate on fresh IDs).
+//   2. `LsmIndex64` : (u64 key, i64 ts) -> i64 val secondary range index (forward &
+//                     reverse range scan in O(log N + limit) across all runs).
+//
+// Memory is strictly bounded regardless of database size (10M, 100M, 1B+ rows):
+//   - Active memtables flush at fixed capacity `mem_cap`.
+//   - Compaction merges every 4 runs per tier and reclaims superseded Grid blocks via
+//     `disk.defer_free_block(...)` (reused only after SuperBlock 3/4 quorum commit).
+//   - Checkpoints persist only compact run descriptors (~96 B/run) -> O(1) checkpoint
+//     and O(1) startup time!
+
+pub const LSM_NOT_FOUND: Int = -1
+pub const LSM_TOMBSTONE: Int = -3
+
+// 16 KiB block capacities (payload = 16320 bytes)
+pub const MAP_ENTRY_SIZE: Int = 24       // k_hi(8), k_lo(8), val(8)
+pub const MAP_ENTRIES_PER_BLOCK: Int = 680 // 680 * 24 = 16320
+
+pub const IDX_ENTRY_SIZE: Int = 24       // key(8), ts(8), val(8)
+pub const IDX_ENTRIES_PER_BLOCK: Int = 680 // 680 * 24 = 16320
+
+// Sparse fence-key directory entries in 16 KiB LSM_INDEX blocks:
+//   MAP index entry (40 bytes): first_hi(8), first_lo(8), disk_off(8), clo(8), chi(8) -> 408/block
+//   IDX index entry (40 bytes): first_key(8), first_ts(8), disk_off(8), clo(8), chi(8) -> 408/block
+pub const FENCE_ENTRY_SIZE: Int = 40
+pub const FENCES_PER_BLOCK: Int = 408    // 408 * 40 = 16320
+
+pub const BLOOM_BYTES_PER_BLOCK: Int = 16320
+pub const BLOOM_BITS_PER_BLOCK: Int = 130560 // 16320 * 8 bits
+
+pub const COMPACT_FANOUT: Int = 8
+// Hard cap per compacted run so 2-level fence tree (408*408*680 = 113.19M entries) can NEVER overflow!
+pub const MAX_RUN_ENTRIES: Int = 100000000
+
+// Mix 128-bit unsigned key into a uniform 64-bit hash (for secondary index keys & Bloom probes)
+pub fn mix_u128(lo: Int, hi: Int) -> Int {
+    let mut h = lo ^ (hi.wrapping_mul(-7046029254386353131))
+    h = (h ^ (h >>> 30)).wrapping_mul(-4658895280553007687)
+    h = (h ^ (h >>> 27)).wrapping_mul(-7723592293110705685)
+    h ^ (h >>> 31)
+}
+
+pub fn mix_u128_b(lo: Int, hi: Int) -> Int {
+    let mut h = hi ^ (lo.wrapping_mul(-4658895280553007687))
+    h = (h ^ (h >>> 33)).wrapping_mul(-7046029254386353131)
+    h = (h ^ (h >>> 29)).wrapping_mul(-7723592293110705685)
+    h ^ (h >>> 32)
+}
+
+fn key128_cmp(a_hi: Int, a_lo: Int, b_hi: Int, b_lo: Int) -> Int {
+    if a_hi != b_hi {
+        return if u128.u64_lt(a_hi, b_hi) { -1 } else { 1 }
+    }
+    if a_lo != b_lo {
+        return if u128.u64_lt(a_lo, b_lo) { -1 } else { 1 }
+    }
+    0
+}
+
+fn idx_cmp(ak: Int, ats: Int, bk: Int, bts: Int) -> Int {
+    if ak != bk {
+        return if u128.u64_lt(ak, bk) { -1 } else { 1 }
+    }
+    if ats != bts {
+        return if ats < bts { -1 } else { 1 }
+    }
+    0
+}
+
+// ============================================================================
+// 1. LsmMap: Bounded Disk-Backed 128-bit Key -> i64 Value Map with Bloom Filters
+// ============================================================================
+
+pub struct MapRun {
+    pub tier: Int
+    pub entry_count: Int
+    pub data_blocks: Int
+    pub min_hi: Int
+    pub min_lo: Int
+    pub max_hi: Int
+    pub max_lo: Int
+    // Root fence-index block (or 2-level super-index if data_blocks > 408)
+    pub idx_levels: Int       // 1 = single LSM_INDEX block; 2 = super-index -> leaf index blocks
+    pub idx_off: Int
+    pub idx_clo: Int
+    pub idx_chi: Int
+    pub idx_count: Int        // number of entries in root index block
+    // Bloom filter block (0 if empty)
+    pub bloom_off: Int
+    pub bloom_clo: Int
+    pub bloom_chi: Int
+    pub bloom_blocks: Int     // 1 = single 16 KiB bloom block (130,560 bits); >1 = bloom directory
+    // Offset-independent 128-bit content digest over all data blocks in this run
+    pub content_lo: Int
+    pub content_hi: Int
+}
+
+// Strictly bounded 6-stage incremental k-way merge state for BOTH `LsmMap` and `LsmIndex64`:
+//   Stage 0: Collect input data block descriptors (<= 32 index blocks/slice)
+//   Stage 1: Allocate Bloom slabs (<= 32 slabs/slice, LsmMap only)
+//   Stage 2: Streaming k-way merge (<= 16,384 entries/slice, local dslot cache!)
+//   Stage 3: Write Bloom blocks + dir (<= 32 blocks/slice, LsmMap only)
+//   Stage 4: Write L1/L2 fence tree (<= 32 index blocks/slice)
+//   Stage 5: Free old run blocks (<= 32 index/bloom blocks/slice) & swap `self.runs`
+pub struct MergeJob {
+    pub active: Bool
+    pub is_flush: Bool
+    pub fl_sorted: Bool
+    pub fl_ts_mono: Bool
+    pub fl_from_tmp: Bool
+    pub fl_key_or: Int
+    pub fl_key_and: Int
+    pub rad_shift: Int
+    pub rad_phase: Int
+    pub rad_i: Int
+    pub rad_cnt: Vec[Int]
+    pub stage: Int
+    pub out_tier: Int
+    pub drop_tombstones: Bool
+    pub n_bloom: Int
+    pub sub_s: Int
+    pub sub_i: Int
+    pub sub_base: Int
+    pub fl_w: Int
+    pub fl_pos: Int
+    pub fl_ma: Int
+    pub fl_mb: Int
+    pub fl_mout: Int
+    pub fl_mcopy: Int
+    pub fl_a: Vec[Int]
+    pub fl_b: Vec[Int]
+    pub fl_v: Vec[Int]
+    pub fl_ta: Vec[Int]
+    pub fl_tb: Vec[Int]
+    pub fl_tv: Vec[Int]
+    pub idxs: Vec[Int]
+    pub all_doffs: Vec[Int]
+    pub all_dclos: Vec[Int]
+    pub all_dchis: Vec[Int]
+    pub l1_offs: Vec[Int]
+    pub l1_clos: Vec[Int]
+    pub l1_chis: Vec[Int]
+    pub r_end: Vec[Int]
+    pub r_blk: Vec[Int]
+    pub r_pos: Vec[Int]
+    pub r_cnt: Vec[Int]
+    pub r_cur_a: Vec[Int]
+    pub r_cur_b: Vec[Int]
+    pub r_cur_v: Vec[Int]
+    pub r_active: Vec[Int]
+    pub bloom_slabs: Vec[bytes.ByteSlab]
+    pub out_bloom_offs: Vec[Int]
+    pub f_a: Vec[Int]
+    pub f_b: Vec[Int]
+    pub f_off: Vec[Int]
+    pub f_clo: Vec[Int]
+    pub f_chi: Vec[Int]
+    pub s_a: Vec[Int]
+    pub s_b: Vec[Int]
+    pub s_off: Vec[Int]
+    pub s_clo: Vec[Int]
+    pub s_chi: Vec[Int]
+    pub out_bloom_off: Int
+    pub out_bloom_clo: Int
+    pub out_bloom_chi: Int
+    pub out_idx_lvls: Int
+    pub out_idx_off: Int
+    pub out_idx_clo: Int
+    pub out_idx_chi: Int
+    pub out_idx_cnt: Int
+    pub out_in_blk: Int
+    pub out_blks: Int
+    pub total_out: Int
+    pub min_a: Int
+    pub min_b: Int
+    pub max_a: Int
+    pub max_b: Int
+    pub blk_fa: Int
+    pub blk_fb: Int
+    pub run_hlo: Int
+    pub run_hhi: Int
+}
+
+impl MergeJob {
+    pub fn empty() -> MergeJob {
+        MergeJob {
+            active: false, is_flush: false, fl_sorted: true, fl_ts_mono: true, fl_from_tmp: false,
+            fl_key_or: 0, fl_key_and: -1, rad_shift: 0, rad_phase: 0, rad_i: 0, rad_cnt: Vec.filled(256, 0),
+            stage: 0, out_tier: 0, drop_tombstones: false, n_bloom: 0,
+            sub_s: 0, sub_i: 0, sub_base: 0,
+            fl_w: 1, fl_pos: 0, fl_ma: 0, fl_mb: 0, fl_mout: -1, fl_mcopy: -1,
+            fl_a: Vec.new(), fl_b: Vec.new(), fl_v: Vec.new(),
+            fl_ta: Vec.new(), fl_tb: Vec.new(), fl_tv: Vec.new(),
+            idxs: Vec.new(), all_doffs: Vec.new(), all_dclos: Vec.new(), all_dchis: Vec.new(),
+            l1_offs: Vec.new(), l1_clos: Vec.new(), l1_chis: Vec.new(),
+            r_end: Vec.new(), r_blk: Vec.new(), r_pos: Vec.new(), r_cnt: Vec.new(),
+            r_cur_a: Vec.new(), r_cur_b: Vec.new(), r_cur_v: Vec.new(), r_active: Vec.new(),
+            bloom_slabs: Vec.new(), out_bloom_offs: Vec.new(),
+            f_a: Vec.new(), f_b: Vec.new(), f_off: Vec.new(), f_clo: Vec.new(), f_chi: Vec.new(),
+            s_a: Vec.new(), s_b: Vec.new(), s_off: Vec.new(), s_clo: Vec.new(), s_chi: Vec.new(),
+            out_bloom_off: 0, out_bloom_clo: 0, out_bloom_chi: 0,
+            out_idx_lvls: 0, out_idx_off: 0, out_idx_clo: 0, out_idx_chi: 0, out_idx_cnt: 0,
+            out_in_blk: 0, out_blks: 0, total_out: 0,
+            min_a: 0, min_b: 0, max_a: 0, max_b: 0, blk_fa: 0, blk_fb: 0, run_hlo: 0, run_hhi: 0
+        }
+    }
+
+    pub fn reset(mut self) {
+        self.active = false
+        self.is_flush = false
+        self.fl_sorted = true
+        self.fl_ts_mono = true
+        self.fl_from_tmp = false
+        self.fl_key_or = 0
+        self.fl_key_and = -1
+        self.rad_shift = 0
+        self.rad_phase = 0
+        self.rad_i = 0
+        self.stage = 0
+        self.out_tier = 0
+        self.drop_tombstones = false
+        self.n_bloom = 0
+        self.sub_s = 0
+        self.sub_i = 0
+        self.sub_base = 0
+        self.fl_w = 1
+        self.fl_pos = 0
+        self.fl_ma = 0
+        self.fl_mb = 0
+        self.fl_mout = -1
+        self.fl_mcopy = -1
+        self.fl_a.clear()
+        self.fl_b.clear()
+        self.fl_v.clear()
+        self.fl_ta.clear()
+        self.fl_tb.clear()
+        self.fl_tv.clear()
+        self.idxs.clear()
+        self.all_doffs.clear()
+        self.all_dclos.clear()
+        self.all_dchis.clear()
+        self.l1_offs.clear()
+        self.l1_clos.clear()
+        self.l1_chis.clear()
+        self.r_end.clear()
+        self.r_blk.clear()
+        self.r_pos.clear()
+        self.r_cnt.clear()
+        self.r_cur_a.clear()
+        self.r_cur_b.clear()
+        self.r_cur_v.clear()
+        self.r_active.clear()
+        self.bloom_slabs.clear()
+        self.out_bloom_offs.clear()
+        self.f_a.clear()
+        self.f_b.clear()
+        self.f_off.clear()
+        self.f_clo.clear()
+        self.f_chi.clear()
+        self.s_a.clear()
+        self.s_b.clear()
+        self.s_off.clear()
+        self.s_clo.clear()
+        self.s_chi.clear()
+        self.out_bloom_off = 0; self.out_bloom_clo = 0; self.out_bloom_chi = 0
+        self.out_idx_lvls = 0; self.out_idx_off = 0; self.out_idx_clo = 0; self.out_idx_chi = 0; self.out_idx_cnt = 0
+        self.out_in_blk = 0
+        self.out_blks = 0
+        self.total_out = 0
+        self.min_a = 0; self.min_b = 0; self.max_a = 0; self.max_b = 0
+        self.blk_fa = 0; self.blk_fb = 0; self.run_hlo = 0; self.run_hhi = 0
+    }
+
+    // O(1) abort before entering STATUS_RECOVERING checkpoint sync (which replaces the entire Grid free list
+    // from the donor; unreferenced staged blocks need no synchronous linear traversal under lock!).
+    pub fn abort_blocks(mut self, inout disk: storage.DiskStorage) {
+        let _ = disk.grid_cursor()
+        if !self.active { return }
+        self.reset()
+    }
+
+    // Ping-pong 8-bit stable LSB Radix Sort on `(fl_a, fl_b, fl_v)` when `fl_ts_mono == true`!
+    // Skips every constant/zero byte via `(fl_key_or ^ fl_key_and)` (e.g. ONLY 2 passes for `si_tx_acct`
+    // vs 38 merge+copy passes -> ~20x faster!) while strictly bounded to <= 16,384 elements per slice!
+    pub fn step_radix_sort(mut self, max_entries: Int) -> Bool {
+        let n = self.fl_a.len()
+        if n <= 1 { return true }
+        let key_diff = self.fl_key_or ^ self.fl_key_and
+        let mut work = 0
+        if self.rad_phase == 0 {
+            while self.fl_ta.len() < n {
+                self.fl_ta.push(0); self.fl_tb.push(0); self.fl_tv.push(0)
+                work += 1
+                if max_entries > 0 && work >= max_entries { return false }
+            }
+            self.rad_shift = 0
+            self.rad_phase = 1
+            self.rad_i = 0
+        }
+        while self.rad_shift < 64 {
+            let sh = self.rad_shift
+            if ((key_diff >> sh) & 255) == 0 {
+                self.rad_shift += 8
+                self.rad_phase = 1
+                self.rad_i = 0
+                continue
+            }
+            if self.rad_phase == 1 {
+                if self.rad_i == 0 {
+                    for b in 0..256 { self.rad_cnt[b] = 0 }
+                }
+                let end_i = if max_entries <= 0 || (n - self.rad_i) <= (max_entries - work) {
+                    n
+                } else {
+                    self.rad_i + (max_entries - work)
+                }
+                if !self.fl_from_tmp {
+                    for i in self.rad_i..end_i {
+                        let bk = (self.fl_a[i] >> sh) & 255
+                        self.rad_cnt[bk] = self.rad_cnt[bk] + 1
+                    }
+                } else {
+                    for i in self.rad_i..end_i {
+                        let bk = (self.fl_ta[i] >> sh) & 255
+                        self.rad_cnt[bk] = self.rad_cnt[bk] + 1
+                    }
+                }
+                work += (end_i - self.rad_i)
+                self.rad_i = end_i
+                if self.rad_i < n { return false }
+                let mut sum = 0
+                for b in 0..256 {
+                    let c = self.rad_cnt[b]
+                    self.rad_cnt[b] = sum
+                    sum += c
+                }
+                self.rad_phase = 2
+                self.rad_i = 0
+                if max_entries > 0 && work >= max_entries { return false }
+            }
+            if self.rad_phase == 2 {
+                let end_i = if max_entries <= 0 || (n - self.rad_i) <= (max_entries - work) {
+                    n
+                } else {
+                    self.rad_i + (max_entries - work)
+                }
+                if !self.fl_from_tmp {
+                    for i in self.rad_i..end_i {
+                        let ka = self.fl_a[i]
+                        let bk = (ka >> sh) & 255
+                        let dst = self.rad_cnt[bk]
+                        self.rad_cnt[bk] = dst + 1
+                        self.fl_ta[dst] = ka
+                        self.fl_tb[dst] = self.fl_b[i]
+                        self.fl_tv[dst] = self.fl_v[i]
+                    }
+                } else {
+                    for i in self.rad_i..end_i {
+                        let ka = self.fl_ta[i]
+                        let bk = (ka >> sh) & 255
+                        let dst = self.rad_cnt[bk]
+                        self.rad_cnt[bk] = dst + 1
+                        self.fl_a[dst] = ka
+                        self.fl_b[dst] = self.fl_tb[i]
+                        self.fl_v[dst] = self.fl_tv[i]
+                    }
+                }
+                work += (end_i - self.rad_i)
+                self.rad_i = end_i
+                if self.rad_i < n { return false }
+                self.fl_from_tmp = !self.fl_from_tmp
+                self.rad_shift += 8
+                self.rad_phase = 1
+                self.rad_i = 0
+                if max_entries > 0 && work >= max_entries { return false }
+            }
+        }
+        true
+    }
+
+    // Bounded ping-pong bottom-up merge-sort of `(fl_a, fl_b, fl_v)` in <= 16,384 element steps per slice!
+    // Alternates `fl_a <-> fl_ta` with ZERO per-pass copy-back (2x faster than copy-back merge-sort!).
+    pub fn step_sort_triples(mut self, is_map: Bool, max_entries: Int) -> Bool {
+        let n = self.fl_a.len()
+        if n <= 1 { return true }
+        let mut work = 0
+        while self.fl_ta.len() < n {
+            self.fl_ta.push(0); self.fl_tb.push(0); self.fl_tv.push(0)
+            work += 1
+            if max_entries > 0 && work >= max_entries { return false }
+        }
+        let mut w = self.fl_w
+        let mut pos = self.fl_pos
+        while w < n {
+            while pos < n {
+                let mid = if pos + w < n { pos + w } else { n }
+                let right = if pos + 2 * w < n { pos + 2 * w } else { n }
+                if self.fl_mout < 0 {
+                    self.fl_ma = pos; self.fl_mb = mid; self.fl_mout = pos
+                }
+                let mut a = self.fl_ma; let mut b = self.fl_mb; let mut out = self.fl_mout
+                if !self.fl_from_tmp {
+                    while a < mid && b < right && (max_entries <= 0 || work < max_entries) {
+                        let cmp = if is_map {
+                            key128_cmp(self.fl_a[a], self.fl_b[a], self.fl_a[b], self.fl_b[b])
+                        } else {
+                            idx_cmp(self.fl_a[a], self.fl_b[a], self.fl_a[b], self.fl_b[b])
+                        }
+                        if cmp <= 0 {
+                            self.fl_ta[out] = self.fl_a[a]; self.fl_tb[out] = self.fl_b[a]; self.fl_tv[out] = self.fl_v[a]
+                            a += 1
+                        } else {
+                            self.fl_ta[out] = self.fl_a[b]; self.fl_tb[out] = self.fl_b[b]; self.fl_tv[out] = self.fl_v[b]
+                            b += 1
+                        }
+                        out += 1; work += 1
+                    }
+                    while a < mid && b >= right && (max_entries <= 0 || work < max_entries) {
+                        self.fl_ta[out] = self.fl_a[a]; self.fl_tb[out] = self.fl_b[a]; self.fl_tv[out] = self.fl_v[a]
+                        a += 1; out += 1; work += 1
+                    }
+                    while b < right && a >= mid && (max_entries <= 0 || work < max_entries) {
+                        self.fl_ta[out] = self.fl_a[b]; self.fl_tb[out] = self.fl_b[b]; self.fl_tv[out] = self.fl_v[b]
+                        b += 1; out += 1; work += 1
+                    }
+                } else {
+                    while a < mid && b < right && (max_entries <= 0 || work < max_entries) {
+                        let cmp = if is_map {
+                            key128_cmp(self.fl_ta[a], self.fl_tb[a], self.fl_ta[b], self.fl_tb[b])
+                        } else {
+                            idx_cmp(self.fl_ta[a], self.fl_tb[a], self.fl_ta[b], self.fl_tb[b])
+                        }
+                        if cmp <= 0 {
+                            self.fl_a[out] = self.fl_ta[a]; self.fl_b[out] = self.fl_tb[a]; self.fl_v[out] = self.fl_tv[a]
+                            a += 1
+                        } else {
+                            self.fl_a[out] = self.fl_ta[b]; self.fl_b[out] = self.fl_tb[b]; self.fl_v[out] = self.fl_tv[b]
+                            b += 1
+                        }
+                        out += 1; work += 1
+                    }
+                    while a < mid && b >= right && (max_entries <= 0 || work < max_entries) {
+                        self.fl_a[out] = self.fl_ta[a]; self.fl_b[out] = self.fl_tb[a]; self.fl_v[out] = self.fl_tv[a]
+                        a += 1; out += 1; work += 1
+                    }
+                    while b < right && a >= mid && (max_entries <= 0 || work < max_entries) {
+                        self.fl_a[out] = self.fl_ta[b]; self.fl_b[out] = self.fl_tb[b]; self.fl_v[out] = self.fl_tv[b]
+                        b += 1; out += 1; work += 1
+                    }
+                }
+                self.fl_ma = a; self.fl_mb = b; self.fl_mout = out
+                if a < mid || b < right {
+                    self.fl_w = w; self.fl_pos = pos
+                    return false
+                }
+                self.fl_mout = -1
+                pos = right
+            }
+            self.fl_from_tmp = !self.fl_from_tmp
+            w = w * 2
+            pos = 0
+        }
+        true
+    }
+
+    // Stage 0 helper: collect one run's data block descriptors in <= 32 index-block slices.
+    pub fn step_collect_run(mut self, inout disk: storage.DiskStorage,
+                            idx_levels: Int, idx_off: Int, idx_clo: Int, idx_chi: Int, idx_count: Int,
+                            max_entries: Int) -> Bool {
+        let mut blks = 0
+        if self.sub_i == 0 {
+            self.sub_base = self.all_doffs.len()
+            self.l1_offs.clear(); self.l1_clos.clear(); self.l1_chis.clear()
+            if idx_levels == 1 {
+                let islot = disk.ensure_grid_block(idx_off, idx_clo, idx_chi)
+                for i in 0..idx_count {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                    self.all_doffs.push(disk.cache.get_u64_le(islot, eo + 16))
+                    self.all_dclos.push(disk.cache.get_u64_le(islot, eo + 24))
+                    self.all_dchis.push(disk.cache.get_u64_le(islot, eo + 32))
+                }
+                self.finish_collect_cursor(inout disk)
+                return true
+            }
+            let sslot = disk.ensure_grid_block(idx_off, idx_clo, idx_chi)
+            for i in 0..idx_count {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                self.l1_offs.push(disk.cache.get_u64_le(sslot, eo + 16))
+                self.l1_clos.push(disk.cache.get_u64_le(sslot, eo + 24))
+                self.l1_chis.push(disk.cache.get_u64_le(sslot, eo + 32))
+            }
+            self.sub_i = 1
+            blks += 1
+        }
+        let n_l1 = self.l1_offs.len()
+        while (self.sub_i - 1) < n_l1 && (max_entries <= 0 || blks < 32) {
+            let li = self.sub_i - 1
+            let lslot = disk.ensure_grid_block(self.l1_offs[li], self.l1_clos[li], self.l1_chis[li])
+            let lcnt = disk.cache.get_u32_le(lslot, 28)
+            for j in 0..lcnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                self.all_doffs.push(disk.cache.get_u64_le(lslot, eo + 16))
+                self.all_dclos.push(disk.cache.get_u64_le(lslot, eo + 24))
+                self.all_dchis.push(disk.cache.get_u64_le(lslot, eo + 32))
+            }
+            self.sub_i += 1
+            blks += 1
+        }
+        if (self.sub_i - 1) < n_l1 { return false }
+        self.l1_offs.clear(); self.l1_clos.clear(); self.l1_chis.clear()
+        self.finish_collect_cursor(inout disk)
+        true
+    }
+
+    fn finish_collect_cursor(mut self, inout disk: storage.DiskStorage) {
+        let base = self.sub_base
+        let end = self.all_doffs.len()
+        self.r_blk.push(base)
+        self.r_end.push(end)
+        self.r_pos.push(0)
+        let mut cnt = 0; let mut ca = 0; let mut cb = 0; let mut cv = 0; let mut act = 0
+        if end > base {
+            let dslot = disk.ensure_grid_block(self.all_doffs[base], self.all_dclos[base], self.all_dchis[base])
+            cnt = disk.cache.get_u32_le(dslot, 28)
+            if cnt > 0 {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE
+                ca = disk.cache.get_u64_le(dslot, eo)
+                cb = disk.cache.get_u64_le(dslot, eo + 8)
+                cv = disk.cache.get_u64_le(dslot, eo + 16)
+                act = 1
+            }
+        }
+        self.r_cnt.push(cnt)
+        self.r_cur_a.push(ca)
+        self.r_cur_b.push(cb)
+        self.r_cur_v.push(cv)
+        self.r_active.push(act)
+    }
+
+    // Stage 4 helper: write L1/L2 fence tree in <= 32 index-block slices!
+    pub fn step_write_fence(mut self, slab: bytes.ByteSlab, inout disk: storage.DiskStorage,
+                            max_entries: Int) -> Bool {
+        let nf = self.f_off.len()
+        if nf <= FENCES_PER_BLOCK {
+            slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for i in 0..nf {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                slab.set_u64_le(eo, self.f_a[i])
+                slab.set_u64_le(eo + 8, self.f_b[i])
+                slab.set_u64_le(eo + 16, self.f_off[i])
+                slab.set_u64_le(eo + 24, self.f_clo[i])
+                slab.set_u64_le(eo + 32, self.f_chi[i])
+            }
+            let (ioff, iclo, ichi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, 0, nf, 0, 0, slab)
+            self.out_idx_lvls = 1; self.out_idx_off = ioff; self.out_idx_clo = iclo; self.out_idx_chi = ichi; self.out_idx_cnt = nf
+            return true
+        }
+        let mut blks = 0
+        while self.sub_i < nf && (max_entries <= 0 || blks < 32) {
+            let pos = self.sub_i
+            let take = if nf - pos > FENCES_PER_BLOCK { FENCES_PER_BLOCK } else { nf - pos }
+            slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for j in 0..take {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                slab.set_u64_le(eo, self.f_a[pos + j])
+                slab.set_u64_le(eo + 8, self.f_b[pos + j])
+                slab.set_u64_le(eo + 16, self.f_off[pos + j])
+                slab.set_u64_le(eo + 24, self.f_clo[pos + j])
+                slab.set_u64_le(eo + 32, self.f_chi[pos + j])
+            }
+            let (loff, lclo, lchi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, pos, take, 0, 0, slab)
+            self.s_a.push(self.f_a[pos])
+            self.s_b.push(self.f_b[pos])
+            self.s_off.push(loff)
+            self.s_clo.push(lclo)
+            self.s_chi.push(lchi)
+            self.sub_i = pos + take
+            blks += 1
+        }
+        if self.sub_i < nf || (max_entries > 0 && blks >= 32) { return false }
+        let ns = self.s_off.len()
+        slab.zero(0, storage.GRID_BLOCK_SIZE)
+        for i in 0..ns {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+            slab.set_u64_le(eo, self.s_a[i])
+            slab.set_u64_le(eo + 8, self.s_b[i])
+            slab.set_u64_le(eo + 16, self.s_off[i])
+            slab.set_u64_le(eo + 24, self.s_clo[i])
+            slab.set_u64_le(eo + 32, self.s_chi[i])
+        }
+        let (soff, sclo, schi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, 0, ns, 0, 0, slab)
+        self.out_idx_lvls = 2; self.out_idx_off = soff; self.out_idx_clo = sclo; self.out_idx_chi = schi; self.out_idx_cnt = ns
+        true
+    }
+
+    // Stage 5 helper: reclaim one superseded run's blocks in <= 32 index/bloom-block slices!
+    pub fn step_free_run(mut self, inout disk: storage.DiskStorage,
+                         idx_levels: Int, idx_off: Int, idx_clo: Int, idx_chi: Int, idx_count: Int,
+                         bloom_off: Int, bloom_clo: Int, bloom_chi: Int, bloom_blocks: Int,
+                         max_entries: Int) -> Bool {
+        let mut blks = 0
+        if self.sub_i == 0 {
+            self.l1_offs.clear(); self.l1_clos.clear(); self.l1_chis.clear()
+            if idx_levels == 1 {
+                let islot = disk.ensure_grid_block(idx_off, idx_clo, idx_chi)
+                for i in 0..idx_count {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                    disk.defer_free_block(disk.cache.get_u64_le(islot, eo + 16))
+                }
+                disk.defer_free_block(idx_off)
+                self.sub_i = -1
+                blks += 1
+            } else if idx_levels == 2 {
+                let sslot = disk.ensure_grid_block(idx_off, idx_clo, idx_chi)
+                for i in 0..idx_count {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                    self.l1_offs.push(disk.cache.get_u64_le(sslot, eo + 16))
+                    self.l1_clos.push(disk.cache.get_u64_le(sslot, eo + 24))
+                    self.l1_chis.push(disk.cache.get_u64_le(sslot, eo + 32))
+                }
+                self.sub_i = 1
+                blks += 1
+            } else {
+                self.sub_i = -1
+            }
+        }
+        if self.sub_i > 0 {
+            let n_l1 = self.l1_offs.len()
+            while (self.sub_i - 1) < n_l1 && (max_entries <= 0 || blks < 32) {
+                let li = self.sub_i - 1
+                let lslot = disk.ensure_grid_block(self.l1_offs[li], self.l1_clos[li], self.l1_chis[li])
+                let lcnt = disk.cache.get_u32_le(lslot, 28)
+                for j in 0..lcnt {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                    disk.defer_free_block(disk.cache.get_u64_le(lslot, eo + 16))
+                }
+                disk.defer_free_block(self.l1_offs[li])
+                self.sub_i += 1
+                blks += 1
+            }
+            if (self.sub_i - 1) < n_l1 { return false }
+            disk.defer_free_block(idx_off)
+            self.l1_offs.clear(); self.l1_clos.clear(); self.l1_chis.clear()
+            self.sub_i = -1
+        }
+        if self.sub_i == -1 {
+            if bloom_off > 0 {
+                if bloom_blocks > 1 {
+                    if max_entries > 0 && blks >= 32 { return false }
+                    let dslot = disk.ensure_grid_block(bloom_off, bloom_clo, bloom_chi)
+                    for bi in 0..bloom_blocks {
+                        disk.defer_free_block(disk.cache.get_u64_le(dslot, storage.GRID_BLOCK_HEADER_SIZE + bi * 24))
+                    }
+                }
+                disk.defer_free_block(bloom_off)
+            }
+        }
+        true
+    }
+}
+
+pub struct LsmMap {
+    pub mem_cap: Int
+    pub mem: u128.Hash128         // O(1) active memtable (capped at mem_cap entries!)
+    pub mem_keys_lo: Vec[Int]     // parallel log of inserted/updated keys in active memtable
+    pub mem_keys_hi: Vec[Int]
+    pub mem_count: Int
+    // Disk runs (newest first within each tier; tiers ordered 0, 1, 2, ...)
+    pub runs: Vec[MapRun]
+    pub merge: MergeJob
+    // Reusable scratch slabs (allocated once -> zero per-flush allocation!)
+    pub work_slab: bytes.ByteSlab
+    pub idx_slab: bytes.ByteSlab
+    pub bloom_slab: bytes.ByteSlab
+}
+
+impl LsmMap {
+    pub fn new(mem_cap: Int) -> LsmMap {
+        let mut cap = mem_cap
+        if cap < 1024 { cap = 1024 }
+        LsmMap {
+            mem_cap: cap,
+            mem: u128.Hash128.with_capacity(cap * 2),
+            mem_keys_lo: Vec.with_cap(cap),
+            mem_keys_hi: Vec.with_cap(cap),
+            mem_count: 0,
+            runs: Vec.new(),
+            merge: MergeJob.empty(),
+            work_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE),
+            idx_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE),
+            bloom_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.mem.clear()
+        self.mem_keys_lo.clear()
+        self.mem_keys_hi.clear()
+        self.mem_count = 0
+        self.runs.clear()
+        self.merge.reset()
+    }
+
+    // Remove a key from the active memtable (used on linked-chain rollback).
+    pub fn remove_mem_only(mut self, lo: Int, hi: Int) {
+        let _ = self.mem.remove(lo, hi)
+    }
+
+    // Insert or update `(lo, hi) -> val` in bounded active memtable (O(1), flushed at batch boundary).
+    pub fn put(mut self, lo: Int, hi: Int, val: Int) {
+        let prev = self.mem.get(lo, hi)
+        self.mem.set(lo, hi, val)
+        if prev == LSM_NOT_FOUND {
+            self.mem_keys_lo.push(lo)
+            self.mem_keys_hi.push(hi)
+            self.mem_count += 1
+        }
+    }
+
+    pub fn is_mem_full(self) -> Bool { self.mem_count >= self.mem_cap }
+    pub fn has_mem(self) -> Bool { self.mem_count > 0 }
+
+    pub fn flush_if_full(mut self, force: Bool, inout disk: storage.DiskStorage, compact_sync: Bool) -> Bool {
+        if (force && self.mem_count > 0) || self.mem_count >= self.mem_cap {
+            if compact_sync {
+                self.flush_memtable(inout disk, true)
+                return true
+            }
+            self.merge.reset()
+            self.merge.active = true
+            self.merge.is_flush = true
+            self.merge.stage = 10
+            self.merge.sub_i = 0
+            return true
+        }
+        false
+    }
+
+    // Point lookup across active memtable + bounded disk runs (with Bloom filter fast-reject!).
+    pub fn get(self, inout disk: storage.DiskStorage, lo: Int, hi: Int) -> Int {
+        let mv = self.mem.get(lo, hi)
+        if mv != LSM_NOT_FOUND {
+            return if mv == LSM_TOMBSTONE { LSM_NOT_FOUND } else { mv }
+        }
+        let rcnt = self.runs.len()
+        if rcnt == 0 { return LSM_NOT_FOUND }
+
+        let h1 = mix_u128(lo, hi)
+        let h2 = mix_u128_b(lo, hi)
+        for ri in 0..rcnt {
+            let run = self.runs[ri]
+            if key128_cmp(hi, lo, run.min_hi, run.min_lo) < 0 { continue }
+            if key128_cmp(hi, lo, run.max_hi, run.max_lo) > 0 { continue }
+            if !LsmMap.bloom_may_contain(inout disk, run, h1, h2) { continue }
+            let v = LsmMap.search_run(inout disk, run, lo, hi)
+            if v != LSM_NOT_FOUND {
+                return if v == LSM_TOMBSTONE { LSM_NOT_FOUND } else { v }
+            }
+        }
+        LSM_NOT_FOUND
+    }
+
+    fn bloom_may_contain(inout disk: storage.DiskStorage, run: MapRun, h1: Int, h2: Int) -> Bool {
+        if run.bloom_off == 0 || run.bloom_blocks == 0 { return true }
+        let mut boff = run.bloom_off
+        let mut bclo = run.bloom_clo
+        let mut bchi = run.bloom_chi
+        if run.bloom_blocks > 1 {
+            // Pick one bloom block deterministically from h1
+            let bidx = (h1 & 0x7FFFFFFFFFFFFFFF) % run.bloom_blocks
+            let dslot = disk.try_ensure_grid_block(run.bloom_off, run.bloom_clo, run.bloom_chi)
+            // Bloom filter is a skip hint: on bitrot, fall through safely to exact fence/data search
+            // while `disk.last_corrupt_*` schedules immediate peer repair!
+            if dslot < 0 { return true }
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + bidx * 24
+            boff = disk.cache.get_u64_le(dslot, eo)
+            bclo = disk.cache.get_u64_le(dslot, eo + 8)
+            bchi = disk.cache.get_u64_le(dslot, eo + 16)
+        }
+        let bslot = disk.try_ensure_grid_block(boff, bclo, bchi)
+        if bslot < 0 { return true }
+        // 3 independent double-hashed probes
+        for k in 0..3 {
+            let bit = ((h1.wrapping_add(k.wrapping_mul(h2))) & 0x7FFFFFFFFFFFFFFF) % BLOOM_BITS_PER_BLOCK
+            let byte_idx = storage.GRID_BLOCK_HEADER_SIZE + (bit >> 3)
+            let mask = 1 << (bit & 7)
+            if (disk.cache.get_u8(bslot, byte_idx) & mask) == 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    // Binary search 1- or 2-level sparse fence index -> binary search 16 KiB data block!
+    fn search_run(inout disk: storage.DiskStorage, run: MapRun, lo: Int, hi: Int) -> Int {
+        let mut leaf_off = run.idx_off
+        let mut leaf_clo = run.idx_clo
+        let mut leaf_chi = run.idx_chi
+        let mut leaf_cnt = run.idx_count
+
+        if run.idx_levels == 2 {
+            let sslot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+            let si = LsmMap.bsearch_fence(disk, sslot, run.idx_count, lo, hi)
+            if si < 0 { return LSM_NOT_FOUND }
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + si * FENCE_ENTRY_SIZE
+            leaf_off = disk.cache.get_u64_le(sslot, eo + 16)
+            leaf_clo = disk.cache.get_u64_le(sslot, eo + 24)
+            leaf_chi = disk.cache.get_u64_le(sslot, eo + 32)
+            let lslot = disk.ensure_grid_block(leaf_off, leaf_clo, leaf_chi)
+            leaf_cnt = disk.cache.get_u32_le(lslot, 28)
+        }
+
+        let islot = disk.ensure_grid_block(leaf_off, leaf_clo, leaf_chi)
+        let di = LsmMap.bsearch_fence(disk, islot, leaf_cnt, lo, hi)
+        if di < 0 { return LSM_NOT_FOUND }
+        let deo = storage.GRID_BLOCK_HEADER_SIZE + di * FENCE_ENTRY_SIZE
+        let doff = disk.cache.get_u64_le(islot, deo + 16)
+        let dclo = disk.cache.get_u64_le(islot, deo + 24)
+        let dchi = disk.cache.get_u64_le(islot, deo + 32)
+
+        let dslot = disk.ensure_grid_block(doff, dclo, dchi)
+        let dcnt = disk.cache.get_u32_le(dslot, 28)
+        let mut l = 0
+        let mut r = dcnt - 1
+        while l <= r {
+            let m = l + ((r - l) >> 1)
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + m * MAP_ENTRY_SIZE
+            let mhi = disk.cache.get_u64_le(dslot, eo)
+            let mlo = disk.cache.get_u64_le(dslot, eo + 8)
+            let c = key128_cmp(hi, lo, mhi, mlo)
+            if c == 0 { return disk.cache.get_u64_le(dslot, eo + 16) }
+            if c < 0 { r = m - 1 } else { l = m + 1 }
+        }
+        LSM_NOT_FOUND
+    }
+
+    // Find largest fence index `i` where `fence[i] <= (hi, lo)`.
+    fn bsearch_fence(disk: storage.DiskStorage, cslot: Int, cnt: Int, lo: Int, hi: Int) -> Int {
+        let mut l = 0
+        let mut r = cnt - 1
+        let mut ans = -1
+        while l <= r {
+            let m = l + ((r - l) >> 1)
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + m * FENCE_ENTRY_SIZE
+            let fhi = disk.cache.get_u64_le(cslot, eo)
+            let flo = disk.cache.get_u64_le(cslot, eo + 8)
+            if key128_cmp(fhi, flo, hi, lo) <= 0 {
+                ans = m
+                l = m + 1
+            } else {
+                r = m - 1
+            }
+        }
+        ans
+    }
+
+    // Iterative quicksort on parallel (hi, lo, val) arrays (zero recursion stack overflow!).
+    fn sort_triples(ks_hi: Vec[Int], ks_lo: Vec[Int], vs: Vec[Int], n: Int) {
+        if n <= 1 { return }
+        // O(N) fast-path: skip quicksort when keys are already monotonic (e.g. sequential IDs)
+        let mut already_sorted = true
+        for ci in 1..n {
+            if key128_cmp(ks_hi[ci - 1], ks_lo[ci - 1], ks_hi[ci], ks_lo[ci]) > 0 {
+                already_sorted = false
+                break
+            }
+        }
+        if already_sorted { return }
+        let mut stack_l: List[Int] = List.new()
+        let mut stack_r: List[Int] = List.new()
+        stack_l.push(0)
+        stack_r.push(n - 1)
+        while stack_l.len() > 0 {
+            let last = stack_l.len() - 1
+            let lo = stack_l[last]
+            let hi = stack_r[last]
+            let _ = stack_l.pop()
+            let _ = stack_r.pop()
+            if hi - lo <= 16 {
+                // Insertion sort for small subarrays
+                for i in (lo + 1)..(hi + 1) {
+                    let khi = ks_hi[i]
+                    let klo = ks_lo[i]
+                    let kv = vs[i]
+                    let mut j = i - 1
+                    while j >= lo && key128_cmp(ks_hi[j], ks_lo[j], khi, klo) > 0 {
+                        ks_hi[j + 1] = ks_hi[j]
+                        ks_lo[j + 1] = ks_lo[j]
+                        vs[j + 1] = vs[j]
+                        j -= 1
+                    }
+                    ks_hi[j + 1] = khi
+                    ks_lo[j + 1] = klo
+                    vs[j + 1] = kv
+                }
+                continue
+            }
+            let mid = lo + ((hi - lo) >> 1)
+            let phi = ks_hi[mid]
+            let plo = ks_lo[mid]
+            let mut i = lo
+            let mut j = hi
+            while i <= j {
+                while key128_cmp(ks_hi[i], ks_lo[i], phi, plo) < 0 { i += 1 }
+                while key128_cmp(ks_hi[j], ks_lo[j], phi, plo) > 0 { j -= 1 }
+                if i <= j {
+                    let th = ks_hi[i]; ks_hi[i] = ks_hi[j]; ks_hi[j] = th
+                    let tl = ks_lo[i]; ks_lo[i] = ks_lo[j]; ks_lo[j] = tl
+                    let tv = vs[i]; vs[i] = vs[j]; vs[j] = tv
+                    i += 1
+                    j -= 1
+                }
+            }
+            if lo < j {
+                stack_l.push(lo)
+                stack_r.push(j)
+            }
+            if i < hi {
+                stack_l.push(i)
+                stack_r.push(hi)
+            }
+        }
+    }
+
+    // Write sorted entries as 16 KiB data blocks + fence index + Bloom filter -> MapRun.
+    fn write_sorted_run(self, inout disk: storage.DiskStorage, tier: Int,
+                        ks_hi: Vec[Int], ks_lo: Vec[Int], vs: Vec[Int], n: Int) -> MapRun {
+        let mut f_hi: Vec[Int] = Vec.new()
+        let mut f_lo: Vec[Int] = Vec.new()
+        let mut f_off: Vec[Int] = Vec.new()
+        let mut f_clo: Vec[Int] = Vec.new()
+        let mut f_chi: Vec[Int] = Vec.new()
+
+        // Size Bloom filter to ~10 bits/key (1 block = 130,560 bits -> ~13k keys/block, max 680 blocks)
+        let mut n_bloom = (n * 10 + BLOOM_BITS_PER_BLOCK - 1) / BLOOM_BITS_PER_BLOCK
+        if n_bloom < 1 { n_bloom = 1 }
+        if n_bloom > 680 { n_bloom = 680 }
+        let mut bloom_slabs: Vec[bytes.ByteSlab] = Vec.with_cap(n_bloom)
+        for _ in 0..n_bloom {
+            let bs = bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+            bs.zero(0, storage.GRID_BLOCK_SIZE)
+            bloom_slabs.push(bs)
+        }
+
+        let mut pos = 0
+        let mut bcount = 0
+        let mut run_hlo = 0
+        let mut run_hhi = 0
+        while pos < n {
+            let take = if n - pos > MAP_ENTRIES_PER_BLOCK { MAP_ENTRIES_PER_BLOCK } else { n - pos }
+            self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for j in 0..take {
+                let idx = pos + j
+                let khi = ks_hi[idx]
+                let klo = ks_lo[idx]
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * MAP_ENTRY_SIZE
+                self.work_slab.set_u64_le(eo, khi)
+                self.work_slab.set_u64_le(eo + 8, klo)
+                self.work_slab.set_u64_le(eo + 16, vs[idx])
+
+                let h1 = mix_u128(klo, khi)
+                let h2 = mix_u128_b(klo, khi)
+                let bidx = if n_bloom == 1 { 0 } else { (h1 & 0x7FFFFFFFFFFFFFFF) % n_bloom }
+                let bsl = bloom_slabs[bidx]
+                for k in 0..3 {
+                    let bit = ((h1.wrapping_add(k.wrapping_mul(h2))) & 0x7FFFFFFFFFFFFFFF) % BLOOM_BITS_PER_BLOCK
+                    let byte_idx = storage.GRID_BLOCK_HEADER_SIZE + (bit >> 3)
+                    let cur = bsl.get_u8(byte_idx)
+                    bsl.set_u8(byte_idx, cur | (1 << (bit & 7)))
+                }
+            }
+            let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                self.work_slab, storage.BLOCK_KIND_LSM_DATA, bcount, take, 0, 0
+            )
+            run_hlo = run_hlo ^ ch_lo
+            run_hhi = run_hhi ^ ch_hi
+            let (doff, dclo, dchi) = disk.write_grid_block(
+                storage.BLOCK_KIND_LSM_DATA, bcount, take, 0, 0, self.work_slab
+            )
+            f_hi.push(ks_hi[pos])
+            f_lo.push(ks_lo[pos])
+            f_off.push(doff)
+            f_clo.push(dclo)
+            f_chi.push(dchi)
+            pos += take
+            bcount += 1
+        }
+
+        // Write Bloom filter block(s)
+        let mut bloom_root_off = 0
+        let mut bloom_root_clo = 0
+        let mut bloom_root_chi = 0
+        if n_bloom == 1 {
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, 0, 1, 0, 0, bloom_slabs[0])
+            bloom_root_off = bo; bloom_root_clo = bc1; bloom_root_chi = bc2
+        } else {
+            self.bloom_slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for bi in 0..n_bloom {
+                let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, bi, 1, 0, 0, bloom_slabs[bi])
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + bi * 24
+                self.bloom_slab.set_u64_le(eo, bo)
+                self.bloom_slab.set_u64_le(eo + 8, bc1)
+                self.bloom_slab.set_u64_le(eo + 16, bc2)
+            }
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, 0, n_bloom, 0, 0, self.bloom_slab)
+            bloom_root_off = bo; bloom_root_clo = bc1; bloom_root_chi = bc2
+        }
+
+        // Write 1-level or 2-level fence index
+        let (idx_levels, idx_off, idx_clo, idx_chi, idx_cnt) =
+            LsmMap.write_fence_tree(self.idx_slab, inout disk, f_hi, f_lo, f_off, f_clo, f_chi)
+
+        MapRun {
+            tier: tier,
+            entry_count: n,
+            data_blocks: bcount,
+            min_hi: ks_hi[0],
+            min_lo: ks_lo[0],
+            max_hi: ks_hi[n - 1],
+            max_lo: ks_lo[n - 1],
+            idx_levels: idx_levels,
+            idx_off: idx_off,
+            idx_clo: idx_clo,
+            idx_chi: idx_chi,
+            idx_count: idx_cnt,
+            bloom_off: bloom_root_off,
+            bloom_clo: bloom_root_clo,
+            bloom_chi: bloom_root_chi,
+            bloom_blocks: n_bloom,
+            content_lo: run_hlo,
+            content_hi: run_hhi
+        }
+    }
+
+    fn write_fence_tree(slab: bytes.ByteSlab, inout disk: storage.DiskStorage,
+                        f_hi: Vec[Int], f_lo: Vec[Int], f_off: Vec[Int],
+                        f_clo: Vec[Int], f_chi: Vec[Int]) -> (Int, Int, Int, Int, Int) {
+        let nf = f_off.len()
+        if nf <= FENCES_PER_BLOCK {
+            slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for i in 0..nf {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                slab.set_u64_le(eo, f_hi[i])
+                slab.set_u64_le(eo + 8, f_lo[i])
+                slab.set_u64_le(eo + 16, f_off[i])
+                slab.set_u64_le(eo + 24, f_clo[i])
+                slab.set_u64_le(eo + 32, f_chi[i])
+            }
+            let (ioff, iclo, ichi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, 0, nf, 0, 0, slab)
+            return (1, ioff, iclo, ichi, nf)
+        }
+        // 2-level index: leaf index blocks + 1 super-index block (handles up to 166,464 data blocks = 113M entries/run!)
+        let mut s_hi: Vec[Int] = Vec.new()
+        let mut s_lo: Vec[Int] = Vec.new()
+        let mut s_off: Vec[Int] = Vec.new()
+        let mut s_clo: Vec[Int] = Vec.new()
+        let mut s_chi: Vec[Int] = Vec.new()
+        let mut pos = 0
+        let mut li = 0
+        while pos < nf {
+            let take = if nf - pos > FENCES_PER_BLOCK { FENCES_PER_BLOCK } else { nf - pos }
+            slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for j in 0..take {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                slab.set_u64_le(eo, f_hi[pos + j])
+                slab.set_u64_le(eo + 8, f_lo[pos + j])
+                slab.set_u64_le(eo + 16, f_off[pos + j])
+                slab.set_u64_le(eo + 24, f_clo[pos + j])
+                slab.set_u64_le(eo + 32, f_chi[pos + j])
+            }
+            let (loff, lclo, lchi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, li, take, 0, 0, slab)
+            s_hi.push(f_hi[pos])
+            s_lo.push(f_lo[pos])
+            s_off.push(loff)
+            s_clo.push(lclo)
+            s_chi.push(lchi)
+            pos += take
+            li += 1
+        }
+        let ns = s_off.len()
+        slab.zero(0, storage.GRID_BLOCK_SIZE)
+        for i in 0..ns {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+            slab.set_u64_le(eo, s_hi[i])
+            slab.set_u64_le(eo + 8, s_lo[i])
+            slab.set_u64_le(eo + 16, s_off[i])
+            slab.set_u64_le(eo + 24, s_clo[i])
+            slab.set_u64_le(eo + 32, s_chi[i])
+        }
+        let (soff, sclo, schi) = disk.write_grid_block(storage.BLOCK_KIND_LSM_INDEX, 0, ns, 0, 0, slab)
+        (2, soff, sclo, schi, ns)
+    }
+
+    // Reclaim every Grid block owned by a superseded MapRun (deferred until SuperBlock commit!).
+    fn free_run_blocks(inout disk: storage.DiskStorage, run: MapRun) {
+        if run.idx_levels == 1 {
+            let islot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+            let mut offs: List[Int] = List.new()
+            for i in 0..run.idx_count {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                offs.push(disk.cache.get_u64_le(islot, eo + 16))
+            }
+            for o in offs { disk.defer_free_block(o) }
+            disk.defer_free_block(run.idx_off)
+        } else if run.idx_levels == 2 {
+            let sslot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+            let mut loffs: List[Int] = List.new()
+            let mut lclos: List[Int] = List.new()
+            let mut lchis: List[Int] = List.new()
+            for i in 0..run.idx_count {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                loffs.push(disk.cache.get_u64_le(sslot, eo + 16))
+                lclos.push(disk.cache.get_u64_le(sslot, eo + 24))
+                lchis.push(disk.cache.get_u64_le(sslot, eo + 32))
+            }
+            for li in 0..loffs.len() {
+                let lslot = disk.ensure_grid_block(loffs[li], lclos[li], lchis[li])
+                let lcnt = disk.cache.get_u32_le(lslot, 28)
+                let mut doffs: List[Int] = List.new()
+                for j in 0..lcnt {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                    doffs.push(disk.cache.get_u64_le(lslot, eo + 16))
+                }
+                for o in doffs { disk.defer_free_block(o) }
+                disk.defer_free_block(loffs[li])
+            }
+            disk.defer_free_block(run.idx_off)
+        }
+        if run.bloom_off > 0 {
+            if run.bloom_blocks > 1 {
+                let dslot = disk.ensure_grid_block(run.bloom_off, run.bloom_clo, run.bloom_chi)
+                let mut boffs: List[Int] = List.new()
+                for bi in 0..run.bloom_blocks {
+                    boffs.push(disk.cache.get_u64_le(dslot, storage.GRID_BLOCK_HEADER_SIZE + bi * 24))
+                }
+                for o in boffs { disk.defer_free_block(o) }
+            }
+            disk.defer_free_block(run.bloom_off)
+        }
+    }
+
+    // Collect all data block pointers (off, clo, chi) of a MapRun for streaming k-way merge.
+    fn collect_run_data_blocks(inout disk: storage.DiskStorage, run: MapRun) -> (Vec[Int], Vec[Int], Vec[Int]) {
+        let mut doffs: Vec[Int] = Vec.with_cap(run.data_blocks)
+        let mut dclos: Vec[Int] = Vec.with_cap(run.data_blocks)
+        let mut dchis: Vec[Int] = Vec.with_cap(run.data_blocks)
+        if run.idx_levels == 1 {
+            let islot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+            for i in 0..run.idx_count {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                doffs.push(disk.cache.get_u64_le(islot, eo + 16))
+                dclos.push(disk.cache.get_u64_le(islot, eo + 24))
+                dchis.push(disk.cache.get_u64_le(islot, eo + 32))
+            }
+            return (doffs, dclos, dchis)
+        }
+        let sslot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+        let mut loffs: List[Int] = List.new()
+        let mut lclos: List[Int] = List.new()
+        let mut lchis: List[Int] = List.new()
+        for i in 0..run.idx_count {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+            loffs.push(disk.cache.get_u64_le(sslot, eo + 16))
+            lclos.push(disk.cache.get_u64_le(sslot, eo + 24))
+            lchis.push(disk.cache.get_u64_le(sslot, eo + 32))
+        }
+        for li in 0..loffs.len() {
+            let lslot = disk.ensure_grid_block(loffs[li], lclos[li], lchis[li])
+            let lcnt = disk.cache.get_u32_le(lslot, 28)
+            for j in 0..lcnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                doffs.push(disk.cache.get_u64_le(lslot, eo + 16))
+                dclos.push(disk.cache.get_u64_le(lslot, eo + 24))
+                dchis.push(disk.cache.get_u64_le(lslot, eo + 32))
+            }
+        }
+        (doffs, dclos, dchis)
+    }
+
+    // Flush active memtable to a new Tier-0 disk run and trigger streaming compaction if needed.
+    pub fn flush_memtable(mut self, inout disk: storage.DiskStorage, compact_sync: Bool) {
+        let kn = self.mem_keys_lo.len()
+        if kn == 0 { return }
+        let mut ks_hi: Vec[Int] = Vec.with_cap(kn)
+        let mut ks_lo: Vec[Int] = Vec.with_cap(kn)
+        let mut vs: Vec[Int] = Vec.with_cap(kn)
+        for i in 0..kn {
+            let lo = self.mem_keys_lo[i]
+            let hi = self.mem_keys_hi[i]
+            let v = self.mem.get(lo, hi)
+            if v != LSM_NOT_FOUND {
+                // CRITICAL P0-1 FIX: Remove on first extraction so duplicate keys in `mem_keys_*`
+                // (e.g. after `remove_mem_only` + reinsert on linked rollback) NEVER emit duplicates!
+                let _ = self.mem.remove(lo, hi)
+                ks_hi.push(hi)
+                ks_lo.push(lo)
+                vs.push(v)
+            }
+        }
+        self.mem.clear()
+        self.mem_keys_lo.clear()
+        self.mem_keys_hi.clear()
+        self.mem_count = 0
+
+        let n = vs.len()
+        if n == 0 { return }
+        LsmMap.sort_triples(ks_hi, ks_lo, vs, n)
+        let new_run = self.write_sorted_run(inout disk, 0, ks_hi, ks_lo, vs, n)
+        // Prepend newest run at index 0 (keeps runs ordered newest-to-oldest!)
+        let old_len = self.runs.len()
+        self.runs.push(new_run)
+        let mut i = old_len
+        while i > 0 {
+            self.runs[i] = self.runs[i - 1]
+            i -= 1
+        }
+        self.runs[0] = new_run
+        if compact_sync {
+            let _ = self.step_compact(inout disk, 0)
+        }
+    }
+
+    pub fn abort_compact(mut self, inout disk: storage.DiskStorage) {
+        self.merge.abort_blocks(inout disk)
+    }
+
+    pub fn needs_compact(self) -> Bool {
+        if self.merge.active { return true }
+        for tier in 0..8 {
+            let mut run_cnt = 0
+            let mut sum_entries = 0
+            for i in 0..self.runs.len() {
+                if self.runs[i].tier == tier && sum_entries + self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                    run_cnt += 1
+                    sum_entries += self.runs[i].entry_count
+                } else {
+                    if run_cnt >= COMPACT_FANOUT { return true }
+                    run_cnt = 0; sum_entries = 0
+                    if self.runs[i].tier == tier && self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                        run_cnt = 1
+                        sum_entries = self.runs[i].entry_count
+                    }
+                }
+            }
+            if run_cnt >= COMPACT_FANOUT { return true }
+        }
+        false
+    }
+
+    // P1-3C FIX: Strictly bounded 6-stage incremental k-way merge compaction (`max_entries == 0` runs
+    // to completion; `max_entries > 0` yields `rep.core.lock()` every <= 32 blocks or <= 16,384 entries
+    // across input collection, Bloom allocation/writes, k-way merge, fence tree, and old-run reclamation!).
+    pub fn step_compact(mut self, inout disk: storage.DiskStorage, max_entries: Int) -> Bool {
+        while true {
+            if !self.merge.active {
+                let mut found_tier = -1
+                let mut chosen: Vec[Int] = Vec.new()
+                for tier in 0..8 {
+                    let mut idxs: Vec[Int] = Vec.new()
+                    let mut sum_entries = 0
+                    for i in 0..self.runs.len() {
+                        if self.runs[i].tier == tier && sum_entries + self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                            idxs.push(i)
+                            sum_entries += self.runs[i].entry_count
+                        } else {
+                            if idxs.len() >= COMPACT_FANOUT { break }
+                            idxs.clear()
+                            sum_entries = 0
+                            if self.runs[i].tier == tier && self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                                idxs.push(i)
+                                sum_entries = self.runs[i].entry_count
+                            }
+                        }
+                    }
+                    if idxs.len() >= COMPACT_FANOUT {
+                        found_tier = tier
+                        chosen = idxs
+                        break
+                    }
+                }
+                if found_tier < 0 { return true }
+                let k = chosen.len()
+                self.merge.reset()
+                self.merge.active = true
+                self.merge.stage = 0
+                self.merge.out_tier = found_tier + 1
+                self.merge.drop_tombstones = (chosen[k - 1] == self.runs.len() - 1)
+                let mut est_entries = 0
+                for s in 0..k {
+                    self.merge.idxs.push(chosen[s])
+                    est_entries += self.runs[chosen[s]].entry_count
+                }
+                let mut nb_bl = (est_entries * 10 + BLOOM_BITS_PER_BLOCK - 1) / BLOOM_BITS_PER_BLOCK
+                if nb_bl < 1 { nb_bl = 1 }
+                if nb_bl > 680 { nb_bl = 680 }
+                self.merge.n_bloom = nb_bl
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+            }
+
+            let k = self.merge.idxs.len()
+            let n_bloom = self.merge.n_bloom
+            if self.merge.stage == 10 {
+                // Sliced memtable extraction (<= 16,384 entries/slice) for multi-node!
+                let kn = self.mem_keys_lo.len()
+                let end_i = if max_entries <= 0 || (kn - self.merge.sub_i) <= max_entries { kn } else { self.merge.sub_i + max_entries }
+                for i in self.merge.sub_i..end_i {
+                    let lo = self.mem_keys_lo[i]
+                    let hi = self.mem_keys_hi[i]
+                    let v = self.mem.get(lo, hi)
+                    if v != LSM_NOT_FOUND {
+                        let _ = self.mem.remove(lo, hi)
+                        let prev_n = self.merge.fl_a.len()
+                        if self.merge.fl_sorted && prev_n > 0 &&
+                           key128_cmp(self.merge.fl_a[prev_n - 1], self.merge.fl_b[prev_n - 1], hi, lo) > 0 {
+                            self.merge.fl_sorted = false
+                        }
+                        self.merge.fl_a.push(hi)
+                        self.merge.fl_b.push(lo)
+                        self.merge.fl_v.push(v)
+                    }
+                }
+                self.merge.sub_i = end_i
+                if end_i < kn { return false }
+                self.mem = u128.Hash128.new()
+                self.mem_keys_lo.clear()
+                self.mem_keys_hi.clear()
+                self.mem_count = 0
+                let n = self.merge.fl_v.len()
+                if n == 0 {
+                    self.merge.reset()
+                    return !self.needs_compact()
+                }
+                let mut nb_bl = (n * 10 + BLOOM_BITS_PER_BLOCK - 1) / BLOOM_BITS_PER_BLOCK
+                if nb_bl < 1 { nb_bl = 1 }
+                if nb_bl > 680 { nb_bl = 680 }
+                self.merge.n_bloom = nb_bl
+                self.merge.fl_w = 1; self.merge.fl_pos = 0; self.merge.fl_mout = -1; self.merge.fl_mcopy = -1
+                self.merge.stage = if self.merge.fl_sorted { 12 } else { 11 }
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 11 {
+                if !self.merge.step_sort_triples(true, max_entries) { return false }
+                self.merge.stage = 12
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 12 {
+                let mut made = 0
+                while self.merge.bloom_slabs.len() < n_bloom && (max_entries <= 0 || made < 32) {
+                    let bs = bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+                    bs.zero(0, storage.GRID_BLOCK_SIZE)
+                    self.merge.bloom_slabs.push(bs)
+                    made += 1
+                }
+                if self.merge.bloom_slabs.len() < n_bloom { return false }
+                let n = self.merge.fl_v.len()
+                self.merge.total_out = n
+                if self.merge.fl_from_tmp {
+                    self.merge.min_a = self.merge.fl_ta[0]; self.merge.min_b = self.merge.fl_tb[0]
+                    self.merge.max_a = self.merge.fl_ta[n - 1]; self.merge.max_b = self.merge.fl_tb[n - 1]
+                } else {
+                    self.merge.min_a = self.merge.fl_a[0]; self.merge.min_b = self.merge.fl_b[0]
+                    self.merge.max_a = self.merge.fl_a[n - 1]; self.merge.max_b = self.merge.fl_b[n - 1]
+                }
+                self.merge.sub_i = 0
+                self.merge.out_blks = 0
+                self.merge.stage = 13
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 13 {
+                // Write <= 32 Tier-0 data blocks per slice + populate Bloom slabs (zero copy-back!)
+                let n = self.merge.fl_v.len()
+                let use_tmp = self.merge.fl_from_tmp
+                let mut blks = 0
+                while self.merge.sub_i < n && (max_entries <= 0 || blks < 32) {
+                    let pos = self.merge.sub_i
+                    let take = if n - pos > MAP_ENTRIES_PER_BLOCK { MAP_ENTRIES_PER_BLOCK } else { n - pos }
+                    self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                    for j in 0..take {
+                        let khi = if use_tmp { self.merge.fl_ta[pos + j] } else { self.merge.fl_a[pos + j] }
+                        let klo = if use_tmp { self.merge.fl_tb[pos + j] } else { self.merge.fl_b[pos + j] }
+                        let kv = if use_tmp { self.merge.fl_tv[pos + j] } else { self.merge.fl_v[pos + j] }
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + j * MAP_ENTRY_SIZE
+                        self.work_slab.set_u64_le(eo, khi)
+                        self.work_slab.set_u64_le(eo + 8, klo)
+                        self.work_slab.set_u64_le(eo + 16, kv)
+                        let h1 = mix_u128(klo, khi)
+                        let h2 = mix_u128_b(klo, khi)
+                        let bidx = if n_bloom == 1 { 0 } else { (h1 & 0x7FFFFFFFFFFFFFFF) % n_bloom }
+                        let bsl = self.merge.bloom_slabs[bidx]
+                        for pk in 0..3 {
+                            let bit = ((h1.wrapping_add(pk.wrapping_mul(h2))) & 0x7FFFFFFFFFFFFFFF) % BLOOM_BITS_PER_BLOCK
+                            let byte_idx = storage.GRID_BLOCK_HEADER_SIZE + (bit >> 3)
+                            bsl.set_u8(byte_idx, bsl.get_u8(byte_idx) | (1 << (bit & 7)))
+                        }
+                    }
+                    let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                        self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, take, 0, 0
+                    )
+                    self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                    self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                    let (doff, dclo, dchi) = disk.write_grid_block(
+                        storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, take, 0, 0, self.work_slab
+                    )
+                    let fa = if use_tmp { self.merge.fl_ta[pos] } else { self.merge.fl_a[pos] }
+                    let fb = if use_tmp { self.merge.fl_tb[pos] } else { self.merge.fl_b[pos] }
+                    self.merge.f_a.push(fa); self.merge.f_b.push(fb)
+                    self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                    self.merge.sub_i = pos + take
+                    self.merge.out_blks += 1
+                    blks += 1
+                }
+                if self.merge.sub_i < n { return false }
+                self.merge.fl_a.clear(); self.merge.fl_b.clear(); self.merge.fl_v.clear()
+                self.merge.fl_ta.clear(); self.merge.fl_tb.clear(); self.merge.fl_tv.clear()
+                self.merge.sub_i = 0
+                self.merge.stage = 3
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 0 {
+                // Stage 0: Collect input data block descriptors in <= 32 index-block slices!
+                let r = self.runs[self.merge.idxs[self.merge.sub_s]]
+                if !self.merge.step_collect_run(inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count, max_entries) {
+                    return false
+                }
+                self.merge.sub_s += 1
+                self.merge.sub_i = 0
+                if self.merge.sub_s < k {
+                    if max_entries > 0 { return false }
+                    continue
+                }
+                self.merge.stage = 1
+                self.merge.sub_i = 0
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 1 {
+                // Stage 1: Allocate <= 32 Bloom slabs per slice
+                let mut made = 0
+                while self.merge.bloom_slabs.len() < n_bloom && (max_entries <= 0 || made < 32) {
+                    let bs = bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+                    bs.zero(0, storage.GRID_BLOCK_SIZE)
+                    self.merge.bloom_slabs.push(bs)
+                    made += 1
+                }
+                if self.merge.bloom_slabs.len() < n_bloom { return false }
+                self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                self.merge.stage = 2
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 2 {
+                let drop_tomb = self.merge.drop_tombstones
+                let mut processed = 0
+                let mut finished_merge = false
+                let r_dslot: Vec[Int] = Vec.filled(k, -1)
+                while max_entries <= 0 || processed < max_entries {
+                    let mut best = -1
+                    for s in 0..k {
+                        if self.merge.r_active[s] == 0 { continue }
+                        if best < 0 || key128_cmp(self.merge.r_cur_a[s], self.merge.r_cur_b[s],
+                                                  self.merge.r_cur_a[best], self.merge.r_cur_b[best]) < 0 {
+                            best = s
+                        }
+                    }
+                    if best < 0 { finished_merge = true; break }
+                    let win_hi = self.merge.r_cur_a[best]
+                    let win_lo = self.merge.r_cur_b[best]
+                    let win_val = self.merge.r_cur_v[best]
+                    for s in best..k {
+                        while self.merge.r_active[s] == 1 &&
+                              self.merge.r_cur_a[s] == win_hi && self.merge.r_cur_b[s] == win_lo {
+                            processed += 1
+                            self.merge.r_pos[s] = self.merge.r_pos[s] + 1
+                            if self.merge.r_pos[s] < self.merge.r_cnt[s] {
+                                let mut dslot = r_dslot[s]
+                                if dslot < 0 {
+                                    let bi = self.merge.r_blk[s]
+                                    dslot = disk.ensure_grid_block(self.merge.all_doffs[bi], self.merge.all_dclos[bi], self.merge.all_dchis[bi])
+                                    for j in 0..k { if r_dslot[j] == dslot { r_dslot[j] = -1 } }
+                                    r_dslot[s] = dslot
+                                }
+                                let eo = storage.GRID_BLOCK_HEADER_SIZE + self.merge.r_pos[s] * MAP_ENTRY_SIZE
+                                self.merge.r_cur_a[s] = disk.cache.get_u64_le(dslot, eo)
+                                self.merge.r_cur_b[s] = disk.cache.get_u64_le(dslot, eo + 8)
+                                self.merge.r_cur_v[s] = disk.cache.get_u64_le(dslot, eo + 16)
+                            } else {
+                                self.merge.r_blk[s] = self.merge.r_blk[s] + 1
+                                self.merge.r_pos[s] = 0
+                                r_dslot[s] = -1
+                                if self.merge.r_blk[s] < self.merge.r_end[s] {
+                                    let bi = self.merge.r_blk[s]
+                                    let dslot = disk.ensure_grid_block(self.merge.all_doffs[bi], self.merge.all_dclos[bi], self.merge.all_dchis[bi])
+                                    for j in 0..k { if r_dslot[j] == dslot { r_dslot[j] = -1 } }
+                                    r_dslot[s] = dslot
+                                    self.merge.r_cnt[s] = disk.cache.get_u32_le(dslot, 28)
+                                    let eo = storage.GRID_BLOCK_HEADER_SIZE
+                                    self.merge.r_cur_a[s] = disk.cache.get_u64_le(dslot, eo)
+                                    self.merge.r_cur_b[s] = disk.cache.get_u64_le(dslot, eo + 8)
+                                    self.merge.r_cur_v[s] = disk.cache.get_u64_le(dslot, eo + 16)
+                                } else {
+                                    self.merge.r_active[s] = 0
+                                }
+                            }
+                        }
+                    }
+                    if drop_tomb && win_val == LSM_TOMBSTONE { continue }
+                    if self.merge.total_out == 0 {
+                        self.merge.min_a = win_hi; self.merge.min_b = win_lo
+                    }
+                    self.merge.max_a = win_hi; self.merge.max_b = win_lo
+                    if self.merge.out_in_blk == 0 {
+                        self.merge.blk_fa = win_hi; self.merge.blk_fb = win_lo
+                    }
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + self.merge.out_in_blk * MAP_ENTRY_SIZE
+                    self.work_slab.set_u64_le(eo, win_hi)
+                    self.work_slab.set_u64_le(eo + 8, win_lo)
+                    self.work_slab.set_u64_le(eo + 16, win_val)
+                    self.merge.out_in_blk += 1
+                    self.merge.total_out += 1
+                    let h1 = mix_u128(win_lo, win_hi)
+                    let h2 = mix_u128_b(win_lo, win_hi)
+                    let bidx = if n_bloom == 1 { 0 } else { (h1 & 0x7FFFFFFFFFFFFFFF) % n_bloom }
+                    let bsl = self.merge.bloom_slabs[bidx]
+                    for pk in 0..3 {
+                        let bit = ((h1.wrapping_add(pk.wrapping_mul(h2))) & 0x7FFFFFFFFFFFFFFF) % BLOOM_BITS_PER_BLOCK
+                        let byte_idx = storage.GRID_BLOCK_HEADER_SIZE + (bit >> 3)
+                        bsl.set_u8(byte_idx, bsl.get_u8(byte_idx) | (1 << (bit & 7)))
+                    }
+                    if self.merge.out_in_blk == MAP_ENTRIES_PER_BLOCK {
+                        let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                            self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0
+                        )
+                        self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                        self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                        let (doff, dclo, dchi) = disk.write_grid_block(
+                            storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0, self.work_slab
+                        )
+                        for j in 0..k { r_dslot[j] = -1 }
+                        self.merge.f_a.push(self.merge.blk_fa); self.merge.f_b.push(self.merge.blk_fb)
+                        self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                        self.merge.out_blks += 1
+                        self.merge.out_in_blk = 0
+                        self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                    }
+                }
+                if !finished_merge { return false }
+                if self.merge.total_out > 0 && self.merge.out_in_blk > 0 {
+                    let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                        self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0
+                    )
+                    self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                    self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                    let (doff, dclo, dchi) = disk.write_grid_block(
+                        storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0, self.work_slab
+                    )
+                    self.merge.f_a.push(self.merge.blk_fa); self.merge.f_b.push(self.merge.blk_fb)
+                    self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                    self.merge.out_blks += 1
+                    self.merge.out_in_blk = 0
+                }
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+                self.merge.stage = if self.merge.total_out > 0 { 3 } else { 5 }
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 3 {
+                // Stage 3: Write Bloom blocks in <= 32 block slices!
+                if n_bloom == 1 {
+                    let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, 0, 1, 0, 0, self.merge.bloom_slabs[0])
+                    self.merge.out_bloom_off = bo; self.merge.out_bloom_clo = bc1; self.merge.out_bloom_chi = bc2
+                } else {
+                    if self.merge.sub_i == 0 {
+                        self.bloom_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                    }
+                    let mut blks = 0
+                    while self.merge.sub_i < n_bloom && (max_entries <= 0 || blks < 32) {
+                        let bi = self.merge.sub_i
+                        let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, bi, 1, 0, 0, self.merge.bloom_slabs[bi])
+                        self.merge.out_bloom_offs.push(bo)
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + bi * 24
+                        self.bloom_slab.set_u64_le(eo, bo)
+                        self.bloom_slab.set_u64_le(eo + 8, bc1)
+                        self.bloom_slab.set_u64_le(eo + 16, bc2)
+                        self.merge.sub_i += 1
+                        blks += 1
+                    }
+                    if self.merge.sub_i < n_bloom || (max_entries > 0 && blks >= 32) { return false }
+                    let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, 0, n_bloom, 0, 0, self.bloom_slab)
+                    self.merge.out_bloom_off = bo; self.merge.out_bloom_clo = bc1; self.merge.out_bloom_chi = bc2
+                }
+                self.merge.bloom_slabs.clear()
+                self.merge.sub_i = 0
+                self.merge.stage = 4
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 4 {
+                // Stage 4: Write L1/L2 fence tree in <= 32 index-block slices!
+                if !self.merge.step_write_fence(self.idx_slab, inout disk, max_entries) {
+                    return false
+                }
+                if self.merge.is_flush {
+                    let new_run = MapRun {
+                        tier: 0, entry_count: self.merge.total_out, data_blocks: self.merge.out_blks,
+                        min_hi: self.merge.min_a, min_lo: self.merge.min_b,
+                        max_hi: self.merge.max_a, max_lo: self.merge.max_b,
+                        idx_levels: self.merge.out_idx_lvls, idx_off: self.merge.out_idx_off,
+                        idx_clo: self.merge.out_idx_clo, idx_chi: self.merge.out_idx_chi, idx_count: self.merge.out_idx_cnt,
+                        bloom_off: self.merge.out_bloom_off, bloom_clo: self.merge.out_bloom_clo,
+                        bloom_chi: self.merge.out_bloom_chi, bloom_blocks: n_bloom,
+                        content_lo: self.merge.run_hlo, content_hi: self.merge.run_hhi
+                    }
+                    let old_len = self.runs.len()
+                    self.runs.push(new_run)
+                    let mut ri = old_len
+                    while ri > 0 {
+                        self.runs[ri] = self.runs[ri - 1]
+                        ri -= 1
+                    }
+                    self.runs[0] = new_run
+                    self.merge.reset()
+                    if max_entries > 0 { return !self.needs_compact() }
+                    continue
+                }
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+                self.merge.stage = 5
+                if max_entries > 0 { return false }
+                continue
+            }
+            // Stage 5: Reclaim superseded runs in <= 32 index/bloom-block slices, then swap `self.runs`!
+            if self.merge.sub_s < k {
+                let r = self.runs[self.merge.idxs[self.merge.sub_s]]
+                if !self.merge.step_free_run(
+                    inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count,
+                    r.bloom_off, r.bloom_clo, r.bloom_chi, r.bloom_blocks, max_entries
+                ) {
+                    return false
+                }
+                self.merge.sub_s += 1
+                self.merge.sub_i = 0
+                if self.merge.sub_s < k && max_entries > 0 { return false }
+                if self.merge.sub_s < k { continue }
+            }
+            let merged = MapRun {
+                tier: self.merge.out_tier, entry_count: self.merge.total_out, data_blocks: self.merge.out_blks,
+                min_hi: self.merge.min_a, min_lo: self.merge.min_b,
+                max_hi: self.merge.max_a, max_lo: self.merge.max_b,
+                idx_levels: self.merge.out_idx_lvls, idx_off: self.merge.out_idx_off,
+                idx_clo: self.merge.out_idx_clo, idx_chi: self.merge.out_idx_chi, idx_count: self.merge.out_idx_cnt,
+                bloom_off: self.merge.out_bloom_off, bloom_clo: self.merge.out_bloom_clo,
+                bloom_chi: self.merge.out_bloom_chi, bloom_blocks: if self.merge.total_out > 0 { n_bloom } else { 0 },
+                content_lo: self.merge.run_hlo, content_hi: self.merge.run_hhi
+            }
+            let mut next_runs: Vec[MapRun] = Vec.new()
+            let insert_pos = self.merge.idxs[0]
+            let mut inserted = false
+            for i in 0..self.runs.len() {
+                if i == insert_pos && merged.entry_count > 0 {
+                    next_runs.push(merged)
+                    inserted = true
+                }
+                let mut is_old = false
+                for j in 0..k {
+                    if self.merge.idxs[j] == i { is_old = true; break }
+                }
+                if !is_old {
+                    let r = self.runs[i]
+                    next_runs.push(MapRun {
+                        tier: r.tier, entry_count: r.entry_count, data_blocks: r.data_blocks,
+                        min_hi: r.min_hi, min_lo: r.min_lo, max_hi: r.max_hi, max_lo: r.max_lo,
+                        idx_levels: r.idx_levels, idx_off: r.idx_off, idx_clo: r.idx_clo,
+                        idx_chi: r.idx_chi, idx_count: r.idx_count,
+                        bloom_off: r.bloom_off, bloom_clo: r.bloom_clo,
+                        bloom_chi: r.bloom_chi, bloom_blocks: r.bloom_blocks,
+                        content_lo: r.content_lo, content_hi: r.content_hi
+                    })
+                }
+            }
+            if !inserted && merged.entry_count > 0 {
+                next_runs.push(merged)
+            }
+            self.runs = next_runs
+            self.merge.reset()
+            if max_entries > 0 {
+                return !self.needs_compact()
+            }
+        }
+        true
+    }
+
+    // Collect up to `max_n` MapRuns starting at `start_idx` for bounded incremental Phase 5 persistence.
+    pub fn collect_runs_slice(self, tree_id: Int, start_idx: Int, max_n: Int,
+                              out_tids: Vec[Int], out_runs: Vec[MapRun]) -> Int {
+        let n = self.runs.len()
+        let end_i = if max_n <= 0 || (n - start_idx) <= max_n { n } else { start_idx + max_n }
+        for i in start_idx..end_i {
+            let r = self.runs[i]
+            out_tids.push(tree_id)
+            out_runs.push(MapRun {
+                tier: r.tier, entry_count: r.entry_count, data_blocks: r.data_blocks,
+                min_hi: r.min_hi, min_lo: r.min_lo, max_hi: r.max_hi, max_lo: r.max_lo,
+                idx_levels: r.idx_levels, idx_off: r.idx_off, idx_clo: r.idx_clo,
+                idx_chi: r.idx_chi, idx_count: r.idx_count,
+                bloom_off: r.bloom_off, bloom_clo: r.bloom_clo,
+                bloom_chi: r.bloom_chi, bloom_blocks: r.bloom_blocks,
+                content_lo: r.content_lo, content_hi: r.content_hi
+            })
+        }
+        end_i
+    }
+
+    // Write an unbounded linked chain of 16 KiB MapRun descriptor blocks (107 runs/block -> never overflows!).
+    // Block payload: [next_off(8), next_clo(8), next_chi(8), entries: (tree_id(8) + MapRun(144)) * count].
+    pub fn write_run_chain(tmp: bytes.ByteSlab, inout disk: storage.DiskStorage,
+                           group_seq: Int, tids: Vec[Int], runs: Vec[MapRun],
+                           out_blocks: Vec[Int]) -> (Int, Int, Int) {
+        let per_blk = 107 // 64 + 24 + 107 * 152 = 16352 <= 16384
+        let total = runs.len()
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        if total == 0 {
+            tmp.zero(0, storage.GRID_BLOCK_SIZE)
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, group_seq, 0, 0, 0, tmp)
+            out_blocks.push(bo)
+            return (bo, bc1, bc2)
+        }
+        let mut head_off = 0; let mut head_clo = 0; let mut head_chi = 0
+        let mut pos = total
+        while pos > 0 {
+            let start = if pos > per_blk { pos - per_blk } else { 0 }
+            let cnt = pos - start
+            tmp.zero(0, storage.GRID_BLOCK_SIZE)
+            tmp.set_u64_le(b, head_off)
+            tmp.set_u64_le(b + 8, head_clo)
+            tmp.set_u64_le(b + 16, head_chi)
+            for j in 0..cnt {
+                let r = runs[start + j]
+                let eo = b + 24 + j * 152
+                tmp.set_u64_le(eo, tids[start + j])
+                tmp.set_u64_le(eo + 8, r.tier)
+                tmp.set_u64_le(eo + 16, r.entry_count)
+                tmp.set_u64_le(eo + 24, r.data_blocks)
+                tmp.set_u64_le(eo + 32, r.min_hi)
+                tmp.set_u64_le(eo + 40, r.min_lo)
+                tmp.set_u64_le(eo + 48, r.max_hi)
+                tmp.set_u64_le(eo + 56, r.max_lo)
+                tmp.set_u64_le(eo + 64, r.idx_levels)
+                tmp.set_u64_le(eo + 72, r.idx_off)
+                tmp.set_u64_le(eo + 80, r.idx_clo)
+                tmp.set_u64_le(eo + 88, r.idx_chi)
+                tmp.set_u64_le(eo + 96, r.idx_count)
+                tmp.set_u64_le(eo + 104, r.bloom_off)
+                tmp.set_u64_le(eo + 112, r.bloom_clo)
+                tmp.set_u64_le(eo + 120, r.bloom_chi)
+                tmp.set_u64_le(eo + 128, r.bloom_blocks)
+                tmp.set_u64_le(eo + 136, r.content_lo)
+                tmp.set_u64_le(eo + 144, r.content_hi)
+            }
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, group_seq, cnt, 0, 0, tmp)
+            out_blocks.push(bo)
+            head_off = bo; head_clo = bc1; head_chi = bc2
+            pos = start
+        }
+        (head_off, head_clo, head_chi)
+    }
+
+    pub fn decode_run_entry(disk: storage.DiskStorage, cslot: Int, eo: Int) -> MapRun {
+        MapRun {
+            tier: disk.cache.get_u64_le(cslot, eo + 8),
+            entry_count: disk.cache.get_u64_le(cslot, eo + 16),
+            data_blocks: disk.cache.get_u64_le(cslot, eo + 24),
+            min_hi: disk.cache.get_u64_le(cslot, eo + 32),
+            min_lo: disk.cache.get_u64_le(cslot, eo + 40),
+            max_hi: disk.cache.get_u64_le(cslot, eo + 48),
+            max_lo: disk.cache.get_u64_le(cslot, eo + 56),
+            idx_levels: disk.cache.get_u64_le(cslot, eo + 64),
+            idx_off: disk.cache.get_u64_le(cslot, eo + 72),
+            idx_clo: disk.cache.get_u64_le(cslot, eo + 80),
+            idx_chi: disk.cache.get_u64_le(cslot, eo + 88),
+            idx_count: disk.cache.get_u64_le(cslot, eo + 96),
+            bloom_off: disk.cache.get_u64_le(cslot, eo + 104),
+            bloom_clo: disk.cache.get_u64_le(cslot, eo + 112),
+            bloom_chi: disk.cache.get_u64_le(cslot, eo + 120),
+            bloom_blocks: disk.cache.get_u64_le(cslot, eo + 128),
+            content_lo: disk.cache.get_u64_le(cslot, eo + 136),
+            content_hi: disk.cache.get_u64_le(cslot, eo + 144)
+        }
+    }
+
+    // O(1)-RAM streaming integrity check of EVERY Grid block (Bloom dir/leaves, L2/L1 fences, data leaves)
+    // across all runs — used at cold startup before multi-node WAL replay!
+    pub fn verify_all_blocks(self, inout disk: storage.DiskStorage) -> Bool {
+        for r in 0..self.runs.len() {
+            let run = self.runs[r]
+            if run.bloom_off >= storage.ZONE_GRID_OFF && run.bloom_blocks > 0 {
+                let dslot = disk.try_ensure_grid_block(run.bloom_off, run.bloom_clo, run.bloom_chi)
+                if dslot < 0 { return false }
+                if run.bloom_blocks > 1 {
+                    let mut boffs: Vec[Int] = Vec.with_cap(run.bloom_blocks)
+                    let mut bclos: Vec[Int] = Vec.with_cap(run.bloom_blocks)
+                    let mut bchis: Vec[Int] = Vec.with_cap(run.bloom_blocks)
+                    for bi in 0..run.bloom_blocks {
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + bi * 24
+                        boffs.push(disk.cache.get_u64_le(dslot, eo))
+                        bclos.push(disk.cache.get_u64_le(dslot, eo + 8))
+                        bchis.push(disk.cache.get_u64_le(dslot, eo + 16))
+                    }
+                    for bi in 0..boffs.len() {
+                        if boffs[bi] >= storage.ZONE_GRID_OFF &&
+                           disk.try_ensure_grid_block(boffs[bi], bclos[bi], bchis[bi]) < 0 {
+                            return false
+                        }
+                    }
+                }
+            }
+            if run.idx_off >= storage.ZONE_GRID_OFF {
+                let islot = disk.try_ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+                if islot < 0 { return false }
+                let mut foffs: Vec[Int] = Vec.with_cap(run.idx_count)
+                let mut fclos: Vec[Int] = Vec.with_cap(run.idx_count)
+                let mut fchis: Vec[Int] = Vec.with_cap(run.idx_count)
+                for i in 0..run.idx_count {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                    foffs.push(disk.cache.get_u64_le(islot, eo + 16))
+                    fclos.push(disk.cache.get_u64_le(islot, eo + 24))
+                    fchis.push(disk.cache.get_u64_le(islot, eo + 32))
+                }
+                if run.idx_levels == 1 {
+                    for i in 0..foffs.len() {
+                        if foffs[i] >= storage.ZONE_GRID_OFF &&
+                           disk.try_ensure_grid_block(foffs[i], fclos[i], fchis[i]) < 0 {
+                            return false
+                        }
+                    }
+                } else {
+                    let mut doffs: Vec[Int] = Vec.new()
+                    let mut dclos: Vec[Int] = Vec.new()
+                    let mut dchis: Vec[Int] = Vec.new()
+                    for li in 0..foffs.len() {
+                        if foffs[li] >= storage.ZONE_GRID_OFF {
+                            let lslot = disk.try_ensure_grid_block(foffs[li], fclos[li], fchis[li])
+                            if lslot < 0 { return false }
+                            let lcnt = disk.cache.get_u32_le(lslot, 28)
+                            doffs.clear(); dclos.clear(); dchis.clear()
+                            for j in 0..lcnt {
+                                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                                doffs.push(disk.cache.get_u64_le(lslot, eo + 16))
+                                dclos.push(disk.cache.get_u64_le(lslot, eo + 24))
+                                dchis.push(disk.cache.get_u64_le(lslot, eo + 32))
+                            }
+                            for j in 0..doffs.len() {
+                                if doffs[j] >= storage.ZONE_GRID_OFF &&
+                                   disk.try_ensure_grid_block(doffs[j], dclos[j], dchis[j]) < 0 {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+// O(1)-RAM streaming scrubber step across one LSM run (Bloom dir/leaves, L2/L1 fences, data leaves).
+// Returns (doff, clo, chi, next_phase, next_l1, next_l2, run_done).
+pub fn scrub_run_step(inout disk: storage.DiskStorage,
+                      bloom_off: Int, bloom_clo: Int, bloom_chi: Int, bloom_blocks: Int,
+                      idx_levels: Int, idx_off: Int, idx_clo: Int, idx_chi: Int, idx_count: Int,
+                      phase: Int, l1: Int, l2: Int) -> (Int, Int, Int, Int, Int, Int, Bool) {
+    let mut ph = phase
+    if ph == 0 {
+        if bloom_off >= storage.ZONE_GRID_OFF && bloom_blocks > 0 {
+            let nph = if bloom_blocks > 1 { 1 } else { 2 }
+            return (bloom_off, bloom_clo, bloom_chi, nph, 0, 0, false)
+        }
+        ph = 2
+    }
+    if ph == 1 {
+        if bloom_blocks > 1 && l1 < bloom_blocks && bloom_off >= storage.ZONE_GRID_OFF {
+            let dslot = disk.try_ensure_grid_block(bloom_off, bloom_clo, bloom_chi)
+            if dslot < 0 {
+                return (bloom_off, bloom_clo, bloom_chi, 2, 0, 0, false)
+            }
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + l1 * 24
+            let bo = disk.cache.get_u64_le(dslot, eo)
+            let bc1 = disk.cache.get_u64_le(dslot, eo + 8)
+            let bc2 = disk.cache.get_u64_le(dslot, eo + 16)
+            let nl1 = l1 + 1
+            let nph = if nl1 < bloom_blocks { 1 } else { 2 }
+            return (bo, bc1, bc2, nph, if nph == 1 { nl1 } else { 0 }, 0, false)
+        }
+        ph = 2
+    }
+    if ph == 2 {
+        if idx_off >= storage.ZONE_GRID_OFF {
+            return (idx_off, idx_clo, idx_chi, 3, 0, 0, idx_count <= 0)
+        }
+        return (0, 0, 0, 0, 0, 0, true)
+    }
+    // ph == 3: fence index & data leaves
+    if idx_off < storage.ZONE_GRID_OFF || l1 >= idx_count {
+        return (0, 0, 0, 0, 0, 0, true)
+    }
+    let rslot = disk.try_ensure_grid_block(idx_off, idx_clo, idx_chi)
+    if rslot < 0 {
+        return (idx_off, idx_clo, idx_chi, 0, 0, 0, true)
+    }
+    let eo = storage.GRID_BLOCK_HEADER_SIZE + l1 * FENCE_ENTRY_SIZE
+    let foff = disk.cache.get_u64_le(rslot, eo + 16)
+    let fclo = disk.cache.get_u64_le(rslot, eo + 24)
+    let fchi = disk.cache.get_u64_le(rslot, eo + 32)
+    if idx_levels == 1 {
+        let nl1 = l1 + 1
+        return (foff, fclo, fchi, 3, nl1, 0, nl1 >= idx_count)
+    }
+    if l2 == 0 {
+        return (foff, fclo, fchi, 3, l1, 1, false)
+    }
+    if foff < storage.ZONE_GRID_OFF {
+        let nl1 = l1 + 1
+        return (0, 0, 0, 3, nl1, 0, nl1 >= idx_count)
+    }
+    let lslot = disk.try_ensure_grid_block(foff, fclo, fchi)
+    if lslot < 0 {
+        let nl1 = l1 + 1
+        return (foff, fclo, fchi, 3, nl1, 0, nl1 >= idx_count)
+    }
+    let lcnt = disk.cache.get_u32_le(lslot, 28)
+    let di = l2 - 1
+    if di >= lcnt {
+        let nl1 = l1 + 1
+        return (0, 0, 0, 3, nl1, 0, nl1 >= idx_count)
+    }
+    let deo = storage.GRID_BLOCK_HEADER_SIZE + di * FENCE_ENTRY_SIZE
+    let doff = disk.cache.get_u64_le(lslot, deo + 16)
+    let dclo = disk.cache.get_u64_le(lslot, deo + 24)
+    let dchi = disk.cache.get_u64_le(lslot, deo + 32)
+    if di + 1 < lcnt {
+        return (doff, dclo, dchi, 3, l1, l2 + 1, false)
+    }
+    let nl1 = l1 + 1
+    (doff, dclo, dchi, 3, nl1, 0, nl1 >= idx_count)
+}
+
+// ============================================================================
+// 2. LsmIndex64: Bounded Disk-Backed Secondary Range Index (key:u64, ts:i64) -> val:i64
+//    Supports O(log N + limit) forward & reverse range scans at 1B+ rows!
+// ============================================================================
+
+pub struct IdxRun {
+    pub tier: Int
+    pub entry_count: Int
+    pub data_blocks: Int
+    pub min_key: Int
+    pub min_ts: Int
+    pub max_key: Int
+    pub max_ts: Int
+    pub idx_levels: Int
+    pub idx_off: Int
+    pub idx_clo: Int
+    pub idx_chi: Int
+    pub idx_count: Int
+    pub content_lo: Int
+    pub content_hi: Int
+}
+
+pub struct LsmIndex64 {
+    pub mem_cap: Int
+    pub mem_k: Vec[Int]
+    pub mem_ts: Vec[Int]
+    pub mem_v: Vec[Int]
+    pub runs: Vec[IdxRun]
+    pub merge: MergeJob
+    pub work_slab: bytes.ByteSlab
+    pub idx_slab: bytes.ByteSlab
+}
+
+impl LsmIndex64 {
+    pub fn new(mem_cap: Int) -> LsmIndex64 {
+        let mut cap = mem_cap
+        if cap < 1024 { cap = 1024 }
+        LsmIndex64 {
+            mem_cap: cap,
+            mem_k: Vec.with_cap(cap),
+            mem_ts: Vec.with_cap(cap),
+            mem_v: Vec.with_cap(cap),
+            runs: Vec.new(),
+            merge: MergeJob.empty(),
+            work_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE),
+            idx_slab: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.mem_k.clear()
+        self.mem_ts.clear()
+        self.mem_v.clear()
+        self.runs.clear()
+        self.merge.reset()
+    }
+
+    pub fn mem_len(self) -> Int { self.mem_k.len() }
+    pub fn is_mem_full(self) -> Bool { self.mem_k.len() >= self.mem_cap }
+    pub fn has_mem(self) -> Bool { self.mem_k.len() > 0 }
+
+    pub fn truncate_mem(mut self, target_len: Int) {
+        while self.mem_k.len() > target_len {
+            let last = self.mem_k.len() - 1
+            self.mem_k.remove_swap(last)
+            self.mem_ts.remove_swap(last)
+            self.mem_v.remove_swap(last)
+        }
+    }
+
+    pub fn insert(mut self, key: Int, ts: Int, val: Int) {
+        self.mem_k.push(key)
+        self.mem_ts.push(ts)
+        self.mem_v.push(val)
+    }
+
+    pub fn flush_if_full(mut self, force: Bool, inout disk: storage.DiskStorage, compact_sync: Bool) -> Bool {
+        if (force && self.mem_k.len() > 0) || self.mem_k.len() >= self.mem_cap {
+            if compact_sync {
+                self.flush_memtable(inout disk, true)
+                return true
+            }
+            self.merge.reset()
+            self.merge.active = true
+            self.merge.is_flush = true
+            self.merge.stage = 10
+            self.merge.sub_i = 0
+            return true
+        }
+        false
+    }
+
+    fn sort_idx_triples(ks: Vec[Int], tss: Vec[Int], vs: Vec[Int], n: Int) {
+        if n <= 1 { return }
+        // Single O(N) scan: detect already-sorted fast path, monotonic `ts` (true for all live TB indexes!),
+        // and non-constant key bytes (`key_diff = key_or ^ key_and`) for ultra-fast stable 8-bit LSB Radix Sort!
+        let mut already_sorted = true
+        let mut ts_mono = true
+        let mut key_or = ks[0]
+        let mut key_and = ks[0]
+        for ci in 1..n {
+            let kk = ks[ci]; let kt = tss[ci]
+            key_or = key_or | kk
+            key_and = key_and & kk
+            if kt < tss[ci - 1] { ts_mono = false }
+            if already_sorted && idx_cmp(ks[ci - 1], tss[ci - 1], kk, kt) > 0 {
+                already_sorted = false
+            }
+        }
+        if already_sorted { return }
+        if ts_mono && n >= 64 {
+            let key_diff = key_or ^ key_and
+            let tk: Vec[Int] = Vec.filled(n, 0)
+            let tt: Vec[Int] = Vec.filled(n, 0)
+            let tv: Vec[Int] = Vec.filled(n, 0)
+            let cnt: Vec[Int] = Vec.filled(256, 0)
+            let mut from_tmp = false
+            let mut sh = 0
+            while sh < 64 {
+                if ((key_diff >> sh) & 255) != 0 {
+                    for b in 0..256 { cnt[b] = 0 }
+                    if !from_tmp {
+                        for i in 0..n {
+                            let bk = (ks[i] >> sh) & 255
+                            cnt[bk] = cnt[bk] + 1
+                        }
+                        let mut sum = 0
+                        for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c }
+                        for i in 0..n {
+                            let ka = ks[i]
+                            let bk = (ka >> sh) & 255
+                            let d = cnt[bk]; cnt[bk] = d + 1
+                            tk[d] = ka; tt[d] = tss[i]; tv[d] = vs[i]
+                        }
+                    } else {
+                        for i in 0..n {
+                            let bk = (tk[i] >> sh) & 255
+                            cnt[bk] = cnt[bk] + 1
+                        }
+                        let mut sum = 0
+                        for b in 0..256 { let c = cnt[b]; cnt[b] = sum; sum += c }
+                        for i in 0..n {
+                            let ka = tk[i]
+                            let bk = (ka >> sh) & 255
+                            let d = cnt[bk]; cnt[bk] = d + 1
+                            ks[d] = ka; tss[d] = tt[i]; vs[d] = tv[i]
+                        }
+                    }
+                    from_tmp = !from_tmp
+                }
+                sh += 8
+            }
+            if from_tmp {
+                for i in 0..n { ks[i] = tk[i]; tss[i] = tt[i]; vs[i] = tv[i] }
+            }
+            return
+        }
+        let mut stack_l: List[Int] = List.new()
+        let mut stack_r: List[Int] = List.new()
+        stack_l.push(0)
+        stack_r.push(n - 1)
+        while stack_l.len() > 0 {
+            let last = stack_l.len() - 1
+            let lo = stack_l[last]
+            let hi = stack_r[last]
+            let _ = stack_l.pop()
+            let _ = stack_r.pop()
+            if hi - lo <= 16 {
+                for i in (lo + 1)..(hi + 1) {
+                    let kk = ks[i]; let kt = tss[i]; let kv = vs[i]
+                    let mut j = i - 1
+                    while j >= lo && idx_cmp(ks[j], tss[j], kk, kt) > 0 {
+                        ks[j + 1] = ks[j]; tss[j + 1] = tss[j]; vs[j + 1] = vs[j]
+                        j -= 1
+                    }
+                    ks[j + 1] = kk; tss[j + 1] = kt; vs[j + 1] = kv
+                }
+                continue
+            }
+            let mid = lo + ((hi - lo) >> 1)
+            let pk = ks[mid]; let pt = tss[mid]
+            let mut i = lo
+            let mut j = hi
+            while i <= j {
+                while idx_cmp(ks[i], tss[i], pk, pt) < 0 { i += 1 }
+                while idx_cmp(ks[j], tss[j], pk, pt) > 0 { j -= 1 }
+                if i <= j {
+                    let tk = ks[i]; ks[i] = ks[j]; ks[j] = tk
+                    let tt = tss[i]; tss[i] = tss[j]; tss[j] = tt
+                    let tv = vs[i]; vs[i] = vs[j]; vs[j] = tv
+                    i += 1
+                    j -= 1
+                }
+            }
+            if lo < j { stack_l.push(lo); stack_r.push(j) }
+            if i < hi { stack_l.push(i); stack_r.push(hi) }
+        }
+    }
+
+    fn bsearch_idx_fence(disk: storage.DiskStorage, cslot: Int, cnt: Int, key: Int, ts: Int) -> Int {
+        let mut l = 0
+        let mut r = cnt - 1
+        let mut ans = -1
+        while l <= r {
+            let m = l + ((r - l) >> 1)
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + m * FENCE_ENTRY_SIZE
+            let fk = disk.cache.get_u64_le(cslot, eo)
+            let fts = disk.cache.get_u64_le(cslot, eo + 8)
+            if idx_cmp(fk, fts, key, ts) <= 0 {
+                ans = m
+                l = m + 1
+            } else {
+                r = m - 1
+            }
+        }
+        ans
+    }
+
+    // Collect `(ts, val)` entries matching `key` and `ts in [ts_min, ts_max]` from all runs + memtable,
+    // sorted ascending (or descending if `reversed`). Returns `(ts, val, truncated, safe_cutoff_ts)` so
+    // callers with residual filters can stream cleanly across timestamp windows with ZERO silent omissions
+    // and strictly bounded RAM!
+    pub fn query_key_paged(self, inout disk: storage.DiskStorage, key: Int,
+                           ts_min: Int, ts_max: Int, reversed: Bool, max_collect: Int) -> (Vec[Int], Vec[Int], Bool, Int) {
+        let mut all_ts: Vec[Int] = Vec.new()
+        let mut all_v: Vec[Int] = Vec.new()
+
+        // 1. Scan active memtable (bounded <= mem_cap)
+        let mn = self.mem_k.len()
+        for i in 0..mn {
+            if self.mem_k[i] == key {
+                let ts = self.mem_ts[i]
+                if ts >= ts_min && ts <= ts_max {
+                    all_ts.push(ts)
+                    all_v.push(self.mem_v[i])
+                }
+            }
+        }
+
+        // 2. Binary-search + range-scan each disk run whose key range covers `key`
+        let mut any_trunc = false
+        let mut cutoff = if reversed { ts_min } else { ts_max }
+        let rcnt = self.runs.len()
+        for ri in 0..rcnt {
+            let run = self.runs[ri]
+            if u128.u64_lt(key, run.min_key) || u128.u64_lt(run.max_key, key) { continue }
+            let (trunc, last_ts) = LsmIndex64.scan_run_key(inout disk, run, key, ts_min, ts_max, reversed, max_collect, all_ts, all_v)
+            if trunc {
+                any_trunc = true
+                if reversed {
+                    if last_ts > cutoff { cutoff = last_ts }
+                } else {
+                    if last_ts < cutoff { cutoff = last_ts }
+                }
+            }
+        }
+
+        // Sort collected matches by timestamp (ascending or descending)
+        let tot = all_ts.len()
+        if tot > 1 {
+            // Iterative quicksort by ts
+            let mut sl: List[Int] = List.new()
+            let mut sr: List[Int] = List.new()
+            sl.push(0); sr.push(tot - 1)
+            while sl.len() > 0 {
+                let last = sl.len() - 1
+                let lo = sl[last]; let hi = sr[last]
+                let _ = sl.pop(); let _ = sr.pop()
+                if hi - lo <= 16 {
+                    for i in (lo + 1)..(hi + 1) {
+                        let kt = all_ts[i]; let kv = all_v[i]
+                        let mut j = i - 1
+                        while j >= lo && (if reversed { all_ts[j] < kt } else { all_ts[j] > kt }) {
+                            all_ts[j + 1] = all_ts[j]; all_v[j + 1] = all_v[j]
+                            j -= 1
+                        }
+                        all_ts[j + 1] = kt; all_v[j + 1] = kv
+                    }
+                    continue
+                }
+                let pt = all_ts[lo + ((hi - lo) >> 1)]
+                let mut i = lo; let mut j = hi
+                while i <= j {
+                    if reversed {
+                        while all_ts[i] > pt { i += 1 }
+                        while all_ts[j] < pt { j -= 1 }
+                    } else {
+                        while all_ts[i] < pt { i += 1 }
+                        while all_ts[j] > pt { j -= 1 }
+                    }
+                    if i <= j {
+                        let tt = all_ts[i]; all_ts[i] = all_ts[j]; all_ts[j] = tt
+                        let tv = all_v[i]; all_v[i] = all_v[j]; all_v[j] = tv
+                        i += 1; j -= 1
+                    }
+                }
+                if lo < j { sl.push(lo); sr.push(j) }
+                if i < hi { sl.push(i); sr.push(hi) }
+            }
+        }
+        (all_ts, all_v, any_trunc, cutoff)
+    }
+
+    pub fn query_key(self, inout disk: storage.DiskStorage, key: Int,
+                     ts_min: Int, ts_max: Int, reversed: Bool, max_collect: Int) -> (Vec[Int], Vec[Int]) {
+        let (ts, vs, _, _) = self.query_key_paged(inout disk, key, ts_min, ts_max, reversed, max_collect)
+        (ts, vs)
+    }
+
+    fn scan_run_key(inout disk: storage.DiskStorage, run: IdxRun, key: Int,
+                    ts_min: Int, ts_max: Int, reversed: Bool, max_per_run: Int,
+                    out_ts: Vec[Int], out_v: Vec[Int]) -> (Bool, Int) {
+        // Locate starting block in fence tree
+        let target_ts = if reversed { ts_max } else { ts_min }
+        let mut s_idx = 0
+        let mut s_cnt = 1
+        let mut sslot = -1
+        if run.idx_levels == 2 {
+            sslot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+            s_cnt = run.idx_count
+            s_idx = LsmIndex64.bsearch_idx_fence(disk, sslot, s_cnt, key, target_ts)
+            if s_idx < 0 { s_idx = 0 }
+        }
+
+        let mut collected = 0
+        let mut last_ts = target_ts
+        let mut cur_s = s_idx
+        while cur_s >= 0 && cur_s < s_cnt && collected < max_per_run {
+            let mut loff = run.idx_off
+            let mut lclo = run.idx_clo
+            let mut lchi = run.idx_chi
+            let mut lcnt = run.idx_count
+            if run.idx_levels == 2 {
+                sslot = disk.ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + cur_s * FENCE_ENTRY_SIZE
+                loff = disk.cache.get_u64_le(sslot, eo + 16)
+                lclo = disk.cache.get_u64_le(sslot, eo + 24)
+                lchi = disk.cache.get_u64_le(sslot, eo + 32)
+                let ls = disk.ensure_grid_block(loff, lclo, lchi)
+                lcnt = disk.cache.get_u32_le(ls, 28)
+            }
+            let islot = disk.ensure_grid_block(loff, lclo, lchi)
+            let mut di = if cur_s == s_idx {
+                let d0 = LsmIndex64.bsearch_idx_fence(disk, islot, lcnt, key, target_ts)
+                if d0 < 0 { 0 } else { d0 }
+            } else {
+                if reversed { lcnt - 1 } else { 0 }
+            }
+            let mut stop_run = false
+            while di >= 0 && di < lcnt && collected < max_per_run {
+                let islot2 = disk.ensure_grid_block(loff, lclo, lchi)
+                let deo = storage.GRID_BLOCK_HEADER_SIZE + di * FENCE_ENTRY_SIZE
+                let doff = disk.cache.get_u64_le(islot2, deo + 16)
+                let dclo = disk.cache.get_u64_le(islot2, deo + 24)
+                let dchi = disk.cache.get_u64_le(islot2, deo + 32)
+                let dslot = disk.ensure_grid_block(doff, dclo, dchi)
+                let dcnt = disk.cache.get_u32_le(dslot, 28)
+
+                if !reversed {
+                    // Binary search first entry >= (key, ts_min) inside block
+                    let mut l = 0; let mut r = dcnt
+                    while l < r {
+                        let m = l + ((r - l) >> 1)
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + m * IDX_ENTRY_SIZE
+                        if idx_cmp(disk.cache.get_u64_le(dslot, eo), disk.cache.get_u64_le(dslot, eo + 8), key, ts_min) < 0 {
+                            l = m + 1
+                        } else {
+                            r = m
+                        }
+                    }
+                    let mut j = l
+                    while j < dcnt && collected < max_per_run {
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + j * IDX_ENTRY_SIZE
+                        let ek = disk.cache.get_u64_le(dslot, eo)
+                        let ets = disk.cache.get_u64_le(dslot, eo + 8)
+                        if ek != key || ets > ts_max {
+                            stop_run = true
+                            break
+                        }
+                        out_ts.push(ets)
+                        out_v.push(disk.cache.get_u64_le(dslot, eo + 16))
+                        last_ts = ets
+                        collected += 1
+                        j += 1
+                    }
+                    if stop_run { break }
+                    di += 1
+                } else {
+                    // Binary search last entry <= (key, ts_max) inside block
+                    let mut l = 0; let mut r = dcnt - 1; let mut pos = -1
+                    while l <= r {
+                        let m = l + ((r - l) >> 1)
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + m * IDX_ENTRY_SIZE
+                        if idx_cmp(disk.cache.get_u64_le(dslot, eo), disk.cache.get_u64_le(dslot, eo + 8), key, ts_max) <= 0 {
+                            pos = m
+                            l = m + 1
+                        } else {
+                            r = m - 1
+                        }
+                    }
+                    let mut j = pos
+                    while j >= 0 && collected < max_per_run {
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + j * IDX_ENTRY_SIZE
+                        let ek = disk.cache.get_u64_le(dslot, eo)
+                        let ets = disk.cache.get_u64_le(dslot, eo + 8)
+                        if ek != key || ets < ts_min {
+                            stop_run = true
+                            break
+                        }
+                        out_ts.push(ets)
+                        out_v.push(disk.cache.get_u64_le(dslot, eo + 16))
+                        last_ts = ets
+                        collected += 1
+                        j -= 1
+                    }
+                    if stop_run { break }
+                    di -= 1
+                }
+            }
+            if stop_run { break }
+            if reversed { cur_s -= 1 } else { cur_s += 1 }
+        }
+        (collected >= max_per_run, last_ts)
+    }
+
+    pub fn flush_memtable(mut self, inout disk: storage.DiskStorage, compact_sync: Bool) {
+        let n = self.mem_k.len()
+        if n == 0 { return }
+        LsmIndex64.sort_idx_triples(self.mem_k, self.mem_ts, self.mem_v, n)
+        let mut f_k: Vec[Int] = Vec.new()
+        let mut f_ts: Vec[Int] = Vec.new()
+        let mut f_off: Vec[Int] = Vec.new()
+        let mut f_clo: Vec[Int] = Vec.new()
+        let mut f_chi: Vec[Int] = Vec.new()
+
+        let mut pos = 0
+        let mut bcount = 0
+        let mut run_hlo = 0
+        let mut run_hhi = 0
+        while pos < n {
+            let take = if n - pos > IDX_ENTRIES_PER_BLOCK { IDX_ENTRIES_PER_BLOCK } else { n - pos }
+            self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+            for j in 0..take {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * IDX_ENTRY_SIZE
+                self.work_slab.set_u64_le(eo, self.mem_k[pos + j])
+                self.work_slab.set_u64_le(eo + 8, self.mem_ts[pos + j])
+                self.work_slab.set_u64_le(eo + 16, self.mem_v[pos + j])
+            }
+            let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                self.work_slab, storage.BLOCK_KIND_LSM_DATA, bcount, take, 0, 0
+            )
+            run_hlo = run_hlo ^ ch_lo
+            run_hhi = run_hhi ^ ch_hi
+            let (doff, dclo, dchi) = disk.write_grid_block(
+                storage.BLOCK_KIND_LSM_DATA, bcount, take, 0, 0, self.work_slab
+            )
+            f_k.push(self.mem_k[pos])
+            f_ts.push(self.mem_ts[pos])
+            f_off.push(doff)
+            f_clo.push(dclo)
+            f_chi.push(dchi)
+            pos += take
+            bcount += 1
+        }
+        let min_k = self.mem_k[0]; let min_t = self.mem_ts[0]
+        let max_k = self.mem_k[n - 1]; let max_t = self.mem_ts[n - 1]
+        self.mem_k.clear(); self.mem_ts.clear(); self.mem_v.clear()
+
+        let (idx_levels, idx_off, idx_clo, idx_chi, idx_cnt) =
+            LsmMap.write_fence_tree(self.idx_slab, inout disk, f_k, f_ts, f_off, f_clo, f_chi)
+
+        let new_run = IdxRun {
+            tier: 0, entry_count: n, data_blocks: bcount,
+            min_key: min_k, min_ts: min_t, max_key: max_k, max_ts: max_t,
+            idx_levels: idx_levels, idx_off: idx_off, idx_clo: idx_clo, idx_chi: idx_chi, idx_count: idx_cnt,
+            content_lo: run_hlo, content_hi: run_hhi
+        }
+        let old_len = self.runs.len()
+        self.runs.push(new_run)
+        let mut i = old_len
+        while i > 0 {
+            self.runs[i] = self.runs[i - 1]
+            i -= 1
+        }
+        self.runs[0] = new_run
+        if compact_sync {
+            let _ = self.step_compact(inout disk, 0)
+        }
+    }
+
+    pub fn abort_compact(mut self, inout disk: storage.DiskStorage) {
+        self.merge.abort_blocks(inout disk)
+    }
+
+    pub fn needs_compact(self) -> Bool {
+        if self.merge.active { return true }
+        for tier in 0..8 {
+            let mut run_cnt = 0
+            let mut sum_entries = 0
+            for i in 0..self.runs.len() {
+                if self.runs[i].tier == tier && sum_entries + self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                    run_cnt += 1
+                    sum_entries += self.runs[i].entry_count
+                } else {
+                    if run_cnt >= COMPACT_FANOUT { return true }
+                    run_cnt = 0; sum_entries = 0
+                    if self.runs[i].tier == tier && self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                        run_cnt = 1
+                        sum_entries = self.runs[i].entry_count
+                    }
+                }
+            }
+            if run_cnt >= COMPACT_FANOUT { return true }
+        }
+        false
+    }
+
+    fn free_idx_run_blocks(inout disk: storage.DiskStorage, run: IdxRun) {
+        let dummy = MapRun {
+            tier: run.tier, entry_count: run.entry_count, data_blocks: run.data_blocks,
+            min_hi: 0, min_lo: 0, max_hi: 0, max_lo: 0,
+            idx_levels: run.idx_levels, idx_off: run.idx_off, idx_clo: run.idx_clo,
+            idx_chi: run.idx_chi, idx_count: run.idx_count,
+            bloom_off: 0, bloom_clo: 0, bloom_chi: 0, bloom_blocks: 0,
+            content_lo: 0, content_hi: 0
+        }
+        LsmMap.free_run_blocks(inout disk, dummy)
+    }
+
+    fn collect_idx_data_blocks(inout disk: storage.DiskStorage, run: IdxRun) -> (Vec[Int], Vec[Int], Vec[Int]) {
+        let dummy = MapRun {
+            tier: run.tier, entry_count: run.entry_count, data_blocks: run.data_blocks,
+            min_hi: 0, min_lo: 0, max_hi: 0, max_lo: 0,
+            idx_levels: run.idx_levels, idx_off: run.idx_off, idx_clo: run.idx_clo,
+            idx_chi: run.idx_chi, idx_count: run.idx_count,
+            bloom_off: 0, bloom_clo: 0, bloom_chi: 0, bloom_blocks: 0,
+            content_lo: 0, content_hi: 0
+        }
+        LsmMap.collect_run_data_blocks(inout disk, dummy)
+    }
+
+    // P1-3C FIX: Strictly bounded multi-stage incremental k-way merge compaction for `LsmIndex64`!
+    pub fn step_compact(mut self, inout disk: storage.DiskStorage, max_entries: Int) -> Bool {
+        while true {
+            if !self.merge.active {
+                let mut found_tier = -1
+                let mut chosen: Vec[Int] = Vec.new()
+                for tier in 0..8 {
+                    let mut idxs: Vec[Int] = Vec.new()
+                    let mut sum_entries = 0
+                    for i in 0..self.runs.len() {
+                        if self.runs[i].tier == tier && sum_entries + self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                            idxs.push(i)
+                            sum_entries += self.runs[i].entry_count
+                        } else {
+                            if idxs.len() >= COMPACT_FANOUT { break }
+                            idxs.clear()
+                            sum_entries = 0
+                            if self.runs[i].tier == tier && self.runs[i].entry_count <= MAX_RUN_ENTRIES {
+                                idxs.push(i)
+                                sum_entries = self.runs[i].entry_count
+                            }
+                        }
+                    }
+                    if idxs.len() >= COMPACT_FANOUT {
+                        found_tier = tier
+                        chosen = idxs
+                        break
+                    }
+                }
+                if found_tier < 0 { return true }
+                let k = chosen.len()
+                self.merge.reset()
+                self.merge.active = true
+                self.merge.stage = 0
+                self.merge.out_tier = found_tier + 1
+                for s in 0..k {
+                    self.merge.idxs.push(chosen[s])
+                }
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+            }
+
+            let k = self.merge.idxs.len()
+            if self.merge.stage == 10 {
+                // Bounded memtable extraction (<= 16,384 entries/slice) for multi-node!
+                let n = self.mem_k.len()
+                let end_i = if max_entries <= 0 || (n - self.merge.sub_i) <= max_entries { n } else { self.merge.sub_i + max_entries }
+                for i in self.merge.sub_i..end_i {
+                    let kk = self.mem_k[i]; let kt = self.mem_ts[i]
+                    let prev_n = self.merge.fl_a.len()
+                    if prev_n == 0 {
+                        self.merge.fl_key_or = kk
+                        self.merge.fl_key_and = kk
+                    } else {
+                        self.merge.fl_key_or = self.merge.fl_key_or | kk
+                        self.merge.fl_key_and = self.merge.fl_key_and & kk
+                        if kt < self.merge.fl_b[prev_n - 1] {
+                            self.merge.fl_ts_mono = false
+                        }
+                        if self.merge.fl_sorted &&
+                           idx_cmp(self.merge.fl_a[prev_n - 1], self.merge.fl_b[prev_n - 1], kk, kt) > 0 {
+                            self.merge.fl_sorted = false
+                        }
+                    }
+                    self.merge.fl_a.push(kk)
+                    self.merge.fl_b.push(kt)
+                    self.merge.fl_v.push(self.mem_v[i])
+                }
+                self.merge.sub_i = end_i
+                if end_i < n { return false }
+                self.mem_k.clear(); self.mem_ts.clear(); self.mem_v.clear()
+                self.merge.fl_w = 1; self.merge.fl_pos = 0; self.merge.fl_mout = -1; self.merge.fl_mcopy = -1
+                self.merge.fl_from_tmp = false
+                self.merge.rad_shift = 0; self.merge.rad_phase = 0; self.merge.rad_i = 0
+                if self.merge.fl_sorted {
+                    self.merge.total_out = n
+                    self.merge.min_a = self.merge.fl_a[0]; self.merge.min_b = self.merge.fl_b[0]
+                    self.merge.max_a = self.merge.fl_a[n - 1]; self.merge.max_b = self.merge.fl_b[n - 1]
+                    self.merge.sub_i = 0
+                    self.merge.out_blks = 0
+                    self.merge.stage = 13
+                } else {
+                    self.merge.stage = 11
+                }
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 11 {
+                let done_s = if self.merge.fl_ts_mono && self.merge.fl_a.len() >= 64 {
+                    self.merge.step_radix_sort(max_entries)
+                } else {
+                    self.merge.step_sort_triples(false, max_entries)
+                }
+                if !done_s { return false }
+                let n = self.merge.fl_v.len()
+                self.merge.total_out = n
+                if self.merge.fl_from_tmp {
+                    self.merge.min_a = self.merge.fl_ta[0]; self.merge.min_b = self.merge.fl_tb[0]
+                    self.merge.max_a = self.merge.fl_ta[n - 1]; self.merge.max_b = self.merge.fl_tb[n - 1]
+                } else {
+                    self.merge.min_a = self.merge.fl_a[0]; self.merge.min_b = self.merge.fl_b[0]
+                    self.merge.max_a = self.merge.fl_a[n - 1]; self.merge.max_b = self.merge.fl_b[n - 1]
+                }
+                self.merge.sub_i = 0
+                self.merge.out_blks = 0
+                self.merge.stage = 13
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 13 {
+                // Write <= 32 Tier-0 secondary-index data blocks per slice (zero copy-back!)
+                let n = self.merge.fl_v.len()
+                let use_tmp = self.merge.fl_from_tmp
+                let mut blks = 0
+                while self.merge.sub_i < n && (max_entries <= 0 || blks < 32) {
+                    let pos = self.merge.sub_i
+                    let take = if n - pos > IDX_ENTRIES_PER_BLOCK { IDX_ENTRIES_PER_BLOCK } else { n - pos }
+                    self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                    if use_tmp {
+                        for j in 0..take {
+                            let eo = storage.GRID_BLOCK_HEADER_SIZE + j * IDX_ENTRY_SIZE
+                            self.work_slab.set_u64_le(eo, self.merge.fl_ta[pos + j])
+                            self.work_slab.set_u64_le(eo + 8, self.merge.fl_tb[pos + j])
+                            self.work_slab.set_u64_le(eo + 16, self.merge.fl_tv[pos + j])
+                        }
+                    } else {
+                        for j in 0..take {
+                            let eo = storage.GRID_BLOCK_HEADER_SIZE + j * IDX_ENTRY_SIZE
+                            self.work_slab.set_u64_le(eo, self.merge.fl_a[pos + j])
+                            self.work_slab.set_u64_le(eo + 8, self.merge.fl_b[pos + j])
+                            self.work_slab.set_u64_le(eo + 16, self.merge.fl_v[pos + j])
+                        }
+                    }
+                    let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                        self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, take, 0, 0
+                    )
+                    self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                    self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                    let (doff, dclo, dchi) = disk.write_grid_block(
+                        storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, take, 0, 0, self.work_slab
+                    )
+                    let fa = if use_tmp { self.merge.fl_ta[pos] } else { self.merge.fl_a[pos] }
+                    let fb = if use_tmp { self.merge.fl_tb[pos] } else { self.merge.fl_b[pos] }
+                    self.merge.f_a.push(fa); self.merge.f_b.push(fb)
+                    self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                    self.merge.sub_i = pos + take
+                    self.merge.out_blks += 1
+                    blks += 1
+                }
+                if self.merge.sub_i < n { return false }
+                self.merge.fl_a.clear(); self.merge.fl_b.clear(); self.merge.fl_v.clear()
+                self.merge.fl_ta.clear(); self.merge.fl_tb.clear(); self.merge.fl_tv.clear()
+                self.merge.sub_i = 0
+                self.merge.stage = 4
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 0 {
+                let r = self.runs[self.merge.idxs[self.merge.sub_s]]
+                if !self.merge.step_collect_run(inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count, max_entries) {
+                    return false
+                }
+                self.merge.sub_s += 1
+                self.merge.sub_i = 0
+                if self.merge.sub_s < k {
+                    if max_entries > 0 { return false }
+                    continue
+                }
+                self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                self.merge.stage = 2
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 2 {
+                let mut processed = 0
+                let mut finished_merge = false
+                let r_dslot: Vec[Int] = Vec.filled(k, -1)
+                while max_entries <= 0 || processed < max_entries {
+                    let mut best = -1
+                    for s in 0..k {
+                        if self.merge.r_active[s] == 0 { continue }
+                        if best < 0 || idx_cmp(self.merge.r_cur_a[s], self.merge.r_cur_b[s],
+                                               self.merge.r_cur_a[best], self.merge.r_cur_b[best]) < 0 {
+                            best = s
+                        }
+                    }
+                    if best < 0 { finished_merge = true; break }
+                    let wk = self.merge.r_cur_a[best]
+                    let wt = self.merge.r_cur_b[best]
+                    let wv = self.merge.r_cur_v[best]
+                    self.merge.r_pos[best] = self.merge.r_pos[best] + 1
+                    if self.merge.r_pos[best] < self.merge.r_cnt[best] {
+                        let mut dslot = r_dslot[best]
+                        if dslot < 0 {
+                            let bi = self.merge.r_blk[best]
+                            dslot = disk.ensure_grid_block(self.merge.all_doffs[bi], self.merge.all_dclos[bi], self.merge.all_dchis[bi])
+                            for j in 0..k { if r_dslot[j] == dslot { r_dslot[j] = -1 } }
+                            r_dslot[best] = dslot
+                        }
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + self.merge.r_pos[best] * IDX_ENTRY_SIZE
+                        self.merge.r_cur_a[best] = disk.cache.get_u64_le(dslot, eo)
+                        self.merge.r_cur_b[best] = disk.cache.get_u64_le(dslot, eo + 8)
+                        self.merge.r_cur_v[best] = disk.cache.get_u64_le(dslot, eo + 16)
+                    } else {
+                        self.merge.r_blk[best] = self.merge.r_blk[best] + 1
+                        self.merge.r_pos[best] = 0
+                        r_dslot[best] = -1
+                        if self.merge.r_blk[best] < self.merge.r_end[best] {
+                            let bi = self.merge.r_blk[best]
+                            let dslot = disk.ensure_grid_block(self.merge.all_doffs[bi], self.merge.all_dclos[bi], self.merge.all_dchis[bi])
+                            for j in 0..k { if r_dslot[j] == dslot { r_dslot[j] = -1 } }
+                            r_dslot[best] = dslot
+                            self.merge.r_cnt[best] = disk.cache.get_u32_le(dslot, 28)
+                            let eo = storage.GRID_BLOCK_HEADER_SIZE
+                            self.merge.r_cur_a[best] = disk.cache.get_u64_le(dslot, eo)
+                            self.merge.r_cur_b[best] = disk.cache.get_u64_le(dslot, eo + 8)
+                            self.merge.r_cur_v[best] = disk.cache.get_u64_le(dslot, eo + 16)
+                        } else {
+                            self.merge.r_active[best] = 0
+                        }
+                    }
+                    processed += 1
+                    if self.merge.total_out == 0 { self.merge.min_a = wk; self.merge.min_b = wt }
+                    self.merge.max_a = wk; self.merge.max_b = wt
+                    if self.merge.out_in_blk == 0 { self.merge.blk_fa = wk; self.merge.blk_fb = wt }
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + self.merge.out_in_blk * IDX_ENTRY_SIZE
+                    self.work_slab.set_u64_le(eo, wk)
+                    self.work_slab.set_u64_le(eo + 8, wt)
+                    self.work_slab.set_u64_le(eo + 16, wv)
+                    self.merge.out_in_blk += 1
+                    self.merge.total_out += 1
+                    if self.merge.out_in_blk == IDX_ENTRIES_PER_BLOCK {
+                        let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                            self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0
+                        )
+                        self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                        self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                        let (doff, dclo, dchi) = disk.write_grid_block(
+                            storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0, self.work_slab
+                        )
+                        for j in 0..k { r_dslot[j] = -1 }
+                        self.merge.f_a.push(self.merge.blk_fa); self.merge.f_b.push(self.merge.blk_fb)
+                        self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                        self.merge.out_blks += 1
+                        self.merge.out_in_blk = 0
+                        self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
+                    }
+                }
+                if !finished_merge { return false }
+                if self.merge.total_out > 0 && self.merge.out_in_blk > 0 {
+                    let (ch_lo, ch_hi) = storage.content_hash_grid_block(
+                        self.work_slab, storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0
+                    )
+                    self.merge.run_hlo = self.merge.run_hlo ^ ch_lo
+                    self.merge.run_hhi = self.merge.run_hhi ^ ch_hi
+                    let (doff, dclo, dchi) = disk.write_grid_block(
+                        storage.BLOCK_KIND_LSM_DATA, self.merge.out_blks, self.merge.out_in_blk, 0, 0, self.work_slab
+                    )
+                    self.merge.f_a.push(self.merge.blk_fa); self.merge.f_b.push(self.merge.blk_fb)
+                    self.merge.f_off.push(doff); self.merge.f_clo.push(dclo); self.merge.f_chi.push(dchi)
+                    self.merge.out_blks += 1
+                    self.merge.out_in_blk = 0
+                }
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+                self.merge.stage = if self.merge.total_out > 0 { 4 } else { 5 }
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.stage == 4 {
+                if !self.merge.step_write_fence(self.idx_slab, inout disk, max_entries) {
+                    return false
+                }
+                if self.merge.is_flush {
+                    let new_run = IdxRun {
+                        tier: 0, entry_count: self.merge.total_out, data_blocks: self.merge.out_blks,
+                        min_key: self.merge.min_a, min_ts: self.merge.min_b,
+                        max_key: self.merge.max_a, max_ts: self.merge.max_b,
+                        idx_levels: self.merge.out_idx_lvls, idx_off: self.merge.out_idx_off,
+                        idx_clo: self.merge.out_idx_clo, idx_chi: self.merge.out_idx_chi, idx_count: self.merge.out_idx_cnt,
+                        content_lo: self.merge.run_hlo, content_hi: self.merge.run_hhi
+                    }
+                    let old_len = self.runs.len()
+                    self.runs.push(new_run)
+                    let mut ri = old_len
+                    while ri > 0 {
+                        self.runs[ri] = self.runs[ri - 1]
+                        ri -= 1
+                    }
+                    self.runs[0] = new_run
+                    self.merge.reset()
+                    if max_entries > 0 { return !self.needs_compact() }
+                    continue
+                }
+                self.merge.sub_s = 0
+                self.merge.sub_i = 0
+                self.merge.stage = 5
+                if max_entries > 0 { return false }
+                continue
+            }
+            if self.merge.sub_s < k {
+                let r = self.runs[self.merge.idxs[self.merge.sub_s]]
+                if !self.merge.step_free_run(
+                    inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count,
+                    0, 0, 0, 0, max_entries
+                ) {
+                    return false
+                }
+                self.merge.sub_s += 1
+                self.merge.sub_i = 0
+                if self.merge.sub_s < k && max_entries > 0 { return false }
+                if self.merge.sub_s < k { continue }
+            }
+            let merged = IdxRun {
+                tier: self.merge.out_tier, entry_count: self.merge.total_out, data_blocks: self.merge.out_blks,
+                min_key: self.merge.min_a, min_ts: self.merge.min_b,
+                max_key: self.merge.max_a, max_ts: self.merge.max_b,
+                idx_levels: self.merge.out_idx_lvls, idx_off: self.merge.out_idx_off,
+                idx_clo: self.merge.out_idx_clo, idx_chi: self.merge.out_idx_chi, idx_count: self.merge.out_idx_cnt,
+                content_lo: self.merge.run_hlo, content_hi: self.merge.run_hhi
+            }
+            let mut next_runs: Vec[IdxRun] = Vec.new()
+            let insert_pos = self.merge.idxs[0]
+            let mut inserted = false
+            for i in 0..self.runs.len() {
+                if i == insert_pos && merged.entry_count > 0 {
+                    next_runs.push(merged)
+                    inserted = true
+                }
+                let mut is_old = false
+                for j in 0..k { if self.merge.idxs[j] == i { is_old = true; break } }
+                if !is_old {
+                    let r = self.runs[i]
+                    next_runs.push(IdxRun {
+                        tier: r.tier, entry_count: r.entry_count, data_blocks: r.data_blocks,
+                        min_key: r.min_key, min_ts: r.min_ts, max_key: r.max_key, max_ts: r.max_ts,
+                        idx_levels: r.idx_levels, idx_off: r.idx_off, idx_clo: r.idx_clo,
+                        idx_chi: r.idx_chi, idx_count: r.idx_count,
+                        content_lo: r.content_lo, content_hi: r.content_hi
+                    })
+                }
+            }
+            if !inserted && merged.entry_count > 0 { next_runs.push(merged) }
+            self.runs = next_runs
+            self.merge.reset()
+            if max_entries > 0 {
+                return !self.needs_compact()
+            }
+        }
+        true
+    }
+
+    // Collect up to `max_n` IdxRuns starting at `start_idx` for bounded incremental Phase 5 persistence.
+    pub fn collect_runs_slice(self, tree_id: Int, start_idx: Int, max_n: Int,
+                              out_tids: Vec[Int], out_runs: Vec[IdxRun]) -> Int {
+        let n = self.runs.len()
+        let end_i = if max_n <= 0 || (n - start_idx) <= max_n { n } else { start_idx + max_n }
+        for i in start_idx..end_i {
+            let r = self.runs[i]
+            out_tids.push(tree_id)
+            out_runs.push(IdxRun {
+                tier: r.tier, entry_count: r.entry_count, data_blocks: r.data_blocks,
+                min_key: r.min_key, min_ts: r.min_ts, max_key: r.max_key, max_ts: r.max_ts,
+                idx_levels: r.idx_levels, idx_off: r.idx_off, idx_clo: r.idx_clo,
+                idx_chi: r.idx_chi, idx_count: r.idx_count,
+                content_lo: r.content_lo, content_hi: r.content_hi
+            })
+        }
+        end_i
+    }
+
+    // Write an unbounded linked chain of 16 KiB IdxRun descriptor blocks (135 runs/block -> never overflows!).
+    // Block payload: [next_off(8), next_clo(8), next_chi(8), entries: (tree_id(8) + IdxRun(112)) * count].
+    pub fn write_run_chain(tmp: bytes.ByteSlab, inout disk: storage.DiskStorage,
+                           group_seq: Int, tids: Vec[Int], runs: Vec[IdxRun],
+                           out_blocks: Vec[Int]) -> (Int, Int, Int) {
+        let per_blk = 135 // 64 + 24 + 135 * 120 = 16288 <= 16384
+        let total = runs.len()
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        if total == 0 {
+            tmp.zero(0, storage.GRID_BLOCK_SIZE)
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, group_seq, 0, 0, 0, tmp)
+            out_blocks.push(bo)
+            return (bo, bc1, bc2)
+        }
+        let mut head_off = 0; let mut head_clo = 0; let mut head_chi = 0
+        let mut pos = total
+        while pos > 0 {
+            let start = if pos > per_blk { pos - per_blk } else { 0 }
+            let cnt = pos - start
+            tmp.zero(0, storage.GRID_BLOCK_SIZE)
+            tmp.set_u64_le(b, head_off)
+            tmp.set_u64_le(b + 8, head_clo)
+            tmp.set_u64_le(b + 16, head_chi)
+            for j in 0..cnt {
+                let r = runs[start + j]
+                let eo = b + 24 + j * 120
+                tmp.set_u64_le(eo, tids[start + j])
+                tmp.set_u64_le(eo + 8, r.tier)
+                tmp.set_u64_le(eo + 16, r.entry_count)
+                tmp.set_u64_le(eo + 24, r.data_blocks)
+                tmp.set_u64_le(eo + 32, r.min_key)
+                tmp.set_u64_le(eo + 40, r.min_ts)
+                tmp.set_u64_le(eo + 48, r.max_key)
+                tmp.set_u64_le(eo + 56, r.max_ts)
+                tmp.set_u64_le(eo + 64, r.idx_levels)
+                tmp.set_u64_le(eo + 72, r.idx_off)
+                tmp.set_u64_le(eo + 80, r.idx_clo)
+                tmp.set_u64_le(eo + 88, r.idx_chi)
+                tmp.set_u64_le(eo + 96, r.idx_count)
+                tmp.set_u64_le(eo + 104, r.content_lo)
+                tmp.set_u64_le(eo + 112, r.content_hi)
+            }
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, group_seq, cnt, 0, 0, tmp)
+            out_blocks.push(bo)
+            head_off = bo; head_clo = bc1; head_chi = bc2
+            pos = start
+        }
+        (head_off, head_clo, head_chi)
+    }
+
+    pub fn decode_run_entry(disk: storage.DiskStorage, cslot: Int, eo: Int) -> IdxRun {
+        IdxRun {
+            tier: disk.cache.get_u64_le(cslot, eo + 8),
+            entry_count: disk.cache.get_u64_le(cslot, eo + 16),
+            data_blocks: disk.cache.get_u64_le(cslot, eo + 24),
+            min_key: disk.cache.get_u64_le(cslot, eo + 32),
+            min_ts: disk.cache.get_u64_le(cslot, eo + 40),
+            max_key: disk.cache.get_u64_le(cslot, eo + 48),
+            max_ts: disk.cache.get_u64_le(cslot, eo + 56),
+            idx_levels: disk.cache.get_u64_le(cslot, eo + 64),
+            idx_off: disk.cache.get_u64_le(cslot, eo + 72),
+            idx_clo: disk.cache.get_u64_le(cslot, eo + 80),
+            idx_chi: disk.cache.get_u64_le(cslot, eo + 88),
+            idx_count: disk.cache.get_u64_le(cslot, eo + 96),
+            content_lo: disk.cache.get_u64_le(cslot, eo + 104),
+            content_hi: disk.cache.get_u64_le(cslot, eo + 112)
+        }
+    }
+
+    // O(1)-RAM streaming integrity check across all runs in this secondary index
+    pub fn verify_all_blocks(self, inout disk: storage.DiskStorage) -> Bool {
+        for r in 0..self.runs.len() {
+            let run = self.runs[r]
+            if run.idx_off >= storage.ZONE_GRID_OFF {
+                let islot = disk.try_ensure_grid_block(run.idx_off, run.idx_clo, run.idx_chi)
+                if islot < 0 { return false }
+                let mut foffs: Vec[Int] = Vec.with_cap(run.idx_count)
+                let mut fclos: Vec[Int] = Vec.with_cap(run.idx_count)
+                let mut fchis: Vec[Int] = Vec.with_cap(run.idx_count)
+                for i in 0..run.idx_count {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + i * FENCE_ENTRY_SIZE
+                    foffs.push(disk.cache.get_u64_le(islot, eo + 16))
+                    fclos.push(disk.cache.get_u64_le(islot, eo + 24))
+                    fchis.push(disk.cache.get_u64_le(islot, eo + 32))
+                }
+                if run.idx_levels == 1 {
+                    for i in 0..foffs.len() {
+                        if foffs[i] >= storage.ZONE_GRID_OFF &&
+                           disk.try_ensure_grid_block(foffs[i], fclos[i], fchis[i]) < 0 {
+                            return false
+                        }
+                    }
+                } else {
+                    let mut doffs: Vec[Int] = Vec.new()
+                    let mut dclos: Vec[Int] = Vec.new()
+                    let mut dchis: Vec[Int] = Vec.new()
+                    for li in 0..foffs.len() {
+                        if foffs[li] >= storage.ZONE_GRID_OFF {
+                            let lslot = disk.try_ensure_grid_block(foffs[li], fclos[li], fchis[li])
+                            if lslot < 0 { return false }
+                            let lcnt = disk.cache.get_u32_le(lslot, 28)
+                            doffs.clear(); dclos.clear(); dchis.clear()
+                            for j in 0..lcnt {
+                                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * FENCE_ENTRY_SIZE
+                                doffs.push(disk.cache.get_u64_le(lslot, eo + 16))
+                                dclos.push(disk.cache.get_u64_le(lslot, eo + 24))
+                                dchis.push(disk.cache.get_u64_le(lslot, eo + 32))
+                            }
+                            for j in 0..doffs.len() {
+                                if doffs[j] >= storage.ZONE_GRID_OFF &&
+                                   disk.try_ensure_grid_block(doffs[j], dclos[j], dchis[j]) < 0 {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}

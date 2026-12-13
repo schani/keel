@@ -1,0 +1,2087 @@
+module storage
+
+import std.os
+import std.fs
+import std.net
+import std.bytes
+import std.crypto
+import u128
+import types
+import protocol
+
+// Crash-safe, bitrot-protected, single-file Direct-I/O storage engine with:
+//   - 4-copy quorum SuperBlock (open quorum >= 2/4, write read-back quorum >= 3/4, parent hash-chain)
+//   - Independent WAL header + prepare recovery (repairs torn headers, fails closed on solo corruption)
+//   - Copy-on-write 16 KiB AEGIS-128L-checksummed Grid blocks with 4 MiB write coalescing
+//   - Crash-safe free-block reclamation (reclaimed only after SuperBlock quorum commit)
+//   - Non-panicking checked block reads (supports multi-node peer Grid repair & scrubbing)
+//
+// File layout (all zones 4 KiB sector-aligned, Grid 512 KiB aligned):
+//   [0            .. 256 KiB)          : SuperBlock (4 redundant 64 KiB copies, AEGIS-128L)
+//   [256 KiB      .. 512 KiB)          : WAL Headers ring (1024 x 256 B)
+//   [512 KiB      .. 1 GiB + 512 KiB)  : WAL Prepares ring (1024 x 1 MiB)
+//   [1 GiB+512KiB .. 1 GiB + 64.5 MiB) : Client Replies zone (64 x 1 MiB)
+//   [1 GiB+64.5M  .. EOF)              : Grid Zone (16 KiB checksummed data, LSM, manifest blocks)
+
+pub const SUPERBLOCK_COPIES: Int = 4
+pub const SUPERBLOCK_QUORUM_OPEN: Int = 2
+pub const SUPERBLOCK_QUORUM_WRITE: Int = 3
+pub const SUPERBLOCK_COPY_SIZE: Int = 65536
+pub const SUPERBLOCK_SECTOR_SIZE: Int = 4096
+pub const SUPERBLOCK_MAGIC: Int = 0x4B54425355504552 // "KTBSUPER"
+pub const SUPERBLOCK_VERSION: Int = 4
+
+// Process-wide fatal termination (`exit(1)`): unlike `panic()`, this is NEVER caught by
+// per-connection fiber trap handlers (`keel_rt.c:945`), guaranteeing a replica with a
+// failed durability barrier or safety invariant violation terminates immediately and NEVER
+// continues voting or replying on background threads.
+pub fn fatal(msg: String) {
+    eprintln(msg)
+    os.exit_code(1)
+}
+
+// Offset-free 128-bit AEGIS-128L content digest of a 16 KiB Grid block (stamps disk_off = 0).
+// Used for cache-size- and physical-layout-independent checkpoint content authentication!
+pub fn content_hash_grid_block(block_slab: bytes.ByteSlab, kind: Int, first_seq: Int,
+                               count: Int, min_ts: Int, max_ts: Int) -> (Int, Int) {
+    block_slab.set_u64_le(16, GRID_BLOCK_MAGIC)
+    block_slab.set_u32_le(24, kind)
+    block_slab.set_u32_le(28, count)
+    block_slab.set_u64_le(32, first_seq)
+    block_slab.set_u64_le(40, min_ts)
+    block_slab.set_u64_le(48, max_ts)
+    block_slab.set_u64_le(56, 0)
+    block_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+}
+
+pub const ZONE_SUPERBLOCK_OFF: Int = 0
+pub const ZONE_SUPERBLOCK_SIZE: Int = 262144 // 256 KiB
+
+pub const ZONE_WAL_HEADERS_OFF: Int = 262144
+pub const ZONE_WAL_HEADERS_SIZE: Int = 262144 // 1024 * 256 B
+
+pub const ZONE_WAL_PREPARES_OFF: Int = 524288
+pub const ZONE_WAL_PREPARES_SIZE: Int = 1073741824 // 1024 * 1 MiB
+
+pub const ZONE_CLIENT_REPLIES_OFF: Int = 1074266112 // 1 GiB + 512 KiB
+pub const ZONE_CLIENT_REPLIES_SIZE: Int = 67108864  // 64 * 1 MiB
+
+pub const ZONE_GRID_OFF: Int = 1141374976
+pub const DATA_FILE_SIZE_MIN: Int = 1141374976
+
+// Grid block geometry (16 KiB checksummed blocks: 64-byte header + 16320-byte payload)
+pub const GRID_BLOCK_SIZE: Int = 16384
+pub const GRID_BLOCK_HEADER_SIZE: Int = 64
+pub const GRID_BLOCK_PAYLOAD: Int = 16320
+pub const GRID_BLOCK_MAGIC: Int = 0x4B54424752494431 // "KTBGRID1"
+pub const GRID_WBUF_BLOCKS: Int = 256
+pub const GRID_WBUF_BYTES: Int = 4194304 // 4 MiB contiguous write-coalescing buffer
+
+pub const BLOCK_KIND_TRANSFERS: Int = 1
+pub const BLOCK_KIND_EVENTS: Int = 2
+pub const BLOCK_KIND_ACCOUNTS: Int = 3
+pub const BLOCK_KIND_PENDING: Int = 4
+pub const BLOCK_KIND_SESSIONS: Int = 6
+pub const BLOCK_KIND_MANIFEST: Int = 7
+pub const BLOCK_KIND_LSM_DATA: Int = 8
+pub const BLOCK_KIND_LSM_INDEX: Int = 9
+pub const BLOCK_KIND_LSM_BLOOM: Int = 10
+pub const BLOCK_KIND_FREELIST: Int = 11
+pub const BLOCK_KIND_BLOCKDIR: Int = 12
+
+pub const TRANSFERS_PER_BLOCK: Int = 127 // 127 * 128 = 16256 <= 16320
+pub const EVENTS_PER_BLOCK: Int = 97     // 97 * 168 = 16296 <= 16320
+pub const ACCOUNTS_PER_BLOCK: Int = 127  // 127 * 128 = 16256
+pub const EVENT_RECORD_SIZE: Int = 168
+
+// WAL slot recovery classifications
+pub const WAL_EMPTY: Int = 0
+pub const WAL_VALID: Int = 1
+pub const WAL_CORRUPT: Int = 2
+
+// Deterministic O(N log N) zero-allocation in-place heapsort for canonical free-list ordering (P1-3 FIX).
+fn sort_vec_int(v: Vec[Int]) {
+    let n = v.len()
+    if n <= 1 { return }
+    let mut i = n / 2 - 1
+    while i >= 0 {
+        let mut root = i
+        while true {
+            let left = root * 2 + 1
+            if left >= n { break }
+            let mut largest = root
+            if v[left] > v[largest] { largest = left }
+            let right = left + 1
+            if right < n && v[right] > v[largest] { largest = right }
+            if largest == root { break }
+            let tmp = v[root]
+            v[root] = v[largest]
+            v[largest] = tmp
+            root = largest
+        }
+        i -= 1
+    }
+    let mut end = n - 1
+    while end > 0 {
+        let tmp = v[0]
+        v[0] = v[end]
+        v[end] = tmp
+        let mut root = 0
+        while true {
+            let left = root * 2 + 1
+            if left >= end { break }
+            let mut largest = root
+            if v[left] > v[largest] { largest = left }
+            let right = left + 1
+            if right < end && v[right] > v[largest] { largest = right }
+            if largest == root { break }
+            let t2 = v[root]
+            v[root] = v[largest]
+            v[largest] = t2
+            root = largest
+        }
+        end -= 1
+    }
+}
+
+pub fn sector_ceil(n: Int) -> Int {
+    if n <= 0 { return types.SECTOR_SIZE }
+    ((n + types.SECTOR_SIZE - 1) / types.SECTOR_SIZE) * types.SECTOR_SIZE
+}
+
+// ============================================================================
+// SuperBlock Metadata (v2: parent hash-chain, durable view/log_view, free-list)
+// ============================================================================
+
+pub struct SuperBlockData {
+    pub checksum: u128.U128
+    pub parent: u128.U128
+    pub cluster: u128.U128
+    pub sequence: Int
+    pub replica_index: Int
+    pub replica_count: Int
+    pub view: Int
+    pub log_view: Int
+    pub sync_needed: Int          // 0=clean, 1=bitrot sync, 2=nonvoting head, 3=view repair, 4/6=voting sync, 5/7=voting post-sync head
+    pub commit_min: Int
+    pub commit_max: Int
+    pub checkpoint_op: Int
+    pub checkpoint_id: u128.U128
+    pub manifest_offset: Int
+    pub manifest_csum_lo: Int
+    pub manifest_csum_hi: Int
+    pub free_list_offset: Int
+    pub free_list_csum_lo: Int
+    pub free_list_csum_hi: Int
+    pub grid_cursor: Int
+    pub commit_timestamp: Int
+    pub account_count: Int
+    pub transfer_count: Int
+    pub event_count: Int
+    pub pending_count: Int
+    pub parent_checksum: u128.U128 // prepare checksum at checkpoint_op
+}
+
+pub fn default_superblock(cluster: u128.U128, replica_index: Int,
+                          replica_count: Int, sync_needed: Int) -> SuperBlockData {
+    SuperBlockData {
+        checksum: u128.U128.zero(),
+        parent: u128.U128.zero(),
+        cluster: cluster,
+        sequence: 1,
+        replica_index: replica_index,
+        replica_count: replica_count,
+        view: 0,
+        log_view: 0,
+        sync_needed: sync_needed,
+        commit_min: 0,
+        commit_max: 0,
+        checkpoint_op: 0,
+        checkpoint_id: u128.U128.zero(),
+        manifest_offset: 0,
+        manifest_csum_lo: 0,
+        manifest_csum_hi: 0,
+        free_list_offset: 0,
+        free_list_csum_lo: 0,
+        free_list_csum_hi: 0,
+        grid_cursor: ZONE_GRID_OFF,
+        commit_timestamp: 0,
+        account_count: 0,
+        transfer_count: 0,
+        event_count: 0,
+        pending_count: 0,
+        parent_checksum: protocol.root_prepare_checksum(cluster)
+    }
+}
+
+fn write_superblock_quorum(file: fs.DirectFile, sb_slab: bytes.ByteSlab, seq: Int, csum: u128.U128) -> Bool {
+    for copy in 0..SUPERBLOCK_COPIES {
+        let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
+        // Upstream superblock.zig:1174-1204: write and durably sync EACH copy before
+        // touching the next copy; fail immediately on any write or sync error so a failed
+        // barrier NEVER advances to overwrite the next SuperBlock copy!
+        if !sb_slab.pwrite_fd(file.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
+            return false
+        }
+        if !file.full_fsync() {
+            return false
+        }
+    }
+    let mut verified = 0
+    for copy in 0..SUPERBLOCK_COPIES {
+        let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
+        if sb_slab.pread_fd(file.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
+            if let Some(chk) = decode_superblock(sb_slab) {
+                if chk.sequence == seq &&
+                   chk.checksum.lo == csum.lo &&
+                   chk.checksum.hi == csum.hi {
+                    verified += 1
+                }
+            }
+        }
+    }
+    verified >= SUPERBLOCK_QUORUM_WRITE
+}
+
+fn persist_sync_needed_on_bitrot(file: fs.DirectFile, sb: SuperBlockData, sb_slab: bytes.ByteSlab) -> Bool {
+    if !file.full_fsync() { return false }
+    let mut s = sb
+    // P1-3 FIX: In a 2-replica cluster (quorum_replication == 2), the sole healthy peer holds
+    // every committed op and requires this replica's non-primary vote (`sync_needed = 4`) to elect
+    // itself primary and heal us; in N >= 3 clusters, the remaining N-1 peers form quorum alone (`1`).
+    s.sync_needed = if sb.replica_count == 2 { 4 } else { 1 }
+    s.sequence = sb.sequence + 1
+    s.parent = sb.checksum
+    let csum = encode_superblock(sb_slab, s)
+    write_superblock_quorum(file, sb_slab, s.sequence, csum)
+}
+
+// P1-4 / P1-5 FIX (`grid.zig:1512-1529`): Free (non-`mut self`, view_cache-eligible) helper that
+// fetches a verified 16 KiB Grid block directly from peers over TCP before terminating on foreground
+// bitrot. Correctly treats `read_fd_timed == -2` (EAGAIN/poll timeout) as retryable up to a 2s
+// per-donor deadline across 2 rounds so a busy healthy donor doing checkpoint work is never abandoned!
+fn fetch_peer_grid_block(peer_hosts: Vec[String], peer_ports: Vec[Int], sb: SuperBlockData,
+                         aux_slab: bytes.ByteSlab, disk_off: Int,
+                         expected_lo: Int, expected_hi: Int) -> String {
+    let n = peer_hosts.len()
+    if n <= 1 || sb.replica_count <= 1 { return "" }
+    let req_len = protocol.build_get_blocks_direct(
+        aux_slab, 0, sb.cluster, sb.view, sb.replica_index,
+        u128.U128 { lo: expected_lo, hi: expected_hi }, disk_off
+    )
+    let req_str = aux_slab.view(0, req_len).copy()
+    let want = types.HEADER_SIZE + GRID_BLOCK_SIZE
+    for round in 0..2 {
+        for p in 0..n {
+            if p == sb.replica_index || p >= peer_ports.len() { continue }
+            let sfd = net.connect_timeout(peer_hosts.get_copy(p), peer_ports[p], 500)
+            if sfd < 0 { continue }
+            let mut found = ""
+            if net.write(sfd, req_str) == req_str.len() {
+                let rbuf = net.bytesbuf(want + 1024)
+                let deadline = os.clock_mono_ns() + 2000000000
+                while os.clock_mono_ns() < deadline {
+                    let nr = rbuf.read_fd_timed(sfd, want, 100)
+                    if nr == -2 { continue } // Poll timeout: donor may be finishing checkpoint — keep waiting!
+                    if nr <= 0 { break }
+                    if rbuf.len() >= types.HEADER_SIZE {
+                        let v = rbuf.view()
+                        let msz = v.as_bytes().u32_le(96)
+                        if msz == types.HEADER_SIZE { break }
+                        if msz != want { break }
+                        if v.len() >= msz {
+                            let f = v.slice(0, msz)
+                            if protocol.verify_header_checksum(f, 0) && protocol.verify_body_checksum(f, 0, msz) {
+                                if let Some(h) = protocol.parse_header(f, 0) {
+                                    if h.command == types.CMD_BLOCK && h.cluster.eq(sb.cluster) &&
+                                       h.u1 == disk_off && h.f1.lo == expected_lo && h.f1.hi == expected_hi {
+                                        found = f.slice(types.HEADER_SIZE, msz).copy()
+                                    }
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            net.close(sfd)
+            if found.len() == GRID_BLOCK_SIZE { return found }
+        }
+        if round == 0 { os.sleep_ms(100) }
+    }
+    ""
+}
+
+// Free (non-`mut self`, view_cache-eligible) helper that verifies and durably writes a repaired 16 KiB Grid block.
+fn write_verified_repair_block(file: fs.DirectFile, grid_slab: bytes.ByteSlab, disk_off: Int,
+                               expected_lo: Int, expected_hi: Int, raw_block: String) -> Bool {
+    if raw_block.len() != GRID_BLOCK_SIZE { return false }
+    grid_slab.copy_from(0, raw_block)
+    let stored_lo = grid_slab.get_u64_le(0)
+    let stored_hi = grid_slab.get_u64_le(8)
+    let (calc_lo, calc_hi) = grid_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+    if stored_lo != calc_lo || stored_hi != calc_hi ||
+       stored_lo != expected_lo || stored_hi != expected_hi ||
+       grid_slab.get_u64_le(56) != disk_off {
+        return false
+    }
+    if !grid_slab.pwrite_fd(file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) { return false }
+    file.full_fsync()
+}
+
+pub fn encode_superblock(slab: bytes.ByteSlab, sb: SuperBlockData) -> u128.U128 {
+    slab.zero(0, SUPERBLOCK_SECTOR_SIZE)
+    slab.set_u64_le(16, SUPERBLOCK_MAGIC)
+    slab.set_u32_le(24, SUPERBLOCK_VERSION)
+    slab.set_u32_le(28, sb.view)
+    slab.set_u64_le(32, sb.cluster.lo)
+    slab.set_u64_le(40, sb.cluster.hi)
+    slab.set_u64_le(48, sb.sequence)
+    slab.set_u8(56, sb.replica_index)
+    slab.set_u8(57, sb.replica_count)
+    slab.set_u8(58, sb.sync_needed)
+    slab.set_u32_le(60, sb.log_view)
+    slab.set_u64_le(64, sb.commit_min)
+    slab.set_u64_le(72, sb.checkpoint_op)
+    slab.set_u64_le(80, sb.checkpoint_id.lo)
+    slab.set_u64_le(88, sb.checkpoint_id.hi)
+    slab.set_u64_le(96, sb.manifest_offset)
+    slab.set_u64_le(104, sb.manifest_csum_lo)
+    slab.set_u64_le(112, sb.grid_cursor)
+    slab.set_u64_le(120, sb.commit_timestamp)
+    slab.set_u64_le(128, sb.account_count)
+    slab.set_u64_le(136, sb.transfer_count)
+    slab.set_u64_le(144, sb.event_count)
+    slab.set_u64_le(152, sb.pending_count)
+    slab.set_u64_le(160, sb.manifest_csum_hi)
+    slab.set_u64_le(168, sb.parent_checksum.lo)
+    slab.set_u64_le(176, sb.parent_checksum.hi)
+    slab.set_u64_le(184, sb.parent.lo)
+    slab.set_u64_le(192, sb.parent.hi)
+    slab.set_u64_le(200, sb.commit_max)
+    slab.set_u64_le(208, sb.free_list_offset)
+    slab.set_u64_le(216, sb.free_list_csum_lo)
+    slab.set_u64_le(224, sb.free_list_csum_hi)
+    let (clo, chi) = slab.aegis128l(16, SUPERBLOCK_SECTOR_SIZE - 16)
+    slab.set_u64_le(0, clo)
+    slab.set_u64_le(8, chi)
+    u128.U128 { lo: clo, hi: chi }
+}
+
+pub fn decode_superblock(slab: bytes.ByteSlab) -> Option[SuperBlockData] {
+    let expected_lo = slab.get_u64_le(0)
+    let expected_hi = slab.get_u64_le(8)
+    let (calc_lo, calc_hi) = slab.aegis128l(16, SUPERBLOCK_SECTOR_SIZE - 16)
+    if expected_lo != calc_lo || expected_hi != calc_hi { return None }
+    if slab.get_u64_le(16) != SUPERBLOCK_MAGIC { return None }
+    if slab.get_u32_le(24) != SUPERBLOCK_VERSION { return None }
+    Some(SuperBlockData {
+        checksum: u128.U128 { lo: expected_lo, hi: expected_hi },
+        parent: u128.U128 { lo: slab.get_u64_le(184), hi: slab.get_u64_le(192) },
+        cluster: u128.U128 { lo: slab.get_u64_le(32), hi: slab.get_u64_le(40) },
+        sequence: slab.get_u64_le(48),
+        replica_index: slab.get_u8(56),
+        replica_count: slab.get_u8(57),
+        view: slab.get_u32_le(28),
+        log_view: slab.get_u32_le(60),
+        sync_needed: slab.get_u8(58),
+        commit_min: slab.get_u64_le(64),
+        commit_max: slab.get_u64_le(200),
+        checkpoint_op: slab.get_u64_le(72),
+        checkpoint_id: u128.U128 { lo: slab.get_u64_le(80), hi: slab.get_u64_le(88) },
+        manifest_offset: slab.get_u64_le(96),
+        manifest_csum_lo: slab.get_u64_le(104),
+        manifest_csum_hi: slab.get_u64_le(160),
+        free_list_offset: slab.get_u64_le(208),
+        free_list_csum_lo: slab.get_u64_le(216),
+        free_list_csum_hi: slab.get_u64_le(224),
+        grid_cursor: slab.get_u64_le(112),
+        commit_timestamp: slab.get_u64_le(120),
+        account_count: slab.get_u64_le(128),
+        transfer_count: slab.get_u64_le(136),
+        event_count: slab.get_u64_le(144),
+        pending_count: slab.get_u64_le(152),
+        parent_checksum: u128.U128 { lo: slab.get_u64_le(168), hi: slab.get_u64_le(176) }
+    })
+}
+
+// ============================================================================
+// Bounded Clock-Eviction Grid Block Cache (16 KiB checksummed blocks in 4 MiB chunks)
+// ============================================================================
+
+const BLOCKS_PER_POOL_CHUNK: Int = 256 // 256 * 16 KiB = 4 MiB per pool chunk
+const POOL_CHUNK_BYTES: Int = 4194304
+
+pub struct BlockCache {
+    pub capacity: Int                // max number of 16 KiB slots
+    pub state: Vec[Int]              // [0] = count, [1] = clock_hand (non-mut self, view_cache-eligible!)
+    pub chunks: Vec[bytes.ByteSlab]  // bounded 4 MiB slabs (Sendable, RAII)
+    pub block_offsets: Vec[Int]      // disk offset stored in slot i (-1 if empty)
+    pub ref_bits: Vec[Int]           // second-chance clock bit
+    pub by_offset: HeapMap[Int, Int] // disk offset -> slot index
+}
+
+impl BlockCache {
+    pub fn new(cache_bytes: Int) -> BlockCache {
+        let mut cap = cache_bytes / GRID_BLOCK_SIZE
+        if cap < 64 { cap = 64 }
+        if cap > 65536 { cap = 65536 } // Cap at 1 GiB
+        BlockCache {
+            capacity: cap,
+            state: Vec.filled(2, 0),
+            chunks: Vec.with_cap((cap + BLOCKS_PER_POOL_CHUNK - 1) / BLOCKS_PER_POOL_CHUNK),
+            block_offsets: Vec.with_cap(cap),
+            ref_bits: Vec.with_cap(cap),
+            by_offset: HeapMap.new()
+        }
+    }
+
+    pub fn lookup_slot(self, disk_offset: Int) -> Int {
+        let slot = self.by_offset.get_or(disk_offset, -1)
+        if slot >= 0 { self.ref_bits[slot] = 1 }
+        slot
+    }
+
+    pub fn invalidate(self, disk_offset: Int) {
+        let slot = self.by_offset.get_or(disk_offset, -1)
+        if slot >= 0 {
+            self.by_offset.del(disk_offset)
+            self.block_offsets[slot] = -1
+            self.ref_bits[slot] = 0
+        }
+    }
+
+    pub fn copy_slice_to(self, slot: Int, src_off: Int, dst: bytes.ByteSlab, dst_off: Int, len: Int) {
+        let ci = slot >> 8
+        let base = (slot & 255) * GRID_BLOCK_SIZE
+        dst.copy_from_slab(dst_off, self.chunks[ci], base + src_off, len)
+    }
+
+    pub fn get_u64_le(self, slot: Int, off: Int) -> Int {
+        self.chunks[slot >> 8].get_u64_le((slot & 255) * GRID_BLOCK_SIZE + off)
+    }
+
+    pub fn get_u32_le(self, slot: Int, off: Int) -> Int {
+        self.chunks[slot >> 8].get_u32_le((slot & 255) * GRID_BLOCK_SIZE + off)
+    }
+
+    pub fn get_u16_le(self, slot: Int, off: Int) -> Int {
+        self.chunks[slot >> 8].get_u16_le((slot & 255) * GRID_BLOCK_SIZE + off)
+    }
+
+    pub fn get_u8(self, slot: Int, off: Int) -> Int {
+        self.chunks[slot >> 8].get_u8((slot & 255) * GRID_BLOCK_SIZE + off)
+    }
+
+    pub fn insert_copy(self, disk_offset: Int, src: bytes.ByteSlab) -> Int {
+        let existing = self.by_offset.get_or(disk_offset, -1)
+        if existing >= 0 {
+            let ci = existing >> 8
+            let off = (existing & 255) * GRID_BLOCK_SIZE
+            self.chunks[ci].copy_from_slab(off, src, 0, GRID_BLOCK_SIZE)
+            self.ref_bits[existing] = 1
+            return existing
+        }
+        let cur_cnt = self.state[0]
+        if cur_cnt < self.capacity {
+            let slot = cur_cnt
+            let ci = slot >> 8
+            while self.chunks.len() <= ci {
+                self.chunks.push(bytes.ByteSlab.new(POOL_CHUNK_BYTES))
+            }
+            let off = (slot & 255) * GRID_BLOCK_SIZE
+            self.chunks[ci].copy_from_slab(off, src, 0, GRID_BLOCK_SIZE)
+            self.block_offsets.push(disk_offset)
+            self.ref_bits.push(1)
+            self.by_offset.set(disk_offset, slot)
+            self.state[0] = cur_cnt + 1
+            return slot
+        }
+        // Clock eviction (O(1) amortized)
+        while true {
+            let h = self.state[1]
+            let next_h = if h + 1 >= self.capacity { 0 } else { h + 1 }
+            self.state[1] = next_h
+            if self.ref_bits[h] == 0 {
+                let old_off = self.block_offsets[h]
+                if old_off >= 0 {
+                    self.by_offset.del(old_off)
+                }
+                let ci = h >> 8
+                let off = (h & 255) * GRID_BLOCK_SIZE
+                self.chunks[ci].copy_from_slab(off, src, 0, GRID_BLOCK_SIZE)
+                self.block_offsets[h] = disk_offset
+                self.ref_bits[h] = 1
+                self.by_offset.set(disk_offset, h)
+                return h
+            }
+            self.ref_bits[h] = 0
+        }
+        0
+    }
+}
+
+// ============================================================================
+// Disk-Backed Paginated Block Directory (O(1) RAM regardless of 1B+ blocks!)
+// Each 16 KiB directory page holds 340 block descriptors (48 bytes each:
+//   disk_off:u64, csum_lo:u64, csum_hi:u64, min_ts:u64, max_ts:u64, count:u64).
+// Only the small root page-pointer list (1 entry per 340 data blocks = 43,180 transfers)
+// stays in memory — 1B transfers = ~23,000 entries = ~550 KiB total!
+// ============================================================================
+
+pub const DIR_ENTRIES_PER_PAGE: Int = 340 // 340 * 48 = 16320 == GRID_BLOCK_PAYLOAD
+pub const DIR_ENTRY_SIZE: Int = 48
+
+pub struct PagedBlockDir {
+    pub total_blocks: Int           // total committed data blocks across all pages + active tail
+    pub page_offsets: Vec[Int]      // disk offset of each full 16 KiB directory page
+    pub page_clo: Vec[Int]          // AEGIS-128L lo of each directory page
+    pub page_chi: Vec[Int]          // AEGIS-128L hi of each directory page
+    pub page_min_ts: Vec[Int]       // min_ts across all 340 blocks in page (O(log N) search!)
+    pub page_max_ts: Vec[Int]       // max_ts across all 340 blocks in page
+    // Active partial tail page (0..339 entries, flushed on full or checkpoint)
+    pub tail_offsets: Vec[Int]
+    pub tail_clo: Vec[Int]
+    pub tail_chi: Vec[Int]
+    pub tail_min_ts: Vec[Int]
+    pub tail_max_ts: Vec[Int]
+    pub tail_counts: Vec[Int]
+    pub tail_disk_off: Int          // disk offset of last checkpointed tail page (0 if none)
+    pub tail_disk_clo: Int
+    pub tail_disk_chi: Int
+    pub tail_dirty: Bool
+}
+
+impl PagedBlockDir {
+    pub fn new() -> PagedBlockDir {
+        PagedBlockDir {
+            total_blocks: 0,
+            page_offsets: Vec.new(),
+            page_clo: Vec.new(),
+            page_chi: Vec.new(),
+            page_min_ts: Vec.new(),
+            page_max_ts: Vec.new(),
+            tail_offsets: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_clo: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_chi: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_min_ts: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_max_ts: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_counts: Vec.with_cap(DIR_ENTRIES_PER_PAGE),
+            tail_disk_off: 0,
+            tail_disk_clo: 0,
+            tail_disk_chi: 0,
+            tail_dirty: false
+        }
+    }
+
+    pub fn len(self) -> Int { self.total_blocks }
+
+    pub fn clear(mut self) {
+        self.total_blocks = 0
+        self.page_offsets.clear()
+        self.page_clo.clear()
+        self.page_chi.clear()
+        self.page_min_ts.clear()
+        self.page_max_ts.clear()
+        self.tail_offsets.clear()
+        self.tail_clo.clear()
+        self.tail_chi.clear()
+        self.tail_min_ts.clear()
+        self.tail_max_ts.clear()
+        self.tail_counts.clear()
+        self.tail_disk_off = 0
+        self.tail_disk_clo = 0
+        self.tail_disk_chi = 0
+        self.tail_dirty = false
+    }
+}
+
+// ============================================================================
+// DiskStorage: Unified Single-File Engine
+// ============================================================================
+
+pub const GM_WBUF_BASE: Int = 0
+pub const GM_WBUF_LEN: Int = 1
+pub const GM_CURSOR: Int = 2
+pub const GM_FILE_CAP: Int = 3
+pub const GM_CORRUPT_OFF: Int = 4
+pub const GM_CORRUPT_CLO: Int = 5
+pub const GM_CORRUPT_CHI: Int = 6
+pub const GM_FB_IDX: Int = 7
+pub const GM_FL_STAGE: Int = 8
+pub const GM_FL_SWIDTH: Int = 9
+pub const GM_FL_SPOS: Int = 10
+pub const GM_FL_FI: Int = 11
+pub const GM_FL_PI: Int = 12
+pub const GM_FL_WPOS: Int = 13
+pub const GM_FL_WK: Int = 14
+pub const GM_FL_HOFF: Int = 15
+pub const GM_FL_HCLO: Int = 16
+pub const GM_FL_HCHI: Int = 17
+pub const GM_FL_MA: Int = 18
+pub const GM_FL_MB: Int = 19
+pub const GM_FL_MOUT: Int = 20
+pub const GM_FL_MCOPY: Int = 21
+pub const GM_FL_CPY_I: Int = 22
+
+pub struct DiskStorage {
+    pub path: String
+    pub file: fs.DirectFile
+    pub direct_io: Bool
+    pub sb: SuperBlockData
+    pub sb_slab: bytes.ByteSlab           // 4 KiB scratch for superblock I/O
+    pub wal_headers: bytes.ByteSlab       // 256 KiB in-memory mirror of WAL headers ring
+    pub io_slab: bytes.ByteSlab           // 1 MiB + 4 KiB aligned scratch for WAL / reply I/O
+    pub grid_slab: bytes.ByteSlab         // 16 KiB aligned scratch for Grid block I/O
+    pub aux_slab: bytes.ByteSlab          // 16 KiB scratch for directory / free-list writes
+    pub grid_wbuf: bytes.ByteSlab         // 4 MiB aligned write-coalescing buffer for sequential Grid blocks
+    pub gmeta: Vec[Int]                   // Grid/free-list metadata scalars (non-`mut self` view_cache eligible)
+    pub cache: BlockCache
+    pub transfer_dir: PagedBlockDir       // Paginated Transfer 16 KiB block directory
+    pub event_dir: PagedBlockDir          // Paginated AccountEvent 16 KiB block directory
+    // Crash-safe copy-on-write double-buffered free-block pool (buffer 0 = `free_blocks`,
+    // buffer 1 = `free_blocks_alt`, active index = `gmeta[GM_FB_IDX]`):
+    // Always canonically sorted ascending; incremental checkpoint staging merges into `1 - cur` and
+    // `commit_superblock(..., true)` flips `GM_FB_IDX` in O(1) with ZERO whole-pool sorting!
+    pub free_blocks: Vec[Int]
+    pub free_blocks_alt: Vec[Int]
+    pub pending_free: Vec[Int]
+    pub pending_sort_tmp: Vec[Int]
+    pub fl_addrs_stage: Vec[Int]
+    pub fl_blocks: Vec[Int]
+    // Fault/repair telemetry & persistent scrubber cursors
+    pub free_list_corrupt: Bool
+    pub scrub_cursor: Int
+    pub dir_page_scrub_cursor: Int
+    pub fixed_meta_cursor: Int
+    // Peer endpoints for live foreground Grid bitrot repair without process termination
+    pub peer_hosts: Vec[String]
+    pub peer_ports: Vec[Int]
+}
+
+pub fn format_datafile(path: String, cluster: u128.U128, replica_index: Int,
+                       replica_count: Int, direct_io: Bool, sync_needed: Int,
+                       initial_view: Int) -> Bool ! Err {
+    let df = fs.DirectFile.create(path, DATA_FILE_SIZE_MIN, direct_io)?
+    if !df.pwrite_zeros(ZONE_SUPERBLOCK_OFF, ZONE_SUPERBLOCK_SIZE) {
+        return err(http_err(500, "FORMAT_IO", "failed to zero superblock", path))
+    }
+    let hdr_slab = bytes.ByteSlab.new(ZONE_WAL_HEADERS_SIZE)
+    hdr_slab.zero(0, ZONE_WAL_HEADERS_SIZE)
+    // Slot 0: root
+    protocol.init_header_slab(hdr_slab, 0, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+    hdr_slab.set_u8(252, types.OP_ROOT)
+    let _ = protocol.sign_slab_frame(hdr_slab, 0, types.HEADER_SIZE)
+    // Slots 1..1023: reserved with op = slot
+    for slot in 1..types.JOURNAL_SLOT_COUNT {
+        let off = slot * types.HEADER_SIZE
+        protocol.init_header_slab(hdr_slab, off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+        hdr_slab.set_u64_le(off + 224, slot)
+        hdr_slab.set_u8(off + 252, types.OP_RESERVED)
+        let _ = protocol.sign_slab_frame(hdr_slab, off, types.HEADER_SIZE)
+    }
+    if !hdr_slab.pwrite_fd(df.raw_fd(), ZONE_WAL_HEADERS_OFF, 0, ZONE_WAL_HEADERS_SIZE) {
+        return err(http_err(500, "FORMAT_IO", "failed to write wal headers", path))
+    }
+    // Zero initial WAL prepare slot headers so recovery never sees stale garbage
+    let zero_sec = bytes.ByteSlab.new(types.SECTOR_SIZE)
+    zero_sec.zero(0, types.SECTOR_SIZE)
+    for slot in 0..types.JOURNAL_SLOT_COUNT {
+        let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+        if !zero_sec.pwrite_fd(df.raw_fd(), prep_off, 0, types.SECTOR_SIZE) {
+            return err(http_err(500, "FORMAT_IO", "failed to zero wal prepare slot", path))
+        }
+    }
+
+    let mut sb = default_superblock(cluster, replica_index, replica_count, sync_needed)
+    sb.view = initial_view
+    let sb_slab = bytes.ByteSlab.new(SUPERBLOCK_SECTOR_SIZE)
+    let _ = encode_superblock(sb_slab, sb)
+    for copy in 0..SUPERBLOCK_COPIES {
+        let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
+        if !sb_slab.pwrite_fd(df.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
+            return err(http_err(500, "FORMAT_IO", "failed to write superblock", path))
+        }
+    }
+    if !df.full_fsync() {
+        return err(http_err(500, "FORMAT_FSYNC", "F_FULLFSYNC failed during format", path))
+    }
+    ok(true)
+}
+
+impl DiskStorage {
+    pub fn open(path: String, direct_io: Bool, cache_grid_bytes: Int) -> DiskStorage ! Err {
+        let df = fs.DirectFile.open(path, DATA_FILE_SIZE_MIN, direct_io)?
+        let fsize = df.size()
+        let sb_slab = bytes.ByteSlab.new(SUPERBLOCK_SECTOR_SIZE)
+
+        // Read all 4 SuperBlock copies and require a TRUE open quorum (>= 2 matching valid copies).
+        // A single torn/higher-sequence copy is NEVER preferred over a 2+ copy quorum!
+        let mut valid: List[Int] = List.filled(SUPERBLOCK_COPIES, 0)
+        let mut parsed_sbs: List[SuperBlockData] = List.new()
+        for _ in 0..SUPERBLOCK_COPIES {
+            parsed_sbs.push(default_superblock(u128.U128.zero(), 0, 1, 0))
+        }
+        for copy in 0..SUPERBLOCK_COPIES {
+            let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
+            if sb_slab.pread_fd(df.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
+                if let Some(p) = decode_superblock(sb_slab) {
+                    valid[copy] = 1
+                    parsed_sbs[copy] = p
+                }
+            }
+        }
+
+        // True quorum + ancestry/fork validation:
+        // Collect every distinct (sequence, checksum) with >= SUPERBLOCK_QUORUM_OPEN (2/4) copies.
+        let mut q_idx: List[Int] = List.new()
+        for i in 0..SUPERBLOCK_COPIES {
+            if valid[i] == 0 { continue }
+            let ci = parsed_sbs[i]
+            let mut seen = false
+            for k in 0..q_idx.len() {
+                let ck = parsed_sbs[q_idx[k]]
+                if ck.sequence == ci.sequence &&
+                   ck.checksum.lo == ci.checksum.lo &&
+                   ck.checksum.hi == ci.checksum.hi {
+                    seen = true
+                    break
+                }
+            }
+            if seen { continue }
+            let mut matches = 0
+            for j in 0..SUPERBLOCK_COPIES {
+                if valid[j] == 1 {
+                    let cj = parsed_sbs[j]
+                    if cj.sequence == ci.sequence &&
+                       cj.checksum.lo == ci.checksum.lo &&
+                       cj.checksum.hi == ci.checksum.hi {
+                        matches += 1
+                    }
+                }
+            }
+            if matches >= SUPERBLOCK_QUORUM_OPEN {
+                q_idx.push(i)
+            }
+        }
+        if q_idx.len() == 0 {
+            return err(http_err(500, "SUPERBLOCK_NO_QUORUM",
+                                "no valid superblock quorum (>= 2/4 matching copies)", path))
+        }
+        let mut best_idx = q_idx[0]
+        if q_idx.len() >= 2 {
+            // 2-vs-2 split: ONLY legal if higher-sequence quorum is the direct parent-chained
+            // successor of the lower-sequence quorum (torn mid-write across 4 copies).
+            // Any other 2-vs-2 split is a SuperBlock fork -> FAIL CLOSED!
+            let a = parsed_sbs[q_idx[0]]
+            let b = parsed_sbs[q_idx[1]]
+            if a.sequence == b.sequence + 1 && a.parent.eq(b.checksum) {
+                best_idx = q_idx[0]
+            } else if b.sequence == a.sequence + 1 && b.parent.eq(a.checksum) {
+                best_idx = q_idx[1]
+            } else {
+                return err(http_err(500, "SUPERBLOCK_FORK",
+                                    "conflicting 2/4 superblock quorums with invalid ancestry", path))
+            }
+        }
+        let best_sb = parsed_sbs[best_idx]
+
+        // Repair any corrupted or stale superblock copies and verify durability (fail closed on I/O error!)
+        let _ = encode_superblock(sb_slab, best_sb)
+        let mut repaired = false
+        for copy in 0..SUPERBLOCK_COPIES {
+            let mut needs = valid[copy] == 0
+            if !needs {
+                let cp = parsed_sbs[copy]
+                if cp.sequence != best_sb.sequence ||
+                   cp.checksum.lo != best_sb.checksum.lo ||
+                   cp.checksum.hi != best_sb.checksum.hi {
+                    needs = true
+                }
+            }
+            if needs {
+                let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
+                if !sb_slab.pwrite_fd(df.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
+                    return err(http_err(500, "SUPERBLOCK_REPAIR_IO",
+                                        "failed to repair superblock copy", path))
+                }
+                repaired = true
+            }
+        }
+        if repaired {
+            if !df.full_fsync() {
+                return err(http_err(500, "SUPERBLOCK_REPAIR_FSYNC",
+                                    "F_FULLFSYNC failed after superblock repair", path))
+            }
+        }
+
+        // Load WAL headers ring into memory
+        let wal_headers = bytes.ByteSlab.new(ZONE_WAL_HEADERS_SIZE)
+        if !wal_headers.pread_fd(df.raw_fd(), ZONE_WAL_HEADERS_OFF, 0, ZONE_WAL_HEADERS_SIZE) {
+            return err(http_err(500, "WAL_IO", "failed to read WAL headers ring", path))
+        }
+
+        let gmeta: Vec[Int] = Vec.filled(23, 0)
+        gmeta[GM_WBUF_BASE] = -1
+        gmeta[GM_WBUF_LEN] = 0
+        gmeta[GM_CURSOR] = best_sb.grid_cursor
+        gmeta[GM_FILE_CAP] = fsize
+        let mut ds = DiskStorage {
+            path: path.copy(),
+            file: df,
+            direct_io: direct_io,
+            sb: best_sb,
+            sb_slab: sb_slab,
+            wal_headers: wal_headers,
+            io_slab: bytes.ByteSlab.new(types.MESSAGE_SIZE_MAX + types.SECTOR_SIZE),
+            grid_slab: bytes.ByteSlab.new(GRID_BLOCK_SIZE),
+            aux_slab: bytes.ByteSlab.new(GRID_BLOCK_SIZE),
+            grid_wbuf: bytes.ByteSlab.new(GRID_WBUF_BYTES),
+            gmeta: gmeta,
+            cache: BlockCache.new(cache_grid_bytes),
+            transfer_dir: PagedBlockDir.new(),
+            event_dir: PagedBlockDir.new(),
+            free_blocks: Vec.new(),
+            free_blocks_alt: Vec.new(),
+            pending_free: Vec.new(),
+            pending_sort_tmp: Vec.new(),
+            fl_addrs_stage: Vec.new(),
+            fl_blocks: Vec.new(),
+            free_list_corrupt: false,
+            scrub_cursor: 0,
+            dir_page_scrub_cursor: 0,
+            fixed_meta_cursor: 0,
+            peer_hosts: Vec.new(),
+            peer_ports: Vec.new()
+        }
+        // Load persisted free-block pool if present (SKIP if sync_needed is 1/4/6, because an
+        // interrupted in-place state sync may have overwritten old free-list blocks — P1-2!
+        // Note: states 2/3/5/7 mean checkpoint + free-list committed cleanly.)
+        if best_sb.sync_needed != 1 && best_sb.sync_needed != 4 && best_sb.sync_needed != 6 &&
+           best_sb.free_list_offset > 0 {
+            if !ds.load_free_list(best_sb.free_list_offset,
+                                  best_sb.free_list_csum_lo, best_sb.free_list_csum_hi) {
+                if best_sb.replica_count > 1 {
+                    // P1-5 FIX: On multi-node replica, flag free-list bitrot so recover() transitions
+                    // cleanly into peer sync instead of crash-looping before networking starts!
+                    ds.free_list_corrupt = true
+                    ds.clear_free_blocks()
+                    ds.fl_blocks.clear()
+                } else {
+                    return err(http_err(500, "FREELIST_CORRUPT", "failed to load free-block list", path))
+                }
+            }
+        }
+        ok(ds)
+    }
+
+    pub fn grid_cursor(self) -> Int { self.gmeta[GM_CURSOR] }
+    pub fn set_grid_cursor(self, v: Int) { self.gmeta[GM_CURSOR] = v }
+    pub fn last_corrupt_off(self) -> Int { self.gmeta[GM_CORRUPT_OFF] }
+    pub fn last_corrupt_clo(self) -> Int { self.gmeta[GM_CORRUPT_CLO] }
+    pub fn last_corrupt_chi(self) -> Int { self.gmeta[GM_CORRUPT_CHI] }
+    pub fn clear_last_corrupt(self) {
+        self.gmeta[GM_CORRUPT_OFF] = 0
+        self.gmeta[GM_CORRUPT_CLO] = 0
+        self.gmeta[GM_CORRUPT_CHI] = 0
+    }
+
+    pub fn ensure_grid_capacity(self, needed_end: Int) -> Bool {
+        if needed_end <= self.gmeta[GM_FILE_CAP] { return true }
+        let grow_chunk = 67108864 // 64 MiB
+        let mut target = self.gmeta[GM_FILE_CAP]
+        while target < needed_end {
+            target += grow_chunk
+        }
+        if !self.file.truncate(target) { return false }
+        self.gmeta[GM_FILE_CAP] = target
+        true
+    }
+
+    pub fn clear_free_blocks(self) {
+        self.free_blocks.clear()
+        self.free_blocks_alt.clear()
+        self.gmeta[GM_FB_IDX] = 0
+        self.gmeta[GM_FL_STAGE] = 0
+        self.gmeta[GM_FL_CPY_I] = 0
+        self.pending_sort_tmp.clear()
+        self.fl_addrs_stage.clear()
+    }
+
+    pub fn init_free_blocks_cap(mut self, cap: Int) {
+        let cur = self.gmeta[GM_FB_IDX]
+        if cur == 0 {
+            if cap > 0 { self.free_blocks = Vec.with_cap(cap) } else { self.free_blocks.clear() }
+            self.free_blocks_alt.clear()
+        } else {
+            if cap > 0 { self.free_blocks_alt = Vec.with_cap(cap) } else { self.free_blocks_alt.clear() }
+            self.free_blocks.clear()
+        }
+        self.gmeta[GM_FL_STAGE] = 0
+    }
+
+    pub fn push_free_block(self, off: Int) {
+        if self.gmeta[GM_FB_IDX] == 0 {
+            self.free_blocks.push(off)
+        } else {
+            self.free_blocks_alt.push(off)
+        }
+    }
+
+    pub fn abort_free_list_stage(self) {
+        self.gmeta[GM_FL_STAGE] = 0
+        self.gmeta[GM_FL_CPY_I] = 0
+        if self.gmeta[GM_FB_IDX] == 0 {
+            self.free_blocks_alt.clear()
+        } else {
+            self.free_blocks.clear()
+        }
+        self.pending_sort_tmp.clear()
+        self.fl_addrs_stage.clear()
+    }
+
+    // Allocate a 16 KiB Grid offset: pops from back of canonically sorted active free buffer (preserves order!)
+    pub fn alloc_grid_offset(self) -> Int {
+        if self.gmeta[GM_FB_IDX] == 0 {
+            let flen = self.free_blocks.len()
+            if flen > 0 {
+                let off = self.free_blocks[flen - 1]
+                self.free_blocks.remove_swap(flen - 1)
+                return off
+            }
+        } else {
+            let flen = self.free_blocks_alt.len()
+            if flen > 0 {
+                let off = self.free_blocks_alt[flen - 1]
+                self.free_blocks_alt.remove_swap(flen - 1)
+                return off
+            }
+        }
+        let off = self.gmeta[GM_CURSOR]
+        self.gmeta[GM_CURSOR] = off + GRID_BLOCK_SIZE
+        off
+    }
+
+    // Defer freeing a superseded Grid block until after the next SuperBlock checkpoint commits!
+    pub fn defer_free_block(self, disk_off: Int) {
+        if disk_off >= ZONE_GRID_OFF {
+            self.pending_free.push(disk_off)
+        }
+    }
+
+    // Flush coalesced 16 KiB checksummed Grid blocks to disk in a single contiguous Direct I/O pwrite.
+    pub fn flush_grid_wbuf(self) -> Bool {
+        let nbytes = self.gmeta[GM_WBUF_LEN]
+        if nbytes <= 0 { return true }
+        let base_off = self.gmeta[GM_WBUF_BASE]
+        if !self.ensure_grid_capacity(base_off + nbytes) { return false }
+        let ok_w = self.grid_wbuf.pwrite_fd(self.file.raw_fd(), base_off, 0, nbytes)
+        if !ok_w { return false }
+        self.gmeta[GM_WBUF_LEN] = 0
+        self.gmeta[GM_WBUF_BASE] = -1
+        true
+    }
+
+    // Write a 16 KiB checksummed Grid block at an explicit `disk_off`.
+    pub fn write_grid_block_at(self, disk_off: Int, kind: Int, first_seq: Int, count: Int,
+                               min_ts: Int, max_ts: Int, block_slab: bytes.ByteSlab) -> (Int, Int, Int) {
+        block_slab.set_u64_le(16, GRID_BLOCK_MAGIC)
+        block_slab.set_u32_le(24, kind)
+        block_slab.set_u32_le(28, count)
+        block_slab.set_u64_le(32, first_seq)
+        block_slab.set_u64_le(40, min_ts)
+        block_slab.set_u64_le(48, max_ts)
+        block_slab.set_u64_le(56, disk_off)
+
+        let (clo, chi) = block_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        block_slab.set_u64_le(0, clo)
+        block_slab.set_u64_le(8, chi)
+
+        let _ = self.cache.insert_copy(disk_off, block_slab)
+
+        let wlen0 = self.gmeta[GM_WBUF_LEN]
+        if wlen0 > 0 &&
+           (disk_off != self.gmeta[GM_WBUF_BASE] + wlen0 ||
+            wlen0 + GRID_BLOCK_SIZE > GRID_WBUF_BYTES) {
+            if !self.flush_grid_wbuf() {
+                fatal("fatal: direct pwrite failed on grid write buffer")
+            }
+        }
+        let wlen = self.gmeta[GM_WBUF_LEN]
+        if wlen == 0 {
+            self.gmeta[GM_WBUF_BASE] = disk_off
+        }
+        self.grid_wbuf.copy_from_slab(wlen, block_slab, 0, GRID_BLOCK_SIZE)
+        let nwlen = wlen + GRID_BLOCK_SIZE
+        self.gmeta[GM_WBUF_LEN] = nwlen
+        if nwlen >= GRID_WBUF_BYTES {
+            if !self.flush_grid_wbuf() {
+                fatal("fatal: direct pwrite failed on grid write buffer")
+            }
+        }
+        (disk_off, clo, chi)
+    }
+
+    // Write a 16 KiB checksummed Grid block into BlockCache + 4 MiB contiguous write buffer.
+    // Returns (disk_offset, checksum_lo, checksum_hi).
+    pub fn write_grid_block(self, kind: Int, first_seq: Int, count: Int,
+                            min_ts: Int, max_ts: Int, block_slab: bytes.ByteSlab) -> (Int, Int, Int) {
+        let disk_off = self.alloc_grid_offset()
+        self.write_grid_block_at(disk_off, kind, first_seq, count, min_ts, max_ts, block_slab)
+    }
+
+    // Strictly O(log N) check whether a Grid offset is in the active allocated-free pool.
+    // Pending-free blocks remain referenced by the current committed SuperBlock until the NEXT
+    // checkpoint commits (which clears `repair_req_*` before flipping `GM_FB_IDX`), so they
+    // stay eligible for peer bitrot repair during the active epoch with zero linear scan!
+    pub fn is_block_free(self, disk_off: Int) -> Bool {
+        let cur_is_0 = (self.gmeta[GM_FB_IDX] == 0)
+        let mut lo = 0
+        let mut hi = (if cur_is_0 { self.free_blocks.len() } else { self.free_blocks_alt.len() }) - 1
+        while lo <= hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let v = if cur_is_0 { self.free_blocks[mid] } else { self.free_blocks_alt[mid] }
+            if v == disk_off { return true }
+            if v < disk_off { lo = mid + 1 } else { hi = mid - 1 }
+        }
+        false
+    }
+
+    // Checked non-panicking Grid block read: returns BlockCache slot (>= 0), or -1 on I/O error
+    // or AEGIS-128L bitrot/misdirected-read (recording the corrupt coordinates for peer repair).
+    pub fn try_ensure_grid_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int) -> Int {
+        let hit = self.cache.lookup_slot(disk_off)
+        if hit >= 0 {
+            // CRITICAL P0-4 FIX: Always verify cached block checksum matches expected `(expected_lo, expected_hi)`!
+            if self.cache.get_u64_le(hit, 0) == expected_lo &&
+               self.cache.get_u64_le(hit, 8) == expected_hi {
+                return hit
+            }
+            self.cache.invalidate(disk_off)
+        }
+        let wlen = self.gmeta[GM_WBUF_LEN]
+        let wbase = self.gmeta[GM_WBUF_BASE]
+        if wlen > 0 && disk_off >= wbase && disk_off < wbase + wlen {
+            if !self.flush_grid_wbuf() {
+                self.gmeta[GM_CORRUPT_OFF] = disk_off
+                self.gmeta[GM_CORRUPT_CLO] = expected_lo
+                self.gmeta[GM_CORRUPT_CHI] = expected_hi
+                return -1
+            }
+        }
+        let ok_r = self.grid_slab.pread_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE)
+        if !ok_r {
+            self.gmeta[GM_CORRUPT_OFF] = disk_off
+            self.gmeta[GM_CORRUPT_CLO] = expected_lo
+            self.gmeta[GM_CORRUPT_CHI] = expected_hi
+            return -1
+        }
+        let stored_lo = self.grid_slab.get_u64_le(0)
+        let stored_hi = self.grid_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.grid_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        if stored_lo != calc_lo || stored_hi != calc_hi ||
+           stored_lo != expected_lo || stored_hi != expected_hi ||
+           self.grid_slab.get_u64_le(56) != disk_off {
+            self.gmeta[GM_CORRUPT_OFF] = disk_off
+            self.gmeta[GM_CORRUPT_CLO] = expected_lo
+            self.gmeta[GM_CORRUPT_CHI] = expected_hi
+            return -1
+        }
+        self.cache.insert_copy(disk_off, self.grid_slab)
+    }
+
+    pub fn ensure_grid_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int) -> Int {
+        let slot = self.try_ensure_grid_block(disk_off, expected_lo, expected_hi)
+        if slot < 0 {
+            if self.sb.replica_count > 1 {
+                let blk = fetch_peer_grid_block(
+                    self.peer_hosts, self.peer_ports, self.sb, self.aux_slab,
+                    disk_off, expected_lo, expected_hi
+                )
+                if blk.len() == GRID_BLOCK_SIZE &&
+                   self.ensure_grid_capacity(disk_off + GRID_BLOCK_SIZE) &&
+                   write_verified_repair_block(self.file, self.grid_slab, disk_off, expected_lo, expected_hi, blk) {
+                    if disk_off + GRID_BLOCK_SIZE > self.gmeta[GM_CURSOR] {
+                        self.gmeta[GM_CURSOR] = disk_off + GRID_BLOCK_SIZE
+                    }
+                    self.clear_last_corrupt()
+                    return self.cache.insert_copy(disk_off, self.grid_slab)
+                }
+            }
+            // If no reachable peer holds the physical block, durably persist `sync_needed`
+            // (`4` for 2-node, `1` for N >= 3) before aborting so restart heals via checkpoint sync.
+            let target_sn = if self.sb.replica_count == 2 { 4 } else { 1 }
+            if self.sb.replica_count > 1 && self.sb.sync_needed != target_sn {
+                if !persist_sync_needed_on_bitrot(self.file, self.sb, self.sb_slab) {
+                    eprintln("warning: failed to persist sync_needed quorum before bitrot abort")
+                }
+            }
+            fatal("fatal: grid block bitrot or unreadable block at offset " + disk_off.to_string())
+        }
+        slot
+    }
+
+    // Read raw 16 KiB Grid block from disk/cache to serve a peer CMD_GET_BLOCKS repair request.
+    // CRITICAL P0 FIX (replica.zig:3424): NEVER call `try_ensure_grid_block`, NEVER mutate `self.cache`,
+    // and NEVER record peer-requested checksums in `self.last_corrupt_*`! Peers with different physical
+    // layouts (e.g. different account cache sizes) legitimately hold different live blocks at `disk_off`.
+    pub fn read_raw_grid_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int,
+                               out_slab: bytes.ByteSlab, out_off: Int) -> Bool {
+        if disk_off < ZONE_GRID_OFF || (disk_off + GRID_BLOCK_SIZE) > self.gmeta[GM_FILE_CAP] {
+            return false
+        }
+        let wlen = self.gmeta[GM_WBUF_LEN]
+        let wbase = self.gmeta[GM_WBUF_BASE]
+        if wlen > 0 && disk_off >= wbase && disk_off < wbase + wlen {
+            let _ = self.flush_grid_wbuf()
+        }
+        let cslot = self.cache.by_offset.get_or(disk_off, -1)
+        if cslot >= 0 {
+            if self.cache.get_u64_le(cslot, 0) == expected_lo &&
+               self.cache.get_u64_le(cslot, 8) == expected_hi &&
+               self.cache.get_u64_le(cslot, 56) == disk_off {
+                self.cache.copy_slice_to(cslot, 0, out_slab, out_off, GRID_BLOCK_SIZE)
+                return true
+            }
+            return false
+        }
+        if !self.aux_slab.pread_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) {
+            return false
+        }
+        let stored_lo = self.aux_slab.get_u64_le(0)
+        let stored_hi = self.aux_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.aux_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        if stored_lo != calc_lo || stored_hi != calc_hi ||
+           stored_lo != expected_lo || stored_hi != expected_hi ||
+           self.aux_slab.get_u64_le(56) != disk_off {
+            return false
+        }
+        out_slab.copy_from_slab(out_off, self.aux_slab, 0, GRID_BLOCK_SIZE)
+        true
+    }
+
+    // Repair a corrupted Grid block using a peer-supplied verified 16 KiB block!
+    pub fn repair_grid_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int,
+                             raw_block: String) -> Bool {
+        if raw_block.len() != GRID_BLOCK_SIZE { return false }
+        self.grid_slab.copy_from(0, raw_block)
+        let stored_lo = self.grid_slab.get_u64_le(0)
+        let stored_hi = self.grid_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.grid_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        if stored_lo != calc_lo || stored_hi != calc_hi ||
+           stored_lo != expected_lo || stored_hi != expected_hi ||
+           self.grid_slab.get_u64_le(56) != disk_off {
+            return false
+        }
+        if !self.ensure_grid_capacity(disk_off + GRID_BLOCK_SIZE) { return false }
+        if !self.grid_slab.pwrite_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) { return false }
+        if !self.file.full_fsync() { return false }
+        if disk_off + GRID_BLOCK_SIZE > self.gmeta[GM_CURSOR] {
+            self.gmeta[GM_CURSOR] = disk_off + GRID_BLOCK_SIZE
+        }
+        let _ = self.cache.insert_copy(disk_off, self.grid_slab)
+        true
+    }
+
+    // Stage a peer-synced 16 KiB Grid block during checkpoint state transfer (AEGIS-128L verified;
+    // durability barrier runs in `commit_superblock` BEFORE committing the synced checkpoint SuperBlock!).
+    pub fn stage_synced_grid_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int,
+                                   raw_block: String) -> Bool {
+        if raw_block.len() != GRID_BLOCK_SIZE { return false }
+        self.grid_slab.copy_from(0, raw_block)
+        let stored_lo = self.grid_slab.get_u64_le(0)
+        let stored_hi = self.grid_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.grid_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        if stored_lo != calc_lo || stored_hi != calc_hi ||
+           stored_lo != expected_lo || stored_hi != expected_hi ||
+           self.grid_slab.get_u64_le(56) != disk_off {
+            return false
+        }
+        if !self.ensure_grid_capacity(disk_off + GRID_BLOCK_SIZE) { return false }
+        if !self.grid_slab.pwrite_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) { return false }
+        if disk_off + GRID_BLOCK_SIZE > self.gmeta[GM_CURSOR] {
+            self.gmeta[GM_CURSOR] = disk_off + GRID_BLOCK_SIZE
+        }
+        let _ = self.cache.insert_copy(disk_off, self.grid_slab)
+        true
+    }
+
+    // P1-2 FIX (Incremental Checkpoint Sync): Cryptographically verify directly from disk whether
+    // `(disk_off, expected_lo, expected_hi)` is ALREADY intact on local storage (e.g. unchanged from
+    // a prior checkpoint or already downloaded during a previous/interrupted sync pass!).
+    // Never mutates `last_corrupt_*` and verifies AEGIS-128L directly against disk (immune to bitrot).
+    // When `load_to_cache` is true, loads into `self.cache` and returns slot >= 0; when false, returns 0 on hit.
+    pub fn try_reuse_synced_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int,
+                                  load_to_cache: Bool) -> Int {
+        if disk_off < ZONE_GRID_OFF || (disk_off + GRID_BLOCK_SIZE) > self.gmeta[GM_FILE_CAP] {
+            return -1
+        }
+        if self.gmeta[GM_WBUF_LEN] > 0 {
+            if !self.flush_grid_wbuf() { return -1 }
+        }
+        if !self.aux_slab.pread_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) {
+            return -1
+        }
+        let stored_lo = self.aux_slab.get_u64_le(0)
+        let stored_hi = self.aux_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.aux_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        if stored_lo != calc_lo || stored_hi != calc_hi ||
+           stored_lo != expected_lo || stored_hi != expected_hi ||
+           self.aux_slab.get_u64_le(56) != disk_off {
+            return -1
+        }
+        if disk_off + GRID_BLOCK_SIZE > self.gmeta[GM_CURSOR] {
+            self.gmeta[GM_CURSOR] = disk_off + GRID_BLOCK_SIZE
+        }
+        if load_to_cache {
+            return self.cache.insert_copy(disk_off, self.aux_slab)
+        }
+        0
+    }
+
+    // Background disk scrubber: bypasses BlockCache and verifies AEGIS-128L directly from disk!
+    pub fn scrub_disk_block(self, disk_off: Int, expected_lo: Int, expected_hi: Int) -> Bool {
+        let wlen = self.gmeta[GM_WBUF_LEN]
+        let wbase = self.gmeta[GM_WBUF_BASE]
+        if wlen > 0 && disk_off >= wbase && disk_off < wbase + wlen {
+            return true // Still clean in memory buffer awaiting flush
+        }
+        if !self.grid_slab.pread_fd(self.file.raw_fd(), disk_off, 0, GRID_BLOCK_SIZE) {
+            return false
+        }
+        let stored_lo = self.grid_slab.get_u64_le(0)
+        let stored_hi = self.grid_slab.get_u64_le(8)
+        let (calc_lo, calc_hi) = self.grid_slab.aegis128l(16, GRID_BLOCK_SIZE - 16)
+        stored_lo == calc_lo && stored_hi == calc_hi &&
+        stored_lo == expected_lo && stored_hi == expected_hi &&
+        self.grid_slab.get_u64_le(56) == disk_off
+    }
+
+    // ========================================================================
+    // Paginated Block Directory Operations (for Transfers & AccountEvents)
+    // ========================================================================
+
+    pub fn dir_push_transfer_block(mut self, off: Int, clo: Int, chi: Int,
+                                   min_ts: Int, max_ts: Int, cnt: Int) {
+        self.transfer_dir.tail_offsets.push(off)
+        self.transfer_dir.tail_clo.push(clo)
+        self.transfer_dir.tail_chi.push(chi)
+        self.transfer_dir.tail_min_ts.push(min_ts)
+        self.transfer_dir.tail_max_ts.push(max_ts)
+        self.transfer_dir.tail_counts.push(cnt)
+        self.transfer_dir.total_blocks += 1
+        self.transfer_dir.tail_dirty = true
+        if self.transfer_dir.tail_offsets.len() == DIR_ENTRIES_PER_PAGE {
+            self.flush_dir_full_page(true)
+        }
+    }
+
+    pub fn dir_push_event_block(mut self, off: Int, clo: Int, chi: Int,
+                                min_ts: Int, max_ts: Int, cnt: Int) {
+        self.event_dir.tail_offsets.push(off)
+        self.event_dir.tail_clo.push(clo)
+        self.event_dir.tail_chi.push(chi)
+        self.event_dir.tail_min_ts.push(min_ts)
+        self.event_dir.tail_max_ts.push(max_ts)
+        self.event_dir.tail_counts.push(cnt)
+        self.event_dir.total_blocks += 1
+        self.event_dir.tail_dirty = true
+        if self.event_dir.tail_offsets.len() == DIR_ENTRIES_PER_PAGE {
+            self.flush_dir_full_page(false)
+        }
+    }
+
+    fn flush_dir_full_page(mut self, is_tx: Bool) {
+        let s = self.aux_slab
+        s.zero(0, GRID_BLOCK_SIZE)
+        let mut p_min = 0
+        let mut p_max = 0
+        if is_tx {
+            let n = self.transfer_dir.tail_offsets.len()
+            p_min = self.transfer_dir.tail_min_ts[0]
+            p_max = self.transfer_dir.tail_max_ts[n - 1]
+            for i in 0..n {
+                let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+                s.set_u64_le(eo, self.transfer_dir.tail_offsets[i])
+                s.set_u64_le(eo + 8, self.transfer_dir.tail_clo[i])
+                s.set_u64_le(eo + 16, self.transfer_dir.tail_chi[i])
+                s.set_u64_le(eo + 24, self.transfer_dir.tail_min_ts[i])
+                s.set_u64_le(eo + 32, self.transfer_dir.tail_max_ts[i])
+                s.set_u64_le(eo + 40, self.transfer_dir.tail_counts[i])
+            }
+            let old_tail = self.transfer_dir.tail_disk_off
+            let (poff, pclo, pchi) = self.write_grid_block(BLOCK_KIND_BLOCKDIR, self.transfer_dir.page_offsets.len(), n, p_min, p_max, s)
+            if old_tail > 0 { self.defer_free_block(old_tail) }
+            self.transfer_dir.page_offsets.push(poff)
+            self.transfer_dir.page_clo.push(pclo)
+            self.transfer_dir.page_chi.push(pchi)
+            self.transfer_dir.page_min_ts.push(p_min)
+            self.transfer_dir.page_max_ts.push(p_max)
+            self.transfer_dir.tail_offsets.clear()
+            self.transfer_dir.tail_clo.clear()
+            self.transfer_dir.tail_chi.clear()
+            self.transfer_dir.tail_min_ts.clear()
+            self.transfer_dir.tail_max_ts.clear()
+            self.transfer_dir.tail_counts.clear()
+            self.transfer_dir.tail_disk_off = 0
+            self.transfer_dir.tail_disk_clo = 0
+            self.transfer_dir.tail_disk_chi = 0
+            self.transfer_dir.tail_dirty = false
+        } else {
+            let n = self.event_dir.tail_offsets.len()
+            p_min = self.event_dir.tail_min_ts[0]
+            p_max = self.event_dir.tail_max_ts[n - 1]
+            for i in 0..n {
+                let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+                s.set_u64_le(eo, self.event_dir.tail_offsets[i])
+                s.set_u64_le(eo + 8, self.event_dir.tail_clo[i])
+                s.set_u64_le(eo + 16, self.event_dir.tail_chi[i])
+                s.set_u64_le(eo + 24, self.event_dir.tail_min_ts[i])
+                s.set_u64_le(eo + 32, self.event_dir.tail_max_ts[i])
+                s.set_u64_le(eo + 40, self.event_dir.tail_counts[i])
+            }
+            let old_tail = self.event_dir.tail_disk_off
+            let (poff, pclo, pchi) = self.write_grid_block(BLOCK_KIND_BLOCKDIR, self.event_dir.page_offsets.len(), n, p_min, p_max, s)
+            if old_tail > 0 { self.defer_free_block(old_tail) }
+            self.event_dir.page_offsets.push(poff)
+            self.event_dir.page_clo.push(pclo)
+            self.event_dir.page_chi.push(pchi)
+            self.event_dir.page_min_ts.push(p_min)
+            self.event_dir.page_max_ts.push(p_max)
+            self.event_dir.tail_offsets.clear()
+            self.event_dir.tail_clo.clear()
+            self.event_dir.tail_chi.clear()
+            self.event_dir.tail_min_ts.clear()
+            self.event_dir.tail_max_ts.clear()
+            self.event_dir.tail_counts.clear()
+            self.event_dir.tail_disk_off = 0
+            self.event_dir.tail_disk_clo = 0
+            self.event_dir.tail_disk_chi = 0
+            self.event_dir.tail_dirty = false
+        }
+    }
+
+    // Lookup block descriptor (disk_off, csum_lo, csum_hi, min_ts, max_ts, count) by global block index!
+    pub fn dir_get_block(mut self, is_tx: Bool, bidx: Int) -> (Int, Int, Int, Int, Int, Int) {
+        let p_idx = bidx / DIR_ENTRIES_PER_PAGE
+        let in_p = bidx - p_idx * DIR_ENTRIES_PER_PAGE
+        let full_pages = if is_tx { self.transfer_dir.page_offsets.len() } else { self.event_dir.page_offsets.len() }
+        if p_idx == full_pages {
+            if is_tx {
+                return (
+                    self.transfer_dir.tail_offsets[in_p],
+                    self.transfer_dir.tail_clo[in_p],
+                    self.transfer_dir.tail_chi[in_p],
+                    self.transfer_dir.tail_min_ts[in_p],
+                    self.transfer_dir.tail_max_ts[in_p],
+                    self.transfer_dir.tail_counts[in_p]
+                )
+            }
+            return (
+                self.event_dir.tail_offsets[in_p],
+                self.event_dir.tail_clo[in_p],
+                self.event_dir.tail_chi[in_p],
+                self.event_dir.tail_min_ts[in_p],
+                self.event_dir.tail_max_ts[in_p],
+                self.event_dir.tail_counts[in_p]
+            )
+        }
+        let poff = if is_tx { self.transfer_dir.page_offsets[p_idx] } else { self.event_dir.page_offsets[p_idx] }
+        let pclo = if is_tx { self.transfer_dir.page_clo[p_idx] } else { self.event_dir.page_clo[p_idx] }
+        let pchi = if is_tx { self.transfer_dir.page_chi[p_idx] } else { self.event_dir.page_chi[p_idx] }
+        let cslot = self.ensure_grid_block(poff, pclo, pchi)
+        let eo = GRID_BLOCK_HEADER_SIZE + in_p * DIR_ENTRY_SIZE
+        (
+            self.cache.get_u64_le(cslot, eo),
+            self.cache.get_u64_le(cslot, eo + 8),
+            self.cache.get_u64_le(cslot, eo + 16),
+            self.cache.get_u64_le(cslot, eo + 24),
+            self.cache.get_u64_le(cslot, eo + 32),
+            self.cache.get_u64_le(cslot, eo + 40)
+        )
+    }
+
+    // Truncate directory back to `target_blocks` on linked-chain rollback, reclaiming dropped blocks.
+    pub fn dir_truncate(mut self, is_tx: Bool, target_blocks: Int) {
+        if is_tx {
+            while self.transfer_dir.total_blocks > target_blocks {
+                if self.transfer_dir.tail_offsets.len() > 0 {
+                    let last = self.transfer_dir.tail_offsets.len() - 1
+                    self.defer_free_block(self.transfer_dir.tail_offsets[last])
+                    self.transfer_dir.tail_offsets.remove_swap(last)
+                    self.transfer_dir.tail_clo.remove_swap(last)
+                    self.transfer_dir.tail_chi.remove_swap(last)
+                    self.transfer_dir.tail_min_ts.remove_swap(last)
+                    self.transfer_dir.tail_max_ts.remove_swap(last)
+                    self.transfer_dir.tail_counts.remove_swap(last)
+                    self.transfer_dir.total_blocks -= 1
+                    self.transfer_dir.tail_dirty = true
+                } else {
+                    // Pop last full page back into tail
+                    let lp = self.transfer_dir.page_offsets.len() - 1
+                    let poff = self.transfer_dir.page_offsets[lp]
+                    let pclo = self.transfer_dir.page_clo[lp]
+                    let pchi = self.transfer_dir.page_chi[lp]
+                    let cslot = self.ensure_grid_block(poff, pclo, pchi)
+                    for i in 0..DIR_ENTRIES_PER_PAGE {
+                        let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+                        self.transfer_dir.tail_offsets.push(self.cache.get_u64_le(cslot, eo))
+                        self.transfer_dir.tail_clo.push(self.cache.get_u64_le(cslot, eo + 8))
+                        self.transfer_dir.tail_chi.push(self.cache.get_u64_le(cslot, eo + 16))
+                        self.transfer_dir.tail_min_ts.push(self.cache.get_u64_le(cslot, eo + 24))
+                        self.transfer_dir.tail_max_ts.push(self.cache.get_u64_le(cslot, eo + 32))
+                        self.transfer_dir.tail_counts.push(self.cache.get_u64_le(cslot, eo + 40))
+                    }
+                    self.defer_free_block(poff)
+                    self.transfer_dir.page_offsets.remove_swap(lp)
+                    self.transfer_dir.page_clo.remove_swap(lp)
+                    self.transfer_dir.page_chi.remove_swap(lp)
+                    self.transfer_dir.page_min_ts.remove_swap(lp)
+                    self.transfer_dir.page_max_ts.remove_swap(lp)
+                }
+            }
+        } else {
+            while self.event_dir.total_blocks > target_blocks {
+                if self.event_dir.tail_offsets.len() > 0 {
+                    let last = self.event_dir.tail_offsets.len() - 1
+                    self.defer_free_block(self.event_dir.tail_offsets[last])
+                    self.event_dir.tail_offsets.remove_swap(last)
+                    self.event_dir.tail_clo.remove_swap(last)
+                    self.event_dir.tail_chi.remove_swap(last)
+                    self.event_dir.tail_min_ts.remove_swap(last)
+                    self.event_dir.tail_max_ts.remove_swap(last)
+                    self.event_dir.tail_counts.remove_swap(last)
+                    self.event_dir.total_blocks -= 1
+                    self.event_dir.tail_dirty = true
+                } else {
+                    let lp = self.event_dir.page_offsets.len() - 1
+                    let poff = self.event_dir.page_offsets[lp]
+                    let pclo = self.event_dir.page_clo[lp]
+                    let pchi = self.event_dir.page_chi[lp]
+                    let cslot = self.ensure_grid_block(poff, pclo, pchi)
+                    for i in 0..DIR_ENTRIES_PER_PAGE {
+                        let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+                        self.event_dir.tail_offsets.push(self.cache.get_u64_le(cslot, eo))
+                        self.event_dir.tail_clo.push(self.cache.get_u64_le(cslot, eo + 8))
+                        self.event_dir.tail_chi.push(self.cache.get_u64_le(cslot, eo + 16))
+                        self.event_dir.tail_min_ts.push(self.cache.get_u64_le(cslot, eo + 24))
+                        self.event_dir.tail_max_ts.push(self.cache.get_u64_le(cslot, eo + 32))
+                        self.event_dir.tail_counts.push(self.cache.get_u64_le(cslot, eo + 40))
+                    }
+                    self.defer_free_block(poff)
+                    self.event_dir.page_offsets.remove_swap(lp)
+                    self.event_dir.page_clo.remove_swap(lp)
+                    self.event_dir.page_chi.remove_swap(lp)
+                    self.event_dir.page_min_ts.remove_swap(lp)
+                    self.event_dir.page_max_ts.remove_swap(lp)
+                }
+            }
+        }
+    }
+
+    // Persist dirty tail directory page (copy-on-write, O(1) incremental checkpoint!)
+    pub fn persist_dir_tail(mut self, is_tx: Bool) -> (Int, Int, Int) {
+        if is_tx {
+            let n = self.transfer_dir.tail_offsets.len()
+            if n == 0 { return (0, 0, 0) }
+            if !self.transfer_dir.tail_dirty && self.transfer_dir.tail_disk_off > 0 {
+                return (self.transfer_dir.tail_disk_off, self.transfer_dir.tail_disk_clo, self.transfer_dir.tail_disk_chi)
+            }
+            let s = self.aux_slab
+            s.zero(0, GRID_BLOCK_SIZE)
+            for i in 0..n {
+                let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+                s.set_u64_le(eo, self.transfer_dir.tail_offsets[i])
+                s.set_u64_le(eo + 8, self.transfer_dir.tail_clo[i])
+                s.set_u64_le(eo + 16, self.transfer_dir.tail_chi[i])
+                s.set_u64_le(eo + 24, self.transfer_dir.tail_min_ts[i])
+                s.set_u64_le(eo + 32, self.transfer_dir.tail_max_ts[i])
+                s.set_u64_le(eo + 40, self.transfer_dir.tail_counts[i])
+            }
+            let old = self.transfer_dir.tail_disk_off
+            let (doff, clo, chi) = self.write_grid_block(BLOCK_KIND_BLOCKDIR, self.transfer_dir.page_offsets.len(), n,
+                                                         self.transfer_dir.tail_min_ts[0], self.transfer_dir.tail_max_ts[n - 1], s)
+            if old > 0 { self.defer_free_block(old) }
+            self.transfer_dir.tail_disk_off = doff
+            self.transfer_dir.tail_disk_clo = clo
+            self.transfer_dir.tail_disk_chi = chi
+            self.transfer_dir.tail_dirty = false
+            return (doff, clo, chi)
+        }
+        let n = self.event_dir.tail_offsets.len()
+        if n == 0 { return (0, 0, 0) }
+        if !self.event_dir.tail_dirty && self.event_dir.tail_disk_off > 0 {
+            return (self.event_dir.tail_disk_off, self.event_dir.tail_disk_clo, self.event_dir.tail_disk_chi)
+        }
+        let s = self.aux_slab
+        s.zero(0, GRID_BLOCK_SIZE)
+        for i in 0..n {
+            let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE
+            s.set_u64_le(eo, self.event_dir.tail_offsets[i])
+            s.set_u64_le(eo + 8, self.event_dir.tail_clo[i])
+            s.set_u64_le(eo + 16, self.event_dir.tail_chi[i])
+            s.set_u64_le(eo + 24, self.event_dir.tail_min_ts[i])
+            s.set_u64_le(eo + 32, self.event_dir.tail_max_ts[i])
+            s.set_u64_le(eo + 40, self.event_dir.tail_counts[i])
+        }
+        let old = self.event_dir.tail_disk_off
+        let (doff, clo, chi) = self.write_grid_block(BLOCK_KIND_BLOCKDIR, self.event_dir.page_offsets.len(), n,
+                                                     self.event_dir.tail_min_ts[0], self.event_dir.tail_max_ts[n - 1], s)
+        if old > 0 { self.defer_free_block(old) }
+        self.event_dir.tail_disk_off = doff
+        self.event_dir.tail_disk_clo = clo
+        self.event_dir.tail_disk_chi = chi
+        self.event_dir.tail_dirty = false
+        (doff, clo, chi)
+    }
+
+    // Persist free-block pool (both free_blocks and pending_free that become free once this checkpoint commits!).
+    // P1-4 FIX (`checkpoint_trailer.zig:369-382`): Reuses blocks already in `self.free_blocks` FIRST
+    // (guaranteed unreferenced by the previous durable SuperBlock!) before falling back to monotonic
+    // `grid_cursor`. Because popped free-list addresses are removed from `self.free_blocks` BEFORE
+    // serializing the remaining pool, free-list metadata achieves zero Grid growth in steady state
+    // while remaining 100% crash-safe across power loss before or after SuperBlock commit!
+    // P1-2 / P1-3 FIX: Incremental bounded-lock free-list staging (zero whole-pool heapsort under lock!).
+    //   Stage 0 -> 1: Move old live `fl_blocks` to `pending_free`, start bottom-up merge-sort of `pending_free`.
+    //   Stage 1: Merge-sort `pending_free` in <= 16,384-element slices (bounded lock hold even on huge compactions!).
+    //   Stage 2: Pop `fl_addrs` from back of already-sorted `free_bufs[cur]`, merge into `free_bufs[1 - cur]`
+    //            in <= 32,768-entry slices!
+    //   Stage 3: Persist free-list Grid blocks in <= 32-block slices into `fl_blocks`!
+    //   Stage 4: Done — `commit_superblock(..., true)` promotes `free_bufs[1 - cur]` in O(1) by flipping `GM_FB_IDX`!
+    pub fn step_persist_free_list(self, sync_all: Bool) -> Bool {
+        let per_block = 2036
+        let cur_is_0 = (self.gmeta[GM_FB_IDX] == 0)
+        if self.gmeta[GM_FL_STAGE] == 0 {
+            let fl_n = self.fl_blocks.len()
+            let mut ci = self.gmeta[GM_FL_CPY_I]
+            let end_ci = if sync_all || (fl_n - ci) <= 16384 { fl_n } else { ci + 16384 }
+            while ci < end_ci {
+                self.pending_free.push(self.fl_blocks[ci])
+                ci += 1
+            }
+            self.gmeta[GM_FL_CPY_I] = ci
+            if ci < fl_n { return false }
+            self.gmeta[GM_FL_CPY_I] = 0
+            self.fl_blocks.clear()
+            self.fl_addrs_stage.clear()
+            self.gmeta[GM_FL_HOFF] = 0
+            self.gmeta[GM_FL_HCLO] = 0
+            self.gmeta[GM_FL_HCHI] = 0
+            let pn = self.pending_free.len()
+            let cur_len = if cur_is_0 { self.free_blocks.len() } else { self.free_blocks_alt.len() }
+            if cur_len + pn == 0 {
+                if cur_is_0 { self.free_blocks_alt.clear() } else { self.free_blocks.clear() }
+                self.gmeta[GM_FL_STAGE] = 4
+                return true
+            }
+            if pn > 1 {
+                self.pending_sort_tmp.clear()
+                self.gmeta[GM_FL_SWIDTH] = 1
+                self.gmeta[GM_FL_SPOS] = 0
+                self.gmeta[GM_FL_MOUT] = -1
+                self.gmeta[GM_FL_MCOPY] = -1
+                self.gmeta[GM_FL_STAGE] = 1
+            } else {
+                self.gmeta[GM_FL_STAGE] = 2
+                self.gmeta[GM_FL_FI] = -1
+            }
+            if !sync_all && fl_n > 16384 { return false }
+        }
+        while self.gmeta[GM_FL_STAGE] < 4 {
+            let stg = self.gmeta[GM_FL_STAGE]
+            if stg == 1 {
+                // Strictly bounded bottom-up merge-sort of `pending_free` (<= 16,384 element steps per lock slice,
+                // yielding mid-merge and mid-copy even when merge width `w > 16,384`!).
+                let pn = self.pending_free.len()
+                let mut work = 0
+                while self.pending_sort_tmp.len() < pn {
+                    self.pending_sort_tmp.push(0)
+                    work += 1
+                    if !sync_all && work >= 16384 { return false }
+                }
+                let mut w = self.gmeta[GM_FL_SWIDTH]
+                let mut pos = self.gmeta[GM_FL_SPOS]
+                while w < pn {
+                    while pos < pn {
+                        let mid = if pos + w < pn { pos + w } else { pn }
+                        let right = if pos + 2 * w < pn { pos + 2 * w } else { pn }
+                        if self.gmeta[GM_FL_MOUT] < 0 {
+                            self.gmeta[GM_FL_MA] = pos
+                            self.gmeta[GM_FL_MB] = mid
+                            self.gmeta[GM_FL_MOUT] = pos
+                            self.gmeta[GM_FL_MCOPY] = -1
+                        }
+                        if self.gmeta[GM_FL_MCOPY] < 0 {
+                            let mut a = self.gmeta[GM_FL_MA]
+                            let mut b = self.gmeta[GM_FL_MB]
+                            let mut out = self.gmeta[GM_FL_MOUT]
+                            while a < mid && b < right && (sync_all || work < 16384) {
+                                if self.pending_free[a] <= self.pending_free[b] {
+                                    self.pending_sort_tmp[out] = self.pending_free[a]; a += 1
+                                } else {
+                                    self.pending_sort_tmp[out] = self.pending_free[b]; b += 1
+                                }
+                                out += 1
+                                work += 1
+                            }
+                            while a < mid && b >= right && (sync_all || work < 16384) {
+                                self.pending_sort_tmp[out] = self.pending_free[a]; a += 1; out += 1; work += 1
+                            }
+                            while b < right && a >= mid && (sync_all || work < 16384) {
+                                self.pending_sort_tmp[out] = self.pending_free[b]; b += 1; out += 1; work += 1
+                            }
+                            self.gmeta[GM_FL_MA] = a
+                            self.gmeta[GM_FL_MB] = b
+                            self.gmeta[GM_FL_MOUT] = out
+                            if a < mid || b < right {
+                                self.gmeta[GM_FL_SWIDTH] = w
+                                self.gmeta[GM_FL_SPOS] = pos
+                                return false
+                            }
+                            self.gmeta[GM_FL_MCOPY] = pos
+                        }
+                        let mut ci = self.gmeta[GM_FL_MCOPY]
+                        while ci < right && (sync_all || work < 16384) {
+                            self.pending_free[ci] = self.pending_sort_tmp[ci]
+                            ci += 1
+                            work += 1
+                        }
+                        self.gmeta[GM_FL_MCOPY] = ci
+                        if ci < right {
+                            self.gmeta[GM_FL_SWIDTH] = w
+                            self.gmeta[GM_FL_SPOS] = pos
+                            return false
+                        }
+                        self.gmeta[GM_FL_MOUT] = -1
+                        self.gmeta[GM_FL_MCOPY] = -1
+                        pos = right
+                    }
+                    w = w * 2
+                    pos = 0
+                }
+                self.pending_sort_tmp.clear()
+                self.gmeta[GM_FL_STAGE] = 2
+                self.gmeta[GM_FL_FI] = -1
+                if !sync_all { return false }
+            } else if stg == 2 {
+                // Pop `fl_addrs` in bounded <= 1,024 slices and merge sorted active free pool + sorted `pending_free` into alt buffer
+                if self.gmeta[GM_FL_FI] < 0 {
+                    let mut popped = 0
+                    while true {
+                        let clen = if cur_is_0 { self.free_blocks.len() } else { self.free_blocks_alt.len() }
+                        if self.fl_addrs_stage.len() * per_block >= (clen + self.pending_free.len()) { break }
+                        if !sync_all && popped >= 1024 { return false }
+                        if clen > 0 {
+                            let a = if cur_is_0 {
+                                let v = self.free_blocks[clen - 1]
+                                self.free_blocks.remove_swap(clen - 1)
+                                v
+                            } else {
+                                let v = self.free_blocks_alt[clen - 1]
+                                self.free_blocks_alt.remove_swap(clen - 1)
+                                v
+                            }
+                            self.fl_addrs_stage.push(a)
+                        } else {
+                            let a = self.gmeta[GM_CURSOR]
+                            self.gmeta[GM_CURSOR] = a + GRID_BLOCK_SIZE
+                            self.fl_addrs_stage.push(a)
+                        }
+                        popped += 1
+                    }
+                    if cur_is_0 { self.free_blocks_alt.clear() } else { self.free_blocks.clear() }
+                    self.gmeta[GM_FL_FI] = 0
+                    self.gmeta[GM_FL_PI] = 0
+                    if !sync_all && popped >= 1024 { return false }
+                }
+                let fn_len = if cur_is_0 { self.free_blocks.len() } else { self.free_blocks_alt.len() }
+                let pn_len = self.pending_free.len()
+                let mut fi = self.gmeta[GM_FL_FI]
+                let mut pi = self.gmeta[GM_FL_PI]
+                let mut steps = 0
+                while (fi < fn_len || pi < pn_len) && (sync_all || steps < 32768) {
+                    let fv = if fi < fn_len {
+                        if cur_is_0 { self.free_blocks[fi] } else { self.free_blocks_alt[fi] }
+                    } else { 0 }
+                    let val = if fi < fn_len && (pi >= pn_len || fv <= self.pending_free[pi]) {
+                        fi += 1
+                        fv
+                    } else {
+                        let pv = self.pending_free[pi]
+                        pi += 1
+                        pv
+                    }
+                    if cur_is_0 { self.free_blocks_alt.push(val) } else { self.free_blocks.push(val) }
+                    steps += 1
+                }
+                self.gmeta[GM_FL_FI] = fi
+                self.gmeta[GM_FL_PI] = pi
+                if fi < fn_len || pi < pn_len { return false }
+                let alt_len = if cur_is_0 { self.free_blocks_alt.len() } else { self.free_blocks.len() }
+                self.gmeta[GM_FL_WPOS] = alt_len
+                self.gmeta[GM_FL_WK] = self.fl_addrs_stage.len() - 1
+                self.gmeta[GM_FL_STAGE] = 3
+                if !sync_all { return false }
+            } else {
+                // Stage 3: Write <= 32 free-list Grid blocks per slice from canonically sorted alt buffer
+                let total = if cur_is_0 { self.free_blocks_alt.len() } else { self.free_blocks.len() }
+                let n_fl = self.fl_addrs_stage.len()
+                let mut pos = self.gmeta[GM_FL_WPOS]
+                let mut k = self.gmeta[GM_FL_WK]
+                let mut next_off = self.gmeta[GM_FL_HOFF]
+                let mut next_clo = self.gmeta[GM_FL_HCLO]
+                let mut next_chi = self.gmeta[GM_FL_HCHI]
+                let mut blks = 0
+                while k >= 0 && (sync_all || blks < 32) {
+                    let start = if pos > per_block { pos - per_block } else { 0 }
+                    let cnt = pos - start
+                    let s = self.aux_slab
+                    s.zero(0, GRID_BLOCK_SIZE)
+                    s.set_u64_le(GRID_BLOCK_HEADER_SIZE, next_off)
+                    s.set_u64_le(GRID_BLOCK_HEADER_SIZE + 8, next_clo)
+                    s.set_u64_le(GRID_BLOCK_HEADER_SIZE + 16, next_chi)
+                    for i in 0..cnt {
+                        let v = if cur_is_0 { self.free_blocks_alt[start + i] } else { self.free_blocks[start + i] }
+                        s.set_u64_le(GRID_BLOCK_HEADER_SIZE + 24 + i * 8, v)
+                    }
+                    let fl_off = self.fl_addrs_stage[k]
+                    let (doff, clo, chi) = self.write_grid_block_at(fl_off, BLOCK_KIND_FREELIST, start, cnt, total, n_fl, s)
+                    self.fl_blocks.push(doff)
+                    next_off = doff; next_clo = clo; next_chi = chi
+                    pos = start
+                    k -= 1
+                    blks += 1
+                }
+                self.gmeta[GM_FL_WPOS] = pos
+                self.gmeta[GM_FL_WK] = k
+                self.gmeta[GM_FL_HOFF] = next_off
+                self.gmeta[GM_FL_HCLO] = next_clo
+                self.gmeta[GM_FL_HCHI] = next_chi
+                if k >= 0 { return false }
+                self.fl_addrs_stage.clear()
+                self.gmeta[GM_FL_STAGE] = 4
+            }
+        }
+        true
+    }
+
+    pub fn staged_free_list_head(self) -> (Int, Int, Int) {
+        (self.gmeta[GM_FL_HOFF], self.gmeta[GM_FL_HCLO], self.gmeta[GM_FL_HCHI])
+    }
+
+    pub fn persist_free_list(self) -> (Int, Int, Int) {
+        if self.gmeta[GM_FL_STAGE] < 4 {
+            let _ = self.step_persist_free_list(true)
+        }
+        self.staged_free_list_head()
+    }
+
+    pub fn load_free_list(self, head_off: Int, head_clo: Int, head_chi: Int) -> Bool {
+        self.clear_free_blocks()
+        self.fl_blocks.clear()
+        let mut cur_off = head_off
+        let mut cur_clo = head_clo
+        let mut cur_chi = head_chi
+        while cur_off > 0 {
+            let slot = self.try_ensure_grid_block(cur_off, cur_clo, cur_chi)
+            if slot < 0 { return false }
+            let cnt = self.cache.get_u32_le(slot, 28)
+            let n_off = self.cache.get_u64_le(slot, GRID_BLOCK_HEADER_SIZE)
+            let n_clo = self.cache.get_u64_le(slot, GRID_BLOCK_HEADER_SIZE + 8)
+            let n_chi = self.cache.get_u64_le(slot, GRID_BLOCK_HEADER_SIZE + 16)
+            for i in 0..cnt {
+                self.free_blocks.push(self.cache.get_u64_le(slot, GRID_BLOCK_HEADER_SIZE + 24 + i * 8))
+            }
+            // Keep live free-list metadata block in `fl_blocks` (reclaimed on NEXT checkpoint's
+            // `step_persist_free_list`) so `on_block` accepts peer repairs if it rots during this epoch!
+            self.fl_blocks.push(cur_off)
+            cur_off = n_off
+            cur_clo = n_clo
+            cur_chi = n_chi
+        }
+        true
+    }
+
+    // ========================================================================
+    // WAL Prepares, Redundant WAL Headers, Independent Recovery & Client Replies
+    // ========================================================================
+
+    // Read cached header from in-memory WAL headers ring (used to verify exact stored op/checksum!)
+    pub fn read_wal_header(self, slot: Int) -> Option[protocol.VsrHeader] {
+        let hdr_off = slot * types.HEADER_SIZE
+        let hv = self.wal_headers.view(hdr_off, types.HEADER_SIZE)
+        if !protocol.verify_header_checksum(hv, 0) { return None }
+        protocol.parse_header(hv, 0)
+    }
+
+    // Write Prepare to WAL (wal_prepares + wal_headers sector) WITHOUT fsync yet.
+    pub fn stage_wal_prepare(self, op: Int, frame_slab: bytes.ByteSlab, frame_size: Int) -> Bool {
+        let slot = op % types.JOURNAL_SLOT_COUNT
+        let aligned_len = sector_ceil(frame_size)
+        if aligned_len > frame_size {
+            frame_slab.zero(frame_size, aligned_len - frame_size)
+        }
+        let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+        if !frame_slab.pwrite_fd(self.file.raw_fd(), prep_off, 0, aligned_len) {
+            return false
+        }
+        // P1-1 FIX (journal.zig:1851 + darwin.zig:848-851): Persist prepare body durably BEFORE
+        // writing the redundant WAL header so power loss can NEVER leave a persisted header pointing
+        // to a torn body (exact 2-barrier Darwin WAL durability matching Official TigerBeetle 0.18.1!).
+        if !self.file.full_fsync() {
+            return false
+        }
+        let hdr_off = slot * types.HEADER_SIZE
+        self.wal_headers.copy_from_slab(hdr_off, frame_slab, 0, types.HEADER_SIZE)
+        let sec_off = (hdr_off / types.SECTOR_SIZE) * types.SECTOR_SIZE
+        self.wal_headers.pwrite_fd(self.file.raw_fd(), ZONE_WAL_HEADERS_OFF + sec_off, sec_off, types.SECTOR_SIZE)
+    }
+
+    // Incremental slice of WAL prepare-slot zeroing (`start_slot .. end_slot`) so checkpoint sync
+    // completion never holds the replica lock across all 1,024 prepare writes at once!
+    pub fn clear_wal_prepares_range(self, start_slot: Int, end_slot: Int) -> Bool {
+        self.io_slab.zero(0, types.SECTOR_SIZE)
+        for slot in start_slot..end_slot {
+            let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+            if !self.io_slab.pwrite_fd(self.file.raw_fd(), prep_off, 0, types.SECTOR_SIZE) {
+                return false
+            }
+        }
+        true
+    }
+
+    // Write all 1,024 OP_RESERVED WAL headers in a single 256 KiB syscall.
+    pub fn clear_wal_headers_all(self, cluster: u128.U128) -> Bool {
+        for slot in 0..types.JOURNAL_SLOT_COUNT {
+            let hdr_off = slot * types.HEADER_SIZE
+            protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+            self.wal_headers.set_u64_le(hdr_off + 224, slot)
+            self.wal_headers.set_u8(hdr_off + 252, types.OP_RESERVED)
+            let _ = protocol.sign_slab_frame(self.wal_headers, hdr_off, types.HEADER_SIZE)
+        }
+        self.wal_headers.pwrite_fd(self.file.raw_fd(), ZONE_WAL_HEADERS_OFF, 0, ZONE_WAL_HEADERS_SIZE)
+    }
+
+    // Reset a WAL slot to OP_RESERVED (fast path for bulk pre-SuperBlock wipe during checkpoint sync).
+    pub fn clear_wal_slot(self, slot: Int, cluster: u128.U128) -> Bool {
+        let hdr_off = slot * types.HEADER_SIZE
+        protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+        self.wal_headers.set_u64_le(hdr_off + 224, slot)
+        self.wal_headers.set_u8(hdr_off + 252, types.OP_RESERVED)
+        let _ = protocol.sign_slab_frame(self.wal_headers, hdr_off, types.HEADER_SIZE)
+        let sec_off = (hdr_off / types.SECTOR_SIZE) * types.SECTOR_SIZE
+        if !self.wal_headers.pwrite_fd(self.file.raw_fd(), ZONE_WAL_HEADERS_OFF + sec_off, sec_off, types.SECTOR_SIZE) {
+            return false
+        }
+        self.io_slab.zero(0, types.SECTOR_SIZE)
+        let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+        self.io_slab.pwrite_fd(self.file.raw_fd(), prep_off, 0, types.SECTOR_SIZE)
+    }
+
+    // Power-loss-atomic single-slot WAL truncation (P1-1 FIX):
+    // 1. Durably persist OP_RESERVED in `wal_headers[slot]` (`F_FULLFSYNC`) BEFORE touching `wal_prepares[slot]`,
+    //    so power loss can NEVER leave an active header paired with a zeroed/torn prepare (`WAL_CORRUPT`)!
+    // 2. Durably zero `wal_prepares[slot]` (`F_FULLFSYNC`) BEFORE caller moves to `slot - 1`,
+    //    so backward tail truncation can NEVER leave a mid-tail WAL gap!
+    pub fn clear_wal_slot_durable(self, slot: Int, cluster: u128.U128) -> Bool {
+        let hdr_off = slot * types.HEADER_SIZE
+        protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+        self.wal_headers.set_u64_le(hdr_off + 224, slot)
+        self.wal_headers.set_u8(hdr_off + 252, types.OP_RESERVED)
+        let _ = protocol.sign_slab_frame(self.wal_headers, hdr_off, types.HEADER_SIZE)
+        let sec_off = (hdr_off / types.SECTOR_SIZE) * types.SECTOR_SIZE
+        if !self.wal_headers.pwrite_fd(self.file.raw_fd(), ZONE_WAL_HEADERS_OFF + sec_off, sec_off, types.SECTOR_SIZE) {
+            return false
+        }
+        if !self.full_fsync() {
+            return false
+        }
+        self.io_slab.zero(0, types.SECTOR_SIZE)
+        let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+        if !self.io_slab.pwrite_fd(self.file.raw_fd(), prep_off, 0, types.SECTOR_SIZE) {
+            return false
+        }
+        self.full_fsync()
+    }
+
+    // Independent WAL slot recovery: inspects BOTH `wal_headers[slot]` AND `wal_prepares[slot]`.
+    // - If `wal_prepares[slot]` is intact and `wal_headers[slot]` is corrupt/torn, repairs
+    //   `wal_headers[slot]` from the intact prepare + fsyncs!
+    // - If `wal_headers[slot]` is valid for an op > checkpoint_op but `wal_prepares[slot]` is
+    //   corrupt/mismatched, returns (WAL_CORRUPT, 0) so caller fails closed (solo) or repairs (cluster)!
+    // - Returns (status: WAL_EMPTY|WAL_VALID|WAL_CORRUPT, frame_size).
+    pub fn recover_wal_slot(self, slot: Int, checkpoint_op: Int, out_slab: bytes.ByteSlab) -> (Int, Int) {
+        let hdr_off = slot * types.HEADER_SIZE
+        let hv = self.wal_headers.view(hdr_off, types.HEADER_SIZE)
+        let hdr_ok = protocol.verify_header_checksum(hv, 0)
+        let mut hdr_has_active = false
+        let mut hdr_csum_lo = 0
+        let mut hdr_csum_hi = 0
+        let mut hdr_op = 0
+        if hdr_ok {
+            if let Some(hh) = protocol.parse_header(hv, 0) {
+                if hh.command == types.CMD_PREPARE &&
+                   hh.operation != types.OP_RESERVED &&
+                   hh.operation != types.OP_ROOT &&
+                   hh.u1 > checkpoint_op {
+                    hdr_has_active = true
+                    hdr_csum_lo = hh.checksum.lo
+                    hdr_csum_hi = hh.checksum.hi
+                    hdr_op = hh.u1
+                }
+            }
+        }
+
+        // Independently read first sector of wal_prepares[slot] to inspect its header!
+        let prep_off = ZONE_WAL_PREPARES_OFF + slot * types.MESSAGE_SIZE_MAX
+        if !out_slab.pread_fd(self.file.raw_fd(), prep_off, 0, types.SECTOR_SIZE) {
+            return (WAL_CORRUPT, 0)
+        }
+        let pv0 = out_slab.view(0, types.HEADER_SIZE)
+        let mut prep_valid = false
+        let mut prep_size = 0
+        let mut prep_op = 0
+        let mut prep_clo = 0
+        let mut prep_chi = 0
+        if protocol.verify_header_checksum(pv0, 0) {
+            if let Some(ph) = protocol.parse_header(pv0, 0) {
+                if ph.command == types.CMD_PREPARE &&
+                   ph.operation != types.OP_RESERVED &&
+                   ph.operation != types.OP_ROOT &&
+                   ph.u1 > checkpoint_op {
+                    let aligned_len = sector_ceil(ph.size)
+                    let ok_full = if aligned_len <= types.SECTOR_SIZE {
+                        true
+                    } else {
+                        out_slab.pread_fd(self.file.raw_fd(), prep_off, 0, aligned_len)
+                    }
+                    if ok_full {
+                        let fv = out_slab.view(0, ph.size)
+                        if protocol.verify_body_checksum(fv, 0, ph.size) {
+                            prep_valid = true
+                            prep_size = ph.size
+                            prep_op = ph.u1
+                            prep_clo = ph.checksum.lo
+                            prep_chi = ph.checksum.hi
+                        }
+                    }
+                }
+            }
+        }
+
+        if prep_valid {
+            // Two DIFFERENT valid checksums at the same op -> fail closed on ambiguity!
+            if hdr_has_active && hdr_op == prep_op &&
+               (hdr_csum_lo != prep_clo || hdr_csum_hi != prep_chi) {
+                return (WAL_CORRUPT, 0)
+            }
+            if hdr_has_active && hdr_op > prep_op {
+                // Header is newer than prepare -> prepare write was lost/corrupted!
+                return (WAL_CORRUPT, 0)
+            }
+            // If redundant WAL header was torn/corrupt or behind prepare, reconstruct & repair durably!
+            if !hdr_ok || !hdr_has_active || hdr_op < prep_op {
+                self.wal_headers.copy_from_slab(hdr_off, out_slab, 0, types.HEADER_SIZE)
+                let sec_off = (hdr_off / types.SECTOR_SIZE) * types.SECTOR_SIZE
+                if !self.wal_headers.pwrite_fd(self.file.raw_fd(), ZONE_WAL_HEADERS_OFF + sec_off, sec_off, types.SECTOR_SIZE) ||
+                   !self.file.full_fsync() {
+                    return (WAL_CORRUPT, 0)
+                }
+            }
+            return (WAL_VALID, prep_size)
+        }
+
+        // Prepare is NOT valid:
+        // - If redundant header claimed an active op > checkpoint_op -> CORRUPT!
+        // - If redundant header itself failed checksum (!hdr_ok) -> CORRUPT even if prepare is zeroed!
+        //   (Formatted/cleared WAL header slots always hold valid OP_RESERVED checksums.)
+        if hdr_has_active || !hdr_ok {
+            return (WAL_CORRUPT, 0)
+        }
+        (WAL_EMPTY, 0)
+    }
+
+    // Read a known-good WAL prepare for active replication/commit.
+    pub fn read_wal_prepare(self, slot: Int, out_slab: bytes.ByteSlab) -> Int {
+        let (st, sz) = self.recover_wal_slot(slot, 0, out_slab)
+        if st == WAL_VALID { return sz }
+        if st == WAL_CORRUPT { return -1 }
+        0
+    }
+
+    // Write ClientReply to client_replies zone (sector-aligned, strictly bounded to 1 MiB slot).
+    pub fn stage_client_reply(self, client_slot: Int, reply_slab: bytes.ByteSlab, reply_size: Int) -> Bool {
+        if client_slot < 0 || client_slot >= types.CLIENTS_MAX { return false }
+        if reply_size < types.HEADER_SIZE || reply_size > types.MESSAGE_SIZE_MAX { return false }
+        let aligned_len = sector_ceil(reply_size)
+        if aligned_len > types.MESSAGE_SIZE_MAX { return false }
+        if aligned_len > reply_size {
+            reply_slab.zero(reply_size, aligned_len - reply_size)
+        }
+        let rep_off = ZONE_CLIENT_REPLIES_OFF + client_slot * types.MESSAGE_SIZE_MAX
+        reply_slab.pwrite_fd(self.file.raw_fd(), rep_off, 0, aligned_len)
+    }
+
+    // Read cached ClientReply and verify BOTH AEGIS-128L checksums AND exact session context match!
+    pub fn read_client_reply(self, client_slot: Int, reply_size: Int,
+                             expected_ctx: u128.U128, out_slab: bytes.ByteSlab) -> Bool {
+        if client_slot < 0 || client_slot >= types.CLIENTS_MAX { return false }
+        if reply_size < types.HEADER_SIZE || reply_size > types.MESSAGE_SIZE_MAX { return false }
+        let aligned_len = sector_ceil(reply_size)
+        let rep_off = ZONE_CLIENT_REPLIES_OFF + client_slot * types.MESSAGE_SIZE_MAX
+        if !out_slab.pread_fd(self.file.raw_fd(), rep_off, 0, aligned_len) { return false }
+        let v = out_slab.view(0, reply_size)
+        if !protocol.verify_header_checksum(v, 0) || !protocol.verify_body_checksum(v, 0, reply_size) {
+            return false
+        }
+        // Verify reply identity matches ClientSessions expected reply.context!
+        out_slab.get_u64_le(160) == expected_ctx.lo && out_slab.get_u64_le(168) == expected_ctx.hi
+    }
+
+    pub fn full_fsync(self) -> Bool {
+        self.file.full_fsync()
+    }
+
+    // Atomically commit new SuperBlock state across all 4 copies with:
+    //   1. Grid write-buffer flush + F_FULLFSYNC barrier (Grid + WAL + replies durable first!)
+    //   2. Sequence increment + strict parent checksum hash-chain
+    //   3. Write all 4 copies + F_FULLFSYNC barrier
+    //   4. Read-back verification requiring >= 3/4 matching copies (SUPERBLOCK_QUORUM_WRITE)
+    //   5. ONLY when `promote_frees == true` (checkpoint commit!), promote `pending_free` -> `free_blocks`
+    //      and schedule newly-written `fl_blocks` for reclamation on the NEXT checkpoint!
+    pub fn commit_superblock(mut self, next_sb: SuperBlockData, promote_frees: Bool) -> Bool {
+        if !self.flush_grid_wbuf() { return false }
+        if !self.file.full_fsync() { return false }
+        let mut s = next_sb
+        s.sequence = self.sb.sequence + 1
+        s.parent = self.sb.checksum
+        let csum = encode_superblock(self.sb_slab, s)
+        s.checksum = csum
+        if !write_superblock_quorum(self.file, self.sb_slab, s.sequence, csum) {
+            return false
+        }
+
+        self.sb = s
+        if promote_frees {
+            if self.gmeta[GM_FL_STAGE] == 4 {
+                // O(1) double-buffer flip: alternate buffer was ALREADY canonically merged &
+                // sorted during incremental `step_persist_free_list` (ZERO sort/copy under lock!)
+                let old = self.gmeta[GM_FB_IDX]
+                self.gmeta[GM_FB_IDX] = 1 - old
+                if old == 0 { self.free_blocks.clear() } else { self.free_blocks_alt.clear() }
+                self.pending_free.clear()
+                self.gmeta[GM_FL_STAGE] = 0
+            } else {
+                if self.gmeta[GM_FB_IDX] == 0 {
+                    for i in 0..self.pending_free.len() { self.free_blocks.push(self.pending_free[i]) }
+                    sort_vec_int(self.free_blocks)
+                } else {
+                    for i in 0..self.pending_free.len() { self.free_blocks_alt.push(self.pending_free[i]) }
+                    sort_vec_int(self.free_blocks_alt)
+                }
+                self.pending_free.clear()
+            }
+        }
+        true
+    }
+}

@@ -1,0 +1,648 @@
+module protocol
+
+import std.bytes
+import std.crypto
+import u128
+import types
+
+// VSR 256-byte message header parser, builder, AEGIS-128L authenticator,
+// and at-most-once ClientSessions table (with 64-client eviction).
+
+pub struct VsrHeader {
+    pub checksum: u128.U128
+    pub checksum_body: u128.U128
+    pub cluster: u128.U128
+    pub size: Int
+    pub epoch: Int
+    pub view: Int
+    pub release: Int
+    pub protocol: Int
+    pub command: Int
+    pub replica: Int
+    // Command-specific fields (parsed according to command)
+    pub f1: u128.U128  // parent / request_checksum / commit_checksum / checkpoint_id / client (ping_client/eviction)
+    pub f2: u128.U128  // client (request) / request_checksum (prepare) / prepare_checksum (prepare_ok) / context (reply) / checkpoint_id (commit)
+    pub f3: u128.U128  // checkpoint_id (prepare/prepare_ok) / client (reply)
+    pub f4: u128.U128  // client (prepare/prepare_ok)
+    pub u1: Int        // session (request) / op (prepare/prepare_ok/reply/view) / ping_ts (ping_client/pong_client/pong) / checkpoint_op (ping/commit)
+    pub u2: Int        // timestamp (request) / commit (prepare/reply/commit) / commit_min (prepare_ok/join_view) / session (ping_client) / pong_ts (pong) / ping_ts (ping)
+    pub u3: Int        // timestamp (prepare/prepare_ok/reply/commit) / checkpoint_op (join_view/view) / release_count (ping)
+    pub request: Int   // request number (request/prepare/prepare_ok/reply) / log_view (join_view) / reason (eviction)
+    pub operation: Int // operation (request/prepare/prepare_ok/reply)
+}
+
+pub fn check_zero_range(buf: String, start: Int, len: Int) -> Bool {
+    let bs = buf.as_bytes()
+    for i in 0..len {
+        if bs[start + i] != (0 as Byte) { return false }
+    }
+    true
+}
+
+pub fn verify_header_checksum(frame: String, off: Int) -> Bool {
+    let bs = frame.as_bytes()
+    let expected_lo = bs.u64_le(off)
+    let expected_hi = bs.u64_le(off + 8)
+    let (calc_lo, calc_hi) = crypto.aegis128l_mac128(frame.slice(off + 16, off + types.HEADER_SIZE))
+    expected_lo == calc_lo && expected_hi == calc_hi
+}
+
+pub fn verify_body_checksum(frame: String, off: Int, total_size: Int) -> Bool {
+    let bs = frame.as_bytes()
+    let expected_lo = bs.u64_le(off + 32)
+    let expected_hi = bs.u64_le(off + 40)
+    if total_size == types.HEADER_SIZE {
+        return expected_lo == types.EMPTY_CHECKSUM_LO && expected_hi == types.EMPTY_CHECKSUM_HI
+    }
+    let (calc_lo, calc_hi) = crypto.aegis128l_mac128(frame.slice(off + types.HEADER_SIZE, off + total_size))
+    expected_lo == calc_lo && expected_hi == calc_hi
+}
+
+pub fn parse_header(frame: String, off: Int) -> Option[VsrHeader] {
+    if frame.len() - off < types.HEADER_SIZE { return None }
+    let bs = frame.as_bytes()
+
+    // Padding and reserved frame checks
+    if bs.u64_le(off + 16) != 0 || bs.u64_le(off + 24) != 0 { return None }
+    if bs.u64_le(off + 48) != 0 || bs.u64_le(off + 56) != 0 { return None }
+    if bs.u64_le(off + 64) != 0 || bs.u64_le(off + 72) != 0 { return None }
+
+    let size = bs.u32_le(off + 96)
+    let epoch = bs.u32_le(off + 100)
+    let view = bs.u32_le(off + 104)
+    let release = bs.u32_le(off + 108)
+    let proto = bs.u16_le(off + 112)
+    let command = bs[off + 114] as Int
+    let replica = bs[off + 115] as Int
+
+    if size < types.HEADER_SIZE || size > types.MESSAGE_SIZE_MAX { return None }
+    if epoch != 0 { return None }
+    if proto != types.VSR_VERSION { return None }
+    if !check_zero_range(frame, off + 116, 12) { return None }
+
+    let mut h = VsrHeader {
+        checksum: u128.U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) },
+        checksum_body: u128.U128 { lo: bs.u64_le(off + 32), hi: bs.u64_le(off + 40) },
+        cluster: u128.U128 { lo: bs.u64_le(off + 80), hi: bs.u64_le(off + 88) },
+        size: size,
+        epoch: epoch,
+        view: view,
+        release: release,
+        protocol: proto,
+        command: command,
+        replica: replica,
+        f1: u128.U128.zero(),
+        f2: u128.U128.zero(),
+        f3: u128.U128.zero(),
+        f4: u128.U128.zero(),
+        u1: 0,
+        u2: 0,
+        u3: 0,
+        request: 0,
+        operation: 0
+    }
+
+    if command == types.CMD_REQUEST {
+        if !check_zero_range(frame, off + 144, 16) { return None }
+        if !check_zero_range(frame, off + 197, 59) { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // parent
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) } // client
+        h.u1 = bs.u64_le(off + 176) // session
+        h.u2 = bs.u64_le(off + 184) // timestamp
+        h.request = bs.u32_le(off + 192)
+        h.operation = bs[off + 196] as Int
+    } else if command == types.CMD_PING_CLIENT {
+        if size != types.HEADER_SIZE { return None }
+        if !check_zero_range(frame, off + 160, 96) { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // client
+        h.u1 = bs.u64_le(off + 144) // ping_timestamp_monotonic
+        h.u2 = bs.u64_le(off + 152) // session
+    } else if command == types.CMD_PREPARE {
+        if !check_zero_range(frame, off + 253, 3) { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // parent
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) } // request_checksum
+        h.f3 = u128.U128 { lo: bs.u64_le(off + 192), hi: bs.u64_le(off + 200) } // checkpoint_id
+        h.f4 = u128.U128 { lo: bs.u64_le(off + 208), hi: bs.u64_le(off + 216) } // client
+        h.u1 = bs.u64_le(off + 224) // op
+        h.u2 = bs.u64_le(off + 232) // commit
+        h.u3 = bs.u64_le(off + 240) // timestamp
+        h.request = bs.u32_le(off + 248)
+        h.operation = bs[off + 252] as Int
+    } else if command == types.CMD_PREPARE_OK {
+        if size != types.HEADER_SIZE { return None }
+        if !check_zero_range(frame, off + 253, 3) { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // parent
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) } // prepare_checksum
+        h.f3 = u128.U128 { lo: bs.u64_le(off + 192), hi: bs.u64_le(off + 200) } // checkpoint_id
+        h.f4 = u128.U128 { lo: bs.u64_le(off + 208), hi: bs.u64_le(off + 216) } // client
+        h.u1 = bs.u64_le(off + 224) // op
+        h.u2 = bs.u64_le(off + 232) // commit_min
+        h.u3 = bs.u64_le(off + 240) // timestamp
+        h.request = bs.u32_le(off + 248)
+        h.operation = bs[off + 252] as Int
+    } else if command == types.CMD_COMMIT {
+        if size != types.HEADER_SIZE { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // commit_checksum
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) } // checkpoint_id
+        h.u1 = bs.u64_le(off + 176) // checkpoint_op
+        h.u2 = bs.u64_le(off + 184) // commit
+        h.u3 = bs.u64_le(off + 192) // timestamp_monotonic
+    } else if command == types.CMD_PING {
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // checkpoint_id
+        h.u1 = bs.u64_le(off + 144) // checkpoint_op
+        h.u2 = bs.u64_le(off + 152) // ping_timestamp_monotonic
+        h.u3 = bs.u16_le(off + 160) // release_count
+    } else if command == types.CMD_PONG {
+        h.u1 = bs.u64_le(off + 128) // ping_timestamp_monotonic
+        h.u2 = bs.u64_le(off + 136) // pong_timestamp_wall
+        h.operation = bs[off + 252] as Int // sender replica status (STATUS_NORMAL = 0)
+    } else if command == types.CMD_REPLY {
+        if !check_zero_range(frame, off + 237, 19) { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // request_checksum
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) } // context
+        h.f3 = u128.U128 { lo: bs.u64_le(off + 192), hi: bs.u64_le(off + 200) } // client
+        h.u1 = bs.u64_le(off + 208) // op
+        h.u2 = bs.u64_le(off + 216) // commit
+        h.u3 = bs.u64_le(off + 224) // timestamp
+        h.request = bs.u32_le(off + 232)
+        h.operation = bs[off + 236] as Int
+    } else if command == types.CMD_EXIT_VIEW {
+        if size != types.HEADER_SIZE { return None }
+        if !check_zero_range(frame, off + 128, 128) { return None }
+    } else if command == types.CMD_JOIN_VIEW {
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // checkpoint_id
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 144), hi: bs.u64_le(off + 152) } // parent_checksum
+        h.u1 = bs.u64_le(off + 160) // op
+        h.u2 = bs.u64_le(off + 168) // commit_min
+        h.u3 = bs.u64_le(off + 176) // checkpoint_op
+        h.request = bs.u32_le(off + 184) // log_view
+    } else if command == types.CMD_VIEW {
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // checkpoint_id
+        h.f2 = u128.U128 { lo: bs.u64_le(off + 192), hi: bs.u64_le(off + 200) } // parent_checksum
+        h.f3 = u128.U128 { lo: bs.u64_le(off + 176), hi: 0 } // freshness nonce (replica.zig:2766)
+        h.u1 = bs.u64_le(off + 144) // op
+        h.u2 = bs.u64_le(off + 152) // commit_max
+        h.u3 = bs.u64_le(off + 160) // checkpoint_op
+        h.request = bs.u32_le(off + 168) // log_view
+    } else if command == types.CMD_GET_PREPARE {
+        if size != types.HEADER_SIZE { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // prepare_checksum
+        h.u1 = bs.u64_le(off + 160) // prepare_op
+        h.u2 = bs.u64_le(off + 168) // optional freshness nonce for recovering_head CMD_VIEW reply
+    } else if command == types.CMD_GET_REPLY {
+        if size != types.HEADER_SIZE { return None }
+        // Exact upstream wire layout (message_header.zig:1365-1405):
+        // view == 0, reply_checksum @ 128..144, reply_client @ 160..176, reply_op @ 176..184!
+        if h.view != 0 { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) }
+        h.f3 = u128.U128 { lo: bs.u64_le(off + 160), hi: bs.u64_le(off + 168) }
+        h.u1 = bs.u64_le(off + 176)
+    } else if command == types.CMD_GET_BLOCKS {
+        if size != types.HEADER_SIZE { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // expected_checksum
+        h.u1 = bs.u64_le(off + 160) // disk_offset (0 = request latest SuperBlock + checkpoint sync!)
+        h.u2 = bs.u64_le(off + 168) // 1 = direct-socket foreground repair reply (do not rebind peer_outs)
+    } else if command == types.CMD_BLOCK {
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // block_checksum
+        h.u1 = bs.u64_le(off + 160) // disk_offset (0 = SuperBlock sync payload)
+    } else if command == types.CMD_EVICTION {
+        if size != types.HEADER_SIZE { return None }
+        h.f1 = u128.U128 { lo: bs.u64_le(off + 128), hi: bs.u64_le(off + 136) } // client
+        h.request = bs[off + 255] as Int // reason
+    }
+    Some(h)
+}
+
+// Sign header[off..off+256] and optional body[off+256..off+total_size] in `slab`.
+// Returns the computed header checksum (u128).
+pub fn sign_slab_frame(slab: bytes.ByteSlab, off: Int, total_size: Int) -> u128.U128 {
+    let body_len = total_size - types.HEADER_SIZE
+    if body_len == 0 {
+        slab.set_u64_le(off + 32, types.EMPTY_CHECKSUM_LO)
+        slab.set_u64_le(off + 40, types.EMPTY_CHECKSUM_HI)
+    } else {
+        let (blo, bhi) = slab.aegis128l(off + types.HEADER_SIZE, body_len)
+        slab.set_u64_le(off + 32, blo)
+        slab.set_u64_le(off + 40, bhi)
+    }
+    let (hlo, hhi) = slab.aegis128l(off + 16, types.HEADER_SIZE - 16)
+    slab.set_u64_le(off, hlo)
+    slab.set_u64_le(off + 8, hhi)
+    u128.U128 { lo: hlo, hi: hhi }
+}
+
+// Write common header fields into `slab` at `off`, zeroing the full 256-byte header first.
+pub fn init_header_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                        size: Int, view: Int, release: Int, command: Int, replica: Int) {
+    slab.zero(off, types.HEADER_SIZE)
+    slab.set_u64_le(off + 80, cluster.lo)
+    slab.set_u64_le(off + 88, cluster.hi)
+    slab.set_u32_le(off + 96, size)
+    slab.set_u32_le(off + 104, view)
+    slab.set_u32_le(off + 108, release)
+    slab.set_u16_le(off + 112, types.VSR_VERSION)
+    slab.set_u8(off + 114, command)
+    slab.set_u8(off + 115, replica)
+}
+
+// Build a signed Request 256-byte empty-body message (e.g. OP_REGISTER / OP_NOOP) in `slab` at `off`.
+pub fn build_request(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                     view: Int, client: u128.U128, parent: u128.U128,
+                     session: Int, request_num: Int, operation: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view,
+                     types.RELEASE_CURRENT, types.CMD_REQUEST, 0)
+    slab.set_u64_le(off + 128, parent.lo)
+    slab.set_u64_le(off + 136, parent.hi)
+    slab.set_u64_le(off + 160, client.lo)
+    slab.set_u64_le(off + 168, client.hi)
+    slab.set_u64_le(off + 176, session)
+    slab.set_u64_le(off + 184, 0)
+    slab.set_u32_le(off + 192, request_num)
+    slab.set_u8(off + 196, operation)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed PongClient 256-byte message in `slab` at `off`.
+pub fn build_pong_client(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                         view: Int, replica: Int, ping_ts: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view,
+                     types.RELEASE_CURRENT, types.CMD_PONG_CLIENT, replica)
+    slab.set_u64_le(off + 128, ping_ts)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed Eviction 256-byte message in `slab` at `off`.
+pub fn build_eviction(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                      view: Int, replica: Int, client: u128.U128, reason: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view,
+                     types.RELEASE_CURRENT, types.CMD_EVICTION, replica)
+    slab.set_u64_le(off + 128, client.lo)
+    slab.set_u64_le(off + 136, client.hi)
+    slab.set_u8(off + 255, reason)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Finalize a Reply frame whose body has ALREADY been written at `slab[off + 256 .. off + 256 + body_len]`.
+// Computes checksum_body, computes Reply.context (checksum with context=0), then computes final checksum.
+// Returns (total_size, reply_context).
+pub fn finalize_reply_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                           view: Int, client_release: Int, replica: Int,
+                           request_checksum: u128.U128, client: u128.U128,
+                           op: Int, timestamp: Int, request_num: Int,
+                           operation: Int, body_len: Int) -> (Int, u128.U128) {
+    let total_size = types.HEADER_SIZE + body_len
+    init_header_slab(slab, off, cluster, total_size, view, client_release, types.CMD_REPLY, replica)
+    slab.set_u64_le(off + 128, request_checksum.lo)
+    slab.set_u64_le(off + 136, request_checksum.hi)
+    // context at 160..176 starts as 0
+    slab.set_u64_le(off + 192, client.lo)
+    slab.set_u64_le(off + 200, client.hi)
+    slab.set_u64_le(off + 208, op)
+    slab.set_u64_le(off + 216, op) // commit == op
+    slab.set_u64_le(off + 224, timestamp)
+    slab.set_u32_le(off + 232, request_num)
+    slab.set_u8(off + 236, operation)
+
+    // 1. Body checksum
+    if body_len == 0 {
+        slab.set_u64_le(off + 32, types.EMPTY_CHECKSUM_LO)
+        slab.set_u64_le(off + 40, types.EMPTY_CHECKSUM_HI)
+    } else {
+        let (blo, bhi) = slab.aegis128l(off + types.HEADER_SIZE, body_len)
+        slab.set_u64_le(off + 32, blo)
+        slab.set_u64_le(off + 40, bhi)
+    }
+    // 2. Context = calculate_checksum() with context == 0 (exact match for replica.zig:5539)
+    let (ctx_lo, ctx_hi) = slab.aegis128l(off + 16, types.HEADER_SIZE - 16)
+    slab.set_u64_le(off + 160, ctx_lo)
+    slab.set_u64_le(off + 168, ctx_hi)
+    // 3. Final header checksum covering context
+    let (hlo, hhi) = slab.aegis128l(off + 16, types.HEADER_SIZE - 16)
+    slab.set_u64_le(off, hlo)
+    slab.set_u64_le(off + 8, hhi)
+    (total_size, u128.U128 { lo: ctx_lo, hi: ctx_hi })
+}
+
+// Build a signed Prepare frame (body already placed at slab[off + 256 .. off + 256 + body_len]).
+// Returns (total_size, prepare_checksum).
+pub fn finalize_prepare_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                             view: Int, release: Int, replica: Int,
+                             parent: u128.U128, request_checksum: u128.U128,
+                             checkpoint_id: u128.U128, client: u128.U128,
+                             op: Int, commit: Int, timestamp: Int,
+                             request_num: Int, operation: Int, body_len: Int) -> (Int, u128.U128) {
+    let total_size = types.HEADER_SIZE + body_len
+    init_header_slab(slab, off, cluster, total_size, view, release, types.CMD_PREPARE, replica)
+    slab.set_u64_le(off + 128, parent.lo)
+    slab.set_u64_le(off + 136, parent.hi)
+    slab.set_u64_le(off + 160, request_checksum.lo)
+    slab.set_u64_le(off + 168, request_checksum.hi)
+    slab.set_u64_le(off + 192, checkpoint_id.lo)
+    slab.set_u64_le(off + 200, checkpoint_id.hi)
+    slab.set_u64_le(off + 208, client.lo)
+    slab.set_u64_le(off + 216, client.hi)
+    slab.set_u64_le(off + 224, op)
+    slab.set_u64_le(off + 232, commit)
+    slab.set_u64_le(off + 240, timestamp)
+    slab.set_u32_le(off + 248, request_num)
+    slab.set_u8(off + 252, operation)
+    let csum = sign_slab_frame(slab, off, total_size)
+    (total_size, csum)
+}
+
+// Build a signed PrepareOk 256-byte frame in `slab` at `off`.
+pub fn build_prepare_ok(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                        view: Int, replica: Int, parent: u128.U128,
+                        prepare_checksum: u128.U128, checkpoint_id: u128.U128,
+                        client: u128.U128, op: Int, commit_min: Int,
+                        timestamp: Int, request_num: Int, operation: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_PREPARE_OK, replica)
+    slab.set_u64_le(off + 128, parent.lo)
+    slab.set_u64_le(off + 136, parent.hi)
+    slab.set_u64_le(off + 160, prepare_checksum.lo)
+    slab.set_u64_le(off + 168, prepare_checksum.hi)
+    slab.set_u64_le(off + 192, checkpoint_id.lo)
+    slab.set_u64_le(off + 200, checkpoint_id.hi)
+    slab.set_u64_le(off + 208, client.lo)
+    slab.set_u64_le(off + 216, client.hi)
+    slab.set_u64_le(off + 224, op)
+    slab.set_u64_le(off + 232, commit_min)
+    slab.set_u64_le(off + 240, timestamp)
+    slab.set_u32_le(off + 248, request_num)
+    slab.set_u8(off + 252, operation)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed Commit 256-byte frame in `slab` at `off`.
+pub fn build_commit(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                    view: Int, replica: Int, commit_checksum: u128.U128,
+                    checkpoint_id: u128.U128, checkpoint_op: Int,
+                    commit_op: Int, ts_mono: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_COMMIT, replica)
+    slab.set_u64_le(off + 128, commit_checksum.lo)
+    slab.set_u64_le(off + 136, commit_checksum.hi)
+    slab.set_u64_le(off + 160, checkpoint_id.lo)
+    slab.set_u64_le(off + 168, checkpoint_id.hi)
+    slab.set_u64_le(off + 176, checkpoint_op)
+    slab.set_u64_le(off + 184, commit_op)
+    slab.set_u64_le(off + 192, ts_mono)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed Ping (replica-to-replica) 256-byte frame in `slab` at `off`.
+pub fn build_ping(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                  view: Int, replica: Int, checkpoint_id: u128.U128,
+                  checkpoint_op: Int, ping_ts_mono: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view,
+                     types.RELEASE_CURRENT, types.CMD_PING, replica)
+    slab.set_u64_le(off + 128, checkpoint_id.lo)
+    slab.set_u64_le(off + 136, checkpoint_id.hi)
+    slab.set_u64_le(off + 144, checkpoint_op)
+    slab.set_u64_le(off + 152, ping_ts_mono)
+    slab.set_u16_le(off + 160, 0)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed Pong (replica-to-replica) 256-byte frame in `slab` at `off`, including sender status.
+pub fn build_pong(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                  view: Int, replica: Int, ping_ts_mono: Int, wall_ns: Int, status: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view,
+                     types.RELEASE_CURRENT, types.CMD_PONG, replica)
+    slab.set_u64_le(off + 128, ping_ts_mono)
+    slab.set_u64_le(off + 136, wall_ns)
+    slab.set_u8(off + 252, status)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed ExitView 256-byte frame in `slab` at `off`.
+pub fn build_exit_view(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                       view: Int, replica: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_EXIT_VIEW, replica)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a signed JoinView frame with suffix prepare headers already placed at `slab[off + 256 .. off + 256 + body_len]`.
+pub fn finalize_join_view_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                               view: Int, replica: Int, checkpoint_id: u128.U128,
+                               parent_checksum: u128.U128, op: Int, commit_min: Int,
+                               checkpoint_op: Int, log_view: Int, body_len: Int) -> Int {
+    let total_size = types.HEADER_SIZE + body_len
+    init_header_slab(slab, off, cluster, total_size, view, 0, types.CMD_JOIN_VIEW, replica)
+    slab.set_u64_le(off + 128, checkpoint_id.lo)
+    slab.set_u64_le(off + 136, checkpoint_id.hi)
+    slab.set_u64_le(off + 144, parent_checksum.lo)
+    slab.set_u64_le(off + 152, parent_checksum.hi)
+    slab.set_u64_le(off + 160, op)
+    slab.set_u64_le(off + 168, commit_min)
+    slab.set_u64_le(off + 176, checkpoint_op)
+    slab.set_u32_le(off + 184, log_view)
+    let _ = sign_slab_frame(slab, off, total_size)
+    total_size
+}
+
+// Build a signed View (StartView) frame with winning suffix prepare headers at `slab[off + 256 ..]`.
+pub fn finalize_view_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                          view: Int, replica: Int, checkpoint_id: u128.U128,
+                          parent_checksum: u128.U128, op: Int, commit_max: Int,
+                          checkpoint_op: Int, log_view: Int, nonce: Int, body_len: Int) -> Int {
+    let total_size = types.HEADER_SIZE + body_len
+    init_header_slab(slab, off, cluster, total_size, view, 0, types.CMD_VIEW, replica)
+    slab.set_u64_le(off + 128, checkpoint_id.lo)
+    slab.set_u64_le(off + 136, checkpoint_id.hi)
+    slab.set_u64_le(off + 144, op)
+    slab.set_u64_le(off + 152, commit_max)
+    slab.set_u64_le(off + 160, checkpoint_op)
+    slab.set_u32_le(off + 168, log_view)
+    slab.set_u64_le(off + 176, nonce)
+    slab.set_u64_le(off + 192, parent_checksum.lo)
+    slab.set_u64_le(off + 200, parent_checksum.hi)
+    let _ = sign_slab_frame(slab, off, total_size)
+    total_size
+}
+
+// Build a signed GetBlocks 256-byte frame (for Grid bitrot peer repair or checkpoint SuperBlock sync).
+pub fn build_get_blocks(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                        view: Int, replica: Int, expected_csum: u128.U128,
+                        disk_offset: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_GET_BLOCKS, replica)
+    slab.set_u64_le(off + 128, expected_csum.lo)
+    slab.set_u64_le(off + 136, expected_csum.hi)
+    slab.set_u64_le(off + 160, disk_offset)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Build a direct-reply GetBlocks frame (u2 = 1) for synchronous foreground Grid bitrot repair.
+pub fn build_get_blocks_direct(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                               view: Int, replica: Int, expected_csum: u128.U128,
+                               disk_offset: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_GET_BLOCKS, replica)
+    slab.set_u64_le(off + 128, expected_csum.lo)
+    slab.set_u64_le(off + 136, expected_csum.hi)
+    slab.set_u64_le(off + 160, disk_offset)
+    slab.set_u64_le(off + 168, 1)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Finalize a signed Block frame whose payload is already at `slab[off + 256 .. off + 256 + body_len]`.
+pub fn finalize_block_slab(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                           view: Int, replica: Int, block_csum: u128.U128,
+                           disk_offset: Int, body_len: Int) -> Int {
+    let total_size = types.HEADER_SIZE + body_len
+    init_header_slab(slab, off, cluster, total_size, view, 0, types.CMD_BLOCK, replica)
+    slab.set_u64_le(off + 128, block_csum.lo)
+    slab.set_u64_le(off + 136, block_csum.hi)
+    slab.set_u64_le(off + 160, disk_offset)
+    let _ = sign_slab_frame(slab, off, total_size)
+    total_size
+}
+
+// Build a signed GetPrepare 256-byte frame in `slab` at `off` (with optional freshness nonce).
+pub fn build_get_prepare_nonce(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                               view: Int, replica: Int, prepare_op: Int, nonce: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, view, 0, types.CMD_GET_PREPARE, replica)
+    slab.set_u64_le(off + 160, prepare_op)
+    slab.set_u64_le(off + 168, nonce)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+pub fn build_get_prepare(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                         view: Int, replica: Int, prepare_op: Int) -> Int {
+    build_get_prepare_nonce(slab, off, cluster, view, replica, prepare_op, 0)
+}
+
+// Build a signed GetReply 256-byte frame matching exact upstream wire layout (message_header.zig:1365-1405):
+// view == 0, reply_checksum @ 128..144, reply_client @ 160..176, reply_op @ 176..184.
+pub fn build_get_reply(slab: bytes.ByteSlab, off: Int, cluster: u128.U128,
+                       replica: Int, reply_checksum: u128.U128,
+                       client: u128.U128, reply_op: Int) -> Int {
+    init_header_slab(slab, off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_GET_REPLY, replica)
+    slab.set_u64_le(off + 128, reply_checksum.lo)
+    slab.set_u64_le(off + 136, reply_checksum.hi)
+    slab.set_u64_le(off + 160, client.lo)
+    slab.set_u64_le(off + 168, client.hi)
+    slab.set_u64_le(off + 176, reply_op)
+    let _ = sign_slab_frame(slab, off, types.HEADER_SIZE)
+    types.HEADER_SIZE
+}
+
+// Compute canonical root prepare checksum for `cluster` (matches Header.Prepare.root).
+pub fn root_prepare_checksum(cluster: u128.U128) -> u128.U128 {
+    let slab = bytes.ByteSlab.new(4096)
+    init_header_slab(slab, 0, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
+    slab.set_u8(252, types.OP_ROOT)
+    sign_slab_frame(slab, 0, types.HEADER_SIZE)
+}
+
+// ============================================================================
+// ClientSessions Table (At-Most-Once Execution + 64-Client Eviction)
+// ============================================================================
+
+pub struct ClientSessions {
+    pub active: Vec[Int]          // 0 or 1, len = CLIENTS_MAX
+    pub client_lo: Vec[Int]
+    pub client_hi: Vec[Int]
+    pub session: Vec[Int]         // op of register
+    pub request: Vec[Int]         // last committed request number
+    pub req_csum_lo: Vec[Int]     // checksum of last committed request (for duplicate verification)
+    pub req_csum_hi: Vec[Int]
+    pub reply_ctx_lo: Vec[Int]    // context of last reply (expected parent of next request)
+    pub reply_ctx_hi: Vec[Int]
+    pub reply_csum_lo: Vec[Int]   // final header checksum of last reply (for wire-compatible CMD_GET_REPLY!)
+    pub reply_csum_hi: Vec[Int]
+    pub reply_size: Vec[Int]      // byte length of cached reply in client_replies zone
+    pub reply_op: Vec[Int]        // commit op of last reply (used for LRU eviction!)
+    pub release: Vec[Int]         // client release version
+    pub by_client: u128.Hash128   // client u128 -> slot (0..63)
+}
+
+impl ClientSessions {
+    pub fn new() -> ClientSessions {
+        ClientSessions {
+            active: Vec.filled(types.CLIENTS_MAX, 0),
+            client_lo: Vec.filled(types.CLIENTS_MAX, 0),
+            client_hi: Vec.filled(types.CLIENTS_MAX, 0),
+            session: Vec.filled(types.CLIENTS_MAX, 0),
+            request: Vec.filled(types.CLIENTS_MAX, 0),
+            req_csum_lo: Vec.filled(types.CLIENTS_MAX, 0),
+            req_csum_hi: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_ctx_lo: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_ctx_hi: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_csum_lo: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_csum_hi: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_size: Vec.filled(types.CLIENTS_MAX, 0),
+            reply_op: Vec.filled(types.CLIENTS_MAX, 0),
+            release: Vec.filled(types.CLIENTS_MAX, 0),
+            by_client: u128.Hash128.with_capacity(128)
+        }
+    }
+
+    pub fn lookup(self, client: u128.U128) -> Int {
+        self.by_client.get(client.lo, client.hi)
+    }
+
+    // Allocate or evict the LEAST RECENTLY COMMITTED session (lowest `reply_op`, exact match to client_sessions.zig:266).
+    pub fn register_session(mut self, client: u128.U128, session_op: Int, release: Int,
+                            req_csum: u128.U128, ctx: u128.U128, reply_csum: u128.U128, reply_size: Int) -> Int {
+        let existing = self.by_client.get(client.lo, client.hi)
+        if existing >= 0 {
+            return existing
+        }
+        let mut slot = -1
+        let mut lru_slot = 0
+        let mut lru_op = -1
+        for i in 0..types.CLIENTS_MAX {
+            if self.active[i] == 0 {
+                slot = i
+                break
+            }
+            if lru_op < 0 || self.reply_op[i] < lru_op {
+                lru_op = self.reply_op[i]
+                lru_slot = i
+            }
+        }
+        if slot < 0 {
+            slot = lru_slot
+            let _ = self.by_client.remove(self.client_lo[slot], self.client_hi[slot])
+        }
+        self.active[slot] = 1
+        self.client_lo[slot] = client.lo
+        self.client_hi[slot] = client.hi
+        self.session[slot] = session_op
+        self.request[slot] = 0
+        self.req_csum_lo[slot] = req_csum.lo
+        self.req_csum_hi[slot] = req_csum.hi
+        self.reply_ctx_lo[slot] = ctx.lo
+        self.reply_ctx_hi[slot] = ctx.hi
+        self.reply_csum_lo[slot] = reply_csum.lo
+        self.reply_csum_hi[slot] = reply_csum.hi
+        self.reply_size[slot] = reply_size
+        self.reply_op[slot] = session_op
+        self.release[slot] = release
+        self.by_client.set(client.lo, client.hi, slot)
+        slot
+    }
+
+    pub fn update_reply(mut self, slot: Int, req_num: Int, req_csum: u128.U128,
+                        ctx: u128.U128, reply_csum: u128.U128, reply_size: Int, reply_op: Int) {
+        self.request[slot] = req_num
+        self.req_csum_lo[slot] = req_csum.lo
+        self.req_csum_hi[slot] = req_csum.hi
+        self.reply_ctx_lo[slot] = ctx.lo
+        self.reply_ctx_hi[slot] = ctx.hi
+        self.reply_csum_lo[slot] = reply_csum.lo
+        self.reply_csum_hi[slot] = reply_csum.hi
+        self.reply_size[slot] = reply_size
+        self.reply_op[slot] = reply_op
+    }
+}

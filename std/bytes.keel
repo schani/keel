@@ -1,6 +1,55 @@
 module std.bytes
 
-// Binary encoding utilities: hex encode/decode and unsigned LEB128 varints.
+import std.os
+
+// Binary encoding utilities: hex encode/decode, unsigned LEB128 varints, and 4 KiB-aligned RAII ByteSlab.
+
+pub struct ByteSlab {
+    handle: ByteSlabHandle
+}
+
+impl ByteSlab {
+    pub fn new(cap: Int) -> ByteSlab {
+        ByteSlab { handle: unsafe { os.slab_new(cap) } }
+    }
+
+    pub fn is_valid(self) -> Bool { unsafe { os.raw_ByteSlabHandle(self.handle) } != 0 }
+    pub fn cap(self) -> Int { unsafe { os.slab_cap(self.handle) } }
+    pub fn len(self) -> Int { unsafe { os.slab_len(self.handle) } }
+    pub fn set_len(self, n: Int) { unsafe { os.slab_set_len(self.handle, n) } }
+    pub fn zero(self, off: Int, len: Int) { unsafe { os.slab_zero(self.handle, off, len) } }
+    pub fn copy_from(self, dst_off: Int, src: String) { unsafe { os.slab_copy_from(self.handle, dst_off, src) } }
+    pub fn copy_from_slab(self, dst_off: Int, src: ByteSlab, src_off: Int, len: Int) {
+        unsafe { os.slab_copy_slab(self.handle, dst_off, src.handle, src_off, len) }
+    }
+    pub fn get_u8(self, off: Int) -> Int { unsafe { os.slab_get_u8(self.handle, off) } }
+    pub fn set_u8(self, off: Int, v: Int) { unsafe { os.slab_set_u8(self.handle, off, v) } }
+    pub fn get_u16_le(self, off: Int) -> Int { unsafe { os.slab_get_u16_le(self.handle, off) } }
+    pub fn set_u16_le(self, off: Int, v: Int) { unsafe { os.slab_set_u16_le(self.handle, off, v) } }
+    pub fn get_u32_le(self, off: Int) -> Int { unsafe { os.slab_get_u32_le(self.handle, off) } }
+    pub fn set_u32_le(self, off: Int, v: Int) { unsafe { os.slab_set_u32_le(self.handle, off, v) } }
+    pub fn get_u64_le(self, off: Int) -> Int { unsafe { os.slab_get_u64_le(self.handle, off) } }
+    pub fn set_u64_le(self, off: Int, v: Int) { unsafe { os.slab_set_u64_le(self.handle, off, v) } }
+    pub fn view(self, off: Int, len: Int) -> String { unsafe { os.slab_view(self.handle, off, len) } }
+    pub fn aegis128l(self, off: Int, len: Int) -> (Int, Int) {
+        let mut hi = 0
+        let lo = unsafe { os.slab_aegis128l(self.handle, off, len, inout hi) }
+        (lo, hi)
+    }
+    pub fn pwrite_fd(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
+        unsafe { os.slab_pwrite_fd(self.handle, fd, file_off, off, len) }
+    }
+    pub fn pread_fd(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
+        unsafe { os.slab_pread_fd(self.handle, fd, file_off, off, len) }
+    }
+
+    pub fn drop(mut self) {
+        if unsafe { os.raw_ByteSlabHandle(self.handle) } != 0 {
+            unsafe { os.slab_free(self.handle) }
+            self.handle = unsafe { os.make_ByteSlabHandle(0) }
+        }
+    }
+}
 
 // Parse a single ASCII hex character into 0..15, or -1 if invalid.
 pub fn hex_nibble(ch: Byte) -> Int {

@@ -1,6 +1,14 @@
 module std.crypto
 
-// Pure Keel SHA-256, HMAC-SHA256, Base64URL, constant-time compare, and HS256 JWT!
+import std.os
+
+// Pure Keel SHA-256, HMAC-SHA256, Base64URL, constant-time compare, HS256 JWT, and HW AEGIS-128L!
+
+pub fn aegis128l_mac128(data: String) -> (Int, Int) {
+    let mut hi = 0
+    let lo = unsafe { os.crypto_aegis128l(data, inout hi) }
+    (lo, hi)
+}
 
 fn u32_mask(x: Int) -> Int {
     x & 0xFFFFFFFF

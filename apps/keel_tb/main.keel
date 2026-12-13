@@ -1,0 +1,386 @@
+module keel_tb
+
+import std.os
+import std.net
+import std.cli
+import std.bytes
+import u128
+import types
+import protocol
+import storage
+import state_machine
+import replica
+
+// Keel TigerBeetle (0.18.1 wire-compatible) — pure Keel double-entry accounting database
+// with VSR consensus, hardware ARM64 AEGIS-128L checksums, Direct I/O + F_FULLFSYNC,
+// 4-copy quorum SuperBlock, redundant WAL, and checksummed 16 KiB Grid blocks.
+
+fn print_usage() {
+    println("Usage:")
+    println("  keel-tb format [--cluster=<u128>] --replica=<index> --replica-count=<n> [--development] <path>")
+    println("  keel-tb start --addresses=<addrs> [--cache-grid=<size>] [--cache-accounts=<size>] [--development] <path>")
+    println("  keel-tb recover --cluster=<u128> --addresses=<addrs> --replica=<index> --replica-count=<n> <path>")
+    println("  keel-tb version [--verbose]")
+}
+
+fn parse_address_item(raw: String) -> replica.PeerAddr {
+    let s = raw.trim()
+    if s.len() == 0 {
+        return replica.PeerAddr { host: "127.0.0.1", port: 3001 }
+    }
+    let col = s.index_of(":", 0)
+    if col < 0 {
+        // Check if purely numeric -> port on 127.0.0.1
+        let p_opt = s.to_int()
+        if p_opt.is_some() {
+            return replica.PeerAddr { host: "127.0.0.1", port: p_opt.unwrap() }
+        }
+        return replica.PeerAddr { host: s, port: 3001 }
+    }
+    let h = if col > 0 { s.slice(0, col) } else { "127.0.0.1" }
+    let p_str = s.slice(col + 1, s.len())
+    let p = if p_str.len() > 0 { p_str.to_int() ?? 3001 } else { 3001 }
+    replica.PeerAddr { host: h, port: p }
+}
+
+fn parse_addresses(spec: String) -> List[replica.PeerAddr] {
+    let mut out: List[replica.PeerAddr] = List.new()
+    for part in spec.split(",") {
+        let t = part.trim()
+        if t.len() > 0 {
+            out.push(parse_address_item(t))
+        }
+    }
+    out
+}
+
+fn find_positional_path(argc: Int) -> String {
+    let mut path = ""
+    let mut i = 2
+    while i < argc {
+        let a = os.argv(i)
+        if !a.starts_with("-") {
+            path = a
+        }
+        i += 1
+    }
+    path
+}
+
+fn get_flag_val(argc: Int, prefix: String, fallback: String) -> String {
+    let eq = prefix + "="
+    let mut i = 2
+    while i < argc {
+        let a = os.argv(i)
+        if a.starts_with(eq) {
+            return a.slice(eq.len(), a.len())
+        }
+        if a == prefix && i + 1 < argc {
+            return os.argv(i + 1)
+        }
+        i += 1
+    }
+    fallback
+}
+
+fn has_flag(argc: Int, flag: String) -> Bool {
+    let mut i = 2
+    while i < argc {
+        if os.argv(i) == flag { return true }
+        i += 1
+    }
+    false
+}
+
+fn cmd_version(argc: Int) {
+    println("Keel TigerBeetle version 0.18.1 (pure Keel, VSR + AEGIS-128L + Direct I/O)")
+    if has_flag(argc, "--verbose") {
+        println("cluster.clients_max=" + types.CLIENTS_MAX.to_string())
+        println("cluster.journal_slot_count=" + types.JOURNAL_SLOT_COUNT.to_string())
+        println("cluster.message_size_max=" + types.MESSAGE_SIZE_MAX.to_string())
+        println("cluster.superblock_copies=" + storage.SUPERBLOCK_COPIES.to_string())
+        println("cluster.block_size=" + storage.GRID_BLOCK_SIZE.to_string())
+        println("process.direct_io=true")
+    }
+}
+
+fn cmd_format(argc: Int) {
+    let cluster_str = get_flag_val(argc, "--cluster", "0")
+    let replica_str = get_flag_val(argc, "--replica", "")
+    let count_str = get_flag_val(argc, "--replica-count", "")
+    let dev_mode = has_flag(argc, "--development")
+    let path = find_positional_path(argc)
+
+    if replica_str.len() == 0 || count_str.len() == 0 || path.len() == 0 {
+        eprintln("error: format requires --replica=<idx> --replica-count=<n> <path>")
+        os.exit_code(1)
+    }
+    let cluster_opt = u128.parse_dec(cluster_str)
+    if cluster_opt.is_none() {
+        eprintln("error: invalid --cluster value: " + cluster_str)
+        os.exit_code(1)
+    }
+    let r_idx = replica_str.to_int() ?? -1
+    let r_cnt = count_str.to_int() ?? -1
+    if r_idx < 0 || r_cnt < 1 || r_cnt > types.REPLICAS_MAX || r_idx >= r_cnt {
+        eprintln("error: invalid replica index/count")
+        os.exit_code(1)
+    }
+
+    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, 0, 0)
+    if res.is_err() {
+        eprintln("fatal: format failed for " + path)
+        os.exit_code(1)
+    }
+}
+
+// Upstream `replica_reformat.zig:3-21, 81-178`: before formatting a replacement replica datafile,
+// commit `PIPELINE_PREPARE_QUEUE_MAX` (1 OP_REGISTER + 7 OP_NOOP) requests through the live cluster
+// and fence the replacement datafile at `safe_view = client.view + 2`!
+fn recover_safe_view(cluster: u128.U128, addrs: List[replica.PeerAddr], replica_idx: Int) -> Int {
+    let mut cli_lo = os.clock_unix_ns() ^ ((replica_idx + 1) * 2654435761)
+    let cli_hi = os.clock_mono_ns() | 1
+    if cli_lo == 0 { cli_lo = 1 }
+    let client_id = u128.U128 { lo: cli_lo, hi: cli_hi }
+
+    let n = addrs.len()
+    let mut fds: Vec[Int] = Vec.filled(n, -1)
+    let mut bufs: Vec[net.BytesBuf] = Vec.new()
+    for _ in 0..n {
+        bufs.push(net.bytesbuf(65536))
+    }
+    defer {
+        for i in 0..n {
+            if fds[i] >= 0 { net.close(fds[i]) }
+        }
+    }
+
+    let req_slab = bytes.ByteSlab.new(types.HEADER_SIZE)
+    let mut cur_view = 0
+    let mut session = 0
+    let mut parent = u128.U128.zero()
+    let deadline_ns = os.clock_mono_ns() + 20000000000 // 20s timeout
+
+    for step in 0..types.PIPELINE_PREPARE_QUEUE_MAX {
+        let oper = if step == 0 { types.OP_REGISTER } else { types.OP_NOOP }
+        let mut step_done = false
+        while !step_done {
+            if os.clock_mono_ns() > deadline_ns {
+                eprintln("fatal: recover timed out waiting for cluster quorum to commit pipeline flush")
+                os.exit_code(1)
+            }
+            let rlen = protocol.build_request(
+                req_slab, 0, cluster, cur_view, client_id, parent, session, step, oper
+            )
+            let frame_str = req_slab.view(0, rlen)
+            for i in 0..n {
+                if i == replica_idx { continue }
+                if fds[i] < 0 {
+                    let a = addrs[i]
+                    let fd = net.connect_timeout(a.host, a.port, 100)
+                    if fd >= 0 { fds[i] = fd }
+                }
+                if fds[i] >= 0 {
+                    let wr = net.write(fds[i], frame_str)
+                    if wr < frame_str.len() {
+                        net.close(fds[i])
+                        fds[i] = -1
+                    }
+                }
+            }
+            // Poll all connected peers for matching CMD_REPLY
+            for _ in 0..5 {
+                for i in 0..n {
+                    if fds[i] < 0 { continue }
+                    let nr = bufs[i].read_fd_timed(fds[i], 4096, 40)
+                    if nr == 0 || nr == -1 {
+                        net.close(fds[i])
+                        fds[i] = -1
+                        continue
+                    }
+                    if nr < 0 { continue }
+                    while bufs[i].len() >= types.HEADER_SIZE {
+                        let v = bufs[i].view()
+                        let msz = v.as_bytes().u32_le(96)
+                        if msz < types.HEADER_SIZE || msz > types.MESSAGE_SIZE_MAX {
+                            net.close(fds[i])
+                            fds[i] = -1
+                            break
+                        }
+                        if v.len() < msz { break }
+                        let f = v.slice(0, msz)
+                        if protocol.verify_header_checksum(f, 0) {
+                            if let Some(h) = protocol.parse_header(f, 0) {
+                                if h.cluster.eq(cluster) && protocol.verify_body_checksum(f, 0, msz) {
+                                    if h.view > cur_view { cur_view = h.view }
+                                    if h.command == types.CMD_REPLY && h.f3.eq(client_id) && h.request == step {
+                                        if step == 0 { session = h.u2 }
+                                        parent = h.f2
+                                        if h.view > cur_view { cur_view = h.view }
+                                        step_done = true
+                                    }
+                                }
+                            }
+                        }
+                        bufs[i].consume(msz)
+                    }
+                    if step_done { break }
+                }
+                if step_done { break }
+            }
+        }
+    }
+    cur_view + 2
+}
+
+fn cmd_recover(argc: Int) {
+    let cluster_str = get_flag_val(argc, "--cluster", "0")
+    let addr_spec = get_flag_val(argc, "--addresses", "")
+    let replica_str = get_flag_val(argc, "--replica", "")
+    let count_str = get_flag_val(argc, "--replica-count", "")
+    let dev_mode = has_flag(argc, "--development")
+    let path = find_positional_path(argc)
+
+    if replica_str.len() == 0 || count_str.len() == 0 || path.len() == 0 || addr_spec.len() == 0 {
+        eprintln("error: recover requires --addresses=<addrs> --replica=<idx> --replica-count=<n> <path>")
+        os.exit_code(1)
+    }
+    let cluster_opt = u128.parse_dec(cluster_str)
+    if cluster_opt.is_none() {
+        eprintln("error: invalid --cluster value: " + cluster_str)
+        os.exit_code(1)
+    }
+    let r_idx = replica_str.to_int() ?? -1
+    let r_cnt = count_str.to_int() ?? -1
+    if r_idx < 0 || r_cnt < 1 || r_cnt > types.REPLICAS_MAX || r_idx >= r_cnt {
+        eprintln("error: invalid replica index/count")
+        os.exit_code(1)
+    }
+    // Official cli.zig:826: 1- or 2-replica clusters cannot support `recover`!
+    if r_cnt <= 2 {
+        eprintln("error: --replica-count: 1- or 2- replica clusters don't support 'recover'")
+        os.exit_code(1)
+    }
+    let addrs = parse_addresses(addr_spec)
+    if addrs.len() != r_cnt {
+        eprintln("error: --addresses count must match --replica-count")
+        os.exit_code(1)
+    }
+    let safe_view = recover_safe_view(cluster_opt.unwrap(), addrs, r_idx)
+    // Upstream `replica_reformat.zig:5-21`: format identically to `format` (sync_needed = 0) EXCEPT
+    // `view = safe_view = client.view + 2`, so the replacement boots into STATUS_VIEW_CHANGE at
+    // `safe_view` able to vote `(log_view = 0, op = 0)` without losing writes OR deadlocking with 1 donor!
+    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, 0, safe_view)
+    if res.is_err() {
+        eprintln("fatal: recover format failed for " + path)
+        os.exit_code(1)
+    }
+}
+
+fn cmd_start(argc: Int) {
+    let addr_spec = get_flag_val(argc, "--addresses", "")
+    let cache_grid_str = get_flag_val(argc, "--cache-grid", "1GiB")
+    let cache_accts_str = get_flag_val(argc, "--cache-accounts", "128MiB")
+    let dev_mode = has_flag(argc, "--development")
+    let log_debug = has_flag(argc, "--log-debug")
+    let path = find_positional_path(argc)
+
+    if addr_spec.len() == 0 || path.len() == 0 {
+        eprintln("error: start requires --addresses=<addrs> <path>")
+        os.exit_code(1)
+    }
+    let addrs = parse_addresses(addr_spec)
+    if addrs.len() == 0 {
+        eprintln("error: --addresses must contain at least one address")
+        os.exit_code(1)
+    }
+    let cg_opt = cli.parse_byte_size(cache_grid_str)
+    if cg_opt.is_none() || cg_opt.unwrap() <= 0 {
+        eprintln("error: invalid --cache-grid size: " + cache_grid_str)
+        os.exit_code(1)
+    }
+    let ca_opt = cli.parse_byte_size(cache_accts_str)
+    if ca_opt.is_none() || ca_opt.unwrap() <= 0 {
+        eprintln("error: invalid --cache-accounts size: " + cache_accts_str)
+        os.exit_code(1)
+    }
+    let cache_grid_bytes = cg_opt.unwrap()
+    let cache_accts_bytes = ca_opt.unwrap()
+    let batch_size_limit = types.MESSAGE_BODY_SIZE_MAX
+
+    let rep_res = replica.create_replica(path, addrs, !dev_mode, cache_grid_bytes,
+                                         cache_accts_bytes, batch_size_limit, log_debug)
+    if rep_res.is_err() {
+        eprintln("fatal: failed to open replica data file: " + path)
+        os.exit_code(1)
+    }
+    let rep = rep_res.unwrap()
+    if rep.replica_index >= addrs.len() {
+        eprintln("fatal: replica index out of range for --addresses")
+        os.exit_code(1)
+    }
+    let my_addr = addrs[rep.replica_index]
+    let print_ephemeral = my_addr.port == 0
+
+    // Spawn background tick / peer-replication / pulse-expiration thread
+    let bg_rep = rep.clone()
+    unsafe {
+        os.spawn_thread(|arg: Int| { replica.background_loop(bg_rep, arg) }, 0)
+    }
+
+    // Use 4 fiber workers to handle concurrent clients & peers cleanly
+    let workers = 4
+    let rc = net.serve_bound(
+        my_addr.host,
+        my_addr.port,
+        workers,
+        |bound_port: Int| {
+            if print_ephemeral {
+                println(bound_port.to_string())
+                os.stdout_flush()
+            } else if log_debug {
+                eprintln("keel-tb: replica " + rep.replica_index.to_string() +
+                         " listening on " + my_addr.host + ":" + bound_port.to_string())
+            }
+        },
+        |fd: Int| { replica.handle_connection(rep, fd) },
+        print_ephemeral
+    )
+    rep.stopped.store(1)
+    if rc != 0 {
+        eprintln("fatal: keel-tb failed to bind " + my_addr.host + ":" + my_addr.port.to_string())
+        os.exit_code(1)
+    }
+}
+
+fn main() {
+    let argc = os.argc()
+    if argc < 2 {
+        print_usage()
+        os.exit_code(1)
+    }
+    let sub = os.argv(1)
+    if sub == "-h" || sub == "--help" {
+        print_usage()
+        return
+    }
+    if sub == "version" {
+        cmd_version(argc)
+        return
+    }
+    if sub == "format" {
+        cmd_format(argc)
+        return
+    }
+    if sub == "recover" {
+        cmd_recover(argc)
+        return
+    }
+    if sub == "start" {
+        cmd_start(argc)
+        return
+    }
+    eprintln("error: unknown command: " + sub)
+    print_usage()
+    os.exit_code(1)
+}

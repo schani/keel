@@ -28,7 +28,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
@@ -2695,7 +2699,14 @@ int64_t keel_clock_mono_ns(void) {
 }
 
 void keel_sleep_ms(int64_t ms) {
-    if (ms <= 0) return;
+    if (ms <= 0) {
+        if (tls_sched) {
+            sched_yield_current();
+        } else {
+            sched_yield();
+        }
+        return;
+    }
     if (tls_sched) {
         sched_add_timer(tls_sched, tls_sched->current, keel_clock_mono_ns() + ms * 1000000LL);
         sched_yield_current();
@@ -5124,6 +5135,597 @@ KeelStr keel_lmdb_cursor_val(int64_t cur) {
     KeelLmdbCursor *c = (KeelLmdbCursor *)(uintptr_t)cur;
     if (!lmdb_cursor_has_value(c)) return KEEL_STR("");
     return (KeelStr){ .ptr = (const char *)c->v.mv_data, .len = (int64_t)c->v.mv_size };
+}
+
+/* =========================================================================
+ * Hardware-Accelerated AEGIS-128L-128 MAC/Checksum (zero key, zero nonce)
+ * ========================================================================= */
+
+#if defined(__aarch64__)
+static inline uint8x16_t aegis_aes_round(uint8x16_t state, uint8x16_t rk) {
+    return veorq_u8(vaesmcq_u8(vaeseq_u8(state, vdupq_n_u8(0))), rk);
+}
+
+static inline void aegis_update_8(uint8x16_t s[8], uint8x16_t d1, uint8x16_t d2) {
+    uint8x16_t tmp = s[7];
+    s[7] = aegis_aes_round(s[6], s[7]);
+    s[6] = aegis_aes_round(s[5], s[6]);
+    s[5] = aegis_aes_round(s[4], s[5]);
+    s[4] = veorq_u8(aegis_aes_round(s[3], s[4]), d2);
+    s[3] = aegis_aes_round(s[2], s[3]);
+    s[2] = aegis_aes_round(s[1], s[2]);
+    s[1] = aegis_aes_round(s[0], s[1]);
+    s[0] = veorq_u8(aegis_aes_round(tmp, s[0]), d1);
+}
+
+static pthread_once_t g_aegis_once = PTHREAD_ONCE_INIT;
+static uint8x16_t g_aegis_seed[8];
+
+static void aegis_init_seed(void) {
+    static const uint8_t c1_bytes[16] = {
+        0xdb, 0x3d, 0x18, 0x55, 0x6d, 0xc2, 0x2f, 0xf1,
+        0x20, 0x11, 0x31, 0x42, 0x73, 0xb5, 0x28, 0xdd,
+    };
+    static const uint8_t c2_bytes[16] = {
+        0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x08, 0x0d,
+        0x15, 0x22, 0x37, 0x59, 0x90, 0xe9, 0x79, 0x62,
+    };
+    uint8x16_t zero = vdupq_n_u8(0);
+    uint8x16_t c1 = vld1q_u8(c1_bytes);
+    uint8x16_t c2 = vld1q_u8(c2_bytes);
+    uint8x16_t s[8] = { zero, c1, c2, c1, zero, c2, c1, c2 };
+    for (int i = 0; i < 10; i++) {
+        aegis_update_8(s, zero, zero);
+    }
+    for (int i = 0; i < 8; i++) g_aegis_seed[i] = s[i];
+}
+
+int64_t keel_crypto_aegis128l(KeelStr data, int64_t *out_hi) {
+    pthread_once(&g_aegis_once, aegis_init_seed);
+    uint8x16_t s[8];
+    for (int i = 0; i < 8; i++) s[i] = g_aegis_seed[i];
+
+    const uint8_t *p = (const uint8_t *)data.ptr;
+    size_t len = data.len > 0 ? (size_t)data.len : 0;
+    size_t i = 0;
+    size_t end = len & ~(size_t)31;
+    while (i < end) {
+        uint8x16_t m0 = vld1q_u8(p + i);
+        uint8x16_t m1 = vld1q_u8(p + i + 16);
+        aegis_update_8(s, m0, m1);
+        i += 32;
+    }
+    if (i < len) {
+        uint8_t tail[32];
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, p + i, len - i);
+        aegis_update_8(s, vld1q_u8(tail), vld1q_u8(tail + 16));
+    }
+
+    uint64_t sizes[2] = { (uint64_t)len * 8ULL, 0ULL };
+    uint8x16_t tmp = veorq_u8(vld1q_u8((const uint8_t *)sizes), s[2]);
+    for (int r = 0; r < 7; r++) {
+        aegis_update_8(s, tmp, tmp);
+    }
+
+    uint8x16_t tag = veorq_u8(
+        veorq_u8(veorq_u8(s[0], s[1]), veorq_u8(s[2], s[3])),
+        veorq_u8(veorq_u8(s[4], s[5]), s[6])
+    );
+    uint64_t out[2];
+    vst1q_u8((uint8_t *)out, tag);
+    if (out_hi) *out_hi = (int64_t)out[1];
+    return (int64_t)out[0];
+}
+#else
+int64_t keel_crypto_aegis128l(KeelStr data, int64_t *out_hi) {
+    (void)data;
+    if (out_hi) *out_hi = 0;
+    keel_trap("AEGIS-128L requires ARM64 hardware AES");
+}
+#endif
+
+/* =========================================================================
+ * 4 KiB-Aligned Mutable Byte Slab (std.bytes.ByteSlab)
+ * ========================================================================= */
+
+int64_t keel_slab_new(int64_t cap) {
+    if (cap < 4096) cap = 4096;
+    size_t aligned_cap = (((size_t)cap + 4095ULL) & ~4095ULL);
+    KeelByteSlab *s = (KeelByteSlab *)malloc(sizeof(KeelByteSlab));
+    if (!s) keel_trap("out of memory");
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 4096, aligned_cap) != 0 || !ptr) {
+        free(s);
+        keel_trap("out of memory");
+    }
+    memset(ptr, 0, aligned_cap);
+    s->ptr = (uint8_t *)ptr;
+    s->len = 0;
+    s->cap = (int64_t)aligned_cap;
+    return (int64_t)(uintptr_t)s;
+}
+
+void keel_slab_free(int64_t h) {
+    if (!h) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    free(s->ptr);
+    free(s);
+}
+
+void keel_slab_zero(int64_t h, int64_t off, int64_t len) {
+    if (!h || len <= 0) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    memset(s->ptr + off, 0, (size_t)len);
+}
+
+void keel_slab_copy_from(int64_t h, int64_t dst_off, KeelStr src) {
+    if (!h || src.len <= 0) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (dst_off < 0 || dst_off + src.len > s->cap) keel_bounds_trap();
+    memcpy(s->ptr + dst_off, src.ptr, (size_t)src.len);
+}
+
+void keel_slab_copy_slab(int64_t dst_h, int64_t dst_off, int64_t src_h, int64_t src_off, int64_t len) {
+    if (!dst_h || !src_h || len <= 0) return;
+    KeelByteSlab *d = (KeelByteSlab *)(uintptr_t)dst_h;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)src_h;
+    if (dst_off < 0 || dst_off + len > d->cap) keel_bounds_trap();
+    if (src_off < 0 || src_off + len > s->cap) keel_bounds_trap();
+    memmove(d->ptr + dst_off, s->ptr + src_off, (size_t)len);
+}
+
+static bool pwrite_all_fd(int fd, const uint8_t *buf, size_t len, off_t file_off) {
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = pwrite(fd, buf + written, len - written, file_off + (off_t)written);
+        if (n > 0) {
+            written += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pread_all_fd(int fd, uint8_t *buf, size_t len, off_t file_off) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, buf + got, len - got, file_off + (off_t)got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool keel_slab_pwrite_fd(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!h || fd < 0 || len < 0 || file_off < 0) return false;
+    if (len == 0) return true;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    return pwrite_all_fd((int)fd, s->ptr + off, (size_t)len, (off_t)file_off);
+}
+
+bool keel_slab_pread_fd(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!h || fd < 0 || len < 0 || file_off < 0) return false;
+    if (len == 0) return true;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    return pread_all_fd((int)fd, s->ptr + off, (size_t)len, (off_t)file_off);
+}
+
+/* =========================================================================
+ * Direct Positioned Block File I/O (F_NOCACHE, F_FULLFSYNC, flock, F_PREALLOCATE)
+ * ========================================================================= */
+
+static bool darwin_full_fsync(int fd) {
+#ifdef F_FULLFSYNC
+    if (fcntl(fd, F_FULLFSYNC, 1) == 0) return true;
+    if (errno == ENOTSUP || errno == EINVAL) {
+        return fsync(fd) == 0;
+    }
+    return false;
+#else
+    return fsync(fd) == 0;
+#endif
+}
+
+int64_t keel_fs_direct_open(KeelStr path, bool create, int64_t size_min, bool direct_io) {
+    if (path.len <= 0 || size_min < 0) return -1;
+    const char *full = keel_str_to_cstr(path);
+    const char *slash = strrchr(full, '/');
+    char dir_buf[PATH_MAX];
+    const char *base = full;
+    if (slash) {
+        size_t dlen = (size_t)(slash - full);
+        if (dlen == 0) {
+            dir_buf[0] = '/';
+            dir_buf[1] = '\0';
+        } else {
+            if (dlen >= sizeof(dir_buf)) return -1;
+            memcpy(dir_buf, full, dlen);
+            dir_buf[dlen] = '\0';
+        }
+        base = slash + 1;
+    } else {
+        dir_buf[0] = '.';
+        dir_buf[1] = '\0';
+    }
+    if (*base == '\0') return -1;
+
+    int dir_fd = open(dir_buf, O_RDONLY | O_CLOEXEC);
+    if (dir_fd < 0) return -1;
+
+    int flags = O_RDWR | O_CLOEXEC;
+    mode_t mode = 0;
+    if (create) {
+        flags |= O_CREAT | O_EXCL;
+        mode = 0600;
+    }
+    int fd = openat(dir_fd, base, flags, mode);
+    if (fd < 0) {
+        close(dir_fd);
+        return -1;
+    }
+
+#ifdef F_NOCACHE
+    if (direct_io) {
+        if (fcntl(fd, F_NOCACHE, 1) != 0) {
+            close(fd);
+            close(dir_fd);
+            return -1;
+        }
+    }
+#else
+    (void)direct_io;
+#endif
+
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        close(dir_fd);
+        return -1;
+    }
+
+    if (create && size_min > 0) {
+#ifdef F_PREALLOCATE
+        fstore_t store;
+        store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
+        store.fst_posmode = F_PEOFPOSMODE;
+        store.fst_offset = 0;
+        store.fst_length = (off_t)size_min;
+        store.fst_bytesalloc = 0;
+        if (fcntl(fd, F_PREALLOCATE, &store) != 0) {
+            store.fst_flags = F_ALLOCATEALL;
+            if (fcntl(fd, F_PREALLOCATE, &store) != 0 &&
+                errno != ENOTSUP && errno != EINVAL) {
+                close(fd);
+                close(dir_fd);
+                return -1;
+            }
+        }
+#endif
+        if (ftruncate(fd, (off_t)size_min) != 0) {
+            close(fd);
+            close(dir_fd);
+            return -1;
+        }
+    }
+
+    if (!darwin_full_fsync(fd) || !darwin_full_fsync(dir_fd)) {
+        close(fd);
+        close(dir_fd);
+        return -1;
+    }
+    close(dir_fd);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (int64_t)st.st_size < size_min) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+bool keel_fs_direct_pwrite_zeros(int64_t fd, int64_t offset, int64_t len) {
+    if (fd < 0 || offset < 0 || len < 0) return false;
+    if (len == 0) return true;
+    static _Alignas(4096) uint8_t zero_chunk[524288];
+    int64_t rem = len;
+    int64_t pos = offset;
+    while (rem > 0) {
+        size_t chunk = (size_t)(rem > (int64_t)sizeof(zero_chunk) ? (int64_t)sizeof(zero_chunk) : rem);
+        if (!pwrite_all_fd((int)fd, zero_chunk, chunk, (off_t)pos)) return false;
+        pos += (int64_t)chunk;
+        rem -= (int64_t)chunk;
+    }
+    return true;
+}
+
+bool keel_fs_direct_full_fsync(int64_t fd) {
+    if (fd < 0) return false;
+    return darwin_full_fsync((int)fd);
+}
+
+int64_t keel_fs_direct_fsize(int64_t fd) {
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+bool keel_fs_direct_ftruncate(int64_t fd, int64_t size) {
+    if (fd < 0 || size < 0) return false;
+    return ftruncate((int)fd, (off_t)size) == 0;
+}
+
+void keel_fs_direct_close(int64_t fd) {
+    if (fd >= 0) close((int)fd);
+}
+
+static _Thread_local uint8_t *tls_io_bounce = NULL;
+static _Thread_local size_t tls_io_bounce_cap = 0;
+
+static uint8_t *ensure_io_bounce(size_t need) {
+    size_t aligned = (need + 4095ULL) & ~4095ULL;
+    if (aligned < 4096) aligned = 4096;
+    if (tls_io_bounce_cap < aligned) {
+        void *p = NULL;
+        if (posix_memalign(&p, 4096, aligned) != 0 || !p) keel_trap("out of memory");
+        free(tls_io_bounce);
+        tls_io_bounce = (uint8_t *)p;
+        tls_io_bounce_cap = aligned;
+    }
+    return tls_io_bounce;
+}
+
+KeelStr keel_fs_direct_pread_str(int64_t fd, int64_t offset, int64_t len) {
+    if (fd < 0 || offset < 0 || len <= 0) return KEEL_STR("");
+    uint8_t *tmp = ensure_io_bounce((size_t)len);
+    size_t read_len = ((size_t)len + 4095ULL) & ~4095ULL;
+    if (!pread_all_fd((int)fd, tmp, read_len, (off_t)offset)) {
+        if (!pread_all_fd((int)fd, tmp, (size_t)len, (off_t)offset)) return KEEL_STR("");
+    }
+    char *out = (char *)keel_alloc((size_t)len + 1);
+    memcpy(out, tmp, (size_t)len);
+    out[len] = '\0';
+    return (KeelStr){ .ptr = out, .len = len };
+}
+
+bool keel_fs_direct_pwrite_str(int64_t fd, int64_t offset, KeelStr data) {
+    if (fd < 0 || offset < 0 || data.len < 0) return false;
+    if (data.len == 0) return true;
+    if (((uintptr_t)data.ptr & 4095ULL) == 0 && (data.len & 4095LL) == 0) {
+        return pwrite_all_fd((int)fd, (const uint8_t *)data.ptr, (size_t)data.len, (off_t)offset);
+    }
+    size_t aligned = ((size_t)data.len + 4095ULL) & ~4095ULL;
+    uint8_t *tmp = ensure_io_bounce(aligned);
+    memcpy(tmp, data.ptr, (size_t)data.len);
+    if (aligned > (size_t)data.len) {
+        memset(tmp + data.len, 0, aligned - (size_t)data.len);
+    }
+    return pwrite_all_fd((int)fd, tmp, aligned, (off_t)offset);
+}
+
+/* =========================================================================
+ * Bound-Port Fiber Server, Timed Connect, OS Thread Spawn, Stdout Flush
+ * ========================================================================= */
+
+void keel_net_set_sockbuf(int64_t fd, int64_t bytes) {
+    if (fd < 0) return;
+    int sz = (int)bytes;
+    int one = 1;
+    setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (sz > 0) {
+        setsockopt((int)fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+        setsockopt((int)fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    }
+}
+
+int64_t keel_net_connect_timeout(KeelStr host, int64_t port, int64_t timeout_ms) {
+    const char *h = keel_str_to_cstr(host);
+    char port_str[32];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(h, port_str, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); return -1; }
+    set_nonblocking(fd);
+    keel_net_set_sockbuf(fd, 4 * 1024 * 1024);
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc < 0) {
+        if (errno != EINPROGRESS) { close(fd); return -1; }
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, (int)(timeout_ms > 0 ? timeout_ms : 1000));
+        if (pr <= 0) { close(fd); return -1; }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+        if (so_err != 0) { close(fd); return -1; }
+    }
+    return (int64_t)fd;
+}
+
+int64_t keel_net_serve_bound(KeelStr host, int64_t port, int64_t workers,
+                             KeelClosure on_ready, KeelClosure handler, bool watch_stdin) {
+    pthread_once(&guard_handler_once, install_guard_handler);
+    signal(SIGPIPE, SIG_IGN);
+    atomic_store(&g_server_stop, false);
+
+    if (workers <= 0) workers = keel_perf_cpu_count();
+    if (workers < 1) workers = 1;
+    if (workers > 64) workers = 64;
+
+    char host_buf[128];
+    size_t hlen = (size_t)host.len < sizeof(host_buf) - 1 ? (size_t)host.len : sizeof(host_buf) - 1;
+    if (hlen > 0) memcpy(host_buf, host.ptr, hlen);
+    host_buf[hlen] = '\0';
+
+    int lfd = make_listen_socket(host_buf, (int)port);
+    if (lfd < 0) {
+        fprintf(stderr, "keel net: failed to bind %s:%lld: %s\n",
+                host_buf, (long long)port, strerror(errno));
+        return -1;
+    }
+
+    struct sockaddr_in bound_sin;
+    socklen_t bound_len = sizeof(bound_sin);
+    int bound_port = (int)port;
+    if (getsockname(lfd, (struct sockaddr *)&bound_sin, &bound_len) == 0) {
+        bound_port = (int)ntohs(bound_sin.sin_port);
+    }
+
+    KeelClosure cl = handler;
+    pthread_t *threads = (pthread_t *)calloc((size_t)workers, sizeof(pthread_t));
+    WorkerArgs *args = (WorkerArgs *)calloc((size_t)workers, sizeof(WorkerArgs));
+
+    for (int64_t i = 0; i < workers; i++) {
+        int pfd[2];
+        if (pipe(pfd) != 0) {
+            close(lfd);
+            free(threads);
+            free(args);
+            return -1;
+        }
+        set_nonblocking(pfd[0]);
+        args[i].notify_r = pfd[0];
+        args[i].notify_w = pfd[1];
+        args[i].handler = net_serve_fn_bridge;
+        args[i].user_ctx = (void *)&cl;
+        args[i].worker_id = (int)i;
+        pthread_create(&threads[i], NULL, worker_thread_main, &args[i]);
+    }
+
+    if (on_ready.fn) {
+        KeelNetConnFn rfn = (KeelNetConnFn)on_ready.fn;
+        rfn(on_ready.env, (int64_t)bound_port);
+        fflush(stdout);
+    }
+
+    int akq = kqueue();
+    struct kevent aevs[2];
+    int naev = 0;
+    EV_SET(&aevs[naev++], (uintptr_t)lfd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (watch_stdin) {
+        set_nonblocking(STDIN_FILENO);
+        EV_SET(&aevs[naev++], (uintptr_t)STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    }
+    kevent(akq, aevs, naev, NULL, 0, NULL);
+
+    struct kevent out_ev[4];
+    struct timespec ats = { .tv_sec = 0, .tv_nsec = 50 * 1000000LL };
+    uint64_t rr = 0;
+
+    while (!atomic_load(&g_server_stop)) {
+        int nev = kevent(akq, NULL, 0, out_ev, 4, &ats);
+        if (nev <= 0) continue;
+        for (int e = 0; e < nev; e++) {
+            if (watch_stdin && (int)out_ev[e].ident == STDIN_FILENO) {
+                char buf[64];
+                ssize_t nr = read(STDIN_FILENO, buf, sizeof(buf));
+                if (nr == 0 || (out_ev[e].flags & EV_EOF)) {
+                    atomic_store(&g_server_stop, true);
+                    break;
+                }
+                continue;
+            }
+            for (;;) {
+                struct sockaddr_storage addr;
+                socklen_t alen = sizeof(addr);
+                int cfd = accept(lfd, (struct sockaddr *)&addr, &alen);
+                if (cfd < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                set_nonblocking(cfd);
+                keel_net_set_sockbuf(cfd, 4 * 1024 * 1024);
+                int target = (int)(rr++ % (uint64_t)workers);
+                if (write(args[target].notify_w, &cfd, sizeof(int)) != (ssize_t)sizeof(int)) {
+                    close(cfd);
+                }
+            }
+        }
+    }
+
+    close(akq);
+    close(lfd);
+    for (int64_t i = 0; i < workers; i++) close(args[i].notify_w);
+    for (int64_t i = 0; i < workers; i++) pthread_join(threads[i], NULL);
+    free(threads);
+    free(args);
+    return 0;
+}
+
+typedef struct {
+    KeelClosure cl;
+    int64_t arg;
+} KeelThreadArgs;
+
+static void *keel_bg_thread_main(void *vp) {
+    KeelThreadArgs *ta = (KeelThreadArgs *)vp;
+    KeelClosure cl = ta->cl;
+    int64_t arg = ta->arg;
+    free(ta);
+
+    KeelCleanupStack cs;
+    memset(&cs, 0, sizeof(cs));
+    keel_active_cleanups = &cs;
+
+    if (cl.fn) {
+        KeelNetConnFn fn = (KeelNetConnFn)cl.fn;
+        fn(cl.env, arg);
+    }
+
+    keel_cleanup_unwind_to(0);
+    keel_closure_release(cl);
+    if (tls_root_inited) {
+        keel_arena_destroy(&tls_root_task.arena);
+        tls_root_inited = false;
+        tls_task = NULL;
+    }
+    if (tls_io_bounce) {
+        free(tls_io_bounce);
+        tls_io_bounce = NULL;
+        tls_io_bounce_cap = 0;
+    }
+    keel_active_cleanups = NULL;
+    return NULL;
+}
+
+void keel_os_spawn_thread(KeelClosure fn, int64_t arg) {
+    KeelThreadArgs *ta = (KeelThreadArgs *)malloc(sizeof(KeelThreadArgs));
+    if (!ta) keel_trap("out of memory");
+    keel_closure_retain(fn);
+    ta->cl = fn;
+    ta->arg = arg;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, keel_bg_thread_main, ta) != 0) {
+        keel_closure_release(fn);
+        free(ta);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+void keel_stdout_flush(void) {
+    fflush(stdout);
 }
 
 

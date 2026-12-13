@@ -1,0 +1,3633 @@
+module state_machine
+
+import std.bytes
+import u128
+import types
+import protocol
+import storage
+import lsm
+import accounts
+
+// Deterministic TigerBeetle 0.18.1 Double-Entry Accounting State Machine:
+//   - 100% bounded memory: bounded AccountPageCache (--cache-accounts), bounded Grid
+//     BlockCache (--cache-grid), and bounded disk-backed LSM-trees for all primary &
+//     secondary indexes (tx_by_id, acct_by_id, pending_by_seq, tx_by_account,
+//     ev_by_account, tx_by_ud128/64/32/ledger/code, acct_by_ud128/64/32/ledger/code).
+//   - Incremental O(dirty) checkpoints with copy-on-write free-block reclamation and
+//     O(1) cold-restart startup (reads compact Root Manifest only, zero full-DB scan!).
+//   - Exact TigerBeetle 0.18.1 validation precedence, linked-chain atomic rollback,
+//     two-phase pending/post/void + O(k log N) deterministic expiration pulse,
+//     balancing/closing, imported timestamps, historical flags in CDC, and timeout-
+//     excluded historical balances.
+
+const MAX_BATCH_EVENTS: Int = 8189
+const NS_PER_SEC: Int = 1000000000
+const MANIFEST_MAGIC: Int = 0x4B54424D414E4632 // "KTBMANF2"
+
+// Primary LSM map indices for Primary LSM maps
+const PM_ACCT_ID: Int = 0
+const PM_ACCT_TS: Int = 1
+const PM_TX_ID: Int = 2
+const PM_PENDING: Int = 3
+const PM_COUNT: Int = 4
+
+// Secondary LSM range-index indices for Secondary LSM range indexes
+const SI_TX_ACCT: Int = 0
+const SI_EV_ACCT: Int = 1
+const SI_TX_UD128: Int = 2
+const SI_TX_UD64: Int = 3
+const SI_TX_UD32: Int = 4
+const SI_TX_LEDGER: Int = 5
+const SI_TX_CODE: Int = 6
+const SI_A_UD128: Int = 7
+const SI_A_UD64: Int = 8
+const SI_A_UD32: Int = 9
+const SI_A_LEDGER: Int = 10
+const SI_A_CODE: Int = 11
+const SI_COUNT: Int = 12
+
+pub struct StateMachine {
+    pub batch_size_limit: Int
+    pub prepare_timestamp: Int
+    pub commit_timestamp: Int
+    pub last_account_ts: Int
+    pub last_transfer_ts: Int
+    pub last_event_ts: Int
+
+    // Bounded disk-backed Account storage (--cache-accounts)
+    pub accts: accounts.AccountStore
+
+    // Bounded disk-backed Primary LSM Maps & Secondary Range Indexes
+    pub pm_acct_id: lsm.LsmMap
+    pub pm_acct_ts: lsm.LsmMap
+    pub pm_tx_id: lsm.LsmMap
+    pub pm_pending: lsm.LsmMap
+    pub si_tx_acct: lsm.LsmIndex64
+    pub si_ev_acct: lsm.LsmIndex64
+    pub si_tx_ud128: lsm.LsmIndex64
+    pub si_tx_ud64: lsm.LsmIndex64
+    pub si_tx_ud32: lsm.LsmIndex64
+    pub si_tx_ledger: lsm.LsmIndex64
+    pub si_tx_code: lsm.LsmIndex64
+    pub si_a_ud128: lsm.LsmIndex64
+    pub si_a_ud64: lsm.LsmIndex64
+    pub si_a_ud32: lsm.LsmIndex64
+    pub si_a_ledger: lsm.LsmIndex64
+    pub si_a_code: lsm.LsmIndex64
+
+    // Active partial 16 KiB Transfer & AccountEvent blocks
+    pub transfer_count: Int
+    pub tx_active: bytes.ByteSlab
+    pub tx_active_first_seq: Int
+    pub tx_active_count: Int
+    pub tx_active_min_ts: Int
+    pub tx_active_max_ts: Int
+
+    pub event_count: Int
+    pub ev_active: bytes.ByteSlab
+    pub ev_active_first_seq: Int
+    pub ev_active_count: Int
+    pub ev_active_min_ts: Int
+    pub ev_active_max_ts: Int
+
+    // Active Pending Timeout Expiration Min-Heap (tracks exact (expires_at, seq, orig_ts)!)
+    pub pending_active_count: Int
+    pub min_expires_at: Int
+    pub exp_heap_ts: Vec[Int]
+    pub exp_heap_seq: Vec[Int]
+    pub exp_heap_orig_ts: Vec[Int]
+
+    // Incremental yielding checkpoint staging (P1-2 FIX: bounds expiration-heap lock hold!)
+    pub ckpt_active: Bool
+    pub ckpt_phase: Int
+    pub ckpt_cursor: Int
+    pub ckpt_live_ts: Vec[Int]
+    pub ckpt_live_seq: Vec[Int]
+    pub ckpt_live_orig: Vec[Int]
+    pub ckpt_exp_head_off: Int
+    pub ckpt_exp_head_clo: Int
+    pub ckpt_exp_head_chi: Int
+    pub ckpt_exp_hlo: Int
+    pub ckpt_exp_hhi: Int
+    pub ckpt_exp_blocks: Vec[Int]
+    pub ckpt_m_off: Int
+    pub ckpt_m_clo: Int
+    pub ckpt_m_chi: Int
+    pub ckpt_tx_act_hlo: Int
+    pub ckpt_tx_act_hhi: Int
+    pub ckpt_ev_act_hlo: Int
+    pub ckpt_ev_act_hhi: Int
+    pub ckpt_sess_log_lo: Int
+    pub ckpt_sess_log_hi: Int
+    pub ckpt_lsm_hlo: Int
+    pub ckpt_lsm_hhi: Int
+    // Incremental Phase 5 manifest-staging cursors (strictly <= 32 blocks or <= 16,384 items/slice!)
+    pub ckpt_mstage: Int
+    pub ckpt_mcur: Int
+    pub ckpt_col_tree: Int
+    pub ckpt_col_idx: Int
+    pub ckpt_a_toff: Int
+    pub ckpt_a_tclo: Int
+    pub ckpt_a_tchi: Int
+    pub ckpt_tx_toff: Int
+    pub ckpt_tx_tclo: Int
+    pub ckpt_tx_tchi: Int
+    pub ckpt_ev_toff: Int
+    pub ckpt_ev_tclo: Int
+    pub ckpt_ev_tchi: Int
+    pub ckpt_a_dir_off: Int
+    pub ckpt_a_dir_clo: Int
+    pub ckpt_a_dir_chi: Int
+    pub ckpt_tx_dir_off: Int
+    pub ckpt_tx_dir_clo: Int
+    pub ckpt_tx_dir_chi: Int
+    pub ckpt_ev_dir_off: Int
+    pub ckpt_ev_dir_clo: Int
+    pub ckpt_ev_dir_chi: Int
+    pub ckpt_tx_act_off: Int
+    pub ckpt_tx_act_clo: Int
+    pub ckpt_tx_act_chi: Int
+    pub ckpt_ev_act_off: Int
+    pub ckpt_ev_act_clo: Int
+    pub ckpt_ev_act_chi: Int
+    pub ckpt_sess_off: Int
+    pub ckpt_sess_clo: Int
+    pub ckpt_sess_chi: Int
+    pub ckpt_lsm1_off: Int
+    pub ckpt_lsm1_clo: Int
+    pub ckpt_lsm1_chi: Int
+    pub ckpt_lsm2_off: Int
+    pub ckpt_lsm2_clo: Int
+    pub ckpt_lsm2_chi: Int
+    pub ckpt_lsm3_off: Int
+    pub ckpt_lsm3_clo: Int
+    pub ckpt_lsm3_chi: Int
+    pub ckpt_ch_off: Int
+    pub ckpt_ch_clo: Int
+    pub ckpt_ch_chi: Int
+    pub ckpt_m_tids: Vec[Int]
+    pub ckpt_m_runs: Vec[lsm.MapRun]
+    pub ckpt_i_tids: Vec[Int]
+    pub ckpt_i_runs: Vec[lsm.IdxRun]
+
+    // Prior checkpoint transient metadata block offsets (reclaimed copy-on-write on next checkpoint)
+    pub prev_ckpt_blocks: Vec[Int]
+    // O(1)-RAM streaming LSM scrubber cursor across all 16 LSM trees (replaces O(N) scrub vector!)
+    pub scrub_tree: Int
+    pub scrub_run: Int
+    pub scrub_phase: Int
+    pub scrub_l1: Int
+    pub scrub_l2: Int
+    // O(1)-RAM streaming checkpoint-metadata scrubber cursor (Manifest, Free-list, Sessions, Active, Exp, Dirs, LSM descs)
+    pub meta_scrub_stage: Int
+    pub meta_scrub_off: Int
+    pub meta_scrub_clo: Int
+    pub meta_scrub_chi: Int
+    // Offset-independent 128-bit content digests of all sealed Transfer & AccountEvent Grid blocks
+    pub tx_blocks_hash_lo: Int
+    pub tx_blocks_hash_hi: Int
+    pub ev_blocks_hash_lo: Int
+    pub ev_blocks_hash_hi: Int
+
+    // Linked-chain atomic rollback log (bounded to single batch <= 8189 events!)
+    pub chain_open: Bool
+    pub undo_commit_ts: Int
+    pub undo_last_acct_ts: Int
+    pub undo_last_tx_ts: Int
+    pub undo_last_ev_ts: Int
+    pub undo_pending_active_count: Int
+    pub undo_acct_start: Int
+    pub undo_tx_start: Int
+    pub undo_ev_start: Int
+    pub undo_tx_blocks_len: Int
+    pub undo_ev_blocks_len: Int
+    pub undo_tx_act_min: Int
+    pub undo_tx_act_max: Int
+    pub undo_ev_act_min: Int
+    pub undo_ev_act_max: Int
+    pub undo_tx_hash_lo: Int
+    pub undo_tx_hash_hi: Int
+    pub undo_ev_hash_lo: Int
+    pub undo_ev_hash_hi: Int
+    pub undo_si_mlens: Vec[Int]
+    pub undo_acct_ids_lo: Vec[Int]
+    pub undo_acct_ids_hi: Vec[Int]
+    pub undo_acct_tss: Vec[Int]
+    pub undo_acct_mut_slots: Vec[Int]
+    pub undo_acct_mut_old: Vec[types.Account]
+    pub undo_tx_ids_lo: Vec[Int]
+    pub undo_tx_ids_hi: Vec[Int]
+    pub undo_pend_seq: Vec[Int]
+    pub undo_pend_old: Vec[Int]
+}
+
+impl StateMachine {
+    pub fn new(batch_size_limit: Int, cache_accounts_bytes: Int) -> StateMachine {
+        StateMachine {
+            batch_size_limit: batch_size_limit,
+            prepare_timestamp: 0,
+            commit_timestamp: 0,
+            last_account_ts: 0,
+            last_transfer_ts: 0,
+            last_event_ts: 0,
+
+            accts: accounts.AccountStore.new(cache_accounts_bytes),
+            pm_acct_id: lsm.LsmMap.new(32768),
+            pm_acct_ts: lsm.LsmMap.new(32768),
+            pm_tx_id: lsm.LsmMap.new(262144),
+            pm_pending: lsm.LsmMap.new(131072),
+            si_tx_acct: lsm.LsmIndex64.new(393216),
+            si_ev_acct: lsm.LsmIndex64.new(262144),
+            si_tx_ud128: lsm.LsmIndex64.new(229376),
+            si_tx_ud64: lsm.LsmIndex64.new(262144),
+            si_tx_ud32: lsm.LsmIndex64.new(294912),
+            si_tx_ledger: lsm.LsmIndex64.new(327680),
+            si_tx_code: lsm.LsmIndex64.new(360448),
+            si_a_ud128: lsm.LsmIndex64.new(16384),
+            si_a_ud64: lsm.LsmIndex64.new(16384),
+            si_a_ud32: lsm.LsmIndex64.new(16384),
+            si_a_ledger: lsm.LsmIndex64.new(16384),
+            si_a_code: lsm.LsmIndex64.new(16384),
+
+            transfer_count: 0,
+            tx_active: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE),
+            tx_active_first_seq: 0,
+            tx_active_count: 0,
+            tx_active_min_ts: 0,
+            tx_active_max_ts: 0,
+
+            event_count: 0,
+            ev_active: bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE),
+            ev_active_first_seq: 0,
+            ev_active_count: 0,
+            ev_active_min_ts: 0,
+            ev_active_max_ts: 0,
+
+            pending_active_count: 0,
+            min_expires_at: 0,
+            exp_heap_ts: Vec.new(),
+            exp_heap_seq: Vec.new(),
+            exp_heap_orig_ts: Vec.new(),
+            ckpt_active: false,
+            ckpt_phase: 0,
+            ckpt_cursor: 0,
+            ckpt_live_ts: Vec.new(),
+            ckpt_live_seq: Vec.new(),
+            ckpt_live_orig: Vec.new(),
+            ckpt_exp_head_off: 0,
+            ckpt_exp_head_clo: 0,
+            ckpt_exp_head_chi: 0,
+            ckpt_exp_hlo: 0,
+            ckpt_exp_hhi: 0,
+            ckpt_exp_blocks: Vec.new(),
+            ckpt_m_off: 0,
+            ckpt_m_clo: 0,
+            ckpt_m_chi: 0,
+            ckpt_tx_act_hlo: 0,
+            ckpt_tx_act_hhi: 0,
+            ckpt_ev_act_hlo: 0,
+            ckpt_ev_act_hhi: 0,
+            ckpt_sess_log_lo: 0,
+            ckpt_sess_log_hi: 0,
+            ckpt_lsm_hlo: 0,
+            ckpt_lsm_hhi: 0,
+            ckpt_mstage: 0,
+            ckpt_mcur: 0,
+            ckpt_col_tree: 0,
+            ckpt_col_idx: 0,
+            ckpt_a_toff: 0, ckpt_a_tclo: 0, ckpt_a_tchi: 0,
+            ckpt_tx_toff: 0, ckpt_tx_tclo: 0, ckpt_tx_tchi: 0,
+            ckpt_ev_toff: 0, ckpt_ev_tclo: 0, ckpt_ev_tchi: 0,
+            ckpt_a_dir_off: 0, ckpt_a_dir_clo: 0, ckpt_a_dir_chi: 0,
+            ckpt_tx_dir_off: 0, ckpt_tx_dir_clo: 0, ckpt_tx_dir_chi: 0,
+            ckpt_ev_dir_off: 0, ckpt_ev_dir_clo: 0, ckpt_ev_dir_chi: 0,
+            ckpt_tx_act_off: 0, ckpt_tx_act_clo: 0, ckpt_tx_act_chi: 0,
+            ckpt_ev_act_off: 0, ckpt_ev_act_clo: 0, ckpt_ev_act_chi: 0,
+            ckpt_sess_off: 0, ckpt_sess_clo: 0, ckpt_sess_chi: 0,
+            ckpt_lsm1_off: 0, ckpt_lsm1_clo: 0, ckpt_lsm1_chi: 0,
+            ckpt_lsm2_off: 0, ckpt_lsm2_clo: 0, ckpt_lsm2_chi: 0,
+            ckpt_lsm3_off: 0, ckpt_lsm3_clo: 0, ckpt_lsm3_chi: 0,
+            ckpt_ch_off: 0, ckpt_ch_clo: 0, ckpt_ch_chi: 0,
+            ckpt_m_tids: Vec.new(),
+            ckpt_m_runs: Vec.new(),
+            ckpt_i_tids: Vec.new(),
+            ckpt_i_runs: Vec.new(),
+            prev_ckpt_blocks: Vec.new(),
+            scrub_tree: 0,
+            scrub_run: 0,
+            scrub_phase: 0,
+            scrub_l1: 0,
+            scrub_l2: 0,
+            meta_scrub_stage: 0,
+            meta_scrub_off: -1,
+            meta_scrub_clo: 0,
+            meta_scrub_chi: 0,
+            tx_blocks_hash_lo: 0,
+            tx_blocks_hash_hi: 0,
+            ev_blocks_hash_lo: 0,
+            ev_blocks_hash_hi: 0,
+
+            chain_open: false,
+            undo_commit_ts: 0,
+            undo_last_acct_ts: 0,
+            undo_last_tx_ts: 0,
+            undo_last_ev_ts: 0,
+            undo_pending_active_count: 0,
+            undo_acct_start: 0,
+            undo_tx_start: 0,
+            undo_ev_start: 0,
+            undo_tx_blocks_len: 0,
+            undo_ev_blocks_len: 0,
+            undo_tx_act_min: 0,
+            undo_tx_act_max: 0,
+            undo_ev_act_min: 0,
+            undo_ev_act_max: 0,
+            undo_tx_hash_lo: 0,
+            undo_tx_hash_hi: 0,
+            undo_ev_hash_lo: 0,
+            undo_ev_hash_hi: 0,
+            undo_si_mlens: Vec.filled(SI_COUNT, 0),
+            undo_acct_ids_lo: Vec.new(),
+            undo_acct_ids_hi: Vec.new(),
+            undo_acct_tss: Vec.new(),
+            undo_acct_mut_slots: Vec.new(),
+            undo_acct_mut_old: Vec.new(),
+            undo_tx_ids_lo: Vec.new(),
+            undo_tx_ids_hi: Vec.new(),
+            undo_pend_seq: Vec.new(),
+            undo_pend_old: Vec.new()
+        }
+    }
+
+    // Reserve `count` deterministic timestamps for a prepare (matching state_machine.zig).
+    pub fn advance_prepare_timestamp(mut self, wall_ns: Int, op: Int, body: String) -> Int {
+        let mut count = 1
+        if op == types.OP_CREATE_ACCOUNTS || op == types.OP_CREATE_TRANSFERS ||
+           op == types.OP_DEP_CREATE_ACCOUNTS_SPARSE || op == types.OP_DEP_CREATE_TRANSFERS_SPARSE {
+            let esz = types.op_event_size(op)
+            let dec = types.multi_batch_decode(body, esz)
+            if dec.valid && esz > 0 {
+                let n = dec.payload_len / esz
+                if n > 0 { count = n }
+            }
+        } else if op == types.OP_DEP_CREATE_ACCOUNTS_UNBATCHED || op == types.OP_DEP_CREATE_TRANSFERS_UNBATCHED {
+            let esz = types.op_event_size(op)
+            if esz > 0 && body.len() > 0 { count = body.len() / esz }
+        } else if op == types.OP_PULSE || op == types.OP_PULSE_VSR {
+            count = MAX_BATCH_EVENTS
+        }
+        let min_ts = self.prepare_timestamp + count
+        let ts = if wall_ns > min_ts { wall_ns } else { min_ts }
+        self.prepare_timestamp = ts
+        ts
+    }
+
+    // ========================================================================
+    // Transfer & AccountEvent Block Storage Helpers
+    // ========================================================================
+
+    pub fn append_transfer_record(mut self, inout disk: storage.DiskStorage, t: types.Transfer) -> Int {
+        let seq = self.transfer_count
+        if self.tx_active_count == 0 {
+            self.tx_active_first_seq = seq
+            self.tx_active_min_ts = t.timestamp
+        }
+        let off = storage.GRID_BLOCK_HEADER_SIZE + self.tx_active_count * types.SIZE_TRANSFER
+        types.encode_transfer_slab(self.tx_active, off, t)
+        self.tx_active_count += 1
+        self.tx_active_max_ts = t.timestamp
+        self.transfer_count += 1
+        self.pm_tx_id.put(t.id.lo, t.id.hi, seq)
+        if self.chain_open {
+            self.undo_tx_ids_lo.push(t.id.lo)
+            self.undo_tx_ids_hi.push(t.id.hi)
+        }
+        if self.tx_active_count == storage.TRANSFERS_PER_BLOCK {
+            let (th_lo, th_hi) = storage.content_hash_grid_block(
+                self.tx_active,
+                storage.BLOCK_KIND_TRANSFERS,
+                self.tx_active_first_seq,
+                self.tx_active_count,
+                self.tx_active_min_ts,
+                self.tx_active_max_ts
+            )
+            self.tx_blocks_hash_lo = self.tx_blocks_hash_lo ^ th_lo
+            self.tx_blocks_hash_hi = self.tx_blocks_hash_hi ^ th_hi
+            let (doff, clo, chi) = disk.write_grid_block(
+                storage.BLOCK_KIND_TRANSFERS,
+                self.tx_active_first_seq,
+                self.tx_active_count,
+                self.tx_active_min_ts,
+                self.tx_active_max_ts,
+                self.tx_active
+            )
+            disk.dir_push_transfer_block(doff, clo, chi, self.tx_active_min_ts, self.tx_active_max_ts, self.tx_active_count)
+            self.tx_active_count = 0
+            self.tx_active_first_seq = self.transfer_count
+        }
+        seq
+    }
+
+    pub fn load_transfer_by_seq(self, inout disk: storage.DiskStorage, seq: Int) -> types.Transfer {
+        let bidx = seq / storage.TRANSFERS_PER_BLOCK
+        let in_b = seq - bidx * storage.TRANSFERS_PER_BLOCK
+        let off = storage.GRID_BLOCK_HEADER_SIZE + in_b * types.SIZE_TRANSFER
+        if bidx == disk.transfer_dir.len() {
+            return types.decode_transfer_slab(self.tx_active, off)
+        }
+        let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, bidx)
+        let cslot = disk.ensure_grid_block(doff, clo, chi)
+        types.Transfer {
+            id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off), hi: disk.cache.get_u64_le(cslot, off + 8) },
+            debit_account_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 16), hi: disk.cache.get_u64_le(cslot, off + 24) },
+            credit_account_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 32), hi: disk.cache.get_u64_le(cslot, off + 40) },
+            amount: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 48), hi: disk.cache.get_u64_le(cslot, off + 56) },
+            pending_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 64), hi: disk.cache.get_u64_le(cslot, off + 72) },
+            user_data_128: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 80), hi: disk.cache.get_u64_le(cslot, off + 88) },
+            user_data_64: disk.cache.get_u64_le(cslot, off + 96),
+            user_data_32: disk.cache.get_u32_le(cslot, off + 104),
+            timeout: disk.cache.get_u32_le(cslot, off + 108),
+            ledger: disk.cache.get_u32_le(cslot, off + 112),
+            code: disk.cache.get_u16_le(cslot, off + 116),
+            flags: disk.cache.get_u16_le(cslot, off + 118),
+            timestamp: disk.cache.get_u64_le(cslot, off + 120)
+        }
+    }
+
+    pub fn copy_transfer_to_slab(self, inout disk: storage.DiskStorage, seq: Int,
+                                 dst: bytes.ByteSlab, dst_off: Int) {
+        let bidx = seq / storage.TRANSFERS_PER_BLOCK
+        let in_b = seq - bidx * storage.TRANSFERS_PER_BLOCK
+        let src_off = storage.GRID_BLOCK_HEADER_SIZE + in_b * types.SIZE_TRANSFER
+        if bidx == disk.transfer_dir.len() {
+            dst.copy_from_slab(dst_off, self.tx_active, src_off, types.SIZE_TRANSFER)
+            return
+        }
+        let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, bidx)
+        let cslot = disk.ensure_grid_block(doff, clo, chi)
+        disk.cache.copy_slice_to(cslot, src_off, dst, dst_off, types.SIZE_TRANSFER)
+    }
+
+    // Append 168-byte AccountEvent snapshot (full 64-bit account slots + historical dr_flags & cr_flags!).
+    pub fn append_event_record(mut self, inout disk: storage.DiskStorage,
+                               ts: Int, dr_slot: Int, cr_slot: Int,
+                               dr: types.Account, cr: types.Account,
+                               tx_seq: Int, ev_type: Int) -> Int {
+        let eseq = self.event_count
+        if self.ev_active_count == 0 {
+            self.ev_active_first_seq = eseq
+            self.ev_active_min_ts = ts
+        }
+        let off = storage.GRID_BLOCK_HEADER_SIZE + self.ev_active_count * storage.EVENT_RECORD_SIZE
+        let s = self.ev_active
+        s.set_u64_le(off, ts)
+        s.set_u64_le(off + 8, dr.debits_pending.lo)
+        s.set_u64_le(off + 16, dr.debits_pending.hi)
+        s.set_u64_le(off + 24, dr.debits_posted.lo)
+        s.set_u64_le(off + 32, dr.debits_posted.hi)
+        s.set_u64_le(off + 40, dr.credits_pending.lo)
+        s.set_u64_le(off + 48, dr.credits_pending.hi)
+        s.set_u64_le(off + 56, dr.credits_posted.lo)
+        s.set_u64_le(off + 64, dr.credits_posted.hi)
+        s.set_u64_le(off + 72, cr.debits_pending.lo)
+        s.set_u64_le(off + 80, cr.debits_pending.hi)
+        s.set_u64_le(off + 88, cr.debits_posted.lo)
+        s.set_u64_le(off + 96, cr.debits_posted.hi)
+        s.set_u64_le(off + 104, cr.credits_pending.lo)
+        s.set_u64_le(off + 112, cr.credits_pending.hi)
+        s.set_u64_le(off + 120, cr.credits_posted.lo)
+        s.set_u64_le(off + 128, cr.credits_posted.hi)
+        s.set_u64_le(off + 136, dr_slot)
+        s.set_u64_le(off + 144, cr_slot)
+        s.set_u64_le(off + 152, tx_seq)
+        s.set_u8(off + 160, ev_type)
+        // Snapshot exact historical dr_flags & cr_flags for CDC (fixes P1 flag drift on close/reopen!)
+        s.set_u16_le(off + 161, dr.flags)
+        s.set_u16_le(off + 163, cr.flags)
+        s.zero(off + 165, 3)
+
+        self.ev_active_count += 1
+        self.ev_active_max_ts = ts
+        self.event_count += 1
+        if self.ev_active_count == storage.EVENTS_PER_BLOCK {
+            let (eh_lo, eh_hi) = storage.content_hash_grid_block(
+                self.ev_active,
+                storage.BLOCK_KIND_EVENTS,
+                self.ev_active_first_seq,
+                self.ev_active_count,
+                self.ev_active_min_ts,
+                self.ev_active_max_ts
+            )
+            self.ev_blocks_hash_lo = self.ev_blocks_hash_lo ^ eh_lo
+            self.ev_blocks_hash_hi = self.ev_blocks_hash_hi ^ eh_hi
+            let (doff, clo, chi) = disk.write_grid_block(
+                storage.BLOCK_KIND_EVENTS,
+                self.ev_active_first_seq,
+                self.ev_active_count,
+                self.ev_active_min_ts,
+                self.ev_active_max_ts,
+                self.ev_active
+            )
+            disk.dir_push_event_block(doff, clo, chi, self.ev_active_min_ts, self.ev_active_max_ts, self.ev_active_count)
+            self.ev_active_count = 0
+            self.ev_active_first_seq = self.event_count
+        }
+
+        // Index historical balances ONLY for AF_HISTORY accounts AND excluding timeout expirations!
+        if ev_type != types.CET_TWO_PHASE_EXPIRED {
+            if (dr.flags & types.AF_HISTORY) != 0 {
+                self.si_ev_acct.insert(dr_slot << 1, ts, eseq)
+            }
+            if (cr.flags & types.AF_HISTORY) != 0 {
+                self.si_ev_acct.insert((cr_slot << 1) | 1, ts, eseq)
+            }
+        }
+        eseq
+    }
+
+    fn ensure_event_slot(self, inout disk: storage.DiskStorage, eseq: Int) -> (Int, Int) {
+        let bidx = eseq / storage.EVENTS_PER_BLOCK
+        let in_b = eseq - bidx * storage.EVENTS_PER_BLOCK
+        let off = storage.GRID_BLOCK_HEADER_SIZE + in_b * storage.EVENT_RECORD_SIZE
+        if bidx == disk.event_dir.len() {
+            return (-1, off)
+        }
+        let (doff, clo, chi, _, _, _) = disk.dir_get_block(false, bidx)
+        (disk.ensure_grid_block(doff, clo, chi), off)
+    }
+
+    fn index_transfer_secondary(mut self, dr_slot: Int, cr_slot: Int, t: types.Transfer, seq: Int) {
+        let ts = t.timestamp
+        self.si_tx_acct.insert(dr_slot << 1, ts, seq)
+        self.si_tx_acct.insert((cr_slot << 1) | 1, ts, seq)
+        if !t.user_data_128.is_zero() {
+            self.si_tx_ud128.insert(lsm.mix_u128(t.user_data_128.lo, t.user_data_128.hi), ts, seq)
+        }
+        if t.user_data_64 != 0 {
+            self.si_tx_ud64.insert(t.user_data_64, ts, seq)
+        }
+        if t.user_data_32 != 0 {
+            self.si_tx_ud32.insert(t.user_data_32, ts, seq)
+        }
+        self.si_tx_ledger.insert(t.ledger, ts, seq)
+        self.si_tx_code.insert(t.code, ts, seq)
+    }
+
+    fn index_account_secondary(mut self, a: types.Account, slot: Int) {
+        let ts = a.timestamp
+        if !a.user_data_128.is_zero() {
+            self.si_a_ud128.insert(lsm.mix_u128(a.user_data_128.lo, a.user_data_128.hi), ts, slot)
+        }
+        if a.user_data_64 != 0 {
+            self.si_a_ud64.insert(a.user_data_64, ts, slot)
+        }
+        if a.user_data_32 != 0 {
+            self.si_a_ud32.insert(a.user_data_32, ts, slot)
+        }
+        self.si_a_ledger.insert(a.ledger, ts, slot)
+        self.si_a_code.insert(a.code, ts, slot)
+    }
+
+    pub fn has_pending_lsm_compact(self) -> Bool {
+        self.pm_acct_id.needs_compact() || self.pm_acct_ts.needs_compact() ||
+        self.pm_tx_id.needs_compact() || self.pm_pending.needs_compact() ||
+        self.si_tx_acct.needs_compact() || self.si_ev_acct.needs_compact() ||
+        self.si_tx_ud128.needs_compact() || self.si_tx_ud64.needs_compact() ||
+        self.si_tx_ud32.needs_compact() || self.si_tx_ledger.needs_compact() ||
+        self.si_tx_code.needs_compact() || self.si_a_ud128.needs_compact() ||
+        self.si_a_ud64.needs_compact() || self.si_a_ud32.needs_compact() ||
+        self.si_a_ledger.needs_compact() || self.si_a_code.needs_compact()
+    }
+
+    pub fn abort_lsm_compacts(mut self, inout disk: storage.DiskStorage) {
+        self.pm_acct_id.abort_compact(inout disk)
+        self.pm_acct_ts.abort_compact(inout disk)
+        self.pm_tx_id.abort_compact(inout disk)
+        self.pm_pending.abort_compact(inout disk)
+        self.si_tx_acct.abort_compact(inout disk)
+        self.si_ev_acct.abort_compact(inout disk)
+        self.si_tx_ud128.abort_compact(inout disk)
+        self.si_tx_ud64.abort_compact(inout disk)
+        self.si_tx_ud32.abort_compact(inout disk)
+        self.si_tx_ledger.abort_compact(inout disk)
+        self.si_tx_code.abort_compact(inout disk)
+        self.si_a_ud128.abort_compact(inout disk)
+        self.si_a_ud64.abort_compact(inout disk)
+        self.si_a_ud32.abort_compact(inout disk)
+        self.si_a_ledger.abort_compact(inout disk)
+        self.si_a_code.abort_compact(inout disk)
+    }
+
+    // Run ONE bounded 16,384-entry compaction slice across the first LSM tree needing compaction.
+    // Returns true once all 16 LSM trees have zero pending compaction!
+    pub fn step_compact_lsm(mut self, inout disk: storage.DiskStorage, max_entries: Int) -> Bool {
+        let mut done = true
+        if self.pm_acct_id.needs_compact() { done = self.pm_acct_id.step_compact(inout disk, max_entries) }
+        else if self.pm_acct_ts.needs_compact() { done = self.pm_acct_ts.step_compact(inout disk, max_entries) }
+        else if self.pm_tx_id.needs_compact() { done = self.pm_tx_id.step_compact(inout disk, max_entries) }
+        else if self.pm_pending.needs_compact() { done = self.pm_pending.step_compact(inout disk, max_entries) }
+        else if self.si_tx_acct.needs_compact() { done = self.si_tx_acct.step_compact(inout disk, max_entries) }
+        else if self.si_ev_acct.needs_compact() { done = self.si_ev_acct.step_compact(inout disk, max_entries) }
+        else if self.si_tx_ud128.needs_compact() { done = self.si_tx_ud128.step_compact(inout disk, max_entries) }
+        else if self.si_tx_ud64.needs_compact() { done = self.si_tx_ud64.step_compact(inout disk, max_entries) }
+        else if self.si_tx_ud32.needs_compact() { done = self.si_tx_ud32.step_compact(inout disk, max_entries) }
+        else if self.si_tx_ledger.needs_compact() { done = self.si_tx_ledger.step_compact(inout disk, max_entries) }
+        else if self.si_tx_code.needs_compact() { done = self.si_tx_code.step_compact(inout disk, max_entries) }
+        else if self.si_a_ud128.needs_compact() { done = self.si_a_ud128.step_compact(inout disk, max_entries) }
+        else if self.si_a_ud64.needs_compact() { done = self.si_a_ud64.step_compact(inout disk, max_entries) }
+        else if self.si_a_ud32.needs_compact() { done = self.si_a_ud32.step_compact(inout disk, max_entries) }
+        else if self.si_a_ledger.needs_compact() { done = self.si_a_ledger.step_compact(inout disk, max_entries) }
+        else if self.si_a_code.needs_compact() { done = self.si_a_code.step_compact(inout disk, max_entries) }
+        done && !self.has_pending_lsm_compact()
+    }
+
+    pub fn has_full_lsm_memtable(self) -> Bool {
+        self.pm_acct_id.is_mem_full() || self.pm_acct_ts.is_mem_full() ||
+        self.pm_tx_id.is_mem_full() || self.pm_pending.is_mem_full() ||
+        self.si_tx_acct.is_mem_full() || self.si_ev_acct.is_mem_full() ||
+        self.si_tx_ud128.is_mem_full() || self.si_tx_ud64.is_mem_full() ||
+        self.si_tx_ud32.is_mem_full() || self.si_tx_ledger.is_mem_full() ||
+        self.si_tx_code.is_mem_full() || self.si_a_ud128.is_mem_full() ||
+        self.si_a_ud64.is_mem_full() || self.si_a_ud32.is_mem_full() ||
+        self.si_a_ledger.is_mem_full() || self.si_a_code.is_mem_full()
+    }
+
+    pub fn has_nonempty_lsm_memtable(self) -> Bool {
+        self.pm_acct_id.has_mem() || self.pm_acct_ts.has_mem() ||
+        self.pm_tx_id.has_mem() || self.pm_pending.has_mem() ||
+        self.si_tx_acct.has_mem() || self.si_ev_acct.has_mem() ||
+        self.si_tx_ud128.has_mem() || self.si_tx_ud64.has_mem() ||
+        self.si_tx_ud32.has_mem() || self.si_tx_ledger.has_mem() ||
+        self.si_tx_code.has_mem() || self.si_a_ud128.has_mem() ||
+        self.si_a_ud64.has_mem() || self.si_a_ud32.has_mem() ||
+        self.si_a_ledger.has_mem() || self.si_a_code.has_mem()
+    }
+
+    pub fn has_pending_lsm_work(self) -> Bool {
+        self.has_pending_lsm_compact() || self.has_full_lsm_memtable()
+    }
+
+    // P1-3C FIX: Deterministic per-op LSM memtable flush + bounded yielding compaction on multi-node.
+    // Preserves EXACT tree-by-tree (flush tree i -> compact tree i -> flush tree i+1) ordering identical
+    // to cold WAL replay (`sync_all == true`) while yielding `rep.core.lock()` every 16,384 merged entries!
+    pub fn flush_all_lsm(mut self, force: Bool, inout disk: storage.DiskStorage, sync_all: Bool) -> Bool {
+        if !sync_all && self.has_pending_lsm_compact() {
+            let _ = self.step_compact_lsm(inout disk, 16384)
+            if self.has_pending_lsm_work() { return false }
+            if force && self.has_nonempty_lsm_memtable() { return false }
+            return true
+        }
+        if self.pm_acct_id.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.pm_acct_ts.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.pm_tx_id.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.pm_pending.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_acct.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_ev_acct.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_ud128.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_ud64.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_ud32.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_ledger.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_tx_code.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_a_ud128.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_a_ud64.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_a_ud32.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_a_ledger.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        if self.si_a_code.flush_if_full(force, inout disk, sync_all) && !sync_all && (force || self.has_pending_lsm_compact()) { return false }
+        !self.has_pending_lsm_work()
+    }
+
+    // ========================================================================
+    // Linked-Chain Atomic Scope (open / persist / discard — exact metadata restore!)
+    // ========================================================================
+
+    fn scope_open(mut self, disk: storage.DiskStorage) {
+        self.chain_open = true
+        self.undo_commit_ts = self.commit_timestamp
+        self.undo_last_acct_ts = self.last_account_ts
+        self.undo_last_tx_ts = self.last_transfer_ts
+        self.undo_last_ev_ts = self.last_event_ts
+        self.undo_pending_active_count = self.pending_active_count
+        self.undo_acct_start = self.accts.account_count
+        self.undo_tx_start = self.transfer_count
+        self.undo_ev_start = self.event_count
+        self.undo_tx_blocks_len = disk.transfer_dir.len()
+        self.undo_ev_blocks_len = disk.event_dir.len()
+        self.undo_tx_act_min = self.tx_active_min_ts
+        self.undo_tx_act_max = self.tx_active_max_ts
+        self.undo_ev_act_min = self.ev_active_min_ts
+        self.undo_ev_act_max = self.ev_active_max_ts
+        self.undo_tx_hash_lo = self.tx_blocks_hash_lo
+        self.undo_tx_hash_hi = self.tx_blocks_hash_hi
+        self.undo_ev_hash_lo = self.ev_blocks_hash_lo
+        self.undo_ev_hash_hi = self.ev_blocks_hash_hi
+        self.undo_si_mlens[SI_TX_ACCT] = self.si_tx_acct.mem_len()
+        self.undo_si_mlens[SI_EV_ACCT] = self.si_ev_acct.mem_len()
+        self.undo_si_mlens[SI_TX_UD128] = self.si_tx_ud128.mem_len()
+        self.undo_si_mlens[SI_TX_UD64] = self.si_tx_ud64.mem_len()
+        self.undo_si_mlens[SI_TX_UD32] = self.si_tx_ud32.mem_len()
+        self.undo_si_mlens[SI_TX_LEDGER] = self.si_tx_ledger.mem_len()
+        self.undo_si_mlens[SI_TX_CODE] = self.si_tx_code.mem_len()
+        self.undo_si_mlens[SI_A_UD128] = self.si_a_ud128.mem_len()
+        self.undo_si_mlens[SI_A_UD64] = self.si_a_ud64.mem_len()
+        self.undo_si_mlens[SI_A_UD32] = self.si_a_ud32.mem_len()
+        self.undo_si_mlens[SI_A_LEDGER] = self.si_a_ledger.mem_len()
+        self.undo_si_mlens[SI_A_CODE] = self.si_a_code.mem_len()
+        self.undo_acct_ids_lo.clear()
+        self.undo_acct_ids_hi.clear()
+        self.undo_acct_tss.clear()
+        self.undo_acct_mut_slots.clear()
+        self.undo_acct_mut_old.clear()
+        self.undo_tx_ids_lo.clear()
+        self.undo_tx_ids_hi.clear()
+        self.undo_pend_seq.clear()
+        self.undo_pend_old.clear()
+    }
+
+    fn scope_persist(mut self) {
+        self.chain_open = false
+        self.undo_acct_ids_lo.clear()
+        self.undo_acct_ids_hi.clear()
+        self.undo_acct_tss.clear()
+        self.undo_acct_mut_slots.clear()
+        self.undo_acct_mut_old.clear()
+        self.undo_tx_ids_lo.clear()
+        self.undo_tx_ids_hi.clear()
+        self.undo_pend_seq.clear()
+        self.undo_pend_old.clear()
+    }
+
+    fn scope_discard(mut self, inout disk: storage.DiskStorage) {
+        self.chain_open = false
+        self.commit_timestamp = self.undo_commit_ts
+        self.last_account_ts = self.undo_last_acct_ts
+        self.last_transfer_ts = self.undo_last_tx_ts
+        self.last_event_ts = self.undo_last_ev_ts
+
+        // Roll back newly created accounts
+        for i in 0..self.undo_acct_ids_lo.len() {
+            self.pm_acct_id.remove_mem_only(self.undo_acct_ids_lo[i], self.undo_acct_ids_hi[i])
+            self.pm_acct_ts.remove_mem_only(self.undo_acct_tss[i], 0)
+        }
+        self.accts.truncate(inout disk, self.undo_acct_start)
+
+        // Roll back mutated accounts in reverse order
+        let mut mi = self.undo_acct_mut_slots.len() - 1
+        while mi >= 0 {
+            self.accts.store(inout disk, self.undo_acct_mut_slots[mi], self.undo_acct_mut_old[mi])
+            mi -= 1
+        }
+
+        // Roll back pending status mutations in reverse order & restore exact pending_active_count
+        let mut pi = self.undo_pend_seq.len() - 1
+        while pi >= 0 {
+            let pseq = self.undo_pend_seq[pi]
+            let old_st = self.undo_pend_old[pi]
+            if old_st == lsm.LSM_NOT_FOUND {
+                self.pm_pending.remove_mem_only(pseq, 0)
+            } else {
+                self.pm_pending.put(pseq, 0, old_st)
+            }
+            pi -= 1
+        }
+        self.pending_active_count = self.undo_pending_active_count
+
+        // Roll back transfer IDs
+        for i in 0..self.undo_tx_ids_lo.len() {
+            self.pm_tx_id.remove_mem_only(self.undo_tx_ids_lo[i], self.undo_tx_ids_hi[i])
+        }
+
+        // Truncate secondary index memtables cleanly
+        self.si_tx_acct.truncate_mem(self.undo_si_mlens[SI_TX_ACCT])
+        self.si_ev_acct.truncate_mem(self.undo_si_mlens[SI_EV_ACCT])
+        self.si_tx_ud128.truncate_mem(self.undo_si_mlens[SI_TX_UD128])
+        self.si_tx_ud64.truncate_mem(self.undo_si_mlens[SI_TX_UD64])
+        self.si_tx_ud32.truncate_mem(self.undo_si_mlens[SI_TX_UD32])
+        self.si_tx_ledger.truncate_mem(self.undo_si_mlens[SI_TX_LEDGER])
+        self.si_tx_code.truncate_mem(self.undo_si_mlens[SI_TX_CODE])
+        self.si_a_ud128.truncate_mem(self.undo_si_mlens[SI_A_UD128])
+        self.si_a_ud64.truncate_mem(self.undo_si_mlens[SI_A_UD64])
+        self.si_a_ud32.truncate_mem(self.undo_si_mlens[SI_A_UD32])
+        self.si_a_ledger.truncate_mem(self.undo_si_mlens[SI_A_LEDGER])
+        self.si_a_code.truncate_mem(self.undo_si_mlens[SI_A_CODE])
+
+        // Roll back active transfer block bytes, count, AND exact min_ts/max_ts!
+        if disk.transfer_dir.len() > self.undo_tx_blocks_len {
+            let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, self.undo_tx_blocks_len)
+            let cslot = disk.ensure_grid_block(doff, clo, chi)
+            disk.cache.copy_slice_to(cslot, 0, self.tx_active, 0, storage.GRID_BLOCK_SIZE)
+            disk.dir_truncate(true, self.undo_tx_blocks_len)
+        }
+        self.transfer_count = self.undo_tx_start
+        self.tx_active_first_seq = disk.transfer_dir.len() * storage.TRANSFERS_PER_BLOCK
+        self.tx_active_count = self.transfer_count - self.tx_active_first_seq
+        self.tx_active_min_ts = self.undo_tx_act_min
+        self.tx_active_max_ts = self.undo_tx_act_max
+
+        // Roll back active event block bytes, count, AND exact min_ts/max_ts!
+        if disk.event_dir.len() > self.undo_ev_blocks_len {
+            let (doff, clo, chi, _, _, _) = disk.dir_get_block(false, self.undo_ev_blocks_len)
+            let cslot = disk.ensure_grid_block(doff, clo, chi)
+            disk.cache.copy_slice_to(cslot, 0, self.ev_active, 0, storage.GRID_BLOCK_SIZE)
+            disk.dir_truncate(false, self.undo_ev_blocks_len)
+        }
+        self.event_count = self.undo_ev_start
+        self.ev_active_first_seq = disk.event_dir.len() * storage.EVENTS_PER_BLOCK
+        self.ev_active_count = self.event_count - self.ev_active_first_seq
+        self.ev_active_min_ts = self.undo_ev_act_min
+        self.ev_active_max_ts = self.undo_ev_act_max
+        self.tx_blocks_hash_lo = self.undo_tx_hash_lo
+        self.tx_blocks_hash_hi = self.undo_tx_hash_hi
+        self.ev_blocks_hash_lo = self.undo_ev_hash_lo
+        self.ev_blocks_hash_hi = self.undo_ev_hash_hi
+
+        self.undo_acct_ids_lo.clear()
+        self.undo_acct_ids_hi.clear()
+        self.undo_acct_tss.clear()
+        self.undo_acct_mut_slots.clear()
+        self.undo_acct_mut_old.clear()
+        self.undo_tx_ids_lo.clear()
+        self.undo_tx_ids_hi.clear()
+        self.undo_pend_seq.clear()
+        self.undo_pend_old.clear()
+    }
+
+    // ========================================================================
+    // Timestamp Collision Check (for imported accounts/transfers)
+    // ========================================================================
+
+    fn has_transfer_timestamp(self, inout disk: storage.DiskStorage, ts: Int) -> Bool {
+        if self.tx_active_count > 0 && ts >= self.tx_active_min_ts && ts <= self.tx_active_max_ts {
+            let mut l = 0
+            let mut r = self.tx_active_count - 1
+            while l <= r {
+                let m = l + ((r - l) >> 1)
+                let mts = self.tx_active.get_u64_le(storage.GRID_BLOCK_HEADER_SIZE + m * types.SIZE_TRANSFER + 120)
+                if mts == ts { return true }
+                if mts < ts { l = m + 1 } else { r = m - 1 }
+            }
+        }
+        let nb = disk.transfer_dir.len()
+        if nb == 0 { return false }
+        let mut bl = 0
+        let mut br = nb - 1
+        while bl <= br {
+            let bm = bl + ((br - bl) >> 1)
+            let (doff, clo, chi, bmin, bmax, bcnt) = disk.dir_get_block(true, bm)
+            if ts < bmin {
+                br = bm - 1
+            } else if ts > bmax {
+                bl = bm + 1
+            } else {
+                let cslot = disk.ensure_grid_block(doff, clo, chi)
+                let mut l = 0
+                let mut r = bcnt - 1
+                while l <= r {
+                    let m = l + ((r - l) >> 1)
+                    let mts = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + m * types.SIZE_TRANSFER + 120)
+                    if mts == ts { return true }
+                    if mts < ts { l = m + 1 } else { r = m - 1 }
+                }
+                return false
+            }
+        }
+        false
+    }
+
+    // ========================================================================
+    // Account Creation (exact validation precedence)
+    // ========================================================================
+
+    fn check_account_exists(mut self, inout disk: storage.DiskStorage, a: types.Account, slot: Int) -> (Int, Int) {
+        let ex = self.accts.load(inout disk, slot)
+        if ex.flags != a.flags { return (types.CAS_EXISTS_WITH_DIFFERENT_FLAGS, ex.timestamp) }
+        if ex.user_data_128.ne(a.user_data_128) { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+        if ex.user_data_64 != a.user_data_64 { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
+        if ex.user_data_32 != a.user_data_32 { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
+        if ex.ledger != a.ledger { return (types.CAS_EXISTS_WITH_DIFFERENT_LEDGER, ex.timestamp) }
+        if ex.code != a.code { return (types.CAS_EXISTS_WITH_DIFFERENT_CODE, ex.timestamp) }
+        (types.CAS_EXISTS, ex.timestamp)
+    }
+
+    fn create_account_one(mut self, inout disk: storage.DiskStorage, ts_event: Int, a: types.Account) -> (Int, Int) {
+        if a.reserved != 0 { return (types.CAS_RESERVED_FIELD, ts_event) }
+        if (a.flags & (types.AF_VALID_MASK ^ 65535)) != 0 { return (types.CAS_RESERVED_FLAG, ts_event) }
+        if a.id.is_zero() { return (types.CAS_ID_MUST_NOT_BE_ZERO, ts_event) }
+        if a.id.is_max() { return (types.CAS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+
+        let existing = self.pm_acct_id.get(inout disk, a.id.lo, a.id.hi)
+        if existing >= 0 {
+            let (st, ets) = self.check_account_exists(inout disk, a, existing)
+            return (st, if st == types.CAS_EXISTS { ets } else { ts_event })
+        }
+
+        if (a.flags & types.AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 &&
+           (a.flags & types.AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 {
+            return (types.CAS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event)
+        }
+        if !a.debits_pending.is_zero() { return (types.CAS_DEBITS_PENDING_MUST_BE_ZERO, ts_event) }
+        if !a.debits_posted.is_zero() { return (types.CAS_DEBITS_POSTED_MUST_BE_ZERO, ts_event) }
+        if !a.credits_pending.is_zero() { return (types.CAS_CREDITS_PENDING_MUST_BE_ZERO, ts_event) }
+        if !a.credits_posted.is_zero() { return (types.CAS_CREDITS_POSTED_MUST_BE_ZERO, ts_event) }
+        if a.ledger == 0 { return (types.CAS_LEDGER_MUST_NOT_BE_ZERO, ts_event) }
+        if a.code == 0 { return (types.CAS_CODE_MUST_NOT_BE_ZERO, ts_event) }
+
+        let imported = (a.flags & types.AF_IMPORTED) != 0
+        let mut ts_actual = ts_event
+        if imported {
+            if (self.last_account_ts > 0 && a.timestamp <= self.last_account_ts) ||
+               self.has_transfer_timestamp(inout disk, a.timestamp) {
+                return (types.CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, ts_event)
+            }
+            ts_actual = a.timestamp
+        }
+
+        let stored = types.Account {
+            id: a.id,
+            debits_pending: u128.U128.zero(),
+            debits_posted: u128.U128.zero(),
+            credits_pending: u128.U128.zero(),
+            credits_posted: u128.U128.zero(),
+            user_data_128: a.user_data_128,
+            user_data_64: a.user_data_64,
+            user_data_32: a.user_data_32,
+            reserved: 0,
+            ledger: a.ledger,
+            code: a.code,
+            flags: a.flags,
+            timestamp: ts_actual
+        }
+        let slot = self.accts.append(inout disk, stored)
+        self.pm_acct_id.put(stored.id.lo, stored.id.hi, slot)
+        self.pm_acct_ts.put(ts_actual, 0, slot)
+        self.index_account_secondary(stored, slot)
+        if self.chain_open {
+            self.undo_acct_ids_lo.push(stored.id.lo)
+            self.undo_acct_ids_hi.push(stored.id.hi)
+            self.undo_acct_tss.push(ts_actual)
+        }
+        self.last_account_ts = ts_actual
+        self.commit_timestamp = ts_actual
+        (types.CAS_CREATED, ts_actual)
+    }
+
+    // ========================================================================
+    // Transfer Creation (Single-phase, Two-phase Pending/Post/Void, Balancing, Closing)
+    // ========================================================================
+
+    fn check_transfer_exists(self, inout disk: storage.DiskStorage, t: types.Transfer, seq: Int) -> (Int, Int) {
+        let ex = self.load_transfer_by_seq(inout disk, seq)
+        if ex.flags != t.flags { return (types.CTS_EXISTS_WITH_DIFFERENT_FLAGS, ex.timestamp) }
+        if ex.pending_id.ne(t.pending_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_PENDING_ID, ex.timestamp) }
+        if ex.timeout != t.timeout { return (types.CTS_EXISTS_WITH_DIFFERENT_TIMEOUT, ex.timestamp) }
+        let is_post = (t.flags & types.TF_POST_PENDING) != 0
+        let is_void = (t.flags & types.TF_VOID_PENDING) != 0
+        if !is_post && !is_void {
+            if ex.debit_account_id.ne(t.debit_account_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ex.timestamp) }
+            if ex.credit_account_id.ne(t.credit_account_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ex.timestamp) }
+            if (t.flags & (types.TF_BALANCING_DEBIT | types.TF_BALANCING_CREDIT)) != 0 {
+                if t.amount.lt(ex.amount) {
+                    return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp)
+                }
+            } else {
+                if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+            }
+            if ex.user_data_128.ne(t.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+            if ex.user_data_64 != t.user_data_64 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
+            if ex.user_data_32 != t.user_data_32 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
+            if ex.ledger != t.ledger { return (types.CTS_EXISTS_WITH_DIFFERENT_LEDGER, ex.timestamp) }
+            if ex.code != t.code { return (types.CTS_EXISTS_WITH_DIFFERENT_CODE, ex.timestamp) }
+        } else {
+            let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo, t.pending_id.hi)
+            let p = self.load_transfer_by_seq(inout disk, p_seq)
+            if !t.debit_account_id.is_zero() && ex.debit_account_id.ne(t.debit_account_id) {
+                return (types.CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ex.timestamp)
+            }
+            if !t.credit_account_id.is_zero() && ex.credit_account_id.ne(t.credit_account_id) {
+                return (types.CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ex.timestamp)
+            }
+            if is_void {
+                if t.amount.is_zero() {
+                    if ex.amount.ne(p.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                } else {
+                    if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                }
+            } else {
+                if t.amount.is_max() {
+                    if ex.amount.ne(p.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                } else {
+                    if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                }
+            }
+            if t.user_data_128.is_zero() {
+                if ex.user_data_128.ne(p.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+            } else {
+                if ex.user_data_128.ne(t.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+            }
+            if t.user_data_64 == 0 {
+                if ex.user_data_64 != p.user_data_64 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
+            } else {
+                if ex.user_data_64 != t.user_data_64 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
+            }
+            if t.user_data_32 == 0 {
+                if ex.user_data_32 != p.user_data_32 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
+            } else {
+                if ex.user_data_32 != t.user_data_32 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
+            }
+            if t.ledger != 0 && ex.ledger != t.ledger { return (types.CTS_EXISTS_WITH_DIFFERENT_LEDGER, ex.timestamp) }
+            if t.code != 0 && ex.code != t.code { return (types.CTS_EXISTS_WITH_DIFFERENT_CODE, ex.timestamp) }
+        }
+        (types.CTS_EXISTS, ex.timestamp)
+    }
+
+    fn post_or_void_pending(mut self, inout disk: storage.DiskStorage, ts_event: Int, t: types.Transfer) -> (Int, Int) {
+        let is_post = (t.flags & types.TF_POST_PENDING) != 0
+        let is_void = (t.flags & types.TF_VOID_PENDING) != 0
+        if is_post && is_void { return (types.CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event) }
+        if (t.flags & (types.TF_PENDING | types.TF_BALANCING_DEBIT | types.TF_BALANCING_CREDIT |
+                       types.TF_CLOSING_DEBIT | types.TF_CLOSING_CREDIT)) != 0 {
+            return (types.CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event)
+        }
+        if t.pending_id.is_zero() { return (types.CTS_PENDING_ID_MUST_NOT_BE_ZERO, ts_event) }
+        if t.pending_id.is_max() { return (types.CTS_PENDING_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.pending_id.eq(t.id) { return (types.CTS_PENDING_ID_MUST_BE_DIFFERENT, ts_event) }
+        if t.timeout != 0 { return (types.CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER, ts_event) }
+
+        let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo, t.pending_id.hi)
+        if p_seq < 0 { return (types.CTS_PENDING_TRANSFER_NOT_FOUND, ts_event) }
+        let p = self.load_transfer_by_seq(inout disk, p_seq)
+        if (p.flags & types.TF_PENDING) == 0 { return (types.CTS_PENDING_TRANSFER_NOT_PENDING, ts_event) }
+
+        if !t.debit_account_id.is_zero() && t.debit_account_id.ne(p.debit_account_id) {
+            return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID, ts_event)
+        }
+        if !t.credit_account_id.is_zero() && t.credit_account_id.ne(p.credit_account_id) {
+            return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID, ts_event)
+        }
+        if t.ledger != 0 && t.ledger != p.ledger { return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_LEDGER, ts_event) }
+        if t.code != 0 && t.code != p.code { return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_CODE, ts_event) }
+
+        let mut amount_actual = p.amount
+        if is_void {
+            if !t.amount.is_zero() { amount_actual = t.amount }
+        } else {
+            if !t.amount.is_max() { amount_actual = t.amount }
+        }
+        if amount_actual.gt(p.amount) { return (types.CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, ts_event) }
+        if is_void && amount_actual.lt(p.amount) {
+            return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT, ts_event)
+        }
+
+        let pstat = self.pm_pending.get(inout disk, p_seq, 0)
+        if pstat == types.TPS_POSTED { return (types.CTS_PENDING_TRANSFER_ALREADY_POSTED, ts_event) }
+        if pstat == types.TPS_VOIDED { return (types.CTS_PENDING_TRANSFER_ALREADY_VOIDED, ts_event) }
+        if pstat == types.TPS_EXPIRED { return (types.CTS_PENDING_TRANSFER_EXPIRED, ts_event) }
+        if pstat != types.TPS_PENDING { return (types.CTS_PENDING_TRANSFER_NOT_PENDING, ts_event) }
+
+        // Exact deadline enforcement (matches Official state_machine.zig:4135-4148):
+        // ALWAYS compare expiration against `ts_event` BEFORE substituting an imported timestamp!
+        if p.timeout > 0 {
+            let exp_at = p.timestamp.wrapping_add(p.timeout * NS_PER_SEC)
+            if ts_event >= exp_at {
+                return (types.CTS_PENDING_TRANSFER_EXPIRED, ts_event)
+            }
+        }
+
+        let imported = (t.flags & types.TF_IMPORTED) != 0
+        let mut ts_actual = ts_event
+        if imported {
+            if (self.last_transfer_ts > 0 && t.timestamp <= self.last_transfer_ts) ||
+               (self.last_event_ts > 0 && t.timestamp <= self.last_event_ts) ||
+               self.pm_acct_ts.get(inout disk, t.timestamp, 0) >= 0 {
+                return (types.CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, ts_event)
+            }
+            ts_actual = t.timestamp
+        }
+
+        let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo, p.debit_account_id.hi)
+        let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo, p.credit_account_id.hi)
+        let dr_old = self.accts.load(inout disk, dr_slot)
+        let cr_old = self.accts.load(inout disk, cr_slot)
+        if (dr_old.flags & types.AF_CLOSED) != 0 && !is_void { return (types.CTS_DEBIT_ACCOUNT_ALREADY_CLOSED, ts_event) }
+        if (cr_old.flags & types.AF_CLOSED) != 0 && !is_void { return (types.CTS_CREDIT_ACCOUNT_ALREADY_CLOSED, ts_event) }
+
+        let stored = types.Transfer {
+            id: t.id,
+            debit_account_id: p.debit_account_id,
+            credit_account_id: p.credit_account_id,
+            amount: amount_actual,
+            pending_id: t.pending_id,
+            user_data_128: if !t.user_data_128.is_zero() { t.user_data_128 } else { p.user_data_128 },
+            user_data_64: if t.user_data_64 != 0 { t.user_data_64 } else { p.user_data_64 },
+            user_data_32: if t.user_data_32 != 0 { t.user_data_32 } else { p.user_data_32 },
+            timeout: 0,
+            ledger: p.ledger,
+            code: p.code,
+            flags: t.flags,
+            timestamp: ts_actual
+        }
+        let seq = self.append_transfer_record(inout disk, stored)
+        self.index_transfer_secondary(dr_slot, cr_slot, stored, seq)
+
+        if self.chain_open {
+            self.undo_pend_seq.push(p_seq)
+            self.undo_pend_old.push(pstat)
+            self.undo_acct_mut_slots.push(dr_slot)
+            self.undo_acct_mut_old.push(dr_old)
+            self.undo_acct_mut_slots.push(cr_slot)
+            self.undo_acct_mut_old.push(cr_old)
+        }
+        let new_pstat = if is_post { types.TPS_POSTED } else { types.TPS_VOIDED }
+        self.pm_pending.put(p_seq, 0, new_pstat)
+        if self.pending_active_count > 0 { self.pending_active_count -= 1 }
+
+        let mut dr = dr_old
+        let mut cr = cr_old
+        let (dr_p_new, dr_uf) = dr.debits_pending.sub_checked(p.amount)
+        let (cr_p_new, cr_uf) = cr.credits_pending.sub_checked(p.amount)
+        if dr_uf || cr_uf {
+            storage.fatal("fatal: pending balance underflow invariant violated in post/void")
+        }
+        dr.debits_pending = dr_p_new
+        cr.credits_pending = cr_p_new
+        if is_post {
+            dr.debits_posted = dr.debits_posted.add_wrapping(amount_actual)
+            cr.credits_posted = cr.credits_posted.add_wrapping(amount_actual)
+        } else {
+            if (p.flags & types.TF_CLOSING_DEBIT) != 0 { dr.flags = dr.flags & (types.AF_CLOSED ^ 65535) }
+            if (p.flags & types.TF_CLOSING_CREDIT) != 0 { cr.flags = cr.flags & (types.AF_CLOSED ^ 65535) }
+        }
+        self.accts.store(inout disk, dr_slot, dr)
+        self.accts.store(inout disk, cr_slot, cr)
+
+        let ev_type = if is_post { types.CET_TWO_PHASE_POSTED } else { types.CET_TWO_PHASE_VOIDED }
+        let _ = self.append_event_record(inout disk, ts_actual, dr_slot, cr_slot, dr, cr, seq, ev_type)
+        self.last_transfer_ts = ts_actual
+        self.last_event_ts = ts_actual
+        self.commit_timestamp = ts_actual
+        (types.CTS_CREATED, ts_actual)
+    }
+
+    fn create_transfer_one(mut self, inout disk: storage.DiskStorage, ts_event: Int, t: types.Transfer) -> (Int, Int) {
+        if (t.flags & (types.TF_VALID_MASK ^ 65535)) != 0 { return (types.CTS_RESERVED_FLAG, ts_event) }
+        if t.id.is_zero() { return (types.CTS_ID_MUST_NOT_BE_ZERO, ts_event) }
+        if t.id.is_max() { return (types.CTS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+
+        let existing = self.pm_tx_id.get(inout disk, t.id.lo, t.id.hi)
+        if existing >= 0 {
+            let (st, ets) = self.check_transfer_exists(inout disk, t, existing)
+            return (st, if st == types.CTS_EXISTS { ets } else { ts_event })
+        }
+        if existing == u128.HASH_ORPHANED {
+            return (types.CTS_ID_ALREADY_FAILED, ts_event)
+        }
+
+        if (t.flags & (types.TF_POST_PENDING | types.TF_VOID_PENDING)) != 0 {
+            return self.post_or_void_pending(inout disk, ts_event, t)
+        }
+
+        if t.debit_account_id.is_zero() { return (types.CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event) }
+        if t.debit_account_id.is_max() { return (types.CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.credit_account_id.is_zero() { return (types.CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event) }
+        if t.credit_account_id.is_max() { return (types.CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.credit_account_id.eq(t.debit_account_id) { return (types.CTS_ACCOUNTS_MUST_BE_DIFFERENT, ts_event) }
+
+        if !t.pending_id.is_zero() { return (types.CTS_PENDING_ID_MUST_BE_ZERO, ts_event) }
+        let is_pending = (t.flags & types.TF_PENDING) != 0
+        if !is_pending {
+            if t.timeout != 0 { return (types.CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER, ts_event) }
+            if (t.flags & (types.TF_CLOSING_DEBIT | types.TF_CLOSING_CREDIT)) != 0 {
+                return (types.CTS_CLOSING_TRANSFER_MUST_BE_PENDING, ts_event)
+            }
+        }
+        if t.ledger == 0 { return (types.CTS_LEDGER_MUST_NOT_BE_ZERO, ts_event) }
+        if t.code == 0 { return (types.CTS_CODE_MUST_NOT_BE_ZERO, ts_event) }
+
+        let dr_slot = self.pm_acct_id.get(inout disk, t.debit_account_id.lo, t.debit_account_id.hi)
+        if dr_slot < 0 { return (types.CTS_DEBIT_ACCOUNT_NOT_FOUND, ts_event) }
+        let cr_slot = self.pm_acct_id.get(inout disk, t.credit_account_id.lo, t.credit_account_id.hi)
+        if cr_slot < 0 { return (types.CTS_CREDIT_ACCOUNT_NOT_FOUND, ts_event) }
+
+        let dr_old = self.accts.load(inout disk, dr_slot)
+        let cr_old = self.accts.load(inout disk, cr_slot)
+        if dr_old.ledger != cr_old.ledger { return (types.CTS_ACCOUNTS_MUST_HAVE_THE_SAME_LEDGER, ts_event) }
+        if t.ledger != dr_old.ledger { return (types.CTS_TRANSFER_MUST_HAVE_THE_SAME_LEDGER_AS_ACCOUNTS, ts_event) }
+
+        let imported = (t.flags & types.TF_IMPORTED) != 0
+        let mut ts_actual = ts_event
+        if imported {
+            if (self.last_transfer_ts > 0 && t.timestamp <= self.last_transfer_ts) ||
+               (self.last_event_ts > 0 && t.timestamp <= self.last_event_ts) ||
+               self.pm_acct_ts.get(inout disk, t.timestamp, 0) >= 0 {
+                return (types.CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, ts_event)
+            }
+            if t.timestamp <= dr_old.timestamp {
+                return (types.CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_DEBIT_ACCOUNT, ts_event)
+            }
+            if t.timestamp <= cr_old.timestamp {
+                return (types.CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_CREDIT_ACCOUNT, ts_event)
+            }
+            if t.timeout != 0 { return (types.CTS_IMPORTED_EVENT_TIMEOUT_MUST_BE_ZERO, ts_event) }
+            ts_actual = t.timestamp
+        }
+
+        if (dr_old.flags & types.AF_CLOSED) != 0 { return (types.CTS_DEBIT_ACCOUNT_ALREADY_CLOSED, ts_event) }
+        if (cr_old.flags & types.AF_CLOSED) != 0 { return (types.CTS_CREDIT_ACCOUNT_ALREADY_CLOSED, ts_event) }
+
+        let mut amount_actual = t.amount
+        if (t.flags & types.TF_BALANCING_DEBIT) != 0 {
+            let dr_bal = dr_old.debits_posted.add_wrapping(dr_old.debits_pending)
+            amount_actual = amount_actual.min(dr_old.credits_posted.sub_sat(dr_bal))
+        }
+        if (t.flags & types.TF_BALANCING_CREDIT) != 0 {
+            let cr_bal = cr_old.credits_posted.add_wrapping(cr_old.credits_pending)
+            amount_actual = amount_actual.min(cr_old.debits_posted.sub_sat(cr_bal))
+        }
+
+        if is_pending {
+            let (_, ov_dp) = amount_actual.add_checked(dr_old.debits_pending)
+            if ov_dp { return (types.CTS_OVERFLOWS_DEBITS_PENDING, ts_event) }
+            let (_, ov_cp) = amount_actual.add_checked(cr_old.credits_pending)
+            if ov_cp { return (types.CTS_OVERFLOWS_CREDITS_PENDING, ts_event) }
+        }
+        let (dr_dpo_plus, ov_dpo) = amount_actual.add_checked(dr_old.debits_posted)
+        if ov_dpo { return (types.CTS_OVERFLOWS_DEBITS_POSTED, ts_event) }
+        let (cr_cpo_plus, ov_cpo) = amount_actual.add_checked(cr_old.credits_posted)
+        if ov_cpo { return (types.CTS_OVERFLOWS_CREDITS_POSTED, ts_event) }
+
+        let (dr_total_new, ov_d) = amount_actual.add_checked(dr_old.debits_pending.add_wrapping(dr_old.debits_posted))
+        if ov_d { return (types.CTS_OVERFLOWS_DEBITS, ts_event) }
+        let (cr_total_new, ov_c) = amount_actual.add_checked(cr_old.credits_pending.add_wrapping(cr_old.credits_posted))
+        if ov_c { return (types.CTS_OVERFLOWS_CREDITS, ts_event) }
+
+        let mut expires_at = 0
+        if t.timeout > 0 {
+            let t_ns = t.timeout * NS_PER_SEC
+            let exp = ts_actual.wrapping_add(t_ns)
+            if exp < 0 || exp < ts_actual {
+                return (types.CTS_OVERFLOWS_TIMEOUT, ts_event)
+            }
+            expires_at = exp
+        }
+
+        if (dr_old.flags & types.AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 && dr_total_new.gt(dr_old.credits_posted) {
+            return (types.CTS_EXCEEDS_CREDITS, ts_event)
+        }
+        if (cr_old.flags & types.AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 && cr_total_new.gt(cr_old.debits_posted) {
+            return (types.CTS_EXCEEDS_DEBITS, ts_event)
+        }
+
+        let stored = types.Transfer {
+            id: t.id,
+            debit_account_id: t.debit_account_id,
+            credit_account_id: t.credit_account_id,
+            amount: amount_actual,
+            pending_id: t.pending_id,
+            user_data_128: t.user_data_128,
+            user_data_64: t.user_data_64,
+            user_data_32: t.user_data_32,
+            timeout: t.timeout,
+            ledger: t.ledger,
+            code: t.code,
+            flags: t.flags,
+            timestamp: ts_actual
+        }
+        let seq = self.append_transfer_record(inout disk, stored)
+        self.index_transfer_secondary(dr_slot, cr_slot, stored, seq)
+
+        if self.chain_open {
+            self.undo_acct_mut_slots.push(dr_slot)
+            self.undo_acct_mut_old.push(dr_old)
+            self.undo_acct_mut_slots.push(cr_slot)
+            self.undo_acct_mut_old.push(cr_old)
+        }
+        let mut dr = dr_old
+        let mut cr = cr_old
+        if is_pending {
+            dr.debits_pending = dr.debits_pending.add_wrapping(amount_actual)
+            cr.credits_pending = cr.credits_pending.add_wrapping(amount_actual)
+            if self.chain_open {
+                self.undo_pend_seq.push(seq)
+                self.undo_pend_old.push(lsm.LSM_NOT_FOUND)
+            }
+            self.pm_pending.put(seq, 0, types.TPS_PENDING)
+            self.pending_active_count += 1
+            if expires_at > 0 {
+                self.exp_heap_push(expires_at, seq, ts_actual)
+            }
+        } else {
+            dr.debits_posted = dr_dpo_plus
+            cr.credits_posted = cr_cpo_plus
+        }
+        if (t.flags & types.TF_CLOSING_DEBIT) != 0 { dr.flags = dr.flags | types.AF_CLOSED }
+        if (t.flags & types.TF_CLOSING_CREDIT) != 0 { cr.flags = cr.flags | types.AF_CLOSED }
+        self.accts.store(inout disk, dr_slot, dr)
+        self.accts.store(inout disk, cr_slot, cr)
+
+        let ev_type = if is_pending { types.CET_TWO_PHASE_PENDING } else { types.CET_SINGLE_PHASE }
+        let _ = self.append_event_record(inout disk, ts_actual, dr_slot, cr_slot, dr, cr, seq, ev_type)
+        self.last_transfer_ts = ts_actual
+        self.last_event_ts = ts_actual
+        self.commit_timestamp = ts_actual
+        (types.CTS_CREATED, ts_actual)
+    }
+
+    // ========================================================================
+    // Batch Execution: execute_create_batch (linked chains, imported, transient)
+    // ========================================================================
+
+    fn execute_create_batch(mut self, inout disk: storage.DiskStorage,
+                            op: Int, ts_batch_max: Int,
+                            body: String, batch_off: Int, batch_len: Int,
+                            out_slab: bytes.ByteSlab, out_off: Int) -> Int {
+        let is_acct = op == types.OP_CREATE_ACCOUNTS ||
+                      op == types.OP_DEP_CREATE_ACCOUNTS_SPARSE ||
+                      op == types.OP_DEP_CREATE_ACCOUNTS_UNBATCHED
+        let is_sparse = op == types.OP_DEP_CREATE_ACCOUNTS_SPARSE ||
+                        op == types.OP_DEP_CREATE_TRANSFERS_SPARSE ||
+                        op == types.OP_DEP_CREATE_ACCOUNTS_UNBATCHED ||
+                        op == types.OP_DEP_CREATE_TRANSFERS_UNBATCHED
+        let elem_sz = if is_acct { types.SIZE_ACCOUNT } else { types.SIZE_TRANSFER }
+        let n = batch_len / elem_sz
+        if n == 0 { return 0 }
+
+        let bs = body.as_bytes()
+        let first_flags = bs.u16_le(batch_off + 118)
+        let batch_imported = if is_acct { (first_flags & types.AF_IMPORTED) != 0 } else { (first_flags & types.TF_IMPORTED) != 0 }
+
+        let mut out_count = 0
+        let mut chain_start = -1
+        let mut chain_broken = false
+
+        for idx in 0..n {
+            let eoff = batch_off + idx * elem_sz
+            let ts_ev = ts_batch_max - n + idx + 1
+            let flags = bs.u16_le(eoff + 118)
+            let is_linked = (flags & 1) != 0
+            let is_imp = if is_acct { (flags & types.AF_IMPORTED) != 0 } else { (flags & types.TF_IMPORTED) != 0 }
+            let ev_ts = bs.u64_le(eoff + 120)
+            let ev_id_lo = bs.u64_le(eoff)
+            let ev_id_hi = bs.u64_le(eoff + 8)
+
+            let mut status = if is_acct { types.CAS_CREATED } else { types.CTS_CREATED }
+            let mut ts_actual = ts_ev
+            let mut decided = false
+
+            if is_linked {
+                if chain_start < 0 {
+                    chain_start = idx
+                    chain_broken = false
+                    self.scope_open(disk)
+                }
+                if idx == n - 1 {
+                    status = if is_acct { types.CAS_LINKED_EVENT_CHAIN_OPEN } else { types.CTS_LINKED_EVENT_CHAIN_OPEN }
+                    decided = true
+                }
+            }
+            if !decided && chain_broken {
+                status = if is_acct { types.CAS_LINKED_EVENT_FAILED } else { types.CTS_LINKED_EVENT_FAILED }
+                decided = true
+            }
+            if !decided && batch_imported != is_imp {
+                status = if is_imp {
+                    if is_acct { types.CAS_IMPORTED_EVENT_NOT_EXPECTED } else { types.CTS_IMPORTED_EVENT_NOT_EXPECTED }
+                } else {
+                    if is_acct { types.CAS_IMPORTED_EVENT_EXPECTED } else { types.CTS_IMPORTED_EVENT_EXPECTED }
+                }
+                decided = true
+            }
+            if !decided {
+                if is_imp {
+                    if ev_ts < types.TIMESTAMP_MIN {
+                        status = if is_acct { types.CAS_IMPORTED_EVENT_TIMESTAMP_OUT_OF_RANGE } else { types.CTS_IMPORTED_EVENT_TIMESTAMP_OUT_OF_RANGE }
+                        decided = true
+                    } else if ev_ts >= ts_ev {
+                        status = if is_acct { types.CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_ADVANCE } else { types.CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_ADVANCE }
+                        decided = true
+                    }
+                } else if ev_ts != 0 {
+                    status = if is_acct { types.CAS_TIMESTAMP_MUST_BE_ZERO } else { types.CTS_TIMESTAMP_MUST_BE_ZERO }
+                    decided = true
+                }
+            }
+
+            if !decided {
+                if is_acct {
+                    let a = types.decode_account(body, eoff)
+                    let (st, ta) = self.create_account_one(inout disk, ts_ev, a)
+                    status = st
+                    ts_actual = ta
+                } else {
+                    let t = types.decode_transfer(body, eoff)
+                    let (st, ta) = self.create_transfer_one(inout disk, ts_ev, t)
+                    status = st
+                    ts_actual = ta
+                }
+            }
+
+            let ok_code = if is_acct { types.CAS_CREATED } else { types.CTS_CREATED }
+            let is_err = status != ok_code
+
+            if !is_sparse {
+                let dst = out_off + idx * types.SIZE_CREATE_TRANSFER_RESULT
+                out_slab.set_u64_le(dst, ts_actual)
+                out_slab.set_u32_le(dst + 8, status)
+                out_slab.set_u32_le(dst + 12, 0)
+            }
+
+            if is_err {
+                if chain_start >= 0 {
+                    if !chain_broken {
+                        chain_broken = true
+                        self.scope_discard(inout disk)
+                        let lf = if is_acct { types.CAS_LINKED_EVENT_FAILED } else { types.CTS_LINKED_EVENT_FAILED }
+                        if !is_sparse {
+                            for prev in chain_start..idx {
+                                let pdst = out_off + prev * types.SIZE_CREATE_TRANSFER_RESULT
+                                out_slab.set_u32_le(pdst + 8, lf)
+                                out_slab.set_u32_le(pdst + 12, 0)
+                            }
+                        } else {
+                            // FIFO error order: emit rolled-back events BEFORE failing `idx`!
+                            for prev in chain_start..idx {
+                                let pdst = out_off + out_count * types.SIZE_CREATE_ERROR_RESULT
+                                out_slab.set_u32_le(pdst, prev)
+                                out_slab.set_u32_le(pdst + 4, lf)
+                                out_count += 1
+                            }
+                        }
+                    }
+                }
+                if is_sparse {
+                    let dst = out_off + out_count * types.SIZE_CREATE_ERROR_RESULT
+                    out_slab.set_u32_le(dst, idx)
+                    out_slab.set_u32_le(dst + 4, status)
+                    out_count += 1
+                }
+                // Record transient failed transfer ID as persistent orphan in bounded tx_by_id LSM!
+                if !is_acct && types.transfer_status_is_transient(status) {
+                    if !(ev_id_lo == 0 && ev_id_hi == 0) && !(ev_id_lo == -1 && ev_id_hi == -1) {
+                        if self.pm_tx_id.get(inout disk, ev_id_lo, ev_id_hi) == lsm.LSM_NOT_FOUND {
+                            self.pm_tx_id.put(ev_id_lo, ev_id_hi, u128.HASH_ORPHANED)
+                        }
+                    }
+                }
+            }
+
+            if chain_start >= 0 && (!is_linked || idx == n - 1) {
+                if !chain_broken {
+                    self.scope_persist()
+                }
+                chain_start = -1
+                chain_broken = false
+            }
+        }
+
+        if is_sparse { out_count * types.SIZE_CREATE_ERROR_RESULT } else { n * types.SIZE_CREATE_TRANSFER_RESULT }
+    }
+
+    // ========================================================================
+    // Lookups & Disk-Backed Indexed Queries (O(log N + limit) at 1B+ rows!)
+    // ========================================================================
+
+    fn execute_lookup_accounts_batch(mut self, inout disk: storage.DiskStorage,
+                                     body: String, batch_off: Int, batch_len: Int,
+                                     out_slab: bytes.ByteSlab, out_off: Int) -> Int {
+        let bs = body.as_bytes()
+        let n = batch_len / 16
+        let mut found = 0
+        for i in 0..n {
+            let ioff = batch_off + i * 16
+            let slot = self.pm_acct_id.get(inout disk, bs.u64_le(ioff), bs.u64_le(ioff + 8))
+            if slot >= 0 {
+                self.accts.copy_to_slab(inout disk, slot, out_slab, out_off + found * types.SIZE_ACCOUNT)
+                found += 1
+            }
+        }
+        found * types.SIZE_ACCOUNT
+    }
+
+    fn execute_lookup_transfers_batch(self, inout disk: storage.DiskStorage,
+                                      body: String, batch_off: Int, batch_len: Int,
+                                      out_slab: bytes.ByteSlab, out_off: Int) -> Int {
+        let bs = body.as_bytes()
+        let n = batch_len / 16
+        let mut found = 0
+        for i in 0..n {
+            let ioff = batch_off + i * 16
+            let seq = self.pm_tx_id.get(inout disk, bs.u64_le(ioff), bs.u64_le(ioff + 8))
+            if seq >= 0 {
+                self.copy_transfer_to_slab(inout disk, seq, out_slab, out_off + found * types.SIZE_TRANSFER)
+                found += 1
+            }
+        }
+        found * types.SIZE_TRANSFER
+    }
+
+    fn account_filter_valid(f: types.AccountFilter) -> Bool {
+        if !f.reserved_ok { return false }
+        if (f.flags & (types.AFF_VALID_MASK ^ -1)) != 0 { return false }
+        if (f.flags & (types.AFF_DEBITS | types.AFF_CREDITS)) == 0 { return false }
+        if f.account_id.is_zero() || f.account_id.is_max() { return false }
+        if f.limit == 0 { return false }
+        if f.timestamp_min < 0 || f.timestamp_max < 0 { return false }
+        if f.timestamp_min > 0 && f.timestamp_max > 0 && f.timestamp_min > f.timestamp_max { return false }
+        true
+    }
+
+    fn query_filter_valid(f: types.QueryFilter) -> Bool {
+        if !f.reserved_ok { return false }
+        if (f.flags & (types.QFF_VALID_MASK ^ -1)) != 0 { return false }
+        if f.limit == 0 { return false }
+        if f.timestamp_min < 0 || f.timestamp_max < 0 { return false }
+        if f.timestamp_min > 0 && f.timestamp_max > 0 && f.timestamp_min > f.timestamp_max { return false }
+        true
+    }
+
+    // Merge debit + credit sorted `(ts, seq)` lists into ascending/descending order
+    fn merge_two_sorted(ts_a: Vec[Int], v_a: Vec[Int], ts_b: Vec[Int], v_b: Vec[Int],
+                        reversed: Bool) -> (Vec[Int], Vec[Int]) {
+        let na = ts_a.len(); let nb = ts_b.len()
+        let mut out_ts: Vec[Int] = Vec.with_cap(na + nb)
+        let mut out_v: Vec[Int] = Vec.with_cap(na + nb)
+        let mut ia = 0; let mut ib = 0
+        while ia < na && ib < nb {
+            let take_a = if reversed { ts_a[ia] >= ts_b[ib] } else { ts_a[ia] <= ts_b[ib] }
+            if take_a {
+                out_ts.push(ts_a[ia]); out_v.push(v_a[ia]); ia += 1
+            } else {
+                out_ts.push(ts_b[ib]); out_v.push(v_b[ib]); ib += 1
+            }
+        }
+        while ia < na { out_ts.push(ts_a[ia]); out_v.push(v_a[ia]); ia += 1 }
+        while ib < nb { out_ts.push(ts_b[ib]); out_v.push(v_b[ib]); ib += 1 }
+        (out_ts, out_v)
+    }
+
+    fn execute_get_account_transfers_one(self, inout disk: storage.DiskStorage,
+                                         body: String, off: Int,
+                                         out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
+        let f = types.decode_account_filter(body, off)
+        if !StateMachine.account_filter_valid(f) { return 0 }
+        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo, f.account_id.hi)
+        if slot < 0 { return 0 }
+
+        let want_dr = (f.flags & types.AFF_DEBITS) != 0
+        let want_cr = (f.flags & types.AFF_CREDITS) != 0
+        let rev = (f.flags & types.AFF_REVERSED) != 0
+        let has_ud128 = !f.user_data_128.is_zero()
+        let has_ud64 = f.user_data_64 != 0
+        let has_ud32 = f.user_data_32 != 0
+        let has_code = f.code != 0
+        let has_extra = has_ud128 || has_ud64 || has_ud32 || has_code
+        let ts_min = f.timestamp_min
+        let ts_max = if f.timestamp_max > 0 { f.timestamp_max } else { types.TIMESTAMP_MAX }
+        let max_res = max_bytes / types.SIZE_TRANSFER
+        let lim = if f.limit < max_res { f.limit } else { max_res }
+        let mut count = 0
+        let mut cur_min = ts_min
+        let mut cur_max = ts_max
+        let win_lim = if has_extra { 4096 } else { lim }
+        while count < lim && cur_min <= cur_max {
+            let mut ts_list: Vec[Int] = Vec.new()
+            let mut seqs: Vec[Int] = Vec.new()
+            let mut trunc = false
+            let mut cutoff = if rev { cur_min } else { cur_max }
+            if want_dr && want_cr {
+                let (ta, va, tra, ca) = self.si_tx_acct.query_key_paged(inout disk, slot << 1, cur_min, cur_max, rev, win_lim)
+                let (tb, vb, trb, cb) = self.si_tx_acct.query_key_paged(inout disk, (slot << 1) | 1, cur_min, cur_max, rev, win_lim)
+                let (mt, mv) = StateMachine.merge_two_sorted(ta, va, tb, vb, rev)
+                ts_list = mt; seqs = mv
+                if tra {
+                    trunc = true
+                    if rev { if ca > cutoff { cutoff = ca } } else { if ca < cutoff { cutoff = ca } }
+                }
+                if trb {
+                    trunc = true
+                    if rev { if cb > cutoff { cutoff = cb } } else { if cb < cutoff { cutoff = cb } }
+                }
+            } else if want_dr {
+                let (ta, va, tra, ca) = self.si_tx_acct.query_key_paged(inout disk, slot << 1, cur_min, cur_max, rev, win_lim)
+                ts_list = ta; seqs = va; trunc = tra; cutoff = ca
+            } else {
+                let (tb, vb, trb, cb) = self.si_tx_acct.query_key_paged(inout disk, (slot << 1) | 1, cur_min, cur_max, rev, win_lim)
+                ts_list = tb; seqs = vb; trunc = trb; cutoff = cb
+            }
+            if seqs.len() == 0 { break }
+            let sn = seqs.len()
+            for i in 0..sn {
+                if count >= lim { break }
+                let ets = ts_list[i]
+                if trunc {
+                    if rev && ets < cutoff { break }
+                    if !rev && ets > cutoff { break }
+                }
+                let dst = out_off + count * types.SIZE_TRANSFER
+                self.copy_transfer_to_slab(inout disk, seqs[i], out_slab, dst)
+                let mut ok_m = true
+                if has_ud128 && (out_slab.get_u64_le(dst + 80) != f.user_data_128.lo ||
+                                 out_slab.get_u64_le(dst + 88) != f.user_data_128.hi) { ok_m = false }
+                if ok_m && has_ud64 && out_slab.get_u64_le(dst + 96) != f.user_data_64 { ok_m = false }
+                if ok_m && has_ud32 && out_slab.get_u32_le(dst + 104) != f.user_data_32 { ok_m = false }
+                if ok_m && has_code && out_slab.get_u16_le(dst + 116) != f.code { ok_m = false }
+                if ok_m { count += 1 }
+            }
+            if !trunc { break }
+            if rev {
+                if cutoff <= cur_min { break }
+                cur_max = cutoff - 1
+            } else {
+                if cutoff >= cur_max { break }
+                cur_min = cutoff + 1
+            }
+        }
+        count * types.SIZE_TRANSFER
+    }
+
+    // O(log N + limit) historical account balances via `ev_by_account` (strictly excludes timeout expirations!).
+    fn execute_get_account_balances_one(mut self, inout disk: storage.DiskStorage,
+                                        body: String, off: Int,
+                                        out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
+        let f = types.decode_account_filter(body, off)
+        if !StateMachine.account_filter_valid(f) { return 0 }
+        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo, f.account_id.hi)
+        if slot < 0 { return 0 }
+        let acct = self.accts.load(inout disk, slot)
+        if (acct.flags & types.AF_HISTORY) == 0 { return 0 }
+
+        let want_dr = (f.flags & types.AFF_DEBITS) != 0
+        let want_cr = (f.flags & types.AFF_CREDITS) != 0
+        let rev = (f.flags & types.AFF_REVERSED) != 0
+        let has_ud128 = !f.user_data_128.is_zero()
+        let has_ud64 = f.user_data_64 != 0
+        let has_ud32 = f.user_data_32 != 0
+        let has_code = f.code != 0
+        let has_extra = has_ud128 || has_ud64 || has_ud32 || has_code
+        let ts_min = f.timestamp_min
+        let ts_max = if f.timestamp_max > 0 { f.timestamp_max } else { types.TIMESTAMP_MAX }
+        let max_res = max_bytes / types.SIZE_ACCOUNT_BALANCE
+        let lim = if f.limit < max_res { f.limit } else { max_res }
+        let mut count = 0
+        let mut cur_min = ts_min
+        let mut cur_max = ts_max
+        let win_lim = if has_extra { 4096 } else { lim }
+        while count < lim && cur_min <= cur_max {
+            let mut ts_list: Vec[Int] = Vec.new()
+            let mut eseqs: Vec[Int] = Vec.new()
+            let mut trunc = false
+            let mut cutoff = if rev { cur_min } else { cur_max }
+            if want_dr && want_cr {
+                let (ta, va, tra, ca) = self.si_ev_acct.query_key_paged(inout disk, slot << 1, cur_min, cur_max, rev, win_lim)
+                let (tb, vb, trb, cb) = self.si_ev_acct.query_key_paged(inout disk, (slot << 1) | 1, cur_min, cur_max, rev, win_lim)
+                let (mt, mv) = StateMachine.merge_two_sorted(ta, va, tb, vb, rev)
+                ts_list = mt; eseqs = mv
+                if tra {
+                    trunc = true
+                    if rev { if ca > cutoff { cutoff = ca } } else { if ca < cutoff { cutoff = ca } }
+                }
+                if trb {
+                    trunc = true
+                    if rev { if cb > cutoff { cutoff = cb } } else { if cb < cutoff { cutoff = cb } }
+                }
+            } else if want_dr {
+                let (ta, va, tra, ca) = self.si_ev_acct.query_key_paged(inout disk, slot << 1, cur_min, cur_max, rev, win_lim)
+                ts_list = ta; eseqs = va; trunc = tra; cutoff = ca
+            } else {
+                let (tb, vb, trb, cb) = self.si_ev_acct.query_key_paged(inout disk, (slot << 1) | 1, cur_min, cur_max, rev, win_lim)
+                ts_list = tb; eseqs = vb; trunc = trb; cutoff = cb
+            }
+            if eseqs.len() == 0 { break }
+            let en = eseqs.len()
+            for i in 0..en {
+                if count >= lim { break }
+                let ets = ts_list[i]
+                if trunc {
+                    if rev && ets < cutoff { break }
+                    if !rev && ets > cutoff { break }
+                }
+                let eseq = eseqs[i]
+                let (cslot, eoff) = self.ensure_event_slot(inout disk, eseq)
+                let ts = if cslot < 0 { self.ev_active.get_u64_le(eoff) } else { disk.cache.get_u64_le(cslot, eoff) }
+                let dr_s = if cslot < 0 { self.ev_active.get_u64_le(eoff + 136) } else { disk.cache.get_u64_le(cslot, eoff + 136) }
+                let tx_seq = if cslot < 0 { self.ev_active.get_u64_le(eoff + 152) } else { disk.cache.get_u64_le(cslot, eoff + 152) }
+                if has_extra {
+                    let t = self.load_transfer_by_seq(inout disk, tx_seq)
+                    if has_ud128 && t.user_data_128.ne(f.user_data_128) { continue }
+                    if has_ud64 && t.user_data_64 != f.user_data_64 { continue }
+                    if has_ud32 && t.user_data_32 != f.user_data_32 { continue }
+                    if has_code && t.code != f.code { continue }
+                }
+                let dst = out_off + count * types.SIZE_ACCOUNT_BALANCE
+                let boff = if dr_s == slot { eoff + 8 } else { eoff + 72 }
+                if cslot < 0 {
+                    out_slab.copy_from_slab(dst, self.ev_active, boff, 64)
+                } else {
+                    let (cslot2, _) = self.ensure_event_slot(inout disk, eseq)
+                    disk.cache.copy_slice_to(cslot2, boff, out_slab, dst, 64)
+                }
+                out_slab.set_u64_le(dst + 64, ts)
+                out_slab.zero(dst + 72, 56)
+                count += 1
+            }
+            if !trunc { break }
+            if rev {
+                if cutoff <= cur_min { break }
+                cur_max = cutoff - 1
+            } else {
+                if cutoff >= cur_max { break }
+                cur_min = cutoff + 1
+            }
+        }
+        count * types.SIZE_ACCOUNT_BALANCE
+    }
+
+    // Disk-backed indexed `query_accounts` (uses most selective secondary LSM index!).
+    fn execute_query_accounts_one(mut self, inout disk: storage.DiskStorage,
+                                  body: String, off: Int,
+                                  out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
+        let f = types.decode_query_filter(body, off)
+        if !StateMachine.query_filter_valid(f) { return 0 }
+        let rev = (f.flags & types.QFF_REVERSED) != 0
+        let has_ud128 = !f.user_data_128.is_zero()
+        let has_ud64 = f.user_data_64 != 0
+        let has_ud32 = f.user_data_32 != 0
+        let has_ledger = f.ledger != 0
+        let has_code = f.code != 0
+        let ts_min = f.timestamp_min
+        let ts_max = if f.timestamp_max > 0 { f.timestamp_max } else { types.TIMESTAMP_MAX }
+        let max_res = max_bytes / types.SIZE_ACCOUNT
+        let lim = if f.limit < max_res { f.limit } else { max_res }
+
+        let mut count = 0
+        if has_ud128 || has_ud64 || has_ud32 || has_code || has_ledger {
+            let mut cur_min = ts_min
+            let mut cur_max = ts_max
+            let win_lim = 4096
+            while count < lim && cur_min <= cur_max {
+                let mut ts_list: Vec[Int] = Vec.new()
+                let mut slots: Vec[Int] = Vec.new()
+                let mut trunc = false
+                let mut cutoff = if rev { cur_min } else { cur_max }
+                if has_ud128 {
+                    let (st, sv, tr, co) = self.si_a_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo, f.user_data_128.hi), cur_min, cur_max, rev, win_lim)
+                    ts_list = st; slots = sv; trunc = tr; cutoff = co
+                } else if has_ud64 {
+                    let (st, sv, tr, co) = self.si_a_ud64.query_key_paged(inout disk, f.user_data_64, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; slots = sv; trunc = tr; cutoff = co
+                } else if has_ud32 {
+                    let (st, sv, tr, co) = self.si_a_ud32.query_key_paged(inout disk, f.user_data_32, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; slots = sv; trunc = tr; cutoff = co
+                } else if has_code {
+                    let (st, sv, tr, co) = self.si_a_code.query_key_paged(inout disk, f.code, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; slots = sv; trunc = tr; cutoff = co
+                } else {
+                    let (st, sv, tr, co) = self.si_a_ledger.query_key_paged(inout disk, f.ledger, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; slots = sv; trunc = tr; cutoff = co
+                }
+                if slots.len() == 0 { break }
+                for i in 0..slots.len() {
+                    if count >= lim { break }
+                    let ets = ts_list[i]
+                    if trunc {
+                        if rev && ets < cutoff { break }
+                        if !rev && ets > cutoff { break }
+                    }
+                    let a = self.accts.load(inout disk, slots[i])
+                    if a.timestamp < cur_min || a.timestamp > cur_max { continue }
+                    if has_ud128 && a.user_data_128.ne(f.user_data_128) { continue }
+                    if has_ud64 && a.user_data_64 != f.user_data_64 { continue }
+                    if has_ud32 && a.user_data_32 != f.user_data_32 { continue }
+                    if has_ledger && a.ledger != f.ledger { continue }
+                    if has_code && a.code != f.code { continue }
+                    types.encode_account_slab(out_slab, out_off + count * types.SIZE_ACCOUNT, a)
+                    count += 1
+                }
+                if !trunc { break }
+                if rev {
+                    if cutoff <= cur_min { break }
+                    cur_max = cutoff - 1
+                } else {
+                    if cutoff >= cur_max { break }
+                    cur_min = cutoff + 1
+                }
+            }
+            return count * types.SIZE_ACCOUNT
+        }
+
+        // Unfiltered timestamp-range scan on account pages
+        let total = self.accts.account_count
+        let mut i = if rev { total - 1 } else { 0 }
+        while i >= 0 && i < total && count < lim {
+            let a = self.accts.load(inout disk, i)
+            if !rev && a.timestamp > ts_max { break }
+            if rev && a.timestamp < ts_min { break }
+            if a.timestamp >= ts_min && a.timestamp <= ts_max {
+                types.encode_account_slab(out_slab, out_off + count * types.SIZE_ACCOUNT, a)
+                count += 1
+            }
+            if rev { i -= 1 } else { i += 1 }
+        }
+        count * types.SIZE_ACCOUNT
+    }
+
+    // Disk-backed indexed `query_transfers` (uses most selective secondary LSM index -> O(log N + limit)!).
+    fn execute_query_transfers_one(self, inout disk: storage.DiskStorage,
+                                   body: String, off: Int,
+                                   out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
+        let f = types.decode_query_filter(body, off)
+        if !StateMachine.query_filter_valid(f) { return 0 }
+        let rev = (f.flags & types.QFF_REVERSED) != 0
+        let has_ud128 = !f.user_data_128.is_zero()
+        let has_ud64 = f.user_data_64 != 0
+        let has_ud32 = f.user_data_32 != 0
+        let has_ledger = f.ledger != 0
+        let has_code = f.code != 0
+        let ts_min = f.timestamp_min
+        let ts_max = if f.timestamp_max > 0 { f.timestamp_max } else { types.TIMESTAMP_MAX }
+        let max_res = max_bytes / types.SIZE_TRANSFER
+        let lim = if f.limit < max_res { f.limit } else { max_res }
+
+        let mut count = 0
+        if has_ud128 || has_ud64 || has_ud32 || has_code || has_ledger {
+            let mut cur_min = ts_min
+            let mut cur_max = ts_max
+            let win_lim = 4096
+            while count < lim && cur_min <= cur_max {
+                let mut ts_list: Vec[Int] = Vec.new()
+                let mut seqs: Vec[Int] = Vec.new()
+                let mut trunc = false
+                let mut cutoff = if rev { cur_min } else { cur_max }
+                if has_ud128 {
+                    let (st, sv, tr, co) = self.si_tx_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo, f.user_data_128.hi), cur_min, cur_max, rev, win_lim)
+                    ts_list = st; seqs = sv; trunc = tr; cutoff = co
+                } else if has_ud64 {
+                    let (st, sv, tr, co) = self.si_tx_ud64.query_key_paged(inout disk, f.user_data_64, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; seqs = sv; trunc = tr; cutoff = co
+                } else if has_ud32 {
+                    let (st, sv, tr, co) = self.si_tx_ud32.query_key_paged(inout disk, f.user_data_32, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; seqs = sv; trunc = tr; cutoff = co
+                } else if has_code {
+                    let (st, sv, tr, co) = self.si_tx_code.query_key_paged(inout disk, f.code, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; seqs = sv; trunc = tr; cutoff = co
+                } else {
+                    let (st, sv, tr, co) = self.si_tx_ledger.query_key_paged(inout disk, f.ledger, cur_min, cur_max, rev, win_lim)
+                    ts_list = st; seqs = sv; trunc = tr; cutoff = co
+                }
+                if seqs.len() == 0 { break }
+                for i in 0..seqs.len() {
+                    if count >= lim { break }
+                    let ets = ts_list[i]
+                    if trunc {
+                        if rev && ets < cutoff { break }
+                        if !rev && ets > cutoff { break }
+                    }
+                    let dst = out_off + count * types.SIZE_TRANSFER
+                    self.copy_transfer_to_slab(inout disk, seqs[i], out_slab, dst)
+                    let ts = out_slab.get_u64_le(dst + 120)
+                    if ts < cur_min || ts > cur_max { continue }
+                    if has_ud128 && (out_slab.get_u64_le(dst + 80) != f.user_data_128.lo ||
+                                     out_slab.get_u64_le(dst + 88) != f.user_data_128.hi) { continue }
+                    if has_ud64 && out_slab.get_u64_le(dst + 96) != f.user_data_64 { continue }
+                    if has_ud32 && out_slab.get_u32_le(dst + 104) != f.user_data_32 { continue }
+                    if has_ledger && out_slab.get_u32_le(dst + 112) != f.ledger { continue }
+                    if has_code && out_slab.get_u16_le(dst + 116) != f.code { continue }
+                    count += 1
+                }
+                if !trunc { break }
+                if rev {
+                    if cutoff <= cur_min { break }
+                    cur_max = cutoff - 1
+                } else {
+                    if cutoff >= cur_max { break }
+                    cur_min = cutoff + 1
+                }
+            }
+            return count * types.SIZE_TRANSFER
+        }
+
+        // Unfiltered timestamp-range scan with binary search on disk.transfer_dir!
+        let num_blocks = disk.transfer_dir.len() + (if self.tx_active_count > 0 { 1 } else { 0 })
+        if num_blocks == 0 { return 0 }
+        let mut bi = if rev { num_blocks - 1 } else { 0 }
+        if !rev && ts_min > 0 && disk.transfer_dir.len() > 0 {
+            let mut l = 0; let mut r = disk.transfer_dir.len() - 1; let mut start = disk.transfer_dir.len()
+            while l <= r {
+                let m = l + ((r - l) >> 1)
+                let (_, _, _, _, bmax, _) = disk.dir_get_block(true, m)
+                if bmax >= ts_min { start = m; r = m - 1 } else { l = m + 1 }
+            }
+            bi = start
+        }
+        while bi >= 0 && bi < num_blocks && count < lim {
+            let is_act = bi == disk.transfer_dir.len()
+            let mut b_min = self.tx_active_min_ts
+            let mut b_max = self.tx_active_max_ts
+            let mut b_cnt = self.tx_active_count
+            if !is_act {
+                let (_, _, _, dmin, dmax, dcnt) = disk.dir_get_block(true, bi)
+                b_min = dmin; b_max = dmax; b_cnt = dcnt
+            }
+            if ts_min > 0 && b_max < ts_min {
+                if rev { break }
+                bi += 1; continue
+            }
+            if f.timestamp_max > 0 && b_min > ts_max {
+                if !rev { break }
+                bi -= 1; continue
+            }
+            let first_seq = bi * storage.TRANSFERS_PER_BLOCK
+            let mut j = if rev { b_cnt - 1 } else { 0 }
+            while j >= 0 && j < b_cnt && count < lim {
+                let dst = out_off + count * types.SIZE_TRANSFER
+                self.copy_transfer_to_slab(inout disk, first_seq + j, out_slab, dst)
+                let ts = out_slab.get_u64_le(dst + 120)
+                if ts >= ts_min && ts <= ts_max { count += 1 }
+                if rev { j -= 1 } else { j += 1 }
+            }
+            if rev { bi -= 1 } else { bi += 1 }
+        }
+        count * types.SIZE_TRANSFER
+    }
+
+    // O(log N + limit) CDC `get_change_events` with exact historical account flags!
+    fn execute_get_change_events_one(mut self, inout disk: storage.DiskStorage,
+                                     body: String, off: Int,
+                                     out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
+        let f = types.decode_change_events_filter(body, off)
+        if !f.reserved_ok || f.limit == 0 { return 0 }
+        if f.timestamp_min < 0 || f.timestamp_max < 0 { return 0 }
+        if f.timestamp_min > 0 && f.timestamp_max > 0 && f.timestamp_min > f.timestamp_max { return 0 }
+        let ts_min = f.timestamp_min
+        let ts_max = if f.timestamp_max > 0 { f.timestamp_max } else { types.TIMESTAMP_MAX }
+        let max_res = max_bytes / types.SIZE_CHANGE_EVENT
+        let lim = if f.limit < max_res { f.limit } else { max_res }
+
+        // Binary-search starting event block in disk.event_dir!
+        let mut start_idx = 0
+        if ts_min > 0 && disk.event_dir.len() > 0 {
+            let mut l = 0; let mut r = disk.event_dir.len() - 1; let mut bstart = disk.event_dir.len()
+            while l <= r {
+                let m = l + ((r - l) >> 1)
+                let (_, _, _, _, bmax, _) = disk.dir_get_block(false, m)
+                if bmax >= ts_min { bstart = m; r = m - 1 } else { l = m + 1 }
+            }
+            start_idx = bstart * storage.EVENTS_PER_BLOCK
+        }
+
+        let mut count = 0
+        for idx in start_idx..self.event_count {
+            if count >= lim { break }
+            let (cslot, eoff) = self.ensure_event_slot(inout disk, idx)
+            let ts = if cslot < 0 { self.ev_active.get_u64_le(eoff) } else { disk.cache.get_u64_le(cslot, eoff) }
+            if ts > ts_max { break }
+            if ts < ts_min { continue }
+            let dr_s = if cslot < 0 { self.ev_active.get_u64_le(eoff + 136) } else { disk.cache.get_u64_le(cslot, eoff + 136) }
+            let cr_s = if cslot < 0 { self.ev_active.get_u64_le(eoff + 144) } else { disk.cache.get_u64_le(cslot, eoff + 144) }
+            let tx_seq = if cslot < 0 { self.ev_active.get_u64_le(eoff + 152) } else { disk.cache.get_u64_le(cslot, eoff + 152) }
+            let ev_type = if cslot < 0 { self.ev_active.get_u8(eoff + 160) } else { disk.cache.get_u8(cslot, eoff + 160) }
+            // Exact historical flags snapshotted at event time!
+            let hist_dr_flags = if cslot < 0 { self.ev_active.get_u16_le(eoff + 161) } else { disk.cache.get_u16_le(cslot, eoff + 161) }
+            let hist_cr_flags = if cslot < 0 { self.ev_active.get_u16_le(eoff + 163) } else { disk.cache.get_u16_le(cslot, eoff + 163) }
+
+            let t = self.load_transfer_by_seq(inout disk, tx_seq)
+            let dr_a = self.accts.load(inout disk, dr_s)
+            let cr_a = self.accts.load(inout disk, cr_s)
+            let (cslot2, _) = if cslot < 0 { (-1, eoff) } else { self.ensure_event_slot(inout disk, idx) }
+
+            let dst = out_off + count * types.SIZE_CHANGE_EVENT
+            out_slab.zero(dst, types.SIZE_CHANGE_EVENT)
+            out_slab.set_u64_le(dst, t.id.lo)
+            out_slab.set_u64_le(dst + 8, t.id.hi)
+            out_slab.set_u64_le(dst + 16, t.amount.lo)
+            out_slab.set_u64_le(dst + 24, t.amount.hi)
+            out_slab.set_u64_le(dst + 32, t.pending_id.lo)
+            out_slab.set_u64_le(dst + 40, t.pending_id.hi)
+            out_slab.set_u64_le(dst + 48, t.user_data_128.lo)
+            out_slab.set_u64_le(dst + 56, t.user_data_128.hi)
+            out_slab.set_u64_le(dst + 64, t.user_data_64)
+            out_slab.set_u32_le(dst + 72, t.user_data_32)
+            out_slab.set_u32_le(dst + 76, t.timeout)
+            out_slab.set_u16_le(dst + 80, t.code)
+            out_slab.set_u16_le(dst + 82, t.flags)
+            out_slab.set_u32_le(dst + 84, t.ledger)
+            out_slab.set_u8(dst + 88, ev_type)
+            // Debit account fields (balances + historical flags!)
+            out_slab.set_u64_le(dst + 128, dr_a.id.lo)
+            out_slab.set_u64_le(dst + 136, dr_a.id.hi)
+            if cslot2 < 0 {
+                out_slab.copy_from_slab(dst + 144, self.ev_active, eoff + 8, 64)
+            } else {
+                disk.cache.copy_slice_to(cslot2, eoff + 8, out_slab, dst + 144, 64)
+            }
+            out_slab.set_u64_le(dst + 208, dr_a.user_data_128.lo)
+            out_slab.set_u64_le(dst + 216, dr_a.user_data_128.hi)
+            out_slab.set_u64_le(dst + 224, dr_a.user_data_64)
+            out_slab.set_u32_le(dst + 232, dr_a.user_data_32)
+            out_slab.set_u16_le(dst + 236, dr_a.code)
+            out_slab.set_u16_le(dst + 238, hist_dr_flags)
+            // Credit account fields (balances + historical flags!)
+            out_slab.set_u64_le(dst + 240, cr_a.id.lo)
+            out_slab.set_u64_le(dst + 248, cr_a.id.hi)
+            if cslot2 < 0 {
+                out_slab.copy_from_slab(dst + 256, self.ev_active, eoff + 72, 64)
+            } else {
+                disk.cache.copy_slice_to(cslot2, eoff + 72, out_slab, dst + 256, 64)
+            }
+            out_slab.set_u64_le(dst + 320, cr_a.user_data_128.lo)
+            out_slab.set_u64_le(dst + 328, cr_a.user_data_128.hi)
+            out_slab.set_u64_le(dst + 336, cr_a.user_data_64)
+            out_slab.set_u32_le(dst + 344, cr_a.user_data_32)
+            out_slab.set_u16_le(dst + 348, cr_a.code)
+            out_slab.set_u16_le(dst + 350, hist_cr_flags)
+            out_slab.set_u64_le(dst + 352, ts)
+            out_slab.set_u64_le(dst + 360, t.timestamp)
+            out_slab.set_u64_le(dst + 368, dr_a.timestamp)
+            out_slab.set_u64_le(dst + 376, cr_a.timestamp)
+            count += 1
+        }
+        count * types.SIZE_CHANGE_EVENT
+    }
+
+    // ========================================================================
+    // Pulse: Expire Pending Transfers (O(k log N) deterministic min-heap, exact timestamps!)
+    // ========================================================================
+
+    fn exp_heap_less(self, a: Int, b: Int) -> Bool {
+        let ta = self.exp_heap_ts[a]
+        let tb = self.exp_heap_ts[b]
+        if ta != tb { return ta < tb }
+        self.exp_heap_seq[a] < self.exp_heap_seq[b]
+    }
+
+    fn exp_heap_swap(mut self, a: Int, b: Int) {
+        let tt = self.exp_heap_ts[a]; self.exp_heap_ts[a] = self.exp_heap_ts[b]; self.exp_heap_ts[b] = tt
+        let ts = self.exp_heap_seq[a]; self.exp_heap_seq[a] = self.exp_heap_seq[b]; self.exp_heap_seq[b] = ts
+        let to = self.exp_heap_orig_ts[a]; self.exp_heap_orig_ts[a] = self.exp_heap_orig_ts[b]; self.exp_heap_orig_ts[b] = to
+    }
+
+    fn exp_heap_push(mut self, exp_at: Int, seq: Int, orig_ts: Int) {
+        let mut i = self.exp_heap_ts.len()
+        self.exp_heap_ts.push(exp_at)
+        self.exp_heap_seq.push(seq)
+        self.exp_heap_orig_ts.push(orig_ts)
+        while i > 0 {
+            let parent = (i - 1) >> 1
+            if !self.exp_heap_less(i, parent) { break }
+            self.exp_heap_swap(i, parent)
+            i = parent
+        }
+        if self.min_expires_at == 0 || exp_at < self.min_expires_at {
+            self.min_expires_at = exp_at
+        }
+    }
+
+    fn exp_heap_pop(mut self) -> (Int, Int, Int) {
+        let n = self.exp_heap_ts.len()
+        let top_ts = self.exp_heap_ts[0]
+        let top_seq = self.exp_heap_seq[0]
+        let top_orig = self.exp_heap_orig_ts[0]
+        let last = n - 1
+        self.exp_heap_ts[0] = self.exp_heap_ts[last]
+        self.exp_heap_seq[0] = self.exp_heap_seq[last]
+        self.exp_heap_orig_ts[0] = self.exp_heap_orig_ts[last]
+        self.exp_heap_ts.remove_swap(last)
+        self.exp_heap_seq.remove_swap(last)
+        self.exp_heap_orig_ts.remove_swap(last)
+        let rem = last
+        let mut i = 0
+        while true {
+            let l = (i << 1) + 1
+            if l >= rem { break }
+            let r = l + 1
+            let mut sm = l
+            if r < rem && self.exp_heap_less(r, l) { sm = r }
+            if !self.exp_heap_less(sm, i) { break }
+            self.exp_heap_swap(i, sm)
+            i = sm
+        }
+        (top_ts, top_seq, top_orig)
+    }
+
+    pub fn execute_pulse(mut self, inout disk: storage.DiskStorage, timestamp: Int) -> Int {
+        if self.min_expires_at == 0 || self.min_expires_at > timestamp { return 0 }
+        // Collect eligible expired sequences (up to MAX_BATCH_EVENTS), verifying `p.timestamp == orig_ts`
+        // so rolled-back linked transfers can NEVER expire a replacement transfer reusing `p_seq`!
+        let mut due_seqs: List[Int] = List.new()
+        while self.exp_heap_ts.len() > 0 && due_seqs.len() < MAX_BATCH_EVENTS {
+            if self.exp_heap_ts[0] > timestamp - MAX_BATCH_EVENTS { break }
+            let (_, p_seq, orig_ts) = self.exp_heap_pop()
+            if p_seq >= self.transfer_count { continue }
+            if self.pm_pending.get(inout disk, p_seq, 0) != types.TPS_PENDING { continue }
+            let p_chk = self.load_transfer_by_seq(inout disk, p_seq)
+            if p_chk.timestamp != orig_ts || p_chk.timeout == 0 { continue }
+            due_seqs.push(p_seq)
+        }
+        let n_due = due_seqs.len()
+        for i in 0..n_due {
+            let p_seq = due_seqs[i]
+            let p = self.load_transfer_by_seq(inout disk, p_seq)
+            let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo, p.debit_account_id.hi)
+            let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo, p.credit_account_id.hi)
+            let mut dr = self.accts.load(inout disk, dr_slot)
+            let mut cr = self.accts.load(inout disk, cr_slot)
+            let (dr_p_new, dr_uf) = dr.debits_pending.sub_checked(p.amount)
+            let (cr_p_new, cr_uf) = cr.credits_pending.sub_checked(p.amount)
+            if dr_uf || cr_uf {
+                storage.fatal("fatal: pending balance underflow invariant violated in pulse expiry")
+            }
+            dr.debits_pending = dr_p_new
+            cr.credits_pending = cr_p_new
+            if (p.flags & types.TF_CLOSING_DEBIT) != 0 { dr.flags = dr.flags & (types.AF_CLOSED ^ 65535) }
+            if (p.flags & types.TF_CLOSING_CREDIT) != 0 { cr.flags = cr.flags & (types.AF_CLOSED ^ 65535) }
+            self.accts.store(inout disk, dr_slot, dr)
+            self.accts.store(inout disk, cr_slot, cr)
+
+            self.pm_pending.put(p_seq, 0, types.TPS_EXPIRED)
+            if self.pending_active_count > 0 { self.pending_active_count -= 1 }
+            let ev_ts = timestamp - n_due + i + 1
+            let _ = self.append_event_record(inout disk, ev_ts, dr_slot, cr_slot, dr, cr, p_seq, types.CET_TWO_PHASE_EXPIRED)
+            self.last_event_ts = ev_ts
+            self.commit_timestamp = ev_ts
+        }
+
+        // Prune stale top entries (posted/voided/rolled-back) so `min_expires_at` stays exact!
+        while self.exp_heap_ts.len() > 0 {
+            let p_seq = self.exp_heap_seq[0]
+            let orig_ts = self.exp_heap_orig_ts[0]
+            if p_seq < self.transfer_count &&
+               self.pm_pending.get(inout disk, p_seq, 0) == types.TPS_PENDING {
+                let p_chk = self.load_transfer_by_seq(inout disk, p_seq)
+                if p_chk.timestamp == orig_ts && p_chk.timeout > 0 {
+                    break
+                }
+            }
+            let _ = self.exp_heap_pop()
+        }
+        self.min_expires_at = if self.exp_heap_ts.len() > 0 { self.exp_heap_ts[0] } else { 0 }
+        0
+    }
+
+    // ========================================================================
+    // Top-Level Deterministic Commit Dispatcher
+    // ========================================================================
+
+    pub fn commit(mut self, inout disk: storage.DiskStorage,
+                  op: Int, timestamp: Int, body: String,
+                  out_slab: bytes.ByteSlab, out_body_off: Int) -> Int {
+        if op == types.OP_PULSE || op == types.OP_PULSE_VSR {
+            return self.execute_pulse(inout disk, timestamp)
+        }
+        if op == types.OP_NOOP { return 0 }
+
+        if !types.op_is_multi_batch(op) {
+            if op == types.OP_DEP_CREATE_ACCOUNTS_UNBATCHED || op == types.OP_DEP_CREATE_TRANSFERS_UNBATCHED {
+                return self.execute_create_batch(inout disk, op, timestamp, body, 0, body.len(), out_slab, out_body_off)
+            }
+            if op == types.OP_DEP_LOOKUP_ACCOUNTS_UNBATCHED {
+                return self.execute_lookup_accounts_batch(inout disk, body, 0, body.len(), out_slab, out_body_off)
+            }
+            if op == types.OP_DEP_LOOKUP_TRANSFERS_UNBATCHED {
+                return self.execute_lookup_transfers_batch(inout disk, body, 0, body.len(), out_slab, out_body_off)
+            }
+            if op == types.OP_DEP_GET_ACCOUNT_TRANSFERS_UNBATCHED {
+                return self.execute_get_account_transfers_one(inout disk, body, 0, out_slab, out_body_off, types.MESSAGE_BODY_SIZE_MAX)
+            }
+            if op == types.OP_DEP_GET_ACCOUNT_BALANCES_UNBATCHED {
+                return self.execute_get_account_balances_one(inout disk, body, 0, out_slab, out_body_off, types.MESSAGE_BODY_SIZE_MAX)
+            }
+            if op == types.OP_DEP_QUERY_ACCOUNTS_UNBATCHED {
+                return self.execute_query_accounts_one(inout disk, body, 0, out_slab, out_body_off, types.MESSAGE_BODY_SIZE_MAX)
+            }
+            if op == types.OP_DEP_QUERY_TRANSFERS_UNBATCHED {
+                return self.execute_query_transfers_one(inout disk, body, 0, out_slab, out_body_off, types.MESSAGE_BODY_SIZE_MAX)
+            }
+            if op == types.OP_GET_CHANGE_EVENTS {
+                return self.execute_get_change_events_one(inout disk, body, 0, out_slab, out_body_off, types.MESSAGE_BODY_SIZE_MAX)
+            }
+            return 0
+        }
+
+        let esz = types.op_event_size(op)
+        let rsz = types.op_result_size(op)
+        let dec = types.multi_batch_decode(body, esz)
+        if !dec.valid { return 0 }
+
+        let bc = dec.batch_count
+        let mut batch_res_counts: List[Int] = List.with_cap(bc)
+        let mut payload_written = 0
+        let total_events = if esz > 0 { dec.payload_len / esz } else { 0 }
+        let mut events_seen = 0
+        let trailer_reserve = types.trailer_total_size(rsz, bc)
+
+        for bi in 0..bc {
+            let boff = dec.batch_offsets[bi]
+            let blen = dec.batch_lens[bi]
+            let bn = if esz > 0 { blen / esz } else { 0 }
+            let rem_cap = types.MESSAGE_BODY_SIZE_MAX - payload_written - trailer_reserve
+            let mut written = 0
+
+            if op == types.OP_CREATE_ACCOUNTS || op == types.OP_CREATE_TRANSFERS ||
+               op == types.OP_DEP_CREATE_ACCOUNTS_SPARSE || op == types.OP_DEP_CREATE_TRANSFERS_SPARSE {
+                let ts_batch_max = timestamp - total_events + events_seen + bn
+                written = self.execute_create_batch(inout disk, op, ts_batch_max, body, boff, blen,
+                                                    out_slab, out_body_off + payload_written)
+            } else if op == types.OP_LOOKUP_ACCOUNTS {
+                written = self.execute_lookup_accounts_batch(inout disk, body, boff, blen,
+                                                             out_slab, out_body_off + payload_written)
+            } else if op == types.OP_LOOKUP_TRANSFERS {
+                written = self.execute_lookup_transfers_batch(inout disk, body, boff, blen,
+                                                              out_slab, out_body_off + payload_written)
+            } else if op == types.OP_GET_ACCOUNT_TRANSFERS {
+                written = self.execute_get_account_transfers_one(inout disk, body, boff,
+                                                                 out_slab, out_body_off + payload_written, rem_cap)
+            } else if op == types.OP_GET_ACCOUNT_BALANCES {
+                written = self.execute_get_account_balances_one(inout disk, body, boff,
+                                                                out_slab, out_body_off + payload_written, rem_cap)
+            } else if op == types.OP_QUERY_ACCOUNTS {
+                written = self.execute_query_accounts_one(inout disk, body, boff,
+                                                          out_slab, out_body_off + payload_written, rem_cap)
+            } else if op == types.OP_QUERY_TRANSFERS {
+                written = self.execute_query_transfers_one(inout disk, body, boff,
+                                                           out_slab, out_body_off + payload_written, rem_cap)
+            }
+            payload_written += written
+            events_seen += bn
+            batch_res_counts.push(if rsz > 0 { written / rsz } else { 0 })
+        }
+
+        types.multi_batch_finish_slab(out_slab, out_body_off, payload_written, rsz, batch_res_counts)
+    }
+
+    // ========================================================================
+    // O(1) Incremental Atomic Checkpoint & O(1) Startup Recovery
+    // ========================================================================
+
+    // Bounded incremental writer for PagedBlockDir root chains (<= 32 blocks/slice!).
+    // Returns `(done, next_ci, head_off, head_clo, head_chi)`.
+    fn step_write_dir_chain(slab: bytes.ByteSlab, inout disk: storage.DiskStorage,
+                            dir: storage.PagedBlockDir, tail_off: Int, tail_clo: Int, tail_chi: Int,
+                            prev_blocks: Vec[Int], ci_in: Int,
+                            noff_in: Int, nclo_in: Int, nchi_in: Int,
+                            sync_all: Bool) -> (Bool, Int, Int, Int, Int) {
+        let per_blk = 405
+        let np = dir.page_offsets.len()
+        let num_chunks = if np <= per_blk { 1 } else { (np + per_blk - 1) / per_blk }
+        let mut ci = if ci_in < 0 { num_chunks - 1 } else { ci_in }
+        let mut next_off = noff_in
+        let mut next_clo = nclo_in
+        let mut next_chi = nchi_in
+        let mut blks = 0
+        while ci >= 0 && (sync_all || blks < 32) {
+            let start = ci * per_blk
+            let end = if start + per_blk < np { start + per_blk } else { np }
+            let cnt = end - start
+            slab.zero(0, storage.GRID_BLOCK_SIZE)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE, dir.total_blocks)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 8, cnt)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 16, tail_off)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 24, tail_clo)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 32, tail_chi)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 40, dir.tail_offsets.len())
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 48, next_off)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 56, next_clo)
+            slab.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 64, next_chi)
+            for j in 0..cnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + 72 + j * 40
+                slab.set_u64_le(eo, dir.page_offsets[start + j])
+                slab.set_u64_le(eo + 8, dir.page_clo[start + j])
+                slab.set_u64_le(eo + 16, dir.page_chi[start + j])
+                slab.set_u64_le(eo + 24, dir.page_min_ts[start + j])
+                slab.set_u64_le(eo + 32, dir.page_max_ts[start + j])
+            }
+            let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, start, cnt, 0, 0, slab)
+            prev_blocks.push(bo)
+            next_off = bo; next_clo = bc1; next_chi = bc2
+            ci -= 1
+            blks += 1
+        }
+        (ci < 0, ci, next_off, next_clo, next_chi)
+    }
+
+    // Load ONE block of a PagedBlockDir chain (returns (ok, next_off, next_clo, next_chi)).
+    // Used both by cold startup (`load_dir_pages_block`) and by bounded incremental sync slices!
+    pub fn load_dir_chain_step(inout disk: storage.DiskStorage,
+                               blk_off: Int, blk_clo: Int, blk_chi: Int, is_first: Bool,
+                               inout dir: storage.PagedBlockDir,
+                               prev_blocks: Vec[Int]) -> (Bool, Int, Int, Int) {
+        if blk_off == 0 { return (true, 0, 0, 0) }
+        let cslot = disk.try_ensure_grid_block(blk_off, blk_clo, blk_chi)
+        if cslot < 0 { return (false, 0, 0, 0) }
+        prev_blocks.push(blk_off)
+        let total = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE)
+        let cnt = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 8)
+        let toff = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 16)
+        let tclo = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 24)
+        let tchi = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 32)
+        let tcnt = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 40)
+        let noff = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 48)
+        let nclo = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 56)
+        let nchi = disk.cache.get_u64_le(cslot, storage.GRID_BLOCK_HEADER_SIZE + 64)
+        if is_first {
+            dir.total_blocks = total
+            let cap_p = total / storage.DIR_ENTRIES_PER_PAGE + 1
+            if cap_p > 0 {
+                dir.page_offsets = Vec.with_cap(cap_p)
+                dir.page_clo = Vec.with_cap(cap_p)
+                dir.page_chi = Vec.with_cap(cap_p)
+                dir.page_min_ts = Vec.with_cap(cap_p)
+                dir.page_max_ts = Vec.with_cap(cap_p)
+            }
+        }
+        for i in 0..cnt {
+            let eo = storage.GRID_BLOCK_HEADER_SIZE + 72 + i * 40
+            dir.page_offsets.push(disk.cache.get_u64_le(cslot, eo))
+            dir.page_clo.push(disk.cache.get_u64_le(cslot, eo + 8))
+            dir.page_chi.push(disk.cache.get_u64_le(cslot, eo + 16))
+            dir.page_min_ts.push(disk.cache.get_u64_le(cslot, eo + 24))
+            dir.page_max_ts.push(disk.cache.get_u64_le(cslot, eo + 32))
+        }
+        if is_first {
+            if toff > 0 && tcnt > 0 {
+                let tslot = disk.try_ensure_grid_block(toff, tclo, tchi)
+                if tslot < 0 { return (false, 0, 0, 0) }
+                for j in 0..tcnt {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + j * storage.DIR_ENTRY_SIZE
+                    dir.tail_offsets.push(disk.cache.get_u64_le(tslot, eo))
+                    dir.tail_clo.push(disk.cache.get_u64_le(tslot, eo + 8))
+                    dir.tail_chi.push(disk.cache.get_u64_le(tslot, eo + 16))
+                    dir.tail_min_ts.push(disk.cache.get_u64_le(tslot, eo + 24))
+                    dir.tail_max_ts.push(disk.cache.get_u64_le(tslot, eo + 32))
+                    dir.tail_counts.push(disk.cache.get_u64_le(tslot, eo + 40))
+                }
+                dir.tail_disk_off = toff
+                dir.tail_disk_clo = tclo
+                dir.tail_disk_chi = tchi
+            }
+        }
+        (true, noff, nclo, nchi)
+    }
+
+    fn load_dir_pages_block(inout disk: storage.DiskStorage, blk_off: Int, blk_clo: Int, blk_chi: Int,
+                            inout dir: storage.PagedBlockDir, prev_blocks: Vec[Int]) -> Bool {
+        dir.clear()
+        let mut cur_off = blk_off
+        let mut cur_clo = blk_clo
+        let mut cur_chi = blk_chi
+        let mut first = true
+        while cur_off > 0 {
+            let (ok_s, noff, nclo, nchi) = StateMachine.load_dir_chain_step(
+                inout disk, cur_off, cur_clo, cur_chi, first, inout dir, prev_blocks
+            )
+            if !ok_s { return false }
+            first = false
+            cur_off = noff; cur_clo = nclo; cur_chi = nchi
+        }
+        true
+    }
+
+    // Strictly bounded incremental Phase 5 manifest staging (<= 32 Grid blocks or <= 16,384 vector
+    // entries per lock slice across prev_ckpt_blocks, dir chains, exp_blocks, LSM chains, and Manifest!).
+    fn step_stage_checkpoint_manifest(mut self, inout disk: storage.DiskStorage,
+                                      sessions: protocol.ClientSessions, sync_all: Bool) -> Bool {
+        let tmp = disk.aux_slab
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        while self.ckpt_mstage != 8 {
+            if self.ckpt_mstage == 0 {
+                let pn = self.prev_ckpt_blocks.len()
+                let end_i = if sync_all || (pn - self.ckpt_mcur) <= 16384 { pn } else { self.ckpt_mcur + 16384 }
+                for i in self.ckpt_mcur..end_i {
+                    disk.defer_free_block(self.prev_ckpt_blocks[i])
+                }
+                self.ckpt_mcur = end_i
+                if self.ckpt_mcur < pn { return false }
+                self.prev_ckpt_blocks.clear()
+                let (at_o, at_1, at_2) = self.accts.flush_dirty_pages(inout disk)
+                let (xt_o, xt_1, xt_2) = disk.persist_dir_tail(true)
+                let (et_o, et_1, et_2) = disk.persist_dir_tail(false)
+                self.ckpt_a_toff = at_o; self.ckpt_a_tclo = at_1; self.ckpt_a_tchi = at_2
+                self.ckpt_tx_toff = xt_o; self.ckpt_tx_tclo = xt_1; self.ckpt_tx_tchi = xt_2
+                self.ckpt_ev_toff = et_o; self.ckpt_ev_tclo = et_1; self.ckpt_ev_tchi = et_2
+                self.ckpt_mstage = 1
+                self.ckpt_mcur = -1
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 1 {
+                let (done, nci, ho, h1, h2) = StateMachine.step_write_dir_chain(
+                    tmp, inout disk, self.accts.page_dir,
+                    self.ckpt_a_toff, self.ckpt_a_tclo, self.ckpt_a_tchi,
+                    self.prev_ckpt_blocks, self.ckpt_mcur,
+                    self.ckpt_ch_off, self.ckpt_ch_clo, self.ckpt_ch_chi, sync_all
+                )
+                self.ckpt_mcur = nci; self.ckpt_ch_off = ho; self.ckpt_ch_clo = h1; self.ckpt_ch_chi = h2
+                if !done { return false }
+                self.ckpt_a_dir_off = ho; self.ckpt_a_dir_clo = h1; self.ckpt_a_dir_chi = h2
+                self.ckpt_mstage = 2; self.ckpt_mcur = -1
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 2 {
+                let (done, nci, ho, h1, h2) = StateMachine.step_write_dir_chain(
+                    tmp, inout disk, disk.transfer_dir,
+                    self.ckpt_tx_toff, self.ckpt_tx_tclo, self.ckpt_tx_tchi,
+                    self.prev_ckpt_blocks, self.ckpt_mcur,
+                    self.ckpt_ch_off, self.ckpt_ch_clo, self.ckpt_ch_chi, sync_all
+                )
+                self.ckpt_mcur = nci; self.ckpt_ch_off = ho; self.ckpt_ch_clo = h1; self.ckpt_ch_chi = h2
+                if !done { return false }
+                self.ckpt_tx_dir_off = ho; self.ckpt_tx_dir_clo = h1; self.ckpt_tx_dir_chi = h2
+                self.ckpt_mstage = 3; self.ckpt_mcur = -1
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 3 {
+                let (done, nci, ho, h1, h2) = StateMachine.step_write_dir_chain(
+                    tmp, inout disk, disk.event_dir,
+                    self.ckpt_ev_toff, self.ckpt_ev_tclo, self.ckpt_ev_tchi,
+                    self.prev_ckpt_blocks, self.ckpt_mcur,
+                    self.ckpt_ch_off, self.ckpt_ch_clo, self.ckpt_ch_chi, sync_all
+                )
+                self.ckpt_mcur = nci; self.ckpt_ch_off = ho; self.ckpt_ch_clo = h1; self.ckpt_ch_chi = h2
+                if !done { return false }
+                self.ckpt_ev_dir_off = ho; self.ckpt_ev_dir_clo = h1; self.ckpt_ev_dir_chi = h2
+                self.ckpt_mstage = 4; self.ckpt_mcur = 0
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 4 {
+                if self.ckpt_mcur == 0 {
+                    // Active partial tx/ev blocks + sessions (3 O(1) Grid blocks!)
+                    let mut tx_act_off = 0; let mut tx_act_clo = 0; let mut tx_act_chi = 0
+                    let mut tx_act_hlo = 0; let mut tx_act_hhi = 0
+                    if self.tx_active_count > 0 {
+                        let used_tx = storage.GRID_BLOCK_HEADER_SIZE + self.tx_active_count * types.SIZE_TRANSFER
+                        if used_tx < storage.GRID_BLOCK_SIZE {
+                            self.tx_active.zero(used_tx, storage.GRID_BLOCK_SIZE - used_tx)
+                        }
+                        let (hl, hh) = storage.content_hash_grid_block(
+                            self.tx_active, storage.BLOCK_KIND_TRANSFERS, self.tx_active_first_seq,
+                            self.tx_active_count, self.tx_active_min_ts, self.tx_active_max_ts
+                        )
+                        tx_act_hlo = hl; tx_act_hhi = hh
+                        let (doff, clo, chi) = disk.write_grid_block(
+                            storage.BLOCK_KIND_TRANSFERS, self.tx_active_first_seq,
+                            self.tx_active_count, self.tx_active_min_ts, self.tx_active_max_ts, self.tx_active
+                        )
+                        tx_act_off = doff; tx_act_clo = clo; tx_act_chi = chi
+                        self.prev_ckpt_blocks.push(doff)
+                    }
+                    let mut ev_act_off = 0; let mut ev_act_clo = 0; let mut ev_act_chi = 0
+                    let mut ev_act_hlo = 0; let mut ev_act_hhi = 0
+                    if self.ev_active_count > 0 {
+                        let used_ev = storage.GRID_BLOCK_HEADER_SIZE + self.ev_active_count * storage.EVENT_RECORD_SIZE
+                        if used_ev < storage.GRID_BLOCK_SIZE {
+                            self.ev_active.zero(used_ev, storage.GRID_BLOCK_SIZE - used_ev)
+                        }
+                        let (hl, hh) = storage.content_hash_grid_block(
+                            self.ev_active, storage.BLOCK_KIND_EVENTS, self.ev_active_first_seq,
+                            self.ev_active_count, self.ev_active_min_ts, self.ev_active_max_ts
+                        )
+                        ev_act_hlo = hl; ev_act_hhi = hh
+                        let (doff, clo, chi) = disk.write_grid_block(
+                            storage.BLOCK_KIND_EVENTS, self.ev_active_first_seq,
+                            self.ev_active_count, self.ev_active_min_ts, self.ev_active_max_ts, self.ev_active
+                        )
+                        ev_act_off = doff; ev_act_clo = clo; ev_act_chi = chi
+                        self.prev_ckpt_blocks.push(doff)
+                    }
+                    tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                    for ci in 0..types.CLIENTS_MAX {
+                        let off = storage.GRID_BLOCK_HEADER_SIZE + ci * 128
+                        tmp.set_u64_le(off, sessions.active[ci])
+                        tmp.set_u64_le(off + 8, sessions.client_lo[ci])
+                        tmp.set_u64_le(off + 16, sessions.client_hi[ci])
+                        tmp.set_u64_le(off + 24, sessions.session[ci])
+                        tmp.set_u64_le(off + 32, sessions.request[ci])
+                        tmp.set_u64_le(off + 40, sessions.reply_ctx_lo[ci])
+                        tmp.set_u64_le(off + 48, sessions.reply_ctx_hi[ci])
+                        tmp.set_u64_le(off + 56, sessions.reply_size[ci])
+                        tmp.set_u64_le(off + 64, sessions.reply_op[ci])
+                        tmp.set_u64_le(off + 72, sessions.release[ci])
+                        tmp.set_u64_le(off + 80, sessions.req_csum_lo[ci])
+                        tmp.set_u64_le(off + 88, sessions.req_csum_hi[ci])
+                        tmp.set_u64_le(off + 96, sessions.reply_csum_lo[ci])
+                        tmp.set_u64_le(off + 104, sessions.reply_csum_hi[ci])
+                    }
+                    let (sess_log_lo, sess_log_hi) = tmp.aegis128l(storage.GRID_BLOCK_HEADER_SIZE, types.CLIENTS_MAX * 128)
+                    let (sess_off, sess_clo, sess_chi) = disk.write_grid_block(storage.BLOCK_KIND_SESSIONS, 0, types.CLIENTS_MAX, 0, 0, tmp)
+                    self.prev_ckpt_blocks.push(sess_off)
+                    self.ckpt_tx_act_off = tx_act_off; self.ckpt_tx_act_clo = tx_act_clo; self.ckpt_tx_act_chi = tx_act_chi
+                    self.ckpt_ev_act_off = ev_act_off; self.ckpt_ev_act_clo = ev_act_clo; self.ckpt_ev_act_chi = ev_act_chi
+                    self.ckpt_sess_off = sess_off; self.ckpt_sess_clo = sess_clo; self.ckpt_sess_chi = sess_chi
+                    self.ckpt_tx_act_hlo = tx_act_hlo; self.ckpt_tx_act_hhi = tx_act_hhi
+                    self.ckpt_ev_act_hlo = ev_act_hlo; self.ckpt_ev_act_hhi = ev_act_hhi
+                    self.ckpt_sess_log_lo = sess_log_lo; self.ckpt_sess_log_hi = sess_log_hi
+                }
+                let en = self.ckpt_exp_blocks.len()
+                let end_eb = if sync_all || (en - self.ckpt_mcur) <= 16384 { en } else { self.ckpt_mcur + 16384 }
+                for eb in self.ckpt_mcur..end_eb {
+                    self.prev_ckpt_blocks.push(self.ckpt_exp_blocks[eb])
+                }
+                self.ckpt_mcur = end_eb
+                if self.ckpt_mcur < en { return false }
+                self.ckpt_exp_blocks.clear()
+                self.ckpt_lsm_hlo = 0; self.ckpt_lsm_hhi = 0
+                self.ckpt_m_tids.clear(); self.ckpt_m_runs.clear()
+                self.ckpt_col_tree = 0; self.ckpt_col_idx = 0
+                self.ckpt_mstage = 50
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 50 {
+                // Bounded run descriptor collection for lsm1 (<= 1,024 runs/slice!)
+                let mut copied = 0
+                while self.ckpt_col_tree < 4 && (sync_all || copied < 1024) {
+                    let rem = if sync_all { 0 } else { 1024 - copied }
+                    let tid = self.ckpt_col_tree
+                    let before = self.ckpt_col_idx
+                    let (after, tlen) = if tid == 0 {
+                        (self.pm_acct_id.collect_runs_slice(0, before, rem, self.ckpt_m_tids, self.ckpt_m_runs), self.pm_acct_id.runs.len())
+                    } else if tid == 1 {
+                        (self.pm_acct_ts.collect_runs_slice(1, before, rem, self.ckpt_m_tids, self.ckpt_m_runs), self.pm_acct_ts.runs.len())
+                    } else if tid == 2 {
+                        (self.pm_tx_id.collect_runs_slice(2, before, rem, self.ckpt_m_tids, self.ckpt_m_runs), self.pm_tx_id.runs.len())
+                    } else {
+                        (self.pm_pending.collect_runs_slice(3, before, rem, self.ckpt_m_tids, self.ckpt_m_runs), self.pm_pending.runs.len())
+                    }
+                    copied += (after - before)
+                    if after >= tlen {
+                        self.ckpt_col_tree += 1
+                        self.ckpt_col_idx = 0
+                    } else {
+                        self.ckpt_col_idx = after
+                    }
+                }
+                if self.ckpt_col_tree < 4 { return false }
+                self.ckpt_mstage = 5
+                self.ckpt_mcur = self.ckpt_m_runs.len()
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all && copied >= 1024 { return false }
+            } else if self.ckpt_mstage == 5 {
+                // Bounded incremental lsm1 MapRun descriptor chain + run content hashing (<= 32 blocks/slice!)
+                let per_blk = 107
+                let total = self.ckpt_m_runs.len()
+                if total == 0 {
+                    tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                    let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, 1, 0, 0, 0, tmp)
+                    self.prev_ckpt_blocks.push(bo)
+                    self.ckpt_lsm1_off = bo; self.ckpt_lsm1_clo = bc1; self.ckpt_lsm1_chi = bc2
+                } else {
+                    let mut pos = self.ckpt_mcur
+                    let mut blks = 0
+                    while pos > 0 && (sync_all || blks < 32) {
+                        let start = if pos > per_blk { pos - per_blk } else { 0 }
+                        let cnt = pos - start
+                        tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                        tmp.set_u64_le(b, self.ckpt_ch_off)
+                        tmp.set_u64_le(b + 8, self.ckpt_ch_clo)
+                        tmp.set_u64_le(b + 16, self.ckpt_ch_chi)
+                        for j in 0..cnt {
+                            let r = self.ckpt_m_runs[start + j]
+                            let eo = b + 24 + j * 152
+                            tmp.set_u64_le(eo, self.ckpt_m_tids[start + j])
+                            tmp.set_u64_le(eo + 8, r.tier)
+                            tmp.set_u64_le(eo + 16, r.entry_count)
+                            tmp.set_u64_le(eo + 24, r.data_blocks)
+                            tmp.set_u64_le(eo + 32, r.min_hi)
+                            tmp.set_u64_le(eo + 40, r.min_lo)
+                            tmp.set_u64_le(eo + 48, r.max_hi)
+                            tmp.set_u64_le(eo + 56, r.max_lo)
+                            tmp.set_u64_le(eo + 64, r.idx_levels)
+                            tmp.set_u64_le(eo + 72, r.idx_off)
+                            tmp.set_u64_le(eo + 80, r.idx_clo)
+                            tmp.set_u64_le(eo + 88, r.idx_chi)
+                            tmp.set_u64_le(eo + 96, r.idx_count)
+                            tmp.set_u64_le(eo + 104, r.bloom_off)
+                            tmp.set_u64_le(eo + 112, r.bloom_clo)
+                            tmp.set_u64_le(eo + 120, r.bloom_chi)
+                            tmp.set_u64_le(eo + 128, r.bloom_blocks)
+                            tmp.set_u64_le(eo + 136, r.content_lo)
+                            tmp.set_u64_le(eo + 144, r.content_hi)
+                        }
+                        let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, 1, cnt, 0, 0, tmp)
+                        self.prev_ckpt_blocks.push(bo)
+                        self.ckpt_ch_off = bo; self.ckpt_ch_clo = bc1; self.ckpt_ch_chi = bc2
+                        for j in 0..cnt {
+                            let ri = start + j
+                            let r = self.ckpt_m_runs[ri]
+                            tmp.set_u64_le(0, 1); tmp.set_u64_le(8, self.ckpt_m_tids[ri]); tmp.set_u64_le(16, ri)
+                            tmp.set_u64_le(24, r.tier); tmp.set_u64_le(32, r.entry_count); tmp.set_u64_le(40, r.data_blocks)
+                            tmp.set_u64_le(48, r.min_hi); tmp.set_u64_le(56, r.min_lo)
+                            tmp.set_u64_le(64, r.max_hi); tmp.set_u64_le(72, r.max_lo)
+                            tmp.set_u64_le(80, r.content_lo); tmp.set_u64_le(88, r.content_hi)
+                            let (rh1, rh2) = tmp.aegis128l(0, 96)
+                            self.ckpt_lsm_hlo = self.ckpt_lsm_hlo ^ rh1; self.ckpt_lsm_hhi = self.ckpt_lsm_hhi ^ rh2
+                        }
+                        pos = start
+                        blks += 1
+                    }
+                    self.ckpt_mcur = pos
+                    if pos > 0 { return false }
+                    self.ckpt_lsm1_off = self.ckpt_ch_off; self.ckpt_lsm1_clo = self.ckpt_ch_clo; self.ckpt_lsm1_chi = self.ckpt_ch_chi
+                }
+                self.ckpt_m_tids.clear(); self.ckpt_m_runs.clear()
+                self.ckpt_i_tids.clear(); self.ckpt_i_runs.clear()
+                self.ckpt_col_tree = 0; self.ckpt_col_idx = 0
+                self.ckpt_mstage = 60
+                if !sync_all { return false }
+            } else if self.ckpt_mstage == 60 {
+                // Bounded run descriptor collection for lsm2 (<= 1,024 runs/slice!)
+                let mut copied = 0
+                while self.ckpt_col_tree < 7 && (sync_all || copied < 1024) {
+                    let rem = if sync_all { 0 } else { 1024 - copied }
+                    let tid = self.ckpt_col_tree
+                    let before = self.ckpt_col_idx
+                    let (after, tlen) = if tid == 0 {
+                        (self.si_tx_acct.collect_runs_slice(0, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_acct.runs.len())
+                    } else if tid == 1 {
+                        (self.si_ev_acct.collect_runs_slice(1, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_ev_acct.runs.len())
+                    } else if tid == 2 {
+                        (self.si_tx_ud128.collect_runs_slice(2, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_ud128.runs.len())
+                    } else if tid == 3 {
+                        (self.si_tx_ud64.collect_runs_slice(3, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_ud64.runs.len())
+                    } else if tid == 4 {
+                        (self.si_tx_ud32.collect_runs_slice(4, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_ud32.runs.len())
+                    } else if tid == 5 {
+                        (self.si_tx_ledger.collect_runs_slice(5, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_ledger.runs.len())
+                    } else {
+                        (self.si_tx_code.collect_runs_slice(6, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_tx_code.runs.len())
+                    }
+                    copied += (after - before)
+                    if after >= tlen {
+                        self.ckpt_col_tree += 1
+                        self.ckpt_col_idx = 0
+                    } else {
+                        self.ckpt_col_idx = after
+                    }
+                }
+                if self.ckpt_col_tree < 7 { return false }
+                self.ckpt_mstage = 6
+                self.ckpt_mcur = self.ckpt_i_runs.len()
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all && copied >= 1024 { return false }
+            } else if self.ckpt_mstage == 70 {
+                // Bounded run descriptor collection for lsm3 (<= 1,024 runs/slice!)
+                let mut copied = 0
+                while self.ckpt_col_tree < 5 && (sync_all || copied < 1024) {
+                    let rem = if sync_all { 0 } else { 1024 - copied }
+                    let tid = self.ckpt_col_tree
+                    let before = self.ckpt_col_idx
+                    let (after, tlen) = if tid == 0 {
+                        (self.si_a_ud128.collect_runs_slice(0, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_a_ud128.runs.len())
+                    } else if tid == 1 {
+                        (self.si_a_ud64.collect_runs_slice(1, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_a_ud64.runs.len())
+                    } else if tid == 2 {
+                        (self.si_a_ud32.collect_runs_slice(2, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_a_ud32.runs.len())
+                    } else if tid == 3 {
+                        (self.si_a_ledger.collect_runs_slice(3, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_a_ledger.runs.len())
+                    } else {
+                        (self.si_a_code.collect_runs_slice(4, before, rem, self.ckpt_i_tids, self.ckpt_i_runs), self.si_a_code.runs.len())
+                    }
+                    copied += (after - before)
+                    if after >= tlen {
+                        self.ckpt_col_tree += 1
+                        self.ckpt_col_idx = 0
+                    } else {
+                        self.ckpt_col_idx = after
+                    }
+                }
+                if self.ckpt_col_tree < 5 { return false }
+                self.ckpt_mstage = 7
+                self.ckpt_mcur = self.ckpt_i_runs.len()
+                self.ckpt_ch_off = 0; self.ckpt_ch_clo = 0; self.ckpt_ch_chi = 0
+                if !sync_all && copied >= 1024 { return false }
+            } else if self.ckpt_mstage == 6 || self.ckpt_mstage == 7 {
+                // Bounded incremental lsm2 (stage 6) / lsm3 (stage 7) IdxRun descriptor chain + hashing!
+                let grp = if self.ckpt_mstage == 6 { 2 } else { 3 }
+                let per_blk = 135
+                let total = self.ckpt_i_runs.len()
+                if total == 0 {
+                    tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                    let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, grp, 0, 0, 0, tmp)
+                    self.prev_ckpt_blocks.push(bo)
+                    self.ckpt_ch_off = bo; self.ckpt_ch_clo = bc1; self.ckpt_ch_chi = bc2
+                } else {
+                    let mut pos = self.ckpt_mcur
+                    let mut blks = 0
+                    while pos > 0 && (sync_all || blks < 32) {
+                        let start = if pos > per_blk { pos - per_blk } else { 0 }
+                        let cnt = pos - start
+                        tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                        tmp.set_u64_le(b, self.ckpt_ch_off)
+                        tmp.set_u64_le(b + 8, self.ckpt_ch_clo)
+                        tmp.set_u64_le(b + 16, self.ckpt_ch_chi)
+                        for j in 0..cnt {
+                            let r = self.ckpt_i_runs[start + j]
+                            let eo = b + 24 + j * 120
+                            tmp.set_u64_le(eo, self.ckpt_i_tids[start + j])
+                            tmp.set_u64_le(eo + 8, r.tier)
+                            tmp.set_u64_le(eo + 16, r.entry_count)
+                            tmp.set_u64_le(eo + 24, r.data_blocks)
+                            tmp.set_u64_le(eo + 32, r.min_key)
+                            tmp.set_u64_le(eo + 40, r.min_ts)
+                            tmp.set_u64_le(eo + 48, r.max_key)
+                            tmp.set_u64_le(eo + 56, r.max_ts)
+                            tmp.set_u64_le(eo + 64, r.idx_levels)
+                            tmp.set_u64_le(eo + 72, r.idx_off)
+                            tmp.set_u64_le(eo + 80, r.idx_clo)
+                            tmp.set_u64_le(eo + 88, r.idx_chi)
+                            tmp.set_u64_le(eo + 96, r.idx_count)
+                            tmp.set_u64_le(eo + 104, r.content_lo)
+                            tmp.set_u64_le(eo + 112, r.content_hi)
+                        }
+                        let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_MANIFEST, grp, cnt, 0, 0, tmp)
+                        self.prev_ckpt_blocks.push(bo)
+                        self.ckpt_ch_off = bo; self.ckpt_ch_clo = bc1; self.ckpt_ch_chi = bc2
+                        for j in 0..cnt {
+                            let ri = start + j
+                            let r = self.ckpt_i_runs[ri]
+                            tmp.set_u64_le(0, grp); tmp.set_u64_le(8, self.ckpt_i_tids[ri]); tmp.set_u64_le(16, ri)
+                            tmp.set_u64_le(24, r.tier); tmp.set_u64_le(32, r.entry_count); tmp.set_u64_le(40, r.data_blocks)
+                            tmp.set_u64_le(48, r.min_key); tmp.set_u64_le(56, r.min_ts)
+                            tmp.set_u64_le(64, r.max_key); tmp.set_u64_le(72, r.max_ts)
+                            tmp.set_u64_le(80, r.content_lo); tmp.set_u64_le(88, r.content_hi)
+                            let (rh1, rh2) = tmp.aegis128l(0, 96)
+                            self.ckpt_lsm_hlo = self.ckpt_lsm_hlo ^ rh1; self.ckpt_lsm_hhi = self.ckpt_lsm_hhi ^ rh2
+                        }
+                        pos = start
+                        blks += 1
+                    }
+                    self.ckpt_mcur = pos
+                    if pos > 0 { return false }
+                }
+                self.ckpt_i_tids.clear(); self.ckpt_i_runs.clear()
+                if self.ckpt_mstage == 6 {
+                    self.ckpt_lsm2_off = self.ckpt_ch_off; self.ckpt_lsm2_clo = self.ckpt_ch_clo; self.ckpt_lsm2_chi = self.ckpt_ch_chi
+                    self.ckpt_col_tree = 0; self.ckpt_col_idx = 0
+                    self.ckpt_mstage = 70
+                    if !sync_all { return false }
+                } else {
+                    self.ckpt_lsm3_off = self.ckpt_ch_off; self.ckpt_lsm3_clo = self.ckpt_ch_clo; self.ckpt_lsm3_chi = self.ckpt_ch_chi
+                    // Write Root Manifest Block (single 16 KiB block!)
+                    tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                    tmp.set_u64_le(b, MANIFEST_MAGIC)
+                    tmp.set_u64_le(b + 8, self.last_account_ts)
+                    tmp.set_u64_le(b + 16, self.last_transfer_ts)
+                    tmp.set_u64_le(b + 24, self.last_event_ts)
+                    tmp.set_u64_le(b + 32, self.accts.account_count)
+                    tmp.set_u64_le(b + 40, self.transfer_count)
+                    tmp.set_u64_le(b + 48, self.event_count)
+                    tmp.set_u64_le(b + 56, self.pending_active_count)
+                    tmp.set_u64_le(b + 64, self.ckpt_a_dir_off); tmp.set_u64_le(b + 72, self.ckpt_a_dir_clo); tmp.set_u64_le(b + 80, self.ckpt_a_dir_chi)
+                    tmp.set_u64_le(b + 88, self.ckpt_tx_dir_off); tmp.set_u64_le(b + 96, self.ckpt_tx_dir_clo); tmp.set_u64_le(b + 104, self.ckpt_tx_dir_chi)
+                    tmp.set_u64_le(b + 112, self.ckpt_ev_dir_off); tmp.set_u64_le(b + 120, self.ckpt_ev_dir_clo); tmp.set_u64_le(b + 128, self.ckpt_ev_dir_chi)
+                    tmp.set_u64_le(b + 136, self.ckpt_tx_act_off); tmp.set_u64_le(b + 144, self.ckpt_tx_act_clo); tmp.set_u64_le(b + 152, self.ckpt_tx_act_chi)
+                    tmp.set_u64_le(b + 160, self.tx_active_count)
+                    tmp.set_u64_le(b + 168, self.ckpt_ev_act_off); tmp.set_u64_le(b + 176, self.ckpt_ev_act_clo); tmp.set_u64_le(b + 184, self.ckpt_ev_act_chi)
+                    tmp.set_u64_le(b + 192, self.ev_active_count)
+                    tmp.set_u64_le(b + 200, self.ckpt_sess_off); tmp.set_u64_le(b + 208, self.ckpt_sess_clo); tmp.set_u64_le(b + 216, self.ckpt_sess_chi)
+                    tmp.set_u64_le(b + 224, self.ckpt_exp_head_off); tmp.set_u64_le(b + 232, self.ckpt_exp_head_clo); tmp.set_u64_le(b + 240, self.ckpt_exp_head_chi)
+                    tmp.set_u64_le(b + 248, self.ckpt_lsm1_off); tmp.set_u64_le(b + 256, self.ckpt_lsm1_clo); tmp.set_u64_le(b + 264, self.ckpt_lsm1_chi)
+                    tmp.set_u64_le(b + 272, self.ckpt_lsm2_off); tmp.set_u64_le(b + 280, self.ckpt_lsm2_clo); tmp.set_u64_le(b + 288, self.ckpt_lsm2_chi)
+                    tmp.set_u64_le(b + 296, self.ckpt_lsm3_off); tmp.set_u64_le(b + 304, self.ckpt_lsm3_clo); tmp.set_u64_le(b + 312, self.ckpt_lsm3_chi)
+                    tmp.set_u64_le(b + 320, self.accts.content_hash_lo)
+                    tmp.set_u64_le(b + 328, self.accts.content_hash_hi)
+                    tmp.set_u64_le(b + 336, self.tx_blocks_hash_lo)
+                    tmp.set_u64_le(b + 344, self.tx_blocks_hash_hi)
+                    tmp.set_u64_le(b + 352, self.ev_blocks_hash_lo)
+                    tmp.set_u64_le(b + 360, self.ev_blocks_hash_hi)
+                    let (m_off, m_clo, m_chi) = disk.write_grid_block(
+                        storage.BLOCK_KIND_MANIFEST, self.prev_ckpt_blocks.len() + 1, 1,
+                        self.commit_timestamp, self.commit_timestamp, tmp
+                    )
+                    self.prev_ckpt_blocks.push(m_off)
+                    self.ckpt_m_off = m_off; self.ckpt_m_clo = m_clo; self.ckpt_m_chi = m_chi
+                    self.ckpt_mstage = 8
+                }
+            }
+        }
+        true
+    }
+
+    // Strictly O(1) final checkpoint commit: caller (`maybe_checkpoint`) has already completed
+    // `step_checkpoint_prepare` (`ckpt_phase == 7`)! Computes 216-byte content-authenticating
+    // `checkpoint_id` and commits the 4-copy SuperBlock quorum with O(1) double-buffer flip!
+    pub fn write_checkpoint(mut self, inout disk: storage.DiskStorage,
+                            view: Int, log_view: Int, commit_op: Int,
+                            commit_checksum: u128.U128) -> u128.U128 {
+        let (fl_off, fl_clo, fl_chi) = disk.staged_free_list_head()
+        let tmp = disk.aux_slab
+        tmp.zero(0, 256)
+        tmp.set_u64_le(0, commit_op)
+        tmp.set_u64_le(8, commit_checksum.lo)
+        tmp.set_u64_le(16, commit_checksum.hi)
+        tmp.set_u64_le(24, disk.sb.checkpoint_id.lo)
+        tmp.set_u64_le(32, disk.sb.checkpoint_id.hi)
+        tmp.set_u64_le(40, self.commit_timestamp)
+        tmp.set_u64_le(48, self.last_account_ts)
+        tmp.set_u64_le(56, self.last_transfer_ts)
+        tmp.set_u64_le(64, self.last_event_ts)
+        tmp.set_u64_le(72, self.accts.account_count)
+        tmp.set_u64_le(80, self.transfer_count)
+        tmp.set_u64_le(88, self.event_count)
+        tmp.set_u64_le(96, self.pending_active_count)
+        tmp.set_u64_le(104, self.ckpt_sess_log_lo)
+        tmp.set_u64_le(112, self.ckpt_sess_log_hi)
+        tmp.set_u64_le(120, self.tx_active_count)
+        tmp.set_u64_le(128, self.ev_active_count)
+        tmp.set_u64_le(136, self.accts.content_hash_lo)
+        tmp.set_u64_le(144, self.accts.content_hash_hi)
+        tmp.set_u64_le(152, self.tx_blocks_hash_lo ^ self.ckpt_tx_act_hlo)
+        tmp.set_u64_le(160, self.tx_blocks_hash_hi ^ self.ckpt_tx_act_hhi)
+        tmp.set_u64_le(168, self.ev_blocks_hash_lo ^ self.ckpt_ev_act_hlo)
+        tmp.set_u64_le(176, self.ev_blocks_hash_hi ^ self.ckpt_ev_act_hhi)
+        tmp.set_u64_le(184, self.ckpt_exp_hlo)
+        tmp.set_u64_le(192, self.ckpt_exp_hhi)
+        tmp.set_u64_le(200, self.ckpt_lsm_hlo)
+        tmp.set_u64_le(208, self.ckpt_lsm_hhi)
+        let (cid_lo, cid_hi) = tmp.aegis128l(0, 216)
+        let ckpt_id = u128.U128 { lo: cid_lo, hi: cid_hi }
+        let mut next_sb = disk.sb
+        next_sb.view = view
+        next_sb.log_view = log_view
+        // P0-2 FIX: Preserve existing recovery fence (`disk.sb.sync_needed`) instead of unconditionally clearing it!
+        next_sb.sync_needed = disk.sb.sync_needed
+        next_sb.commit_min = commit_op
+        next_sb.commit_max = commit_op
+        next_sb.checkpoint_op = commit_op
+        next_sb.checkpoint_id = ckpt_id
+        next_sb.manifest_offset = self.ckpt_m_off
+        next_sb.manifest_csum_lo = self.ckpt_m_clo
+        next_sb.manifest_csum_hi = self.ckpt_m_chi
+        next_sb.free_list_offset = fl_off
+        next_sb.free_list_csum_lo = fl_clo
+        next_sb.free_list_csum_hi = fl_chi
+        next_sb.grid_cursor = disk.grid_cursor()
+        next_sb.commit_timestamp = self.commit_timestamp
+        next_sb.account_count = self.accts.account_count
+        next_sb.transfer_count = self.transfer_count
+        next_sb.event_count = self.event_count
+        next_sb.pending_count = self.pending_active_count
+        next_sb.parent_checksum = commit_checksum
+        if !disk.commit_superblock(next_sb, true) {
+            storage.fatal("fatal: checkpoint 3/4 SuperBlock quorum commit failed")
+        }
+        self.ckpt_active = false
+        self.ckpt_phase = 0
+        self.ckpt_cursor = 0
+        self.ckpt_live_ts.clear()
+        self.ckpt_live_seq.clear()
+        self.ckpt_live_orig.clear()
+        self.ckpt_exp_blocks.clear()
+        self.ckpt_exp_head_off = 0
+        self.ckpt_exp_head_clo = 0
+        self.ckpt_exp_head_chi = 0
+        self.ckpt_exp_hlo = 0
+        self.ckpt_exp_hhi = 0
+        // P1-5 FIX: Fixed metadata & persisted directory tails use dedicated persistent
+        // `disk.fixed_meta_cursor` (NEVER reset or skipped at checkpoint!). Only re-anchor the
+        // 8 variable-length metadata chain scrubber at the new checkpoint!
+        self.meta_scrub_stage = (self.meta_scrub_stage + 1) % 8
+        self.meta_scrub_off = -1
+        ckpt_id
+    }
+
+    // Abort an in-progress multi-slice checkpoint preparation (e.g. before checkpoint state sync).
+    pub fn abort_checkpoint_prepare(mut self, inout disk: storage.DiskStorage) {
+        self.abort_lsm_compacts(inout disk)
+        disk.abort_free_list_stage()
+        self.accts.sort_stage = 0
+        self.accts.dirty_sort_tmp.clear()
+        self.accts.flush_cursor = 0
+        self.ckpt_mstage = 0
+        self.ckpt_mcur = 0
+        self.ckpt_m_tids.clear()
+        self.ckpt_m_runs.clear()
+        self.ckpt_i_tids.clear()
+        self.ckpt_i_runs.clear()
+        if !self.ckpt_active { return }
+        for i in 0..self.ckpt_exp_blocks.len() {
+            disk.defer_free_block(self.ckpt_exp_blocks[i])
+        }
+        self.ckpt_active = false
+        self.ckpt_phase = 0
+        self.ckpt_cursor = 0
+        self.ckpt_live_ts.clear()
+        self.ckpt_live_seq.clear()
+        self.ckpt_live_orig.clear()
+        self.ckpt_exp_blocks.clear()
+        self.ckpt_exp_head_off = 0
+        self.ckpt_exp_head_clo = 0
+        self.ckpt_exp_head_chi = 0
+        self.ckpt_exp_hlo = 0
+        self.ckpt_exp_hhi = 0
+    }
+
+    // P1-2 / P1-3 FIX (`replica.zig:4513`): Bounded incremental 7-phase checkpoint preparation:
+    //   Phase 0: Compact + hash expiration heap (<= 512 entries/slice)
+    //   Phase 1: Composite `(ts, seq)` Floyd min-heapify (<= 16,384 nodes/slice — P0 FIX!)
+    //   Phase 2: Persist expiration heap blocks (<= 32 blocks/slice)
+    //   Phase 3: Copy heapified entries to pre-allocated `exp_heap_*` (<= 16,384 entries/slice)
+    //   Phase 4: Flush dirty account pages in ascending `page_id` order (<= 32 pages/slice — P1-3A + P1-4 FIX!)
+    //   Phase 5: Write O(1) dir-pages-list, active tx/ev, sessions, LSM descriptors, Root Manifest
+    //   Phase 6: Incremental free-list merge-sort + merge + persistence (<= 16K/32K/32 blocks — P1-3B FIX!)
+    pub fn step_checkpoint_prepare(mut self, inout disk: storage.DiskStorage,
+                                   sessions: protocol.ClientSessions, sync_all: Bool) -> Bool {
+        if !self.ckpt_active {
+            self.ckpt_active = true
+            self.ckpt_phase = 0
+            self.ckpt_cursor = 0
+            self.ckpt_live_ts.clear()
+            self.ckpt_live_seq.clear()
+            self.ckpt_live_orig.clear()
+            self.ckpt_exp_blocks.clear()
+            self.ckpt_exp_head_off = 0
+            self.ckpt_exp_head_clo = 0
+            self.ckpt_exp_head_chi = 0
+            self.ckpt_exp_hlo = 0
+            self.ckpt_exp_hhi = 0
+        }
+        let tmp = disk.aux_slab
+        while self.ckpt_phase < 7 {
+            if self.ckpt_phase == 0 {
+                let total = self.exp_heap_ts.len()
+                let end_i = if sync_all || (total - self.ckpt_cursor) <= 64 {
+                    total
+                } else {
+                    self.ckpt_cursor + 64
+                }
+                for ei in self.ckpt_cursor..end_i {
+                    let pseq = self.exp_heap_seq[ei]
+                    let ots = self.exp_heap_orig_ts[ei]
+                    if pseq < self.transfer_count &&
+                       self.pm_pending.get(inout disk, pseq, 0) == types.TPS_PENDING {
+                        let p_chk = self.load_transfer_by_seq(inout disk, pseq)
+                        if p_chk.timestamp == ots && p_chk.timeout > 0 {
+                            let ets = self.exp_heap_ts[ei]
+                            self.ckpt_live_ts.push(ets)
+                            self.ckpt_live_seq.push(pseq)
+                            self.ckpt_live_orig.push(ots)
+                            tmp.set_u64_le(0, ets)
+                            tmp.set_u64_le(8, pseq)
+                            tmp.set_u64_le(16, ots)
+                            let (eh1, eh2) = tmp.aegis128l(0, 24)
+                            self.ckpt_exp_hlo = self.ckpt_exp_hlo ^ eh1
+                            self.ckpt_exp_hhi = self.ckpt_exp_hhi ^ eh2
+                        }
+                    }
+                }
+                self.ckpt_cursor = end_i
+                if self.ckpt_cursor < total { return false }
+                let n = self.ckpt_live_ts.len()
+                self.ckpt_phase = 1
+                self.ckpt_cursor = if n > 1 { n / 2 - 1 } else { -1 }
+                if !sync_all && total > 64 { return false }
+            } else if self.ckpt_phase == 1 {
+                // P0 FIX: Composite `(expires_at, seq)` bottom-up Floyd min-heapify matching
+                // `exp_heap_less` & cold recovery 100% identically on equal-deadline ties!
+                let n = self.ckpt_live_ts.len()
+                let mut steps = 0
+                while self.ckpt_cursor >= 0 && (sync_all || steps < 16384) {
+                    let mut idx = self.ckpt_cursor
+                    while true {
+                        let left = idx * 2 + 1
+                        if left >= n { break }
+                        let mut smallest = idx
+                        let l_ts = self.ckpt_live_ts[left]; let s_ts = self.ckpt_live_ts[smallest]
+                        if l_ts < s_ts || (l_ts == s_ts && self.ckpt_live_seq[left] < self.ckpt_live_seq[smallest]) {
+                            smallest = left
+                        }
+                        let right = left + 1
+                        if right < n {
+                            let r_ts = self.ckpt_live_ts[right]; let sm_ts = self.ckpt_live_ts[smallest]
+                            if r_ts < sm_ts || (r_ts == sm_ts && self.ckpt_live_seq[right] < self.ckpt_live_seq[smallest]) {
+                                smallest = right
+                            }
+                        }
+                        if smallest == idx { break }
+                        let t1 = self.ckpt_live_ts[idx]; self.ckpt_live_ts[idx] = self.ckpt_live_ts[smallest]; self.ckpt_live_ts[smallest] = t1
+                        let t2 = self.ckpt_live_seq[idx]; self.ckpt_live_seq[idx] = self.ckpt_live_seq[smallest]; self.ckpt_live_seq[smallest] = t2
+                        let t3 = self.ckpt_live_orig[idx]; self.ckpt_live_orig[idx] = self.ckpt_live_orig[smallest]; self.ckpt_live_orig[smallest] = t3
+                        idx = smallest
+                    }
+                    self.ckpt_cursor -= 1
+                    steps += 1
+                }
+                if self.ckpt_cursor >= 0 { return false }
+                self.ckpt_phase = 2
+                self.ckpt_cursor = n
+                if !sync_all && n > 16384 { return false }
+            } else if self.ckpt_phase == 2 {
+                // Persist `ckpt_live_*` chain in bounded 32-block slices!
+                let exp_n = self.ckpt_live_ts.len()
+                let per_blk = 679
+                let mut blks = 0
+                while self.ckpt_cursor > 0 && (sync_all || blks < 32) {
+                    let start = if self.ckpt_cursor > per_blk { self.ckpt_cursor - per_blk } else { 0 }
+                    let cnt = self.ckpt_cursor - start
+                    tmp.zero(0, storage.GRID_BLOCK_SIZE)
+                    tmp.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE, self.ckpt_exp_head_off)
+                    tmp.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 8, self.ckpt_exp_head_clo)
+                    tmp.set_u64_le(storage.GRID_BLOCK_HEADER_SIZE + 16, self.ckpt_exp_head_chi)
+                    for j in 0..cnt {
+                        let eo = storage.GRID_BLOCK_HEADER_SIZE + 24 + j * 24
+                        tmp.set_u64_le(eo, self.ckpt_live_ts[start + j])
+                        tmp.set_u64_le(eo + 8, self.ckpt_live_seq[start + j])
+                        tmp.set_u64_le(eo + 16, self.ckpt_live_orig[start + j])
+                    }
+                    let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_PENDING, start, cnt, exp_n, 0, tmp)
+                    self.ckpt_exp_blocks.push(bo)
+                    self.ckpt_exp_head_off = bo; self.ckpt_exp_head_clo = bc1; self.ckpt_exp_head_chi = bc2
+                    self.ckpt_cursor = start
+                    blks += 1
+                }
+                if self.ckpt_cursor > 0 { return false }
+                self.ckpt_phase = 3
+                self.ckpt_cursor = 0
+                if exp_n > 0 {
+                    self.exp_heap_ts = Vec.with_cap(exp_n)
+                    self.exp_heap_seq = Vec.with_cap(exp_n)
+                    self.exp_heap_orig_ts = Vec.with_cap(exp_n)
+                } else {
+                    self.exp_heap_ts.clear()
+                    self.exp_heap_seq.clear()
+                    self.exp_heap_orig_ts.clear()
+                }
+                self.min_expires_at = 0
+                if !sync_all && blks >= 32 { return false }
+            } else if self.ckpt_phase == 3 {
+                // Copy pre-heapified `ckpt_live_*` into pre-allocated `exp_heap_*` in 16,384-entry slices!
+                let exp_n = self.ckpt_live_ts.len()
+                let end_i = if sync_all || (exp_n - self.ckpt_cursor) <= 16384 {
+                    exp_n
+                } else {
+                    self.ckpt_cursor + 16384
+                }
+                for i in self.ckpt_cursor..end_i {
+                    self.exp_heap_ts.push(self.ckpt_live_ts[i])
+                    self.exp_heap_seq.push(self.ckpt_live_seq[i])
+                    self.exp_heap_orig_ts.push(self.ckpt_live_orig[i])
+                }
+                self.ckpt_cursor = end_i
+                if self.ckpt_cursor < exp_n { return false }
+                if exp_n > 0 { self.min_expires_at = self.exp_heap_ts[0] }
+                self.ckpt_phase = 4
+                if !sync_all && exp_n > 16384 { return false }
+            } else if self.ckpt_phase == 4 {
+                // P1-3A + P1-4 FIX: Flush dirty account pages in ascending `page_id` order (<= 32 pages/slice!)
+                if !self.accts.step_flush_dirty_pages(inout disk, sync_all) { return false }
+                self.ckpt_phase = 5
+                self.ckpt_mstage = 0
+                self.ckpt_mcur = 0
+                if !sync_all { return false }
+            } else if self.ckpt_phase == 5 {
+                // Strictly bounded incremental metadata & Root Manifest staging (<= 32 blocks / <= 16K items/slice!)
+                if !self.step_stage_checkpoint_manifest(inout disk, sessions, sync_all) { return false }
+                self.ckpt_phase = 6
+                if !sync_all { return false }
+            } else {
+                // P1-3B FIX: Incremental free-list merge-sort, double-buffer merge, and 32-block persistence!
+                if !disk.step_persist_free_list(sync_all) { return false }
+                self.ckpt_phase = 7
+                if !sync_all { return false }
+            }
+        }
+        true
+    }
+
+    // O(1)-RAM streaming LSM scrubber step across all 16 LSM trees (Bloom dirs/leaves, L2/L1 fences, data leaves).
+    // Returns (doff, clo, chi) for ONE block to scrub, or (0, 0, 0) if no LSM blocks exist.
+    pub fn next_lsm_scrub_block(mut self, inout disk: storage.DiskStorage) -> (Int, Int, Int) {
+        for _ in 0..32 {
+            let t = self.scrub_tree
+            let mut has_run = false
+            let mut boff = 0; let mut bclo = 0; let mut bchi = 0; let mut bblks = 0
+            let mut ilvl = 0; let mut ioff = 0; let mut iclo = 0; let mut ichi = 0; let mut icnt = 0
+            if t < 4 {
+                let runs_len = if t == 0 { self.pm_acct_id.runs.len() }
+                               else if t == 1 { self.pm_acct_ts.runs.len() }
+                               else if t == 2 { self.pm_tx_id.runs.len() }
+                               else { self.pm_pending.runs.len() }
+                if self.scrub_run < runs_len {
+                    let r = if t == 0 { self.pm_acct_id.runs[self.scrub_run] }
+                            else if t == 1 { self.pm_acct_ts.runs[self.scrub_run] }
+                            else if t == 2 { self.pm_tx_id.runs[self.scrub_run] }
+                            else { self.pm_pending.runs[self.scrub_run] }
+                    has_run = true
+                    boff = r.bloom_off; bclo = r.bloom_clo; bchi = r.bloom_chi; bblks = r.bloom_blocks
+                    ilvl = r.idx_levels; ioff = r.idx_off; iclo = r.idx_clo; ichi = r.idx_chi; icnt = r.idx_count
+                }
+            } else {
+                let runs_len = if t == 4 { self.si_tx_acct.runs.len() }
+                               else if t == 5 { self.si_ev_acct.runs.len() }
+                               else if t == 6 { self.si_tx_ud128.runs.len() }
+                               else if t == 7 { self.si_tx_ud64.runs.len() }
+                               else if t == 8 { self.si_tx_ud32.runs.len() }
+                               else if t == 9 { self.si_tx_ledger.runs.len() }
+                               else if t == 10 { self.si_tx_code.runs.len() }
+                               else if t == 11 { self.si_a_ud128.runs.len() }
+                               else if t == 12 { self.si_a_ud64.runs.len() }
+                               else if t == 13 { self.si_a_ud32.runs.len() }
+                               else if t == 14 { self.si_a_ledger.runs.len() }
+                               else { self.si_a_code.runs.len() }
+                if self.scrub_run < runs_len {
+                    let r = if t == 4 { self.si_tx_acct.runs[self.scrub_run] }
+                            else if t == 5 { self.si_ev_acct.runs[self.scrub_run] }
+                            else if t == 6 { self.si_tx_ud128.runs[self.scrub_run] }
+                            else if t == 7 { self.si_tx_ud64.runs[self.scrub_run] }
+                            else if t == 8 { self.si_tx_ud32.runs[self.scrub_run] }
+                            else if t == 9 { self.si_tx_ledger.runs[self.scrub_run] }
+                            else if t == 10 { self.si_tx_code.runs[self.scrub_run] }
+                            else if t == 11 { self.si_a_ud128.runs[self.scrub_run] }
+                            else if t == 12 { self.si_a_ud64.runs[self.scrub_run] }
+                            else if t == 13 { self.si_a_ud32.runs[self.scrub_run] }
+                            else if t == 14 { self.si_a_ledger.runs[self.scrub_run] }
+                            else { self.si_a_code.runs[self.scrub_run] }
+                    has_run = true
+                    ilvl = r.idx_levels; ioff = r.idx_off; iclo = r.idx_clo; ichi = r.idx_chi; icnt = r.idx_count
+                }
+            }
+            if !has_run {
+                self.scrub_tree = (self.scrub_tree + 1) % 16
+                self.scrub_run = 0
+                self.scrub_phase = 0
+                self.scrub_l1 = 0
+                self.scrub_l2 = 0
+                continue
+            }
+            let (doff, clo, chi, nph, nl1, nl2, done) = lsm.scrub_run_step(
+                inout disk, boff, bclo, bchi, bblks, ilvl, ioff, iclo, ichi, icnt,
+                self.scrub_phase, self.scrub_l1, self.scrub_l2
+            )
+            if done {
+                self.scrub_run += 1
+                self.scrub_phase = 0
+                self.scrub_l1 = 0
+                self.scrub_l2 = 0
+            } else {
+                self.scrub_phase = nph
+                self.scrub_l1 = nl1
+                self.scrub_l2 = nl2
+            }
+            if doff >= storage.ZONE_GRID_OFF {
+                return (doff, clo, chi)
+            }
+        }
+        (0, 0, 0)
+    }
+
+    // P1-5 FIX (`grid_scrubber.zig:105-111`): Dedicated persistent cursor (`disk.fixed_meta_cursor`)
+    // covering ALL 7 fixed O(1) metadata blocks (0=Manifest, 1=Sessions, 2=Active Tx, 3=Active Ev,
+    // 4=Account tail page, 5=Transfer tail page, 6=Event tail page) — NEVER reset or skipped on checkpoint!
+    pub fn next_fixed_meta_scrub_block(self, inout disk: storage.DiskStorage) -> (Int, Int, Int) {
+        let sb = disk.sb
+        if sb.checkpoint_op == 0 || sb.manifest_offset < storage.ZONE_GRID_OFF {
+            return (0, 0, 0)
+        }
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        for _ in 0..7 {
+            let stg = disk.fixed_meta_cursor % 7
+            disk.fixed_meta_cursor += 1
+            if stg == 0 {
+                return (sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+            }
+            if stg <= 3 {
+                let mslot = disk.try_ensure_grid_block(sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                if mslot < 0 {
+                    return (sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                }
+                let moff = if stg == 1 { b + 200 } else if stg == 2 { b + 136 } else { b + 168 }
+                let o = disk.cache.get_u64_le(mslot, moff)
+                let c1 = disk.cache.get_u64_le(mslot, moff + 8)
+                let c2 = disk.cache.get_u64_le(mslot, moff + 16)
+                if o >= storage.ZONE_GRID_OFF { return (o, c1, c2) }
+            } else {
+                // Always scrub the COMMITTED SuperBlock's directory tail pages (via Manifest -> dir head -> tail_off),
+                // NEVER mutable in-memory `tail_disk_off` which clears when a tail fills mid-epoch!
+                let mslot = disk.try_ensure_grid_block(sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                if mslot < 0 {
+                    return (sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                }
+                let doff_pos = if stg == 4 { b + 64 } else if stg == 5 { b + 88 } else { b + 112 }
+                let head_o = disk.cache.get_u64_le(mslot, doff_pos)
+                let head_1 = disk.cache.get_u64_le(mslot, doff_pos + 8)
+                let head_2 = disk.cache.get_u64_le(mslot, doff_pos + 16)
+                if head_o >= storage.ZONE_GRID_OFF {
+                    let hslot = disk.try_ensure_grid_block(head_o, head_1, head_2)
+                    if hslot < 0 { return (head_o, head_1, head_2) }
+                    let to = disk.cache.get_u64_le(hslot, b + 16)
+                    let t1 = disk.cache.get_u64_le(hslot, b + 24)
+                    let t2 = disk.cache.get_u64_le(hslot, b + 32)
+                    if to >= storage.ZONE_GRID_OFF { return (to, t1, t2) }
+                }
+            }
+        }
+        (0, 0, 0)
+    }
+
+    // O(1)-RAM streaming scrubber for the 8 variable-length checkpoint metadata chains:
+    // 0=Free-list, 1=Exp-heap, 2=a_dir, 3=tx_dir, 4=ev_dir, 5=lsm1, 6=lsm2, 7=lsm3.
+    pub fn next_meta_scrub_block(mut self, inout disk: storage.DiskStorage) -> (Int, Int, Int) {
+        let sb = disk.sb
+        if sb.checkpoint_op == 0 || sb.manifest_offset < storage.ZONE_GRID_OFF {
+            return (0, 0, 0)
+        }
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        for _ in 0..10 {
+            let stg = self.meta_scrub_stage % 8
+            if self.meta_scrub_off < 0 {
+                if stg == 0 {
+                    self.meta_scrub_off = sb.free_list_offset
+                    self.meta_scrub_clo = sb.free_list_csum_lo
+                    self.meta_scrub_chi = sb.free_list_csum_hi
+                } else {
+                    let mslot = disk.try_ensure_grid_block(sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                    if mslot < 0 {
+                        self.meta_scrub_off = -1
+                        return (sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+                    }
+                    let moff = if stg == 1 { b + 224 }
+                               else if stg == 2 { b + 64 }
+                               else if stg == 3 { b + 88 }
+                               else if stg == 4 { b + 112 }
+                               else if stg == 5 { b + 248 }
+                               else if stg == 6 { b + 272 }
+                               else { b + 296 }
+                    self.meta_scrub_off = disk.cache.get_u64_le(mslot, moff)
+                    self.meta_scrub_clo = disk.cache.get_u64_le(mslot, moff + 8)
+                    self.meta_scrub_chi = disk.cache.get_u64_le(mslot, moff + 16)
+                }
+            }
+            if self.meta_scrub_off >= storage.ZONE_GRID_OFF {
+                let o = self.meta_scrub_off; let c1 = self.meta_scrub_clo; let c2 = self.meta_scrub_chi
+                let cslot = disk.try_ensure_grid_block(o, c1, c2)
+                if cslot >= 0 {
+                    let noff_pos = if stg >= 2 && stg <= 4 { b + 48 } else { b }
+                    self.meta_scrub_off = disk.cache.get_u64_le(cslot, noff_pos)
+                    self.meta_scrub_clo = disk.cache.get_u64_le(cslot, noff_pos + 8)
+                    self.meta_scrub_chi = disk.cache.get_u64_le(cslot, noff_pos + 16)
+                } else {
+                    self.meta_scrub_off = 0
+                }
+                if self.meta_scrub_off < storage.ZONE_GRID_OFF {
+                    self.meta_scrub_stage = (stg + 1) % 8
+                    self.meta_scrub_off = -1
+                }
+                return (o, c1, c2)
+            }
+            self.meta_scrub_stage = (stg + 1) % 8
+            self.meta_scrub_off = -1
+        }
+        (0, 0, 0)
+    }
+
+    // Verify EVERY checkpointed Grid block (LSM Bloom/fence/data + Account/Transfer/Event blocks)
+    // in O(1) RAM before multi-node cold WAL replay so disk bitrot transitions cleanly to peer sync!
+    pub fn verify_all_checkpoint_blocks(self, inout disk: storage.DiskStorage) -> Bool {
+        if !self.pm_acct_id.verify_all_blocks(inout disk) { return false }
+        if !self.pm_acct_ts.verify_all_blocks(inout disk) { return false }
+        if !self.pm_tx_id.verify_all_blocks(inout disk) { return false }
+        if !self.pm_pending.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_acct.verify_all_blocks(inout disk) { return false }
+        if !self.si_ev_acct.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_ud128.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_ud64.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_ud32.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_ledger.verify_all_blocks(inout disk) { return false }
+        if !self.si_tx_code.verify_all_blocks(inout disk) { return false }
+        if !self.si_a_ud128.verify_all_blocks(inout disk) { return false }
+        if !self.si_a_ud64.verify_all_blocks(inout disk) { return false }
+        if !self.si_a_ud32.verify_all_blocks(inout disk) { return false }
+        if !self.si_a_ledger.verify_all_blocks(inout disk) { return false }
+        if !self.si_a_code.verify_all_blocks(inout disk) { return false }
+        let mut child_off: Vec[Int] = Vec.new()
+        let mut child_clo: Vec[Int] = Vec.new()
+        let mut child_chi: Vec[Int] = Vec.new()
+        for pi in 0..disk.transfer_dir.page_offsets.len() {
+            let pslot = disk.try_ensure_grid_block(
+                disk.transfer_dir.page_offsets[pi],
+                disk.transfer_dir.page_clo[pi],
+                disk.transfer_dir.page_chi[pi]
+            )
+            if pslot < 0 { return false }
+            let cnt = disk.cache.get_u32_le(pslot, 28)
+            child_off.clear(); child_clo.clear(); child_chi.clear()
+            for j in 0..cnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * storage.DIR_ENTRY_SIZE
+                child_off.push(disk.cache.get_u64_le(pslot, eo))
+                child_clo.push(disk.cache.get_u64_le(pslot, eo + 8))
+                child_chi.push(disk.cache.get_u64_le(pslot, eo + 16))
+            }
+            for j in 0..child_off.len() {
+                if child_off[j] >= storage.ZONE_GRID_OFF &&
+                   disk.try_ensure_grid_block(child_off[j], child_clo[j], child_chi[j]) < 0 {
+                    return false
+                }
+            }
+        }
+        for j in 0..disk.transfer_dir.tail_offsets.len() {
+            let doff = disk.transfer_dir.tail_offsets[j]
+            if doff >= storage.ZONE_GRID_OFF &&
+               disk.try_ensure_grid_block(doff, disk.transfer_dir.tail_clo[j], disk.transfer_dir.tail_chi[j]) < 0 {
+                return false
+            }
+        }
+        for pi in 0..disk.event_dir.page_offsets.len() {
+            let pslot = disk.try_ensure_grid_block(
+                disk.event_dir.page_offsets[pi],
+                disk.event_dir.page_clo[pi],
+                disk.event_dir.page_chi[pi]
+            )
+            if pslot < 0 { return false }
+            let cnt = disk.cache.get_u32_le(pslot, 28)
+            child_off.clear(); child_clo.clear(); child_chi.clear()
+            for j in 0..cnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * storage.DIR_ENTRY_SIZE
+                child_off.push(disk.cache.get_u64_le(pslot, eo))
+                child_clo.push(disk.cache.get_u64_le(pslot, eo + 8))
+                child_chi.push(disk.cache.get_u64_le(pslot, eo + 16))
+            }
+            for j in 0..child_off.len() {
+                if child_off[j] >= storage.ZONE_GRID_OFF &&
+                   disk.try_ensure_grid_block(child_off[j], child_clo[j], child_chi[j]) < 0 {
+                    return false
+                }
+            }
+        }
+        for j in 0..disk.event_dir.tail_offsets.len() {
+            let doff = disk.event_dir.tail_offsets[j]
+            if doff >= storage.ZONE_GRID_OFF &&
+               disk.try_ensure_grid_block(doff, disk.event_dir.tail_clo[j], disk.event_dir.tail_chi[j]) < 0 {
+                return false
+            }
+        }
+        for pi in 0..self.accts.page_dir.page_offsets.len() {
+            let pslot = disk.try_ensure_grid_block(
+                self.accts.page_dir.page_offsets[pi],
+                self.accts.page_dir.page_clo[pi],
+                self.accts.page_dir.page_chi[pi]
+            )
+            if pslot < 0 { return false }
+            let cnt = disk.cache.get_u32_le(pslot, 28)
+            child_off.clear(); child_clo.clear(); child_chi.clear()
+            for j in 0..cnt {
+                let eo = storage.GRID_BLOCK_HEADER_SIZE + j * storage.DIR_ENTRY_SIZE
+                child_off.push(disk.cache.get_u64_le(pslot, eo))
+                child_clo.push(disk.cache.get_u64_le(pslot, eo + 8))
+                child_chi.push(disk.cache.get_u64_le(pslot, eo + 16))
+            }
+            for j in 0..child_off.len() {
+                if child_off[j] >= storage.ZONE_GRID_OFF &&
+                   disk.try_ensure_grid_block(child_off[j], child_clo[j], child_chi[j]) < 0 {
+                    return false
+                }
+            }
+        }
+        for j in 0..self.accts.page_dir.tail_offsets.len() {
+            let doff = self.accts.page_dir.tail_offsets[j]
+            if doff >= storage.ZONE_GRID_OFF &&
+               disk.try_ensure_grid_block(doff, self.accts.page_dir.tail_clo[j], self.accts.page_dir.tail_chi[j]) < 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    // Load ONE block of an LSM descriptor chain (group 0 = pm_*, 1 = si_tx/ev_*, 2 = si_a_*).
+    // Returns (ok, next_off, next_clo, next_chi) for bounded incremental sync slices!
+    pub fn load_lsm_chain_step(mut self, inout disk: storage.DiskStorage,
+                               group: Int, blk_off: Int, blk_clo: Int, blk_chi: Int) -> (Bool, Int, Int, Int) {
+        if blk_off == 0 { return (true, 0, 0, 0) }
+        let ls = disk.try_ensure_grid_block(blk_off, blk_clo, blk_chi)
+        if ls < 0 { return (false, 0, 0, 0) }
+        self.prev_ckpt_blocks.push(blk_off)
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        let cnt = disk.cache.get_u32_le(ls, 28)
+        let no = disk.cache.get_u64_le(ls, b)
+        let n1 = disk.cache.get_u64_le(ls, b + 8)
+        let n2 = disk.cache.get_u64_le(ls, b + 16)
+        if group == 0 {
+            for j in 0..cnt {
+                let eo = b + 24 + j * 152
+                let tid = disk.cache.get_u64_le(ls, eo)
+                let run = lsm.LsmMap.decode_run_entry(disk, ls, eo)
+                if tid == 0 { self.pm_acct_id.runs.push(run) }
+                else if tid == 1 { self.pm_acct_ts.runs.push(run) }
+                else if tid == 2 { self.pm_tx_id.runs.push(run) }
+                else if tid == 3 { self.pm_pending.runs.push(run) }
+            }
+        } else if group == 1 {
+            for j in 0..cnt {
+                let eo = b + 24 + j * 120
+                let tid = disk.cache.get_u64_le(ls, eo)
+                let run = lsm.LsmIndex64.decode_run_entry(disk, ls, eo)
+                if tid == 0 { self.si_tx_acct.runs.push(run) }
+                else if tid == 1 { self.si_ev_acct.runs.push(run) }
+                else if tid == 2 { self.si_tx_ud128.runs.push(run) }
+                else if tid == 3 { self.si_tx_ud64.runs.push(run) }
+                else if tid == 4 { self.si_tx_ud32.runs.push(run) }
+                else if tid == 5 { self.si_tx_ledger.runs.push(run) }
+                else if tid == 6 { self.si_tx_code.runs.push(run) }
+            }
+        } else {
+            for j in 0..cnt {
+                let eo = b + 24 + j * 120
+                let tid = disk.cache.get_u64_le(ls, eo)
+                let run = lsm.LsmIndex64.decode_run_entry(disk, ls, eo)
+                if tid == 0 { self.si_a_ud128.runs.push(run) }
+                else if tid == 1 { self.si_a_ud64.runs.push(run) }
+                else if tid == 2 { self.si_a_ud32.runs.push(run) }
+                else if tid == 3 { self.si_a_ledger.runs.push(run) }
+                else if tid == 4 { self.si_a_code.runs.push(run) }
+            }
+        }
+        (true, no, n1, n2)
+    }
+
+    // O(1) Startup Recovery: loads ONLY Root Manifest + LSM run descriptors + ClientSessions!
+    // When `pre_staged == true`, incremental sync slices have ALREADY loaded `exp_heap`,
+    // directory chains, and LSM descriptor chains in <= 4-block slices -> strictly O(1) (4 blocks)!
+    pub fn load_from_checkpoint(mut self, inout disk: storage.DiskStorage,
+                                inout sessions: protocol.ClientSessions) -> Bool {
+        self.load_from_checkpoint_core(inout disk, inout sessions, false)
+    }
+
+    pub fn load_from_checkpoint_core(mut self, inout disk: storage.DiskStorage,
+                                     inout sessions: protocol.ClientSessions,
+                                     pre_staged: Bool) -> Bool {
+        let sb = disk.sb
+        if sb.checkpoint_op == 0 || sb.manifest_offset == 0 {
+            return true
+        }
+        let mslot = disk.try_ensure_grid_block(sb.manifest_offset, sb.manifest_csum_lo, sb.manifest_csum_hi)
+        if mslot < 0 { return false }
+        let b = storage.GRID_BLOCK_HEADER_SIZE
+        if disk.cache.get_u64_le(mslot, b) != MANIFEST_MAGIC { return false }
+
+        self.last_account_ts = disk.cache.get_u64_le(mslot, b + 8)
+        self.last_transfer_ts = disk.cache.get_u64_le(mslot, b + 16)
+        self.last_event_ts = disk.cache.get_u64_le(mslot, b + 24)
+        let acct_cnt = disk.cache.get_u64_le(mslot, b + 32)
+        self.transfer_count = disk.cache.get_u64_le(mslot, b + 40)
+        self.event_count = disk.cache.get_u64_le(mslot, b + 48)
+        self.pending_active_count = disk.cache.get_u64_le(mslot, b + 56)
+
+        let a_dir_off = disk.cache.get_u64_le(mslot, b + 64)
+        let a_dir_clo = disk.cache.get_u64_le(mslot, b + 72)
+        let a_dir_chi = disk.cache.get_u64_le(mslot, b + 80)
+        let tx_dir_off = disk.cache.get_u64_le(mslot, b + 88)
+        let tx_dir_clo = disk.cache.get_u64_le(mslot, b + 96)
+        let tx_dir_chi = disk.cache.get_u64_le(mslot, b + 104)
+        let ev_dir_off = disk.cache.get_u64_le(mslot, b + 112)
+        let ev_dir_clo = disk.cache.get_u64_le(mslot, b + 120)
+        let ev_dir_chi = disk.cache.get_u64_le(mslot, b + 128)
+        let tx_act_off = disk.cache.get_u64_le(mslot, b + 136)
+        let tx_act_clo = disk.cache.get_u64_le(mslot, b + 144)
+        let tx_act_chi = disk.cache.get_u64_le(mslot, b + 152)
+        let tx_act_cnt = disk.cache.get_u64_le(mslot, b + 160)
+        let ev_act_off = disk.cache.get_u64_le(mslot, b + 168)
+        let ev_act_clo = disk.cache.get_u64_le(mslot, b + 176)
+        let ev_act_chi = disk.cache.get_u64_le(mslot, b + 184)
+        let ev_act_cnt = disk.cache.get_u64_le(mslot, b + 192)
+        let sess_off = disk.cache.get_u64_le(mslot, b + 200)
+        let sess_clo = disk.cache.get_u64_le(mslot, b + 208)
+        let sess_chi = disk.cache.get_u64_le(mslot, b + 216)
+        let exp_off = disk.cache.get_u64_le(mslot, b + 224)
+        let exp_clo = disk.cache.get_u64_le(mslot, b + 232)
+        let exp_chi = disk.cache.get_u64_le(mslot, b + 240)
+        let lsm1_off = disk.cache.get_u64_le(mslot, b + 248)
+        let lsm1_clo = disk.cache.get_u64_le(mslot, b + 256)
+        let lsm1_chi = disk.cache.get_u64_le(mslot, b + 264)
+        let lsm2_off = disk.cache.get_u64_le(mslot, b + 272)
+        let lsm2_clo = disk.cache.get_u64_le(mslot, b + 280)
+        let lsm2_chi = disk.cache.get_u64_le(mslot, b + 288)
+        let lsm3_off = disk.cache.get_u64_le(mslot, b + 296)
+        let lsm3_clo = disk.cache.get_u64_le(mslot, b + 304)
+        let lsm3_chi = disk.cache.get_u64_le(mslot, b + 312)
+        let acct_hlo = disk.cache.get_u64_le(mslot, b + 320)
+        let acct_hhi = disk.cache.get_u64_le(mslot, b + 328)
+        let tx_hlo = disk.cache.get_u64_le(mslot, b + 336)
+        let tx_hhi = disk.cache.get_u64_le(mslot, b + 344)
+        let ev_hlo = disk.cache.get_u64_le(mslot, b + 352)
+        let ev_hhi = disk.cache.get_u64_le(mslot, b + 360)
+
+        if !pre_staged {
+            self.prev_ckpt_blocks.clear()
+            self.prev_ckpt_blocks.push(sb.manifest_offset)
+            self.accts.clear()
+            if !StateMachine.load_dir_pages_block(inout disk, a_dir_off, a_dir_clo, a_dir_chi, inout self.accts.page_dir, self.prev_ckpt_blocks) { return false }
+            if !StateMachine.load_dir_pages_block(inout disk, tx_dir_off, tx_dir_clo, tx_dir_chi, inout disk.transfer_dir, self.prev_ckpt_blocks) { return false }
+            if !StateMachine.load_dir_pages_block(inout disk, ev_dir_off, ev_dir_clo, ev_dir_chi, inout disk.event_dir, self.prev_ckpt_blocks) { return false }
+        }
+        self.accts.account_count = acct_cnt
+        self.accts.content_hash_lo = acct_hlo
+        self.accts.content_hash_hi = acct_hhi
+        self.tx_blocks_hash_lo = tx_hlo
+        self.tx_blocks_hash_hi = tx_hhi
+        self.ev_blocks_hash_lo = ev_hlo
+        self.ev_blocks_hash_hi = ev_hhi
+
+        self.tx_active_first_seq = disk.transfer_dir.len() * storage.TRANSFERS_PER_BLOCK
+        self.tx_active_count = tx_act_cnt
+        if tx_act_off > 0 && tx_act_cnt > 0 {
+            let tslot = disk.try_ensure_grid_block(tx_act_off, tx_act_clo, tx_act_chi)
+            if tslot < 0 { return false }
+            self.prev_ckpt_blocks.push(tx_act_off)
+            disk.cache.copy_slice_to(tslot, 0, self.tx_active, 0, storage.GRID_BLOCK_SIZE)
+            self.tx_active_min_ts = disk.cache.get_u64_le(tslot, 40)
+            self.tx_active_max_ts = disk.cache.get_u64_le(tslot, 48)
+        }
+        self.ev_active_first_seq = disk.event_dir.len() * storage.EVENTS_PER_BLOCK
+        self.ev_active_count = ev_act_cnt
+        if ev_act_off > 0 && ev_act_cnt > 0 {
+            let eslot = disk.try_ensure_grid_block(ev_act_off, ev_act_clo, ev_act_chi)
+            if eslot < 0 { return false }
+            self.prev_ckpt_blocks.push(ev_act_off)
+            disk.cache.copy_slice_to(eslot, 0, self.ev_active, 0, storage.GRID_BLOCK_SIZE)
+            self.ev_active_min_ts = disk.cache.get_u64_le(eslot, 40)
+            self.ev_active_max_ts = disk.cache.get_u64_le(eslot, 48)
+        }
+
+        // Load ClientSessions (single 16 KiB block, O(1))
+        let sslot = disk.try_ensure_grid_block(sess_off, sess_clo, sess_chi)
+        if sslot < 0 { return false }
+        self.prev_ckpt_blocks.push(sess_off)
+        sessions.by_client.clear()
+        for ci in 0..types.CLIENTS_MAX {
+            let soff = storage.GRID_BLOCK_HEADER_SIZE + ci * 128
+            let act = disk.cache.get_u64_le(sslot, soff)
+            sessions.active[ci] = act
+            sessions.client_lo[ci] = disk.cache.get_u64_le(sslot, soff + 8)
+            sessions.client_hi[ci] = disk.cache.get_u64_le(sslot, soff + 16)
+            sessions.session[ci] = disk.cache.get_u64_le(sslot, soff + 24)
+            sessions.request[ci] = disk.cache.get_u64_le(sslot, soff + 32)
+            sessions.reply_ctx_lo[ci] = disk.cache.get_u64_le(sslot, soff + 40)
+            sessions.reply_ctx_hi[ci] = disk.cache.get_u64_le(sslot, soff + 48)
+            sessions.reply_size[ci] = disk.cache.get_u64_le(sslot, soff + 56)
+            sessions.reply_op[ci] = disk.cache.get_u64_le(sslot, soff + 64)
+            sessions.release[ci] = disk.cache.get_u64_le(sslot, soff + 72)
+            sessions.req_csum_lo[ci] = disk.cache.get_u64_le(sslot, soff + 80)
+            sessions.req_csum_hi[ci] = disk.cache.get_u64_le(sslot, soff + 88)
+            sessions.reply_csum_lo[ci] = disk.cache.get_u64_le(sslot, soff + 96)
+            sessions.reply_csum_hi[ci] = disk.cache.get_u64_le(sslot, soff + 104)
+            if act != 0 {
+                sessions.by_client.set(sessions.client_lo[ci], sessions.client_hi[ci], ci)
+            }
+        }
+
+        // Load active expiration heap & LSM descriptor chains ONLY on cold startup (`!pre_staged`)!
+        if !pre_staged {
+            self.exp_heap_ts.clear()
+            self.exp_heap_seq.clear()
+            self.exp_heap_orig_ts.clear()
+            self.min_expires_at = 0
+            let mut co = exp_off; let mut c1 = exp_clo; let mut c2 = exp_chi
+            while co > 0 {
+                let pslot = disk.try_ensure_grid_block(co, c1, c2)
+                if pslot < 0 { return false }
+                self.prev_ckpt_blocks.push(co)
+                let cnt = disk.cache.get_u32_le(pslot, 28)
+                let no = disk.cache.get_u64_le(pslot, storage.GRID_BLOCK_HEADER_SIZE)
+                let n1 = disk.cache.get_u64_le(pslot, storage.GRID_BLOCK_HEADER_SIZE + 8)
+                let n2 = disk.cache.get_u64_le(pslot, storage.GRID_BLOCK_HEADER_SIZE + 16)
+                for j in 0..cnt {
+                    let eo = storage.GRID_BLOCK_HEADER_SIZE + 24 + j * 24
+                    self.exp_heap_push(
+                        disk.cache.get_u64_le(pslot, eo),
+                        disk.cache.get_u64_le(pslot, eo + 8),
+                        disk.cache.get_u64_le(pslot, eo + 16)
+                    )
+                }
+                co = no; c1 = n1; c2 = n2
+            }
+
+            self.pm_acct_id.clear(); self.pm_acct_ts.clear()
+            self.pm_tx_id.clear(); self.pm_pending.clear()
+            self.si_tx_acct.clear(); self.si_ev_acct.clear()
+            self.si_tx_ud128.clear(); self.si_tx_ud64.clear(); self.si_tx_ud32.clear()
+            self.si_tx_ledger.clear(); self.si_tx_code.clear()
+            self.si_a_ud128.clear(); self.si_a_ud64.clear(); self.si_a_ud32.clear()
+            self.si_a_ledger.clear(); self.si_a_code.clear()
+            for grp in 0..3 {
+                let mut lo = if grp == 0 { lsm1_off } else if grp == 1 { lsm2_off } else { lsm3_off }
+                let mut lc1 = if grp == 0 { lsm1_clo } else if grp == 1 { lsm2_clo } else { lsm3_clo }
+                let mut lc2 = if grp == 0 { lsm1_chi } else if grp == 1 { lsm2_chi } else { lsm3_chi }
+                while lo > 0 {
+                    let (ok_l, no, n1, n2) = self.load_lsm_chain_step(inout disk, grp, lo, lc1, lc2)
+                    if !ok_l { return false }
+                    lo = no; lc1 = n1; lc2 = n2
+                }
+            }
+        }
+
+        self.commit_timestamp = sb.commit_timestamp
+        self.prepare_timestamp = sb.commit_timestamp
+        self.scrub_tree = 0
+        self.scrub_run = 0
+        self.scrub_phase = 0
+        self.scrub_l1 = 0
+        self.scrub_l2 = 0
+        self.meta_scrub_stage = 0
+        self.meta_scrub_off = -1
+        self.ckpt_active = false
+        self.ckpt_phase = 0
+        self.ckpt_cursor = 0
+        self.ckpt_live_ts.clear()
+        self.ckpt_live_seq.clear()
+        self.ckpt_live_orig.clear()
+        self.ckpt_exp_blocks.clear()
+        true
+    }
+}

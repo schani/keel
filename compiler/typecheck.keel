@@ -160,7 +160,7 @@ impl TypeChecker {
         if ty_is_shared(t) || t.starts_with("Weak:") { return rule != "freezable" && self.transferable(ty_inner(t), "Syncable", seen)? }
         if t == "Struct:m_std_sync__AtomicInt" || t == "Struct:m_std_net__OutBuf" ||
            t == "Struct:m_std_lmdb__Env" || (t == "Struct:m_std_sql__Db" || t == "Struct:m_std_sql__DbOwner") { return rule == "Sendable" || rule == "Syncable" }
-        if t == "Struct:m_std_net__BytesBuf" { return rule == "Sendable" }
+        if t == "Struct:m_std_net__BytesBuf" || t == "Struct:m_std_bytes__ByteSlab" || t == "Struct:m_std_fs__DirectFile" { return rule == "Sendable" }
         if t.starts_with("Own:") {
             return rule != "Syncable" && self.transferable(ty_inner(t), rule, seen)?
         }

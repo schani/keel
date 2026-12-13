@@ -152,6 +152,18 @@ pub fn serve(host: String, port: Int, workers: Int, handler: fn(Int) -> Unit) ->
     unsafe { os.net_serve_fn(host, port, workers, handler) }
 }
 
+pub fn serve_bound(host: String, port: Int, workers: Int, on_ready: fn(Int) -> Unit, handler: fn(Int) -> Unit, watch_stdin: Bool) -> Int {
+    unsafe { os.net_serve_bound(host, port, workers, on_ready, handler, watch_stdin) }
+}
+
+pub fn connect_timeout(host: String, port: Int, timeout_ms: Int) -> Int {
+    unsafe { os.net_connect_timeout(host, port, timeout_ms) }
+}
+
+pub fn set_sockbuf(fd: Int, bytes: Int) {
+    unsafe { os.net_set_sockbuf(fd, bytes) }
+}
+
 pub fn stop_all() {
     unsafe { os.net_stop_all() }
 }

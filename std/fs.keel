@@ -149,3 +149,77 @@ pub fn path_join(a: String, b: String) -> String {
     }
     a + "/" + b
 }
+
+// Direct positioned block file with F_NOCACHE, flock, F_PREALLOCATE, and F_FULLFSYNC durability.
+pub struct DirectFile {
+    fd: FileDescriptor
+}
+
+impl DirectFile {
+    pub fn create(path: String, size_min: Int, direct_io: Bool) -> DirectFile ! Err {
+        let fd = unsafe { os.fs_direct_open(path, true, size_min, direct_io) }
+        if fd < 0 {
+            return err(http_err(500, "FS_DIRECT_CREATE_FAILED", "direct file create failed", "failed to create: " + path))
+        }
+        ok(DirectFile { fd: unsafe { os.make_FileDescriptor(fd) } })
+    }
+
+    pub fn open(path: String, size_min: Int, direct_io: Bool) -> DirectFile ! Err {
+        let fd = unsafe { os.fs_direct_open(path, false, size_min, direct_io) }
+        if fd < 0 {
+            return err(http_err(500, "FS_DIRECT_OPEN_FAILED", "direct file open failed", "failed to open: " + path))
+        }
+        ok(DirectFile { fd: unsafe { os.make_FileDescriptor(fd) } })
+    }
+
+    pub fn raw_fd(self) -> Int { unsafe { os.raw_FileDescriptor(self.fd) } }
+    pub fn is_open(self) -> Bool { self.raw_fd() >= 0 }
+
+    pub fn size(self) -> Int {
+        let fd = self.raw_fd()
+        if fd < 0 { return -1 }
+        unsafe { os.fs_direct_fsize(fd) }
+    }
+
+    pub fn truncate(self, new_size: Int) -> Bool {
+        let fd = self.raw_fd()
+        if fd < 0 { return false }
+        unsafe { os.fs_direct_ftruncate(fd, new_size) }
+    }
+
+    pub fn pwrite_zeros(self, offset: Int, len: Int) -> Bool {
+        let fd = self.raw_fd()
+        if fd < 0 { return false }
+        unsafe { os.fs_direct_pwrite_zeros(fd, offset, len) }
+    }
+
+    pub fn pread_bytes(self, offset: Int, len: Int) -> String {
+        let fd = self.raw_fd()
+        if fd < 0 { return "" }
+        unsafe { os.fs_direct_pread_str(fd, offset, len) }
+    }
+
+    pub fn pwrite_bytes(self, offset: Int, data: String) -> Bool {
+        let fd = self.raw_fd()
+        if fd < 0 { return false }
+        unsafe { os.fs_direct_pwrite_str(fd, offset, data) }
+    }
+
+    pub fn full_fsync(self) -> Bool {
+        let fd = self.raw_fd()
+        if fd < 0 { return false }
+        unsafe { os.fs_direct_full_fsync(fd) }
+    }
+
+    pub fn close(mut self) {
+        let fd = self.raw_fd()
+        if fd >= 0 {
+            unsafe { os.fs_direct_close(fd) }
+            self.fd = unsafe { os.make_FileDescriptor(-1) }
+        }
+    }
+
+    pub fn drop(mut self) {
+        self.close()
+    }
+}

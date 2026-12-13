@@ -392,3 +392,34 @@ test "buffered HTTP frames preserve the next request and decode chunk trailers" 
     stream.append("POST /bad HTTP/1.1\r\nContent-Length: 8\r\n\r\nabc")
     assert_eq(http.read_layout(-1, stream).end, 0)
 }
+
+test "std.crypto AEGIS-128L vectors, ByteSlab, and DirectFile" {
+    let (e_lo, e_hi) = crypto.aegis128l_mac128("")
+    assert_eq(e_hi, 0x49F174618255402D)
+    assert_eq(e_lo, -1808226294188422013)
+
+    let slab = bytes.ByteSlab.new(8192)
+    slab.zero(0, 8192)
+    let (z_lo, z_hi) = slab.aegis128l(0, 16)
+    assert_eq(z_lo, 0x65d15dd08dd42af7)
+    assert_eq(z_hi, 0x263abed41c103361)
+
+    let p = "/tmp/keel_direct_io_test_" + uuid.v4() + ".dat"
+    defer fs.remove(p)
+    {
+        let df = fs.DirectFile.create(p, 16384, true).unwrap()
+        slab.set_u64_le(0, 0x1122334455667788)
+        slab.set_u32_le(8, 0xCAFEBABE)
+        assert(slab.pwrite_fd(df.raw_fd(), 4096, 0, 4096))
+        assert(df.full_fsync())
+        // Advisory lock must reject second concurrent open
+        assert(fs.DirectFile.open(p, 16384, true).is_err())
+    }
+    {
+        let df2 = fs.DirectFile.open(p, 16384, true).unwrap()
+        let rslab = bytes.ByteSlab.new(4096)
+        assert(rslab.pread_fd(df2.raw_fd(), 4096, 0, 4096))
+        assert_eq(rslab.get_u64_le(0), 0x1122334455667788)
+        assert_eq(rslab.get_u32_le(8), 0xCAFEBABE)
+    }
+}
