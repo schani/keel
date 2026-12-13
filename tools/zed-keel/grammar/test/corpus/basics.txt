@@ -1,0 +1,264 @@
+==================
+Modules, imports, and declarations
+==================
+
+module examples.orders
+
+import std.os
+import std.http.{Request, Response} as h
+
+pub opaque type Handle
+pub @unsafe extern "C" fn raw_open(path: String) -> Handle = "c_open"
+const MAX_ITEMS: Int = 100
+
+schema UserInput {
+    email: String @format(email)
+    password: Secret[String] @min_len(8)
+}
+
+enum AppErr {
+    @http(404) NotFound(msg: String)
+    @http(500) Internal(@internal detail: String)
+}
+
+---
+
+(source_file
+  (module_declaration
+    name: (module_path
+      (identifier)
+      (identifier)))
+  (import_declaration
+    path: (module_path
+      (identifier)
+      (identifier)))
+  (import_declaration
+    path: (module_path
+      (identifier)
+      (identifier))
+    (import_list
+      (identifier)
+      (identifier))
+    alias: (identifier))
+  (opaque_type_declaration
+    (visibility_modifier)
+    name: (type_identifier))
+  (extern_function_declaration
+    (visibility_modifier)
+    (attribute)
+    abi: (string_literal
+      (string_content))
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier
+          (identifier))))
+    return_type: (type_identifier
+      (identifier))
+    symbol: (string_literal
+      (string_content)))
+  (const_declaration
+    name: (identifier)
+    type: (type_identifier
+      (identifier))
+    value: (integer_literal))
+  (schema_declaration
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (identifier)
+        type: (type_identifier
+          (identifier))
+        (attribute
+          name: (identifier)
+          (attribute_argument
+            (identifier))))
+      (field_declaration
+        name: (identifier)
+        type: (generic_type
+          type: (type_identifier
+            (identifier))
+          type_arguments: (type_arguments
+            (type_identifier
+              (identifier))))
+        (attribute
+          name: (identifier)
+          (attribute_argument
+            (integer_literal))))))
+  (enum_declaration
+    name: (type_identifier)
+    body: (enum_variant_list
+      (enum_variant
+        (attribute
+          name: (identifier)
+          (attribute_argument
+            (integer_literal)))
+        name: (identifier)
+        (enum_variant_field
+          name: (identifier)
+          type: (type_identifier
+            (identifier))))
+      (enum_variant
+        (attribute
+          name: (identifier)
+          (attribute_argument
+            (integer_literal)))
+        name: (identifier)
+        (enum_variant_field
+          (attribute
+            name: (identifier))
+          name: (identifier)
+          type: (type_identifier
+            (identifier)))))))
+
+==================
+Strings, interpolation, raw SQL, and comments
+==================
+
+/* outer /* nested */ comment */
+fn demo(uid: Int, name: String) -> String ! Err {
+    let json = "{\"ok\":true}"
+    let msg = "hello {name}!\n"
+    let q = sql"""
+        SELECT id FROM users WHERE id = {uid}
+    """
+    let ch = b'A'
+    ok(msg)
+}
+
+---
+
+(source_file
+  (block_comment)
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier
+          (identifier)))
+      (parameter
+        name: (identifier)
+        type: (type_identifier
+          (identifier))))
+    return_type: (type_identifier
+      (identifier))
+    error_union: (error_union
+      (type_identifier
+        (identifier)))
+    body: (block
+      (let_statement
+        name: (identifier)
+        value: (string_literal
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)))
+      (let_statement
+        name: (identifier)
+        value: (string_literal
+          (string_content)
+          (interpolation
+            (identifier))
+          (string_content)
+          (escape_sequence)))
+      (let_statement
+        name: (identifier)
+        value: (sql_literal
+          (raw_string_content)
+          (interpolation
+            (identifier))
+          (raw_string_content)))
+      (let_statement
+        name: (identifier)
+        value: (char_literal))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (argument
+              (identifier))))))))
+
+==================
+Control flow, arena, defer, match, and lambdas
+==================
+
+test "control flow" {
+    let mut sum = 0
+    for i in 0..=10 {
+        sum += i
+    }
+    let val = arena {
+        defer cleanup()
+        let f = |a: Int, b| a + b
+        f(1, 2)
+    }
+    match val {
+        Some(v) => v ?? 0
+        None => 0
+    }
+}
+
+---
+
+(source_file
+  (test_declaration
+    name: (string_literal
+      (string_content))
+    body: (block
+      (let_statement
+        name: (identifier)
+        value: (integer_literal))
+      (for_statement
+        pattern: (identifier)
+        value: (range_expression
+          start: (integer_literal)
+          end: (integer_literal))
+        body: (block
+          (assignment_statement
+            left: (identifier)
+            right: (identifier))))
+      (let_statement
+        name: (identifier)
+        value: (arena_expression
+          (block
+            (defer_statement
+              (call_expression
+                function: (identifier)
+                arguments: (arguments)))
+            (let_statement
+              name: (identifier)
+              value: (lambda_expression
+                (lambda_parameter
+                  name: (identifier)
+                  type: (type_identifier
+                    (identifier)))
+                (lambda_parameter
+                  name: (identifier))
+                body: (binary_expression
+                  left: (identifier)
+                  right: (identifier))))
+            (expression_statement
+              (call_expression
+                function: (identifier)
+                arguments: (arguments
+                  (argument
+                    (integer_literal))
+                  (argument
+                    (integer_literal))))))))
+      (expression_statement
+        (match_expression
+          value: (identifier)
+          body: (match_block
+            (match_arm
+              pattern: (enum_pattern
+                variant: (identifier)
+                (identifier))
+              value: (coalesce_expression
+                left: (identifier)
+                right: (integer_literal)))
+            (match_arm
+              pattern: (identifier)
+              value: (integer_literal))))))))
