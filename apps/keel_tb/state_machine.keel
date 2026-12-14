@@ -1,7 +1,7 @@
 module state_machine
 
 import std.bytes
-import hash128
+import std.hash
 import types
 import protocol
 import storage
@@ -1167,7 +1167,7 @@ impl StateMachine {
             let (st, ets) = self.check_transfer_exists(inout disk, t, existing)
             return (st, if st == types.CTS_EXISTS { ets } else { ts_event })
         }
-        if existing == hash128.HASH_ORPHANED {
+        if existing == hash.HASH_ORPHANED {
             return (types.CTS_ID_ALREADY_FAILED, ts_event)
         }
 
@@ -1459,7 +1459,7 @@ impl StateMachine {
                 if !is_acct && types.transfer_status_is_transient(status) {
                     if !(ev_id_lo == 0 && ev_id_hi == 0) && !(ev_id_lo == -1 && ev_id_hi == -1) {
                         if self.pm_tx_id.get(inout disk, ev_id_lo, ev_id_hi) == lsm.LSM_NOT_FOUND {
-                            self.pm_tx_id.put(ev_id_lo, ev_id_hi, hash128.HASH_ORPHANED)
+                            self.pm_tx_id.put(ev_id_lo, ev_id_hi, hash.HASH_ORPHANED)
                         }
                     }
                 }

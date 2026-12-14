@@ -68,16 +68,22 @@ const TASKS_MAP_SIZE: Int = 268435456 // 256 MiB sparse mmap for tasks env
 const AUTH_MAP_SIZE: Int = 33554432   // 32 MiB sparse mmap for auth env
 
 // Meilisearch Status enum ordinals in `tasks/status` (u32_le key -> RoaringBitmap of task UIDs)
-const STATUS_ENQUEUED: Int = 0
-const STATUS_PROCESSING: Int = 1
-const STATUS_SUCCEEDED: Int = 2
-const STATUS_FAILED: Int = 3
+pub enum TaskStatus {
+    Enqueued
+    Processing
+    Succeeded
+    Failed
+}
+
+fn status_from_str(s: String) -> TaskStatus {
+    if s == "enqueued" { return TaskStatus.Enqueued }
+    if s == "processing" { return TaskStatus.Processing }
+    if s == "succeeded" { return TaskStatus.Succeeded }
+    TaskStatus.Failed
+}
 
 fn status_code(s: String) -> Int {
-    if s == "enqueued" { return STATUS_ENQUEUED }
-    if s == "processing" { return STATUS_PROCESSING }
-    if s == "succeeded" { return STATUS_SUCCEEDED }
-    STATUS_FAILED
+    status_from_str(s) as Int
 }
 
 fn key_u32_le(v: Int) -> String {
@@ -554,7 +560,7 @@ pub fn new_engine(db_path: String, master_key: String, max_indexing_memory: Int)
         let _ = ttxn.put(db_tasks_version, "main",
             obkv.encode_version_be(lmdb_write.MEILI_MAJOR, lmdb_write.MEILI_MINOR, lmdb_write.MEILI_PATCH))
     }
-    let k0s = key_u32_le(STATUS_ENQUEUED)
+    let k0s = key_u32_le(TaskStatus.Enqueued as Int)
     let status = ttxn.get(db_tasks_status, k0s)
     if status.is_some() && status.unwrap().len() == 0 {
         let empty_ids: List[Int] = List.new()

@@ -1,10 +1,16 @@
-module hash128
+module std.hash
 
-// Flat open-addressing 128-bit key hash table (Hash128) backed by contiguous Vec[Int]
-// with native Keel `U128` keys, SplitMix64 mixing, and unsigned 128-bit decimal parsing.
+// Fast non-cryptographic SplitMix64 hashing and a flat open-addressing 128-bit key hash map (Hash128).
 
 pub const HASH_EMPTY: Int = -1
 pub const HASH_ORPHANED: Int = -2
+
+pub fn mix64(v: Int) -> Int {
+    let mut x = v.wrapping_add(-7046029254386353131)
+    x = (x ^ (x >>> 30)).wrapping_mul(-4658895280553007687)
+    x = (x ^ (x >>> 27)).wrapping_mul(-7723592293110705685)
+    x ^ (x >>> 31)
+}
 
 pub fn hash128(lo: Int, hi: Int) -> Int {
     let mut x = lo ^ hi.wrapping_mul(-7046029254386353131)
@@ -17,38 +23,8 @@ pub fn hash_u128(v: U128) -> Int {
     hash128(v.lo(), v.hi())
 }
 
-pub fn hash64_mix(v: Int) -> Int {
-    let mut x = v.wrapping_add(-7046029254386353131)
-    x = (x ^ (x >>> 30)).wrapping_mul(-4658895280553007687)
-    x = (x ^ (x >>> 27)).wrapping_mul(-7723592293110705685)
-    x ^ (x >>> 31)
-}
-
-// Parse unsigned 128-bit decimal integer (e.g. --cluster=<integer>) using native U128.
-pub fn parse_dec_u128(s: String) -> Option[U128] {
-    let n = s.len()
-    if n == 0 { return None }
-    let mut acc = U128.zero()
-    for i in 0..n {
-        let ch = s[i] as Int
-        if ch < 48 || ch > 57 { return None }
-        let d = U128.from_int(ch - 48)
-        if acc.add_overflows(acc) { return None }
-        let a2 = acc + acc
-        if a2.add_overflows(a2) { return None }
-        let a4 = a2 + a2
-        if a4.add_overflows(a4) { return None }
-        let a8 = a4 + a4
-        if a8.add_overflows(a2) { return None }
-        let a10 = a8 + a2
-        if a10.add_overflows(d) { return None }
-        acc = a10 + d
-    }
-    Some(acc)
-}
-
-// Flat open-addressing hash map from 128-bit key -> Int value.
-// Sentinel -1 (HASH_EMPTY) denotes empty; callers store >= 0 or -2 (HASH_ORPHANED).
+// Flat open-addressing hash map from 128-bit key -> Int value backed by contiguous Vec[Int].
+// Sentinel -1 (HASH_EMPTY) denotes empty; callers store values != -1.
 pub struct Hash128 {
     pub k_lo: Vec[Int]
     pub k_hi: Vec[Int]
@@ -89,6 +65,10 @@ impl Hash128 {
     }
 
     pub fn get_u128(self, k: U128) -> Int { self.get(k.lo(), k.hi()) }
+
+    pub fn has(self, lo: Int, hi: Int) -> Bool { self.get(lo, hi) != HASH_EMPTY }
+
+    pub fn has_u128(self, k: U128) -> Bool { self.get_u128(k) != HASH_EMPTY }
 
     pub fn grow(mut self) {
         let old_cap = self.mask + 1

@@ -6,6 +6,7 @@ import std.fs
 import std.utf8
 import std.json
 import std.lmdb
+import std.sort
 import text
 import docjson
 import obkv
@@ -567,145 +568,9 @@ pub fn encode_json_str_array(items: List[String]) -> String {
 }
 
 // ============================================================================
-// Sorting Helpers (fast in-place introsort/quicksort for Ints, Strings, Floats)
+// Sorting Helpers (fast in-place introsort/quicksort for Strings, Floats;
+// Vec[Int] quicksort and 11-bit LSD radix sort live in std.sort)
 // ============================================================================
-
-fn sort_ints_svec(v: Vec[Int], lo_in: Int, hi_in: Int) {
-    // Iterative quicksort with insertion sort for small ranges (avoids stack overflow on 2M tuples)
-    let mut st_lo: List[Int] = List.new()
-    let mut st_hi: List[Int] = List.new()
-    st_lo.push(lo_in)
-    st_hi.push(hi_in)
-    while st_lo.len() > 0 {
-        let lo = st_lo.pop()
-        let hi = st_hi.pop()
-        if hi - lo <= 16 {
-            for i in (lo + 1)..(hi + 1) {
-                let key = v[i]
-                let mut j = i - 1
-                while j >= lo && v[j] > key {
-                    v.set(j + 1, v[j])
-                    j -= 1
-                }
-                v.set(j + 1, key)
-            }
-            continue
-        }
-        // Median-of-three pivot
-        let mid = lo + ((hi - lo) >> 1)
-        let a = v[lo]
-        let b = v[mid]
-        let c = v[hi]
-        let mut piv = b
-        if (a <= b && b <= c) || (c <= b && b <= a) { piv = b }
-        else if (b <= a && a <= c) || (c <= a && a <= b) { piv = a }
-        else { piv = c }
-
-        let mut i = lo
-        let mut j = hi
-        while i <= j {
-            while v[i] < piv { i += 1 }
-            while v[j] > piv { j -= 1 }
-            if i <= j {
-                let tmp = v[i]
-                v.set(i, v[j])
-                v.set(j, tmp)
-                i += 1
-                j -= 1
-            }
-        }
-        // Push larger partition first so stack stays O(log N)
-        if (j - lo) > (hi - i) {
-            if lo < j { st_lo.push(lo); st_hi.push(j) }
-            if i < hi { st_lo.push(i); st_hi.push(hi) }
-        } else {
-            if i < hi { st_lo.push(i); st_hi.push(hi) }
-            if lo < j { st_lo.push(lo); st_hi.push(j) }
-        }
-    }
-}
-
-// Linear O(N) 11-bit (2048-bucket, 16KB L1-resident) LSD radix sort for non-negative 64-bit tuples.
-// Uses inline Vec[Int] histogram (zero CoW keel_list_set overhead!) and `start_shift` to skip
-// already-sorted low doc_id bits. Automatically skips zero upper lanes and single-bucket lanes!
-fn radix_sort_svec_from(v: Vec[Int], start_shift: Int) {
-    let n = v.len()
-    if n <= 1 { return }
-    if n < 2048 {
-        sort_ints_svec(v, 0, n - 1)
-        return
-    }
-    let mut max_v = 0
-    for i in 0..n {
-        let x = v[i]
-        if x > max_v { max_v = x }
-    }
-    if max_v == 0 { return }
-
-    let tmp: Vec[Int] = Vec.filled(n, 0)
-
-    let mut counts = List.filled(2048, 0)
-
-    let mut in_v = true
-    let mut shift = start_shift
-    while shift < 64 {
-        if (max_v >> shift) == 0 { break }
-        for b in 0..2048 { counts[b] = 0 }
-        if in_v {
-            for i in 0..n {
-                let b = (v[i] >> shift) & 2047
-                counts[b] += 1
-            }
-        } else {
-            for i in 0..n {
-                let b = (tmp[i] >> shift) & 2047
-                counts[b] += 1
-            }
-        }
-        // Skip pass if all elements share the exact same 11-bit digit!
-        let mut single = false
-        for b in 0..2048 {
-            if counts[b] == n { single = true; break }
-        }
-        if single {
-            shift += 11
-            continue
-        }
-        let mut sum = 0
-        for b in 0..2048 {
-            let c = counts[b]
-            counts[b] = sum
-            sum += c
-        }
-        if in_v {
-            for i in 0..n {
-                let val = v[i]
-                let b = (val >> shift) & 2047
-                let dst = counts[b]
-                tmp[dst] = val
-                counts[b] = dst + 1
-            }
-        } else {
-            for i in 0..n {
-                let val = tmp[i]
-                let b = (val >> shift) & 2047
-                let dst = counts[b]
-                v[dst] = val
-                counts[b] = dst + 1
-            }
-        }
-        in_v = !in_v
-        shift += 11
-    }
-
-    if !in_v {
-        for i in 0..n { v[i] = tmp[i] }
-    }
-}
-
-fn radix_sort_svec(v: Vec[Int]) {
-    radix_sort_svec_from(v, 0)
-}
 
 fn sort_strs_list(inout v: List[String]) {
     v.sort_by(|a, b| a.cmp(b))
@@ -1442,7 +1307,7 @@ fn spill_current_tuples(sp: SpillState, inout run_seq: Int, vocab_words: Vec[Str
                     let v = wfid_tuples[i]
                     wfid_tuples[i] = (old_to_new[v >> 38] << 38) | (v & 274877906943)
                 }
-                radix_sort_svec_from(wfid_tuples, 22)
+                sort.radix_sort_vec_int_from(wfid_tuples, 22)
                 let path = sp.spill_dir + "/spill_wfid_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.wfid_runs.push(path)
@@ -1472,7 +1337,7 @@ fn spill_current_tuples(sp: SpillState, inout run_seq: Int, vocab_words: Vec[Str
                     let v = wpos_tuples[i]
                     wpos_tuples[i] = (old_to_new[v >> 38] << 38) | (v & 274877906943)
                 }
-                radix_sort_svec_from(wpos_tuples, 22)
+                sort.radix_sort_vec_int_from(wpos_tuples, 22)
                 let path = sp.spill_dir + "/spill_wpos_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.wpos_runs.push(path)
@@ -1506,7 +1371,7 @@ fn spill_current_tuples(sp: SpillState, inout run_seq: Int, vocab_words: Vec[Str
                     let d = v & 1048575
                     prox_tuples[i] = (dist << 60) | (old_to_new[w1] << 40) | (old_to_new[w2] << 20) | d
                 }
-                radix_sort_svec_from(prox_tuples, 20)
+                sort.radix_sort_vec_int_from(prox_tuples, 20)
                 let path = sp.spill_dir + "/spill_prox_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.prox_runs.push(path)
@@ -1533,7 +1398,7 @@ fn spill_current_tuples(sp: SpillState, inout run_seq: Int, vocab_words: Vec[Str
             // 4. Spill fwc_tuples
             let n_fwc = fwc_tuples.len()
             if n_fwc > 0 {
-                radix_sort_svec_from(fwc_tuples, 22)
+                sort.radix_sort_vec_int_from(fwc_tuples, 22)
                 let path = sp.spill_dir + "/spill_fwc_" + sp.tag + "_" + rid.to_string() + ".bin"
                 let mut f = fs.File.create(path)?
                 sp.fwc_runs.push(path)
@@ -1994,7 +1859,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                 let rest = v & 274877906943 // (1 << 38) - 1
                 wfid_tuples[i] = (old_to_new[old_w] << 38) | rest
             }
-            radix_sort_svec_from(wfid_tuples, 22)
+            sort.radix_sort_vec_int_from(wfid_tuples, 22)
             let mut i = 0
             while i < n_wfid {
                 arena {
@@ -2041,7 +1906,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                 let rest = v & 274877906943
                 wpos_tuples[i] = (old_to_new[old_w] << 38) | rest
             }
-            radix_sort_svec_from(wpos_tuples, 22)
+            sort.radix_sort_vec_int_from(wpos_tuples, 22)
             let mut i = 0
             while i < n_wpos {
                 arena {
@@ -2091,7 +1956,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
                 prox_tuples[i] = (dist << 60) | (old_to_new[w1] << 40) | (old_to_new[w2] << 20) | d
             }
             let t3_sort0 = if prof { os.clock_mono_ns() } else { 0 }
-            radix_sort_svec_from(prox_tuples, 20)
+            sort.radix_sort_vec_int_from(prox_tuples, 20)
             let t3_sort1 = if prof { os.clock_mono_ns() } else { 0 }
             if prof {
                 eprintln("[profile] prox_sort(" + n_prox.to_string() + ")=" + ((t3_sort1 - t3_sort0) / 1000000).to_string() + "ms")
@@ -2137,7 +2002,7 @@ fn flush_batch_to_lmdb(idx: Shared[Index], txn: lmdb.Txn,
         // 7. O(N) radix-sort & stream `field-id-word-count-docids` with MDB_APPEND!
         let n_fwc = fwc_tuples.len()
         if n_fwc > 0 {
-            radix_sort_svec_from(fwc_tuples, 22)
+            sort.radix_sort_vec_int_from(fwc_tuples, 22)
             let mut i = 0
             while i < n_fwc {
                 arena {

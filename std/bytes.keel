@@ -136,3 +136,48 @@ pub fn read_uvarint(b: Bytes, off: Int) -> (Int, Int) {
     }
     (val, pos)
 }
+
+// Parse an unsigned 128-bit decimal integer string (returns None on empty, non-digit, or overflow).
+pub fn parse_dec_u128(s: String) -> Option[U128] {
+    let n = s.len()
+    if n == 0 { return None }
+    let mut acc = U128.zero()
+    for i in 0..n {
+        let ch = s[i] as Int
+        if ch < 48 || ch > 57 { return None }
+        let d = U128.from_int(ch - 48)
+        if acc.add_overflows(acc) { return None }
+        let a2 = acc + acc
+        if a2.add_overflows(a2) { return None }
+        let a4 = a2 + a2
+        if a4.add_overflows(a4) { return None }
+        let a8 = a4 + a4
+        if a8.add_overflows(a2) { return None }
+        let a10 = a8 + a2
+        if a10.add_overflows(d) { return None }
+        acc = a10 + d
+    }
+    Some(acc)
+}
+
+// Read a 16-byte little-endian U128 from `b` at byte offset `off`.
+pub fn u128_le(b: Bytes, off: Int) -> U128 {
+    U128.from_parts(b.u64_le(off), b.u64_le(off + 8))
+}
+
+// Read a 16-byte big-endian U128 from `b` at byte offset `off`.
+pub fn u128_be(b: Bytes, off: Int) -> U128 {
+    U128.from_parts(b.u64_be(off + 8), b.u64_be(off))
+}
+
+// Append a 16-byte little-endian U128 to `b`.
+pub fn put_u128_le(b: Buf, v: U128) {
+    b.put_u64_le(v.lo())
+    b.put_u64_le(v.hi())
+}
+
+// Append a 16-byte big-endian U128 to `b`.
+pub fn put_u128_be(b: Buf, v: U128) {
+    b.put_u64_be(v.hi())
+    b.put_u64_be(v.lo())
+}

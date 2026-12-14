@@ -45,23 +45,25 @@ pub struct FilterPlan {
     pub used_fields: List[String]
 }
 
-const TOK_EOF: Int = 0
-const TOK_IDENT: Int = 1
-const TOK_STR: Int = 2
-const TOK_LPAREN: Int = 3
-const TOK_RPAREN: Int = 4
-const TOK_LBRACK: Int = 5
-const TOK_RBRACK: Int = 6
-const TOK_COMMA: Int = 7
-const TOK_EQ: Int = 8
-const TOK_NE: Int = 9
-const TOK_GT: Int = 10
-const TOK_GE: Int = 11
-const TOK_LT: Int = 12
-const TOK_LE: Int = 13
+enum TokKind {
+    Eof
+    Ident
+    Str
+    LParen
+    RParen
+    LBrack
+    RBrack
+    Comma
+    Eq
+    Ne
+    Gt
+    Ge
+    Lt
+    Le
+}
 
 struct FTok {
-    kind: Int
+    kind: TokKind
     val: String
 }
 
@@ -75,30 +77,30 @@ fn lex_filter(src: String) -> List[FTok] ! Err {
             i += 1
             continue
         }
-        if ch == b'(' { out.push(FTok { kind: TOK_LPAREN, val: "(" }); i += 1; continue }
-        if ch == b')' { out.push(FTok { kind: TOK_RPAREN, val: ")" }); i += 1; continue }
-        if ch == b'[' { out.push(FTok { kind: TOK_LBRACK, val: "[" }); i += 1; continue }
-        if ch == b']' { out.push(FTok { kind: TOK_RBRACK, val: "]" }); i += 1; continue }
-        if ch == b',' { out.push(FTok { kind: TOK_COMMA, val: "," }); i += 1; continue }
-        if ch == b'=' { out.push(FTok { kind: TOK_EQ, val: "=" }); i += 1; continue }
+        if ch == b'(' { out.push(FTok { kind: TokKind.LParen, val: "(" }); i += 1; continue }
+        if ch == b')' { out.push(FTok { kind: TokKind.RParen, val: ")" }); i += 1; continue }
+        if ch == b'[' { out.push(FTok { kind: TokKind.LBrack, val: "[" }); i += 1; continue }
+        if ch == b']' { out.push(FTok { kind: TokKind.RBrack, val: "]" }); i += 1; continue }
+        if ch == b',' { out.push(FTok { kind: TokKind.Comma, val: "," }); i += 1; continue }
+        if ch == b'=' { out.push(FTok { kind: TokKind.Eq, val: "=" }); i += 1; continue }
         if ch == b'!' && i + 1 < n && src[i + 1] == b'=' {
-            out.push(FTok { kind: TOK_NE, val: "!=" })
+            out.push(FTok { kind: TokKind.Ne, val: "!=" })
             i += 2
             continue
         }
         if ch == b'>' {
             if i + 1 < n && src[i + 1] == b'=' {
-                out.push(FTok { kind: TOK_GE, val: ">=" }); i += 2
+                out.push(FTok { kind: TokKind.Ge, val: ">=" }); i += 2
             } else {
-                out.push(FTok { kind: TOK_GT, val: ">" }); i += 1
+                out.push(FTok { kind: TokKind.Gt, val: ">" }); i += 1
             }
             continue
         }
         if ch == b'<' {
             if i + 1 < n && src[i + 1] == b'=' {
-                out.push(FTok { kind: TOK_LE, val: "<=" }); i += 2
+                out.push(FTok { kind: TokKind.Le, val: "<=" }); i += 2
             } else {
-                out.push(FTok { kind: TOK_LT, val: "<" }); i += 1
+                out.push(FTok { kind: TokKind.Lt, val: "<" }); i += 1
             }
             continue
         }
@@ -126,7 +128,7 @@ fn lex_filter(src: String) -> List[FTok] ! Err {
             if !closed {
                 return err(http_err(400, "invalid_search_filter", "unterminated string in filter"))
             }
-            out.push(FTok { kind: TOK_STR, val: b.finish() })
+            out.push(FTok { kind: TokKind.Str, val: b.finish() })
             continue
         }
         // Unquoted word / number / identifier (allows '-', '.', '_', '/')
@@ -143,9 +145,9 @@ fn lex_filter(src: String) -> List[FTok] ! Err {
         if i == start {
             return err(http_err(400, "invalid_search_filter", "unexpected character in filter"))
         }
-        out.push(FTok { kind: TOK_IDENT, val: src.slice(start, i) })
+        out.push(FTok { kind: TokKind.Ident, val: src.slice(start, i) })
     }
-    out.push(FTok { kind: TOK_EOF, val: "" })
+    out.push(FTok { kind: TokKind.Eof, val: "" })
     ok(out)
 }
 
@@ -170,7 +172,7 @@ fn peek(p: FParser) -> FTok {
 
 fn peek_upper(p: FParser) -> String {
     let t = p.toks.get(p.pos)
-    if t.kind != TOK_IDENT { return "" }
+    if t.kind != TokKind.Ident { return "" }
     t.val.to_upper()
 }
 
@@ -226,16 +228,16 @@ fn parse_not(inout p: FParser) -> Int ! Err {
 
 fn parse_atom(inout p: FParser) -> Int ! Err {
     let t = peek(p)
-    if t.kind == TOK_LPAREN {
+    if t.kind == TokKind.LParen {
         p.pos += 1
         let inner = parse_or(inout p)?
-        if peek(p).kind != TOK_RPAREN {
+        if peek(p).kind != TokKind.RParen {
             return err(http_err(400, "invalid_search_filter", "expected ')' in filter"))
         }
         p.pos += 1
         return ok(inner)
     }
-    if t.kind != TOK_IDENT && t.kind != TOK_STR {
+    if t.kind != TokKind.Ident && t.kind != TokKind.Str {
         return err(http_err(400, "invalid_search_filter", "expected attribute name in filter"))
     }
     let field = t.val
@@ -244,7 +246,7 @@ fn parse_atom(inout p: FParser) -> Int ! Err {
 
     let op = peek(p)
     // Check keyword operators: EXISTS, NOT EXISTS, NOT IN, IN, IS [NOT] NULL/EMPTY, <lo> TO <hi>
-    if op.kind == TOK_IDENT {
+    if op.kind == TokKind.Ident {
         let up = op.val.to_upper()
         if up == "EXISTS" {
             p.pos += 1
@@ -317,26 +319,26 @@ fn parse_atom(inout p: FParser) -> Int ! Err {
         return err(http_err(400, "invalid_search_filter", "unexpected operator in filter"))
     }
 
-    let nkind = if op.kind == TOK_EQ { NODE_EQ }
-        else if op.kind == TOK_NE { NODE_NE }
-        else if op.kind == TOK_GT { NODE_GT }
-        else if op.kind == TOK_GE { NODE_GE }
-        else if op.kind == TOK_LT { NODE_LT }
-        else if op.kind == TOK_LE { NODE_LE }
+    let nkind = if op.kind == TokKind.Eq { NODE_EQ }
+        else if op.kind == TokKind.Ne { NODE_NE }
+        else if op.kind == TokKind.Gt { NODE_GT }
+        else if op.kind == TokKind.Ge { NODE_GE }
+        else if op.kind == TokKind.Lt { NODE_LT }
+        else if op.kind == TokKind.Le { NODE_LE }
         else { -1 }
     if nkind < 0 {
         return err(http_err(400, "invalid_search_filter", "expected comparison operator in filter"))
     }
     p.pos += 1
     let vt = peek(p)
-    if vt.kind != TOK_IDENT && vt.kind != TOK_STR {
+    if vt.kind != TokKind.Ident && vt.kind != TokKind.Str {
         return err(http_err(400, "invalid_search_filter", "expected value after comparison operator"))
     }
     p.pos += 1
     let mut nd = empty_node(nkind)
     nd.field = field
     nd.str_val = text.normalize_str(vt.val)
-    if vt.kind == TOK_IDENT {
+    if vt.kind == TokKind.Ident {
         let sn = docjson.parse_scaled_num(vt.val)
         if sn.ok {
             nd.num_val = sn.val
@@ -347,31 +349,31 @@ fn parse_atom(inout p: FParser) -> Int ! Err {
 }
 
 fn parse_in_list(inout p: FParser, field: String, kind: Int) -> Int ! Err {
-    if peek(p).kind != TOK_LBRACK {
+    if peek(p).kind != TokKind.LBrack {
         return err(http_err(400, "invalid_search_filter", "expected '[' after IN"))
     }
     p.pos += 1
     let mut nd = empty_node(kind)
     nd.field = field
-    if peek(p).kind == TOK_RBRACK {
+    if peek(p).kind == TokKind.RBrack {
         p.pos += 1
         return ok(add_node(inout p, nd))
     }
     while true {
         let vt = peek(p)
-        if vt.kind != TOK_IDENT && vt.kind != TOK_STR {
+        if vt.kind != TokKind.Ident && vt.kind != TokKind.Str {
             return err(http_err(400, "invalid_search_filter", "expected value in IN list"))
         }
         p.pos += 1
         nd.str_list.push(text.normalize_str(vt.val))
-        if vt.kind == TOK_IDENT {
+        if vt.kind == TokKind.Ident {
             let sn = docjson.parse_scaled_num(vt.val)
             if sn.ok { nd.num_list.push(sn.val) }
         }
         let nxt = peek(p)
-        if nxt.kind == TOK_COMMA {
+        if nxt.kind == TokKind.Comma {
             p.pos += 1
-        } else if nxt.kind == TOK_RBRACK {
+        } else if nxt.kind == TokKind.RBrack {
             p.pos += 1
             break
         } else {
@@ -390,7 +392,7 @@ pub fn parse(expr: String) -> FilterPlan ! Err {
         used_fields: List.new()
     }
     let root = parse_or(inout p)?
-    if peek(p).kind != TOK_EOF {
+    if peek(p).kind != TokKind.Eof {
         return err(http_err(400, "invalid_search_filter", "unexpected trailing tokens in filter"))
     }
     ok(FilterPlan { nodes: p.nodes, root: root, used_fields: p.used_fields })

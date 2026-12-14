@@ -5,7 +5,7 @@ import std.fs
 import std.net
 import std.bytes
 import std.crypto
-import hash128
+import std.sort
 import types
 import protocol
 
@@ -98,51 +98,6 @@ pub const EVENT_RECORD_SIZE: Int = 168
 pub const WAL_EMPTY: Int = 0
 pub const WAL_VALID: Int = 1
 pub const WAL_CORRUPT: Int = 2
-
-// Deterministic O(N log N) zero-allocation in-place heapsort for canonical free-list ordering (P1-3 FIX).
-fn sort_vec_int(v: Vec[Int]) {
-    let n = v.len()
-    if n <= 1 { return }
-    let mut i = n / 2 - 1
-    while i >= 0 {
-        let mut root = i
-        while true {
-            let left = root * 2 + 1
-            if left >= n { break }
-            let mut largest = root
-            if v[left] > v[largest] { largest = left }
-            let right = left + 1
-            if right < n && v[right] > v[largest] { largest = right }
-            if largest == root { break }
-            let tmp = v[root]
-            v[root] = v[largest]
-            v[largest] = tmp
-            root = largest
-        }
-        i -= 1
-    }
-    let mut end = n - 1
-    while end > 0 {
-        let tmp = v[0]
-        v[0] = v[end]
-        v[end] = tmp
-        let mut root = 0
-        while true {
-            let left = root * 2 + 1
-            if left >= end { break }
-            let mut largest = root
-            if v[left] > v[largest] { largest = left }
-            let right = left + 1
-            if right < end && v[right] > v[largest] { largest = right }
-            if largest == root { break }
-            let t2 = v[root]
-            v[root] = v[largest]
-            v[largest] = t2
-            root = largest
-        }
-        end -= 1
-    }
-}
 
 pub fn sector_ceil(n: Int) -> Int {
     if n <= 0 { return types.SECTOR_SIZE }
@@ -2110,10 +2065,10 @@ impl DiskStorage {
             } else {
                 if self.gmeta[GM_FB_IDX] == 0 {
                     for i in 0..self.pending_free.len() { self.free_blocks.push(self.pending_free[i]) }
-                    sort_vec_int(self.free_blocks)
+                    sort.heapsort_vec_int(self.free_blocks)
                 } else {
                     for i in 0..self.pending_free.len() { self.free_blocks_alt.push(self.pending_free[i]) }
-                    sort_vec_int(self.free_blocks_alt)
+                    sort.heapsort_vec_int(self.free_blocks_alt)
                 }
                 self.pending_free.clear()
             }

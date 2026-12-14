@@ -4,6 +4,7 @@ import std.os
 import std.json
 import std.lmdb
 import std.utf8
+import std.sort
 import text
 import docjson
 import filter
@@ -2005,18 +2006,6 @@ fn append_facets_json(inout out: Buf, idx: Shared[lmdb_write.Index], txn: lmdb.T
 // Helpers for attributesToSearchOn & _rankingScore
 // ============================================================================
 
-fn sorted_contains(xs: List[Int], target: Int) -> Bool {
-    let mut lo = 0
-    let mut hi = xs.len() - 1
-    while lo <= hi {
-        let mid = lo + ((hi - lo) >> 1)
-        let v = xs.get(mid)
-        if v == target { return true }
-        if v < target { lo = mid + 1 } else { hi = mid - 1 }
-    }
-    false
-}
-
 fn restrict_term_to_fids(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                          tm: ResolvedTerm, search_fids: List[Int]) -> ResolvedTerm {
     let base_all = term_all_docs(tm)
@@ -2118,7 +2107,7 @@ fn compute_ranking_scores(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
                 if hits.len() == 0 { continue }
                 for i in 0..n {
                     if best_fi.get(i) < nf { continue }
-                    if sorted_contains(hits, dids.get(i)) {
+                    if sort.sorted_contains(hits, dids.get(i)) {
                         best_fi.set(i, fi)
                         rem -= 1
                     }
@@ -2140,11 +2129,11 @@ fn compute_ranking_scores(idx: Shared[lmdb_write.Index], txn: lmdb.Txn,
         let mut exacts = 0
         for ti in 0..active_t {
             let tm = terms.get(ti)
-            if sorted_contains(tm.exact_docs, d) {
+            if sort.sorted_contains(tm.exact_docs, d) {
                 exacts += 1
-            } else if tm.lazy_prefix_raw.len() > 0 || sorted_contains(tm.zero_typo_docs, d) {
+            } else if tm.lazy_prefix_raw.len() > 0 || sort.sorted_contains(tm.zero_typo_docs, d) {
                 // 0 typos, prefix match
-            } else if sorted_contains(tm.typo1_docs, d) {
+            } else if sort.sorted_contains(tm.typo1_docs, d) {
                 typos += 1
             } else {
                 typos += 2

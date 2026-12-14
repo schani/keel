@@ -1,0 +1,225 @@
+module std.sort
+
+// High-performance integer sorting and binary search utilities for Vec[Int] and List[Int].
+
+// Iterative median-of-three quicksort with insertion sort for small ranges on Vec[Int][lo_in..=hi_in].
+pub fn sort_vec_int_range(v: Vec[Int], lo_in: Int, hi_in: Int) {
+    if lo_in >= hi_in { return }
+    let mut st_lo: List[Int] = List.new()
+    let mut st_hi: List[Int] = List.new()
+    st_lo.push(lo_in)
+    st_hi.push(hi_in)
+    while st_lo.len() > 0 {
+        let lo = st_lo.pop()
+        let hi = st_hi.pop()
+        if hi - lo <= 16 {
+            for i in (lo + 1)..(hi + 1) {
+                let key = v[i]
+                let mut j = i - 1
+                while j >= lo && v[j] > key {
+                    v.set(j + 1, v[j])
+                    j -= 1
+                }
+                v.set(j + 1, key)
+            }
+            continue
+        }
+        let mid = lo + ((hi - lo) >> 1)
+        let a = v[lo]
+        let b = v[mid]
+        let c = v[hi]
+        let mut piv = b
+        if (a <= b && b <= c) || (c <= b && b <= a) { piv = b }
+        else if (b <= a && a <= c) || (c <= a && a <= b) { piv = a }
+        else { piv = c }
+
+        let mut i = lo
+        let mut j = hi
+        while i <= j {
+            while v[i] < piv { i += 1 }
+            while v[j] > piv { j -= 1 }
+            if i <= j {
+                let tmp = v[i]
+                v.set(i, v[j])
+                v.set(j, tmp)
+                i += 1
+                j -= 1
+            }
+        }
+        if (j - lo) > (hi - i) {
+            if lo < j { st_lo.push(lo); st_hi.push(j) }
+            if i < hi { st_lo.push(i); st_hi.push(hi) }
+        } else {
+            if i < hi { st_lo.push(i); st_hi.push(hi) }
+            if lo < j { st_lo.push(lo); st_hi.push(j) }
+        }
+    }
+}
+
+// Fast in-place ascending sort of a Vec[Int].
+pub fn sort_vec_int(v: Vec[Int]) {
+    let n = v.len()
+    if n <= 1 { return }
+    sort_vec_int_range(v, 0, n - 1)
+}
+
+// Deterministic O(N log N) zero-allocation in-place heapsort for Vec[Int].
+pub fn heapsort_vec_int(v: Vec[Int]) {
+    let n = v.len()
+    if n <= 1 { return }
+    let mut i = n / 2 - 1
+    while i >= 0 {
+        let mut root = i
+        while true {
+            let left = root * 2 + 1
+            if left >= n { break }
+            let mut largest = root
+            if v[left] > v[largest] { largest = left }
+            let right = left + 1
+            if right < n && v[right] > v[largest] { largest = right }
+            if largest == root { break }
+            let tmp = v[root]
+            v[root] = v[largest]
+            v[largest] = tmp
+            root = largest
+        }
+        i -= 1
+    }
+    let mut end = n - 1
+    while end > 0 {
+        let tmp = v[0]
+        v[0] = v[end]
+        v[end] = tmp
+        let mut root = 0
+        while true {
+            let left = root * 2 + 1
+            if left >= end { break }
+            let mut largest = root
+            if v[left] > v[largest] { largest = left }
+            let right = left + 1
+            if right < end && v[right] > v[largest] { largest = right }
+            if largest == root { break }
+            let t2 = v[root]
+            v[root] = v[largest]
+            v[largest] = t2
+            root = largest
+        }
+        end -= 1
+    }
+}
+
+// Linear O(N) 11-bit (2048-bucket, 16 KB L1-resident) LSD radix sort for non-negative 64-bit integers.
+// `start_shift` skips already-sorted low bit lanes. Falls back to `sort_vec_int_range` for small vectors
+// or if any negative element is present.
+pub fn radix_sort_vec_int_from(v: Vec[Int], start_shift: Int) {
+    let n = v.len()
+    if n <= 1 { return }
+    if n < 2048 {
+        sort_vec_int_range(v, 0, n - 1)
+        return
+    }
+    let mut max_v = 0
+    for i in 0..n {
+        let x = v[i]
+        if x < 0 {
+            sort_vec_int_range(v, 0, n - 1)
+            return
+        }
+        if x > max_v { max_v = x }
+    }
+    if max_v == 0 { return }
+
+    let tmp: Vec[Int] = Vec.filled(n, 0)
+    let mut counts = List.filled(2048, 0)
+
+    let mut in_v = true
+    let mut shift = start_shift
+    while shift < 64 {
+        if (max_v >> shift) == 0 { break }
+        for b in 0..2048 { counts[b] = 0 }
+        if in_v {
+            for i in 0..n {
+                let b = (v[i] >> shift) & 2047
+                counts[b] += 1
+            }
+        } else {
+            for i in 0..n {
+                let b = (tmp[i] >> shift) & 2047
+                counts[b] += 1
+            }
+        }
+        let mut single = false
+        for b in 0..2048 {
+            if counts[b] == n { single = true; break }
+        }
+        if single {
+            shift += 11
+            continue
+        }
+        let mut sum = 0
+        for b in 0..2048 {
+            let c = counts[b]
+            counts[b] = sum
+            sum += c
+        }
+        if in_v {
+            for i in 0..n {
+                let val = v[i]
+                let b = (val >> shift) & 2047
+                let dst = counts[b]
+                tmp[dst] = val
+                counts[b] = dst + 1
+            }
+        } else {
+            for i in 0..n {
+                let val = tmp[i]
+                let b = (val >> shift) & 2047
+                let dst = counts[b]
+                v[dst] = val
+                counts[b] = dst + 1
+            }
+        }
+        in_v = !in_v
+        shift += 11
+    }
+
+    if !in_v {
+        for i in 0..n { v[i] = tmp[i] }
+    }
+}
+
+// Linear O(N) LSD radix sort for non-negative Vec[Int] (falls back to quicksort if small or signed).
+pub fn radix_sort_vec_int(v: Vec[Int]) {
+    radix_sort_vec_int_from(v, 0)
+}
+
+// Binary search on a sorted ascending Vec[Int]. Returns matching index or -1.
+pub fn binary_search_vec_int(v: Vec[Int], target: Int) -> Int {
+    let mut lo = 0
+    let mut hi = v.len() - 1
+    while lo <= hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = v[mid]
+        if cur == target { return mid }
+        if cur < target { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    -1
+}
+
+// Binary search on a sorted ascending List[Int]. Returns matching index or -1.
+pub fn binary_search_list_int(xs: List[Int], target: Int) -> Int {
+    let mut lo = 0
+    let mut hi = xs.len() - 1
+    while lo <= hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = xs[mid]
+        if cur == target { return mid }
+        if cur < target { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    -1
+}
+
+// Returns true if `target` is present in sorted ascending List[Int].
+pub fn sorted_contains(xs: List[Int], target: Int) -> Bool {
+    binary_search_list_int(xs, target) >= 0
+}

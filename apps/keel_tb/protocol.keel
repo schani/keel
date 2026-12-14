@@ -2,7 +2,7 @@ module protocol
 
 import std.bytes
 import std.crypto
-import hash128
+import std.hash
 import types
 
 // VSR 256-byte message header parser, builder, AEGIS-128L authenticator using
@@ -608,7 +608,7 @@ pub struct ClientSessions {
     pub reply_size: Vec[Int]
     pub reply_op: Vec[Int]        // commit op of last reply (used for LRU eviction)
     pub release: Vec[Int]
-    pub by_client: hash128.Hash128
+    pub by_client: hash.Hash128
 }
 
 impl ClientSessions {
@@ -628,7 +628,7 @@ impl ClientSessions {
             reply_size: Vec.filled(types.CLIENTS_MAX, 0),
             reply_op: Vec.filled(types.CLIENTS_MAX, 0),
             release: Vec.filled(types.CLIENTS_MAX, 0),
-            by_client: hash128.Hash128.with_capacity(128)
+            by_client: hash.Hash128.with_capacity(128)
         }
     }
 

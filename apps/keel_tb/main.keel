@@ -4,7 +4,6 @@ import std.os
 import std.net
 import std.cli
 import std.bytes
-import hash128
 import types
 import protocol
 import storage
@@ -115,7 +114,7 @@ fn cmd_format(argc: Int) {
         eprintln("error: format requires --replica=<idx> --replica-count=<n> <path>")
         os.exit_code(1)
     }
-    let cluster_opt = hash128.parse_dec_u128(cluster_str)
+    let cluster_opt = bytes.parse_dec_u128(cluster_str)
     if cluster_opt.is_none() {
         eprintln("error: invalid --cluster value: " + cluster_str)
         os.exit_code(1)
@@ -245,7 +244,7 @@ fn cmd_recover(argc: Int) {
         eprintln("error: recover requires --addresses=<addrs> --replica=<idx> --replica-count=<n> <path>")
         os.exit_code(1)
     }
-    let cluster_opt = hash128.parse_dec_u128(cluster_str)
+    let cluster_opt = bytes.parse_dec_u128(cluster_str)
     if cluster_opt.is_none() {
         eprintln("error: invalid --cluster value: " + cluster_str)
         os.exit_code(1)

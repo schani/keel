@@ -14,6 +14,8 @@ import std.sync
 import std.net
 import std.lmdb
 import std.os
+import std.sort
+import std.hash
 
 test "std.crypto SHA-256 NIST vectors, Base64URL, and HS256 JWT" {
     // Official NIST SHA-256 test vector for "abc"
@@ -514,4 +516,99 @@ test "packed struct zero-copy ByteSlab/Bytes I/O, U128 AEGIS, and async IoBatch"
     let ua: U64 = 100 as U64
     let ub: U64 = 25 as U64
     assert_eq((ua + ub) as Int, 125)
+}
+
+test "std.sort, std.hash, U128 bytes helpers, and std.uuid U128" {
+    // 1. std.sort: quicksort, heapsort, radix sort (large + signed fallback), binary search
+    let v1: Vec[Int] = Vec.new()
+    v1.push(42); v1.push(-7); v1.push(100); v1.push(0); v1.push(42); v1.push(-100)
+    sort.sort_vec_int(v1)
+    assert_eq(v1[0], -100)
+    assert_eq(v1[1], -7)
+    assert_eq(v1[2], 0)
+    assert_eq(v1[3], 42)
+    assert_eq(v1[4], 42)
+    assert_eq(v1[5], 100)
+    assert_eq(sort.binary_search_vec_int(v1, -7), 1)
+    assert_eq(sort.binary_search_vec_int(v1, 999), -1)
+
+    let v2: Vec[Int] = Vec.new()
+    v2.push(9); v2.push(1); v2.push(5); v2.push(3); v2.push(7)
+    sort.heapsort_vec_int(v2)
+    assert_eq(v2[0], 1)
+    assert_eq(v2[4], 9)
+
+    let v3: Vec[Int] = Vec.new()
+    for i in 0..2500 {
+        v3.push(((2499 - i) * 1315423911) & 1073741823)
+    }
+    sort.radix_sort_vec_int(v3)
+    for i in 1..2500 {
+        assert(v3[i - 1] <= v3[i])
+    }
+    assert(sort.binary_search_vec_int(v3, v3[1234]) >= 0)
+
+    // Negative fallback for radix_sort_vec_int
+    let vneg: Vec[Int] = Vec.new()
+    for i in 0..2100 { vneg.push(1000 - i) }
+    sort.radix_sort_vec_int(vneg)
+    assert_eq(vneg[0], -1099)
+    assert_eq(vneg[2099], 1000)
+
+    let xs: List[Int] = [2, 4, 8, 16, 32]
+    assert(sort.sorted_contains(xs, 8))
+    assert(!sort.sorted_contains(xs, 7))
+    assert_eq(sort.binary_search_list_int(xs, 32), 4)
+
+    // 2. std.hash: SplitMix64 & Hash128 open-addressing map with backward-shift delete
+    assert(hash.mix64(1) != hash.mix64(2))
+    let mut hm = hash.Hash128.new()
+    for i in 0..120 {
+        let k = U128.from_parts(i * 17 + 3, i * 31 + 7)
+        hm.set_u128(k, i + 1000)
+    }
+    assert_eq(hm.len(), 120)
+    for i in 0..120 {
+        let k = U128.from_parts(i * 17 + 3, i * 31 + 7)
+        assert(hm.has_u128(k))
+        assert_eq(hm.get_u128(k), i + 1000)
+    }
+    for i in 0..60 {
+        let k = U128.from_parts(i * 17 + 3, i * 31 + 7)
+        assert(hm.remove_u128(k))
+    }
+    assert_eq(hm.len(), 60)
+    for i in 60..120 {
+        let k = U128.from_parts(i * 17 + 3, i * 31 + 7)
+        assert_eq(hm.get_u128(k), i + 1000)
+    }
+
+    // 3. std.bytes: parse_dec_u128, u128_le/be, put_u128_le/be
+    assert_eq(bytes.parse_dec_u128("0").unwrap(), U128.zero())
+    assert_eq(bytes.parse_dec_u128("340282366920938463463374607431768211455").unwrap(), U128.max())
+    assert(bytes.parse_dec_u128("340282366920938463463374607431768211456").is_none())
+    assert(bytes.parse_dec_u128("").is_none())
+    assert(bytes.parse_dec_u128("12a").is_none())
+
+    let sample = U128.from_parts(1234567890123456789, 987654321098765432)
+    let buf = Buf.new(32)
+    bytes.put_u128_le(buf, sample)
+    bytes.put_u128_be(buf, sample)
+    let raw = buf.finish_bytes()
+    assert_eq(bytes.u128_le(raw, 0), sample)
+    assert_eq(bytes.u128_be(raw, 16), sample)
+
+    // 4. std.uuid: zero-alloc U128 UUIDv4 & UUIDv7 round-trip
+    let u4 = uuid.v4_u128()
+    let u4s = uuid.format_u128(u4)
+    assert_eq(u4s.len(), 36)
+    assert_eq(u4s[14], b'4')
+    assert_eq(uuid.parse_u128(u4s).unwrap(), u4)
+    assert_eq(uuid.to_u128(uuid.from_u128(u4)).unwrap(), u4)
+
+    let u7 = uuid.v7_u128()
+    let u7s = uuid.format_u128(u7)
+    assert_eq(u7s.len(), 36)
+    assert_eq(u7s[14], b'7')
+    assert_eq(uuid.parse_u128(u7s).unwrap(), u7)
 }

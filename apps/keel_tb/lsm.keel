@@ -1,7 +1,7 @@
 module lsm
 
 import std.bytes
-import hash128
+import std.hash
 import storage
 
 // Bounded, disk-backed, copy-on-write LSM-tree engine built on 16 KiB AEGIS-128L
@@ -685,7 +685,7 @@ impl MergeJob {
 
 pub struct LsmMap {
     pub mem_cap: Int
-    pub mem: hash128.Hash128      // O(1) active memtable (capped at mem_cap entries!)
+    pub mem: hash.Hash128      // O(1) active memtable (capped at mem_cap entries!)
     pub mem_keys_lo: Vec[Int]     // parallel log of inserted/updated keys in active memtable
     pub mem_keys_hi: Vec[Int]
     pub mem_count: Int
@@ -704,7 +704,7 @@ impl LsmMap {
         if cap < 1024 { cap = 1024 }
         LsmMap {
             mem_cap: cap,
-            mem: hash128.Hash128.with_capacity(cap * 2),
+            mem: hash.Hash128.with_capacity(cap * 2),
             mem_keys_lo: Vec.with_cap(cap),
             mem_keys_hi: Vec.with_cap(cap),
             mem_count: 0,
@@ -1346,7 +1346,7 @@ impl LsmMap {
                 }
                 self.merge.sub_i = end_i
                 if end_i < kn { return false }
-                self.mem = hash128.Hash128.new()
+                self.mem = hash.Hash128.new()
                 self.mem_keys_lo.clear()
                 self.mem_keys_hi.clear()
                 self.mem_count = 0

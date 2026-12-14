@@ -30,13 +30,31 @@ struct CreateOrderReq {
     payment_token: String
 }
 
+enum OrderStatus {
+    Confirmed
+    Cancelled
+}
+
+impl OrderStatus {
+    fn to_str(self) -> String {
+        match self {
+            Confirmed => "confirmed"
+            Cancelled => "cancelled"
+        }
+    }
+
+    fn from_str(s: String) -> OrderStatus {
+        if s == "cancelled" { OrderStatus.Cancelled } else { OrderStatus.Confirmed }
+    }
+}
+
 struct OrderResp {
     id: String
     user_email: String
     sku: String
     qty: Int
     total_cents: Int
-    status: String
+    status: OrderStatus
     created_at_ms: Int
 }
 
@@ -111,7 +129,7 @@ fn encode_order_resp(r: OrderResp) -> String {
     b.str_field("sku", r.sku)
     b.int_field("qty", r.qty)
     b.int_field("total_cents", r.total_cents)
-    b.str_field("status", r.status)
+    b.str_field("status", r.status.to_str())
     b.int_field("created_at_ms", r.created_at_ms)
     b.finish()
 }
@@ -165,7 +183,7 @@ fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderRe
     let total_cents = compute_order_total_cents(body.qty, body.unit_price_cents)
     let oid = uuid.v7()
     let now = time.now_ms()
-    let status = "confirmed"
+    let status = OrderStatus.Confirmed
 
     let mut tx = db.begin()?
 
@@ -177,7 +195,7 @@ fn create_order(db: sql.Db, user_email: String, body: CreateOrderReq) -> OrderRe
             .bind_int(body.qty)
             .bind_int(body.unit_price_cents)
             .bind_int(total_cents)
-            .bind_str(status)
+            .bind_str(status.to_str())
             .bind_int(now)
     )?
     tx.commit()?
@@ -208,7 +226,7 @@ fn get_order(db: sql.Db, order_id: String) -> OrderResp ! Err {
             sku: row.get_str(2),
             qty: row.get_int(3),
             total_cents: row.get_int(4),
-            status: row.get_str(5),
+            status: OrderStatus.from_str(row.get_str(5)),
             created_at_ms: row.get_int(6),
         })
     }
@@ -351,6 +369,7 @@ test "end-to-end order creation with integer cents math and SQLite persistence" 
     assert_eq(fetched.id, created.id)
     assert_eq(fetched.total_cents, 6477)
     assert_eq(fetched.user_email, "alice@keel.dev")
+    assert(fetched.status == OrderStatus.Confirmed)
 }
 
 test "request validation rejects invalid email and out-of-range qty" {
