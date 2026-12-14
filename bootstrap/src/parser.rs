@@ -161,7 +161,7 @@ impl Parser {
         let t = self.peek().clone();
         match &t.kind {
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn(is_pub, attrs)?)),
-            TokenKind::Struct => Ok(Item::Struct(self.parse_struct(is_pub)?)),
+            TokenKind::Struct => Ok(Item::Struct(self.parse_struct(is_pub, attrs)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(is_pub)?)),
             TokenKind::Capability => Ok(Item::Capability(self.parse_capability(is_pub)?)),
             TokenKind::Impl => Ok(Item::Impl(self.parse_impl()?)),
@@ -407,13 +407,14 @@ impl Parser {
         Ok(fields)
     }
 
-    fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl, String> {
+    fn parse_struct(&mut self, is_pub: bool, attrs: Vec<Attr>) -> Result<StructDecl, String> {
         let line = self.peek().line;
         self.expect(&TokenKind::Struct, "'struct'")?;
         let name = self.expect_ident()?;
         let fields = self.parse_field_list()?;
         Ok(StructDecl {
             is_pub,
+            attrs,
             name,
             fields,
             line,

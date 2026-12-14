@@ -1,7 +1,7 @@
 module state_machine
 
 import std.bytes
-import u128
+import hash128
 import types
 import protocol
 import storage
@@ -397,10 +397,10 @@ impl StateMachine {
         self.tx_active_count += 1
         self.tx_active_max_ts = t.timestamp
         self.transfer_count += 1
-        self.pm_tx_id.put(t.id.lo, t.id.hi, seq)
+        self.pm_tx_id.put(t.id.lo(), t.id.hi(), seq)
         if self.chain_open {
-            self.undo_tx_ids_lo.push(t.id.lo)
-            self.undo_tx_ids_hi.push(t.id.hi)
+            self.undo_tx_ids_lo.push(t.id.lo())
+            self.undo_tx_ids_hi.push(t.id.hi())
         }
         if self.tx_active_count == storage.TRANSFERS_PER_BLOCK {
             let (th_lo, th_hi) = storage.content_hash_grid_block(
@@ -438,12 +438,12 @@ impl StateMachine {
         let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, bidx)
         let cslot = disk.ensure_grid_block(doff, clo, chi)
         types.Transfer {
-            id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off), hi: disk.cache.get_u64_le(cslot, off + 8) },
-            debit_account_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 16), hi: disk.cache.get_u64_le(cslot, off + 24) },
-            credit_account_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 32), hi: disk.cache.get_u64_le(cslot, off + 40) },
-            amount: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 48), hi: disk.cache.get_u64_le(cslot, off + 56) },
-            pending_id: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 64), hi: disk.cache.get_u64_le(cslot, off + 72) },
-            user_data_128: u128.U128 { lo: disk.cache.get_u64_le(cslot, off + 80), hi: disk.cache.get_u64_le(cslot, off + 88) },
+            id: U128.from_parts(disk.cache.get_u64_le(cslot, off), disk.cache.get_u64_le(cslot, off + 8)),
+            debit_account_id: U128.from_parts(disk.cache.get_u64_le(cslot, off + 16), disk.cache.get_u64_le(cslot, off + 24)),
+            credit_account_id: U128.from_parts(disk.cache.get_u64_le(cslot, off + 32), disk.cache.get_u64_le(cslot, off + 40)),
+            amount: U128.from_parts(disk.cache.get_u64_le(cslot, off + 48), disk.cache.get_u64_le(cslot, off + 56)),
+            pending_id: U128.from_parts(disk.cache.get_u64_le(cslot, off + 64), disk.cache.get_u64_le(cslot, off + 72)),
+            user_data_128: U128.from_parts(disk.cache.get_u64_le(cslot, off + 80), disk.cache.get_u64_le(cslot, off + 88)),
             user_data_64: disk.cache.get_u64_le(cslot, off + 96),
             user_data_32: disk.cache.get_u32_le(cslot, off + 104),
             timeout: disk.cache.get_u32_le(cslot, off + 108),
@@ -481,22 +481,14 @@ impl StateMachine {
         let off = storage.GRID_BLOCK_HEADER_SIZE + self.ev_active_count * storage.EVENT_RECORD_SIZE
         let s = self.ev_active
         s.set_u64_le(off, ts)
-        s.set_u64_le(off + 8, dr.debits_pending.lo)
-        s.set_u64_le(off + 16, dr.debits_pending.hi)
-        s.set_u64_le(off + 24, dr.debits_posted.lo)
-        s.set_u64_le(off + 32, dr.debits_posted.hi)
-        s.set_u64_le(off + 40, dr.credits_pending.lo)
-        s.set_u64_le(off + 48, dr.credits_pending.hi)
-        s.set_u64_le(off + 56, dr.credits_posted.lo)
-        s.set_u64_le(off + 64, dr.credits_posted.hi)
-        s.set_u64_le(off + 72, cr.debits_pending.lo)
-        s.set_u64_le(off + 80, cr.debits_pending.hi)
-        s.set_u64_le(off + 88, cr.debits_posted.lo)
-        s.set_u64_le(off + 96, cr.debits_posted.hi)
-        s.set_u64_le(off + 104, cr.credits_pending.lo)
-        s.set_u64_le(off + 112, cr.credits_pending.hi)
-        s.set_u64_le(off + 120, cr.credits_posted.lo)
-        s.set_u64_le(off + 128, cr.credits_posted.hi)
+        s.set_u128_le(off + 8, dr.debits_pending)
+        s.set_u128_le(off + 24, dr.debits_posted)
+        s.set_u128_le(off + 40, dr.credits_pending)
+        s.set_u128_le(off + 56, dr.credits_posted)
+        s.set_u128_le(off + 72, cr.debits_pending)
+        s.set_u128_le(off + 88, cr.debits_posted)
+        s.set_u128_le(off + 104, cr.credits_pending)
+        s.set_u128_le(off + 120, cr.credits_posted)
         s.set_u64_le(off + 136, dr_slot)
         s.set_u64_le(off + 144, cr_slot)
         s.set_u64_le(off + 152, tx_seq)
@@ -561,7 +553,7 @@ impl StateMachine {
         self.si_tx_acct.insert(dr_slot << 1, ts, seq)
         self.si_tx_acct.insert((cr_slot << 1) | 1, ts, seq)
         if !t.user_data_128.is_zero() {
-            self.si_tx_ud128.insert(lsm.mix_u128(t.user_data_128.lo, t.user_data_128.hi), ts, seq)
+            self.si_tx_ud128.insert(lsm.mix_u128(t.user_data_128.lo(), t.user_data_128.hi()), ts, seq)
         }
         if t.user_data_64 != 0 {
             self.si_tx_ud64.insert(t.user_data_64, ts, seq)
@@ -576,7 +568,7 @@ impl StateMachine {
     fn index_account_secondary(mut self, a: types.Account, slot: Int) {
         let ts = a.timestamp
         if !a.user_data_128.is_zero() {
-            self.si_a_ud128.insert(lsm.mix_u128(a.user_data_128.lo, a.user_data_128.hi), ts, slot)
+            self.si_a_ud128.insert(lsm.mix_u128(a.user_data_128.lo(), a.user_data_128.hi()), ts, slot)
         }
         if a.user_data_64 != 0 {
             self.si_a_ud64.insert(a.user_data_64, ts, slot)
@@ -900,7 +892,7 @@ impl StateMachine {
     fn check_account_exists(mut self, inout disk: storage.DiskStorage, a: types.Account, slot: Int) -> (Int, Int) {
         let ex = self.accts.load(inout disk, slot)
         if ex.flags != a.flags { return (types.CAS_EXISTS_WITH_DIFFERENT_FLAGS, ex.timestamp) }
-        if ex.user_data_128.ne(a.user_data_128) { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+        if ex.user_data_128 != a.user_data_128 { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
         if ex.user_data_64 != a.user_data_64 { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
         if ex.user_data_32 != a.user_data_32 { return (types.CAS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
         if ex.ledger != a.ledger { return (types.CAS_EXISTS_WITH_DIFFERENT_LEDGER, ex.timestamp) }
@@ -912,9 +904,9 @@ impl StateMachine {
         if a.reserved != 0 { return (types.CAS_RESERVED_FIELD, ts_event) }
         if (a.flags & (types.AF_VALID_MASK ^ 65535)) != 0 { return (types.CAS_RESERVED_FLAG, ts_event) }
         if a.id.is_zero() { return (types.CAS_ID_MUST_NOT_BE_ZERO, ts_event) }
-        if a.id.is_max() { return (types.CAS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if a.id == U128.max() { return (types.CAS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
 
-        let existing = self.pm_acct_id.get(inout disk, a.id.lo, a.id.hi)
+        let existing = self.pm_acct_id.get(inout disk, a.id.lo(), a.id.hi())
         if existing >= 0 {
             let (st, ets) = self.check_account_exists(inout disk, a, existing)
             return (st, if st == types.CAS_EXISTS { ets } else { ts_event })
@@ -943,10 +935,10 @@ impl StateMachine {
 
         let stored = types.Account {
             id: a.id,
-            debits_pending: u128.U128.zero(),
-            debits_posted: u128.U128.zero(),
-            credits_pending: u128.U128.zero(),
-            credits_posted: u128.U128.zero(),
+            debits_pending: U128.zero(),
+            debits_posted: U128.zero(),
+            credits_pending: U128.zero(),
+            credits_posted: U128.zero(),
             user_data_128: a.user_data_128,
             user_data_64: a.user_data_64,
             user_data_32: a.user_data_32,
@@ -957,12 +949,12 @@ impl StateMachine {
             timestamp: ts_actual
         }
         let slot = self.accts.append(inout disk, stored)
-        self.pm_acct_id.put(stored.id.lo, stored.id.hi, slot)
+        self.pm_acct_id.put(stored.id.lo(), stored.id.hi(), slot)
         self.pm_acct_ts.put(ts_actual, 0, slot)
         self.index_account_secondary(stored, slot)
         if self.chain_open {
-            self.undo_acct_ids_lo.push(stored.id.lo)
-            self.undo_acct_ids_hi.push(stored.id.hi)
+            self.undo_acct_ids_lo.push(stored.id.lo())
+            self.undo_acct_ids_hi.push(stored.id.hi())
             self.undo_acct_tss.push(ts_actual)
         }
         self.last_account_ts = ts_actual
@@ -977,51 +969,51 @@ impl StateMachine {
     fn check_transfer_exists(self, inout disk: storage.DiskStorage, t: types.Transfer, seq: Int) -> (Int, Int) {
         let ex = self.load_transfer_by_seq(inout disk, seq)
         if ex.flags != t.flags { return (types.CTS_EXISTS_WITH_DIFFERENT_FLAGS, ex.timestamp) }
-        if ex.pending_id.ne(t.pending_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_PENDING_ID, ex.timestamp) }
+        if ex.pending_id != t.pending_id { return (types.CTS_EXISTS_WITH_DIFFERENT_PENDING_ID, ex.timestamp) }
         if ex.timeout != t.timeout { return (types.CTS_EXISTS_WITH_DIFFERENT_TIMEOUT, ex.timestamp) }
         let is_post = (t.flags & types.TF_POST_PENDING) != 0
         let is_void = (t.flags & types.TF_VOID_PENDING) != 0
         if !is_post && !is_void {
-            if ex.debit_account_id.ne(t.debit_account_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ex.timestamp) }
-            if ex.credit_account_id.ne(t.credit_account_id) { return (types.CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ex.timestamp) }
+            if ex.debit_account_id != t.debit_account_id { return (types.CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ex.timestamp) }
+            if ex.credit_account_id != t.credit_account_id { return (types.CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ex.timestamp) }
             if (t.flags & (types.TF_BALANCING_DEBIT | types.TF_BALANCING_CREDIT)) != 0 {
-                if t.amount.lt(ex.amount) {
+                if t.amount < ex.amount {
                     return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp)
                 }
             } else {
-                if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                if ex.amount != t.amount { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
             }
-            if ex.user_data_128.ne(t.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+            if ex.user_data_128 != t.user_data_128 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
             if ex.user_data_64 != t.user_data_64 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
             if ex.user_data_32 != t.user_data_32 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ex.timestamp) }
             if ex.ledger != t.ledger { return (types.CTS_EXISTS_WITH_DIFFERENT_LEDGER, ex.timestamp) }
             if ex.code != t.code { return (types.CTS_EXISTS_WITH_DIFFERENT_CODE, ex.timestamp) }
         } else {
-            let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo, t.pending_id.hi)
+            let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo(), t.pending_id.hi())
             let p = self.load_transfer_by_seq(inout disk, p_seq)
-            if !t.debit_account_id.is_zero() && ex.debit_account_id.ne(t.debit_account_id) {
+            if !t.debit_account_id.is_zero() && ex.debit_account_id != t.debit_account_id {
                 return (types.CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ex.timestamp)
             }
-            if !t.credit_account_id.is_zero() && ex.credit_account_id.ne(t.credit_account_id) {
+            if !t.credit_account_id.is_zero() && ex.credit_account_id != t.credit_account_id {
                 return (types.CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ex.timestamp)
             }
             if is_void {
                 if t.amount.is_zero() {
-                    if ex.amount.ne(p.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                    if ex.amount != p.amount { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
                 } else {
-                    if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                    if ex.amount != t.amount { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
                 }
             } else {
-                if t.amount.is_max() {
-                    if ex.amount.ne(p.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                if t.amount == U128.max() {
+                    if ex.amount != p.amount { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
                 } else {
-                    if ex.amount.ne(t.amount) { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
+                    if ex.amount != t.amount { return (types.CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ex.timestamp) }
                 }
             }
             if t.user_data_128.is_zero() {
-                if ex.user_data_128.ne(p.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+                if ex.user_data_128 != p.user_data_128 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
             } else {
-                if ex.user_data_128.ne(t.user_data_128) { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
+                if ex.user_data_128 != t.user_data_128 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ex.timestamp) }
             }
             if t.user_data_64 == 0 {
                 if ex.user_data_64 != p.user_data_64 { return (types.CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ex.timestamp) }
@@ -1048,19 +1040,19 @@ impl StateMachine {
             return (types.CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event)
         }
         if t.pending_id.is_zero() { return (types.CTS_PENDING_ID_MUST_NOT_BE_ZERO, ts_event) }
-        if t.pending_id.is_max() { return (types.CTS_PENDING_ID_MUST_NOT_BE_INT_MAX, ts_event) }
-        if t.pending_id.eq(t.id) { return (types.CTS_PENDING_ID_MUST_BE_DIFFERENT, ts_event) }
+        if t.pending_id == U128.max() { return (types.CTS_PENDING_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.pending_id == t.id { return (types.CTS_PENDING_ID_MUST_BE_DIFFERENT, ts_event) }
         if t.timeout != 0 { return (types.CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER, ts_event) }
 
-        let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo, t.pending_id.hi)
+        let p_seq = self.pm_tx_id.get(inout disk, t.pending_id.lo(), t.pending_id.hi())
         if p_seq < 0 { return (types.CTS_PENDING_TRANSFER_NOT_FOUND, ts_event) }
         let p = self.load_transfer_by_seq(inout disk, p_seq)
         if (p.flags & types.TF_PENDING) == 0 { return (types.CTS_PENDING_TRANSFER_NOT_PENDING, ts_event) }
 
-        if !t.debit_account_id.is_zero() && t.debit_account_id.ne(p.debit_account_id) {
+        if !t.debit_account_id.is_zero() && t.debit_account_id != p.debit_account_id {
             return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID, ts_event)
         }
-        if !t.credit_account_id.is_zero() && t.credit_account_id.ne(p.credit_account_id) {
+        if !t.credit_account_id.is_zero() && t.credit_account_id != p.credit_account_id {
             return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID, ts_event)
         }
         if t.ledger != 0 && t.ledger != p.ledger { return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_LEDGER, ts_event) }
@@ -1070,10 +1062,10 @@ impl StateMachine {
         if is_void {
             if !t.amount.is_zero() { amount_actual = t.amount }
         } else {
-            if !t.amount.is_max() { amount_actual = t.amount }
+            if t.amount != U128.max() { amount_actual = t.amount }
         }
-        if amount_actual.gt(p.amount) { return (types.CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, ts_event) }
-        if is_void && amount_actual.lt(p.amount) {
+        if amount_actual > p.amount { return (types.CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, ts_event) }
+        if is_void && amount_actual < p.amount {
             return (types.CTS_PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT, ts_event)
         }
 
@@ -1103,8 +1095,8 @@ impl StateMachine {
             ts_actual = t.timestamp
         }
 
-        let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo, p.debit_account_id.hi)
-        let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo, p.credit_account_id.hi)
+        let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo(), p.debit_account_id.hi())
+        let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo(), p.credit_account_id.hi())
         let dr_old = self.accts.load(inout disk, dr_slot)
         let cr_old = self.accts.load(inout disk, cr_slot)
         if (dr_old.flags & types.AF_CLOSED) != 0 && !is_void { return (types.CTS_DEBIT_ACCOUNT_ALREADY_CLOSED, ts_event) }
@@ -1142,16 +1134,14 @@ impl StateMachine {
 
         let mut dr = dr_old
         let mut cr = cr_old
-        let (dr_p_new, dr_uf) = dr.debits_pending.sub_checked(p.amount)
-        let (cr_p_new, cr_uf) = cr.credits_pending.sub_checked(p.amount)
-        if dr_uf || cr_uf {
+        if dr.debits_pending.sub_underflows(p.amount) || cr.credits_pending.sub_underflows(p.amount) {
             storage.fatal("fatal: pending balance underflow invariant violated in post/void")
         }
-        dr.debits_pending = dr_p_new
-        cr.credits_pending = cr_p_new
+        dr.debits_pending = dr.debits_pending - p.amount
+        cr.credits_pending = cr.credits_pending - p.amount
         if is_post {
-            dr.debits_posted = dr.debits_posted.add_wrapping(amount_actual)
-            cr.credits_posted = cr.credits_posted.add_wrapping(amount_actual)
+            dr.debits_posted = dr.debits_posted + amount_actual
+            cr.credits_posted = cr.credits_posted + amount_actual
         } else {
             if (p.flags & types.TF_CLOSING_DEBIT) != 0 { dr.flags = dr.flags & (types.AF_CLOSED ^ 65535) }
             if (p.flags & types.TF_CLOSING_CREDIT) != 0 { cr.flags = cr.flags & (types.AF_CLOSED ^ 65535) }
@@ -1170,14 +1160,14 @@ impl StateMachine {
     fn create_transfer_one(mut self, inout disk: storage.DiskStorage, ts_event: Int, t: types.Transfer) -> (Int, Int) {
         if (t.flags & (types.TF_VALID_MASK ^ 65535)) != 0 { return (types.CTS_RESERVED_FLAG, ts_event) }
         if t.id.is_zero() { return (types.CTS_ID_MUST_NOT_BE_ZERO, ts_event) }
-        if t.id.is_max() { return (types.CTS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.id == U128.max() { return (types.CTS_ID_MUST_NOT_BE_INT_MAX, ts_event) }
 
-        let existing = self.pm_tx_id.get(inout disk, t.id.lo, t.id.hi)
+        let existing = self.pm_tx_id.get(inout disk, t.id.lo(), t.id.hi())
         if existing >= 0 {
             let (st, ets) = self.check_transfer_exists(inout disk, t, existing)
             return (st, if st == types.CTS_EXISTS { ets } else { ts_event })
         }
-        if existing == u128.HASH_ORPHANED {
+        if existing == hash128.HASH_ORPHANED {
             return (types.CTS_ID_ALREADY_FAILED, ts_event)
         }
 
@@ -1186,10 +1176,10 @@ impl StateMachine {
         }
 
         if t.debit_account_id.is_zero() { return (types.CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event) }
-        if t.debit_account_id.is_max() { return (types.CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.debit_account_id == U128.max() { return (types.CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
         if t.credit_account_id.is_zero() { return (types.CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event) }
-        if t.credit_account_id.is_max() { return (types.CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
-        if t.credit_account_id.eq(t.debit_account_id) { return (types.CTS_ACCOUNTS_MUST_BE_DIFFERENT, ts_event) }
+        if t.credit_account_id == U128.max() { return (types.CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event) }
+        if t.credit_account_id == t.debit_account_id { return (types.CTS_ACCOUNTS_MUST_BE_DIFFERENT, ts_event) }
 
         if !t.pending_id.is_zero() { return (types.CTS_PENDING_ID_MUST_BE_ZERO, ts_event) }
         let is_pending = (t.flags & types.TF_PENDING) != 0
@@ -1202,9 +1192,9 @@ impl StateMachine {
         if t.ledger == 0 { return (types.CTS_LEDGER_MUST_NOT_BE_ZERO, ts_event) }
         if t.code == 0 { return (types.CTS_CODE_MUST_NOT_BE_ZERO, ts_event) }
 
-        let dr_slot = self.pm_acct_id.get(inout disk, t.debit_account_id.lo, t.debit_account_id.hi)
+        let dr_slot = self.pm_acct_id.get(inout disk, t.debit_account_id.lo(), t.debit_account_id.hi())
         if dr_slot < 0 { return (types.CTS_DEBIT_ACCOUNT_NOT_FOUND, ts_event) }
-        let cr_slot = self.pm_acct_id.get(inout disk, t.credit_account_id.lo, t.credit_account_id.hi)
+        let cr_slot = self.pm_acct_id.get(inout disk, t.credit_account_id.lo(), t.credit_account_id.hi())
         if cr_slot < 0 { return (types.CTS_CREDIT_ACCOUNT_NOT_FOUND, ts_event) }
 
         let dr_old = self.accts.load(inout disk, dr_slot)
@@ -1235,29 +1225,31 @@ impl StateMachine {
 
         let mut amount_actual = t.amount
         if (t.flags & types.TF_BALANCING_DEBIT) != 0 {
-            let dr_bal = dr_old.debits_posted.add_wrapping(dr_old.debits_pending)
-            amount_actual = amount_actual.min(dr_old.credits_posted.sub_sat(dr_bal))
+            let dr_bal = dr_old.debits_posted + dr_old.debits_pending
+            let avail = if dr_old.credits_posted < dr_bal { U128.zero() } else { dr_old.credits_posted - dr_bal }
+            if avail < amount_actual { amount_actual = avail }
         }
         if (t.flags & types.TF_BALANCING_CREDIT) != 0 {
-            let cr_bal = cr_old.credits_posted.add_wrapping(cr_old.credits_pending)
-            amount_actual = amount_actual.min(cr_old.debits_posted.sub_sat(cr_bal))
+            let cr_bal = cr_old.credits_posted + cr_old.credits_pending
+            let avail = if cr_old.debits_posted < cr_bal { U128.zero() } else { cr_old.debits_posted - cr_bal }
+            if avail < amount_actual { amount_actual = avail }
         }
 
         if is_pending {
-            let (_, ov_dp) = amount_actual.add_checked(dr_old.debits_pending)
-            if ov_dp { return (types.CTS_OVERFLOWS_DEBITS_PENDING, ts_event) }
-            let (_, ov_cp) = amount_actual.add_checked(cr_old.credits_pending)
-            if ov_cp { return (types.CTS_OVERFLOWS_CREDITS_PENDING, ts_event) }
+            if amount_actual.add_overflows(dr_old.debits_pending) { return (types.CTS_OVERFLOWS_DEBITS_PENDING, ts_event) }
+            if amount_actual.add_overflows(cr_old.credits_pending) { return (types.CTS_OVERFLOWS_CREDITS_PENDING, ts_event) }
         }
-        let (dr_dpo_plus, ov_dpo) = amount_actual.add_checked(dr_old.debits_posted)
-        if ov_dpo { return (types.CTS_OVERFLOWS_DEBITS_POSTED, ts_event) }
-        let (cr_cpo_plus, ov_cpo) = amount_actual.add_checked(cr_old.credits_posted)
-        if ov_cpo { return (types.CTS_OVERFLOWS_CREDITS_POSTED, ts_event) }
+        if amount_actual.add_overflows(dr_old.debits_posted) { return (types.CTS_OVERFLOWS_DEBITS_POSTED, ts_event) }
+        let dr_dpo_plus = amount_actual + dr_old.debits_posted
+        if amount_actual.add_overflows(cr_old.credits_posted) { return (types.CTS_OVERFLOWS_CREDITS_POSTED, ts_event) }
+        let cr_cpo_plus = amount_actual + cr_old.credits_posted
 
-        let (dr_total_new, ov_d) = amount_actual.add_checked(dr_old.debits_pending.add_wrapping(dr_old.debits_posted))
-        if ov_d { return (types.CTS_OVERFLOWS_DEBITS, ts_event) }
-        let (cr_total_new, ov_c) = amount_actual.add_checked(cr_old.credits_pending.add_wrapping(cr_old.credits_posted))
-        if ov_c { return (types.CTS_OVERFLOWS_CREDITS, ts_event) }
+        let dr_existing = dr_old.debits_pending + dr_old.debits_posted
+        if amount_actual.add_overflows(dr_existing) { return (types.CTS_OVERFLOWS_DEBITS, ts_event) }
+        let dr_total_new = amount_actual + dr_existing
+        let cr_existing = cr_old.credits_pending + cr_old.credits_posted
+        if amount_actual.add_overflows(cr_existing) { return (types.CTS_OVERFLOWS_CREDITS, ts_event) }
+        let cr_total_new = amount_actual + cr_existing
 
         let mut expires_at = 0
         if t.timeout > 0 {
@@ -1269,10 +1261,10 @@ impl StateMachine {
             expires_at = exp
         }
 
-        if (dr_old.flags & types.AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 && dr_total_new.gt(dr_old.credits_posted) {
+        if (dr_old.flags & types.AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 && dr_total_new > dr_old.credits_posted {
             return (types.CTS_EXCEEDS_CREDITS, ts_event)
         }
-        if (cr_old.flags & types.AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 && cr_total_new.gt(cr_old.debits_posted) {
+        if (cr_old.flags & types.AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 && cr_total_new > cr_old.debits_posted {
             return (types.CTS_EXCEEDS_DEBITS, ts_event)
         }
 
@@ -1303,8 +1295,8 @@ impl StateMachine {
         let mut dr = dr_old
         let mut cr = cr_old
         if is_pending {
-            dr.debits_pending = dr.debits_pending.add_wrapping(amount_actual)
-            cr.credits_pending = cr.credits_pending.add_wrapping(amount_actual)
+            dr.debits_pending = dr.debits_pending + amount_actual
+            cr.credits_pending = cr.credits_pending + amount_actual
             if self.chain_open {
                 self.undo_pend_seq.push(seq)
                 self.undo_pend_old.push(lsm.LSM_NOT_FOUND)
@@ -1467,7 +1459,7 @@ impl StateMachine {
                 if !is_acct && types.transfer_status_is_transient(status) {
                     if !(ev_id_lo == 0 && ev_id_hi == 0) && !(ev_id_lo == -1 && ev_id_hi == -1) {
                         if self.pm_tx_id.get(inout disk, ev_id_lo, ev_id_hi) == lsm.LSM_NOT_FOUND {
-                            self.pm_tx_id.put(ev_id_lo, ev_id_hi, u128.HASH_ORPHANED)
+                            self.pm_tx_id.put(ev_id_lo, ev_id_hi, hash128.HASH_ORPHANED)
                         }
                     }
                 }
@@ -1527,7 +1519,7 @@ impl StateMachine {
         if !f.reserved_ok { return false }
         if (f.flags & (types.AFF_VALID_MASK ^ -1)) != 0 { return false }
         if (f.flags & (types.AFF_DEBITS | types.AFF_CREDITS)) == 0 { return false }
-        if f.account_id.is_zero() || f.account_id.is_max() { return false }
+        if f.account_id.is_zero() || f.account_id == U128.max() { return false }
         if f.limit == 0 { return false }
         if f.timestamp_min < 0 || f.timestamp_max < 0 { return false }
         if f.timestamp_min > 0 && f.timestamp_max > 0 && f.timestamp_min > f.timestamp_max { return false }
@@ -1568,7 +1560,7 @@ impl StateMachine {
                                          out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
         let f = types.decode_account_filter(body, off)
         if !StateMachine.account_filter_valid(f) { return 0 }
-        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo, f.account_id.hi)
+        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo(), f.account_id.hi())
         if slot < 0 { return 0 }
 
         let want_dr = (f.flags & types.AFF_DEBITS) != 0
@@ -1624,8 +1616,7 @@ impl StateMachine {
                 let dst = out_off + count * types.SIZE_TRANSFER
                 self.copy_transfer_to_slab(inout disk, seqs[i], out_slab, dst)
                 let mut ok_m = true
-                if has_ud128 && (out_slab.get_u64_le(dst + 80) != f.user_data_128.lo ||
-                                 out_slab.get_u64_le(dst + 88) != f.user_data_128.hi) { ok_m = false }
+                if has_ud128 && out_slab.get_u128_le(dst + 80) != f.user_data_128 { ok_m = false }
                 if ok_m && has_ud64 && out_slab.get_u64_le(dst + 96) != f.user_data_64 { ok_m = false }
                 if ok_m && has_ud32 && out_slab.get_u32_le(dst + 104) != f.user_data_32 { ok_m = false }
                 if ok_m && has_code && out_slab.get_u16_le(dst + 116) != f.code { ok_m = false }
@@ -1649,7 +1640,7 @@ impl StateMachine {
                                         out_slab: bytes.ByteSlab, out_off: Int, max_bytes: Int) -> Int {
         let f = types.decode_account_filter(body, off)
         if !StateMachine.account_filter_valid(f) { return 0 }
-        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo, f.account_id.hi)
+        let slot = self.pm_acct_id.get(inout disk, f.account_id.lo(), f.account_id.hi())
         if slot < 0 { return 0 }
         let acct = self.accts.load(inout disk, slot)
         if (acct.flags & types.AF_HISTORY) == 0 { return 0 }
@@ -1711,7 +1702,7 @@ impl StateMachine {
                 let tx_seq = if cslot < 0 { self.ev_active.get_u64_le(eoff + 152) } else { disk.cache.get_u64_le(cslot, eoff + 152) }
                 if has_extra {
                     let t = self.load_transfer_by_seq(inout disk, tx_seq)
-                    if has_ud128 && t.user_data_128.ne(f.user_data_128) { continue }
+                    if has_ud128 && t.user_data_128 != f.user_data_128 { continue }
                     if has_ud64 && t.user_data_64 != f.user_data_64 { continue }
                     if has_ud32 && t.user_data_32 != f.user_data_32 { continue }
                     if has_code && t.code != f.code { continue }
@@ -1768,7 +1759,7 @@ impl StateMachine {
                 let mut trunc = false
                 let mut cutoff = if rev { cur_min } else { cur_max }
                 if has_ud128 {
-                    let (st, sv, tr, co) = self.si_a_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo, f.user_data_128.hi), cur_min, cur_max, rev, win_lim)
+                    let (st, sv, tr, co) = self.si_a_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo(), f.user_data_128.hi()), cur_min, cur_max, rev, win_lim)
                     ts_list = st; slots = sv; trunc = tr; cutoff = co
                 } else if has_ud64 {
                     let (st, sv, tr, co) = self.si_a_ud64.query_key_paged(inout disk, f.user_data_64, cur_min, cur_max, rev, win_lim)
@@ -1793,7 +1784,7 @@ impl StateMachine {
                     }
                     let a = self.accts.load(inout disk, slots[i])
                     if a.timestamp < cur_min || a.timestamp > cur_max { continue }
-                    if has_ud128 && a.user_data_128.ne(f.user_data_128) { continue }
+                    if has_ud128 && a.user_data_128 != f.user_data_128 { continue }
                     if has_ud64 && a.user_data_64 != f.user_data_64 { continue }
                     if has_ud32 && a.user_data_32 != f.user_data_32 { continue }
                     if has_ledger && a.ledger != f.ledger { continue }
@@ -1857,7 +1848,7 @@ impl StateMachine {
                 let mut trunc = false
                 let mut cutoff = if rev { cur_min } else { cur_max }
                 if has_ud128 {
-                    let (st, sv, tr, co) = self.si_tx_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo, f.user_data_128.hi), cur_min, cur_max, rev, win_lim)
+                    let (st, sv, tr, co) = self.si_tx_ud128.query_key_paged(inout disk, lsm.mix_u128(f.user_data_128.lo(), f.user_data_128.hi()), cur_min, cur_max, rev, win_lim)
                     ts_list = st; seqs = sv; trunc = tr; cutoff = co
                 } else if has_ud64 {
                     let (st, sv, tr, co) = self.si_tx_ud64.query_key_paged(inout disk, f.user_data_64, cur_min, cur_max, rev, win_lim)
@@ -1884,8 +1875,7 @@ impl StateMachine {
                     self.copy_transfer_to_slab(inout disk, seqs[i], out_slab, dst)
                     let ts = out_slab.get_u64_le(dst + 120)
                     if ts < cur_min || ts > cur_max { continue }
-                    if has_ud128 && (out_slab.get_u64_le(dst + 80) != f.user_data_128.lo ||
-                                     out_slab.get_u64_le(dst + 88) != f.user_data_128.hi) { continue }
+                    if has_ud128 && out_slab.get_u128_le(dst + 80) != f.user_data_128 { continue }
                     if has_ud64 && out_slab.get_u64_le(dst + 96) != f.user_data_64 { continue }
                     if has_ud32 && out_slab.get_u32_le(dst + 104) != f.user_data_32 { continue }
                     if has_ledger && out_slab.get_u32_le(dst + 112) != f.ledger { continue }
@@ -1995,14 +1985,10 @@ impl StateMachine {
 
             let dst = out_off + count * types.SIZE_CHANGE_EVENT
             out_slab.zero(dst, types.SIZE_CHANGE_EVENT)
-            out_slab.set_u64_le(dst, t.id.lo)
-            out_slab.set_u64_le(dst + 8, t.id.hi)
-            out_slab.set_u64_le(dst + 16, t.amount.lo)
-            out_slab.set_u64_le(dst + 24, t.amount.hi)
-            out_slab.set_u64_le(dst + 32, t.pending_id.lo)
-            out_slab.set_u64_le(dst + 40, t.pending_id.hi)
-            out_slab.set_u64_le(dst + 48, t.user_data_128.lo)
-            out_slab.set_u64_le(dst + 56, t.user_data_128.hi)
+            out_slab.set_u128_le(dst, t.id)
+            out_slab.set_u128_le(dst + 16, t.amount)
+            out_slab.set_u128_le(dst + 32, t.pending_id)
+            out_slab.set_u128_le(dst + 48, t.user_data_128)
             out_slab.set_u64_le(dst + 64, t.user_data_64)
             out_slab.set_u32_le(dst + 72, t.user_data_32)
             out_slab.set_u32_le(dst + 76, t.timeout)
@@ -2011,29 +1997,25 @@ impl StateMachine {
             out_slab.set_u32_le(dst + 84, t.ledger)
             out_slab.set_u8(dst + 88, ev_type)
             // Debit account fields (balances + historical flags!)
-            out_slab.set_u64_le(dst + 128, dr_a.id.lo)
-            out_slab.set_u64_le(dst + 136, dr_a.id.hi)
+            out_slab.set_u128_le(dst + 128, dr_a.id)
             if cslot2 < 0 {
                 out_slab.copy_from_slab(dst + 144, self.ev_active, eoff + 8, 64)
             } else {
                 disk.cache.copy_slice_to(cslot2, eoff + 8, out_slab, dst + 144, 64)
             }
-            out_slab.set_u64_le(dst + 208, dr_a.user_data_128.lo)
-            out_slab.set_u64_le(dst + 216, dr_a.user_data_128.hi)
+            out_slab.set_u128_le(dst + 208, dr_a.user_data_128)
             out_slab.set_u64_le(dst + 224, dr_a.user_data_64)
             out_slab.set_u32_le(dst + 232, dr_a.user_data_32)
             out_slab.set_u16_le(dst + 236, dr_a.code)
             out_slab.set_u16_le(dst + 238, hist_dr_flags)
             // Credit account fields (balances + historical flags!)
-            out_slab.set_u64_le(dst + 240, cr_a.id.lo)
-            out_slab.set_u64_le(dst + 248, cr_a.id.hi)
+            out_slab.set_u128_le(dst + 240, cr_a.id)
             if cslot2 < 0 {
                 out_slab.copy_from_slab(dst + 256, self.ev_active, eoff + 72, 64)
             } else {
                 disk.cache.copy_slice_to(cslot2, eoff + 72, out_slab, dst + 256, 64)
             }
-            out_slab.set_u64_le(dst + 320, cr_a.user_data_128.lo)
-            out_slab.set_u64_le(dst + 328, cr_a.user_data_128.hi)
+            out_slab.set_u128_le(dst + 320, cr_a.user_data_128)
             out_slab.set_u64_le(dst + 336, cr_a.user_data_64)
             out_slab.set_u32_le(dst + 344, cr_a.user_data_32)
             out_slab.set_u16_le(dst + 348, cr_a.code)
@@ -2125,17 +2107,15 @@ impl StateMachine {
         for i in 0..n_due {
             let p_seq = due_seqs[i]
             let p = self.load_transfer_by_seq(inout disk, p_seq)
-            let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo, p.debit_account_id.hi)
-            let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo, p.credit_account_id.hi)
+            let dr_slot = self.pm_acct_id.get(inout disk, p.debit_account_id.lo(), p.debit_account_id.hi())
+            let cr_slot = self.pm_acct_id.get(inout disk, p.credit_account_id.lo(), p.credit_account_id.hi())
             let mut dr = self.accts.load(inout disk, dr_slot)
             let mut cr = self.accts.load(inout disk, cr_slot)
-            let (dr_p_new, dr_uf) = dr.debits_pending.sub_checked(p.amount)
-            let (cr_p_new, cr_uf) = cr.credits_pending.sub_checked(p.amount)
-            if dr_uf || cr_uf {
+            if dr.debits_pending.sub_underflows(p.amount) || cr.credits_pending.sub_underflows(p.amount) {
                 storage.fatal("fatal: pending balance underflow invariant violated in pulse expiry")
             }
-            dr.debits_pending = dr_p_new
-            cr.credits_pending = cr_p_new
+            dr.debits_pending = dr.debits_pending - p.amount
+            cr.credits_pending = cr.credits_pending - p.amount
             if (p.flags & types.TF_CLOSING_DEBIT) != 0 { dr.flags = dr.flags & (types.AF_CLOSED ^ 65535) }
             if (p.flags & types.TF_CLOSING_CREDIT) != 0 { cr.flags = cr.flags & (types.AF_CLOSED ^ 65535) }
             self.accts.store(inout disk, dr_slot, dr)
@@ -2806,15 +2786,13 @@ impl StateMachine {
     // `checkpoint_id` and commits the 4-copy SuperBlock quorum with O(1) double-buffer flip!
     pub fn write_checkpoint(mut self, inout disk: storage.DiskStorage,
                             view: Int, log_view: Int, commit_op: Int,
-                            commit_checksum: u128.U128) -> u128.U128 {
+                            commit_checksum: U128) -> U128 {
         let (fl_off, fl_clo, fl_chi) = disk.staged_free_list_head()
         let tmp = disk.aux_slab
         tmp.zero(0, 256)
         tmp.set_u64_le(0, commit_op)
-        tmp.set_u64_le(8, commit_checksum.lo)
-        tmp.set_u64_le(16, commit_checksum.hi)
-        tmp.set_u64_le(24, disk.sb.checkpoint_id.lo)
-        tmp.set_u64_le(32, disk.sb.checkpoint_id.hi)
+        tmp.set_u128_le(8, commit_checksum)
+        tmp.set_u128_le(24, disk.sb.checkpoint_id)
         tmp.set_u64_le(40, self.commit_timestamp)
         tmp.set_u64_le(48, self.last_account_ts)
         tmp.set_u64_le(56, self.last_transfer_ts)
@@ -2838,7 +2816,7 @@ impl StateMachine {
         tmp.set_u64_le(200, self.ckpt_lsm_hlo)
         tmp.set_u64_le(208, self.ckpt_lsm_hhi)
         let (cid_lo, cid_hi) = tmp.aegis128l(0, 216)
-        let ckpt_id = u128.U128 { lo: cid_lo, hi: cid_hi }
+        let ckpt_id = U128.from_parts(cid_lo, cid_hi)
         let mut next_sb = disk.sb
         next_sb.view = view
         next_sb.log_view = log_view

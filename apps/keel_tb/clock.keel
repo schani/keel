@@ -1,0 +1,209 @@
+module clock
+
+import std.os
+
+// Marzullo synchronized cluster clock matching Official TigerBeetle `src/vsr/clock.zig`:
+//   - 10s tolerance (`MAX_CLOCK_TOLERANCE_NS`), 60s epoch TTL, 2-20s sampling window
+//   - Monotonically advancing synchronized epoch clamping `[epoch_wall + elapsed + lo, +hi]`
+//   - Strict Pong anti-replay (`ping_ts > peer_pong_ping_ts[p]`) and window isolation
+//   - Primary clock-sync abdication timer
+
+pub const MAX_CLOCK_TOLERANCE_NS: Int = 10000000000 // 10s (config.zig:126)
+pub const CLOCK_WINDOW_MIN_NS: Int = 2000000000     // 2s (config.zig:128)
+pub const CLOCK_WINDOW_MAX_NS: Int = 20000000000    // 20s (config.zig:129)
+pub const CLOCK_EPOCH_MAX_NS: Int = 60000000000     // 60s (config.zig:127)
+pub const PEER_ALIVE_TTL_NS: Int = 3000000000       // 3s peer liveness window
+
+pub struct ClusterClock {
+    pub replica_index: Int
+    pub replica_count: Int
+    pub quorum_replication: Int
+    pub valid: Vec[Int]
+    pub offset_ns: Vec[Int]         // peer offset relative to current window anchor
+    pub half_rtt_ns: Vec[Int]
+    pub sample_mono: Vec[Int]
+    pub peer_alive_mono: Vec[Int]   // monotonic timestamp of last valid Pong per peer
+    pub peer_pong_ping_ts: Vec[Int] // highest Ping monotonic timestamp acked per peer (anti-replay)
+    pub win_mono_ns: Int
+    pub win_wall_ns: Int
+    pub epoch_valid: Bool
+    pub epoch_mono_ns: Int
+    pub epoch_wall_ns: Int
+    pub epoch_lo_ns: Int
+    pub epoch_hi_ns: Int
+    pub abdicate_start_ns: Int
+}
+
+impl ClusterClock {
+    pub fn new(replica_index: Int, replica_count: Int, quorum_replication: Int) -> ClusterClock {
+        let now_m = os.clock_mono_ns()
+        ClusterClock {
+            replica_index: replica_index,
+            replica_count: replica_count,
+            quorum_replication: quorum_replication,
+            valid: Vec.filled(replica_count, 0),
+            offset_ns: Vec.filled(replica_count, 0),
+            half_rtt_ns: Vec.filled(replica_count, 0),
+            sample_mono: Vec.filled(replica_count, 0),
+            peer_alive_mono: Vec.filled(replica_count, 0),
+            peer_pong_ping_ts: Vec.filled(replica_count, 0),
+            win_mono_ns: now_m,
+            win_wall_ns: os.clock_unix_ns(),
+            epoch_valid: false,
+            epoch_mono_ns: now_m,
+            epoch_wall_ns: 0,
+            epoch_lo_ns: 0,
+            epoch_hi_ns: 0,
+            abdicate_start_ns: 0
+        }
+    }
+
+    pub fn count_alive_peers(self, now_mono: Int) -> Int {
+        let mut alive = 0
+        for p in 0..self.replica_count {
+            if p != self.replica_index && self.peer_alive_mono[p] > 0 &&
+               (now_mono - self.peer_alive_mono[p]) < PEER_ALIVE_TTL_NS {
+                alive += 1
+            }
+        }
+        alive
+    }
+
+    // Upstream `clock.zig:346-359`: clamp local realtime against the tight monotonically-
+    // advancing synchronized epoch `[epoch_wall + elapsed + lo, epoch_wall + elapsed + hi]`.
+    pub fn realtime_synchronized(self) -> (Bool, Int) {
+        let local_wall = os.clock_unix_ns()
+        if self.replica_count <= 1 {
+            return (true, local_wall)
+        }
+        let now_mono = os.clock_mono_ns()
+        if !self.epoch_valid || (now_mono - self.epoch_mono_ns) >= CLOCK_EPOCH_MAX_NS {
+            return (false, 0)
+        }
+        let elapsed = now_mono - self.epoch_mono_ns
+        let bound_lo = self.epoch_wall_ns + elapsed + self.epoch_lo_ns
+        let bound_hi = self.epoch_wall_ns + elapsed + self.epoch_hi_ns
+        let clamped = if local_wall < bound_lo {
+            bound_lo
+        } else if local_wall > bound_hi {
+            bound_hi
+        } else {
+            local_wall
+        }
+        (true, clamped)
+    }
+
+    // Periodic housekeeping called on every tick (`clock.zig:430-455`).
+    pub fn tick(mut self, now_mono: Int) {
+        if self.replica_count <= 1 { return }
+        if now_mono - self.win_mono_ns >= CLOCK_WINDOW_MAX_NS {
+            self.win_mono_ns = now_mono + 1
+            self.win_wall_ns = os.clock_unix_ns()
+            for p in 0..self.replica_count { self.valid[p] = 0 }
+        }
+        if self.epoch_valid && (now_mono - self.epoch_mono_ns) >= CLOCK_EPOCH_MAX_NS {
+            self.epoch_valid = false
+        }
+    }
+
+    // Record a Pong sample from `peer`, returning `true` iff the Pong was fresh (non-replayed).
+    pub fn record_pong(mut self, peer: Int, ping_ts_mono: Int, pong_wall_ns: Int, now_mono: Int) -> Bool {
+        let rtt = now_mono - ping_ts_mono
+        if rtt < 0 || rtt >= 5000000000 { return false }
+        let half_rtt = rtt / 2
+        let is_fresh = ping_ts_mono > self.peer_pong_ping_ts[peer]
+        if is_fresh {
+            self.peer_pong_ping_ts[peer] = ping_ts_mono
+            self.peer_alive_mono[peer] = now_mono
+        }
+        // Strictly discard stale-window Pongs (`ping_ts_mono < win_mono_ns`) from clock sampling.
+        if ping_ts_mono >= self.win_mono_ns {
+            let elapsed = now_mono - self.win_mono_ns
+            let t2 = self.win_wall_ns + elapsed
+            let offset = pong_wall_ns + half_rtt - t2
+            let fresh_win = self.valid[peer] == 0 || self.sample_mono[peer] < self.win_mono_ns
+            if fresh_win || half_rtt <= self.half_rtt_ns[peer] {
+                self.offset_ns[peer] = offset
+                self.half_rtt_ns[peer] = half_rtt
+            }
+            self.valid[peer] = 1
+            self.sample_mono[peer] = now_mono
+            self.synchronize(now_mono)
+        }
+        is_fresh
+    }
+
+    // Upstream `clock.zig:475-512`: progressively halve tolerance from `MAX_CLOCK_TOLERANCE_NS`
+    // down to `0` while maintaining replication quorum overlap.
+    pub fn synchronize(mut self, now_mono: Int) {
+        if self.replica_count <= 1 { return }
+        let mut peer_off: List[Int] = List.new()
+        let mut peer_hrtt: List[Int] = List.new()
+        for p in 0..self.replica_count {
+            if p == self.replica_index { continue }
+            if self.valid[p] != 0 &&
+               self.sample_mono[p] >= self.win_mono_ns &&
+               (now_mono - self.sample_mono[p]) < CLOCK_WINDOW_MAX_NS {
+                peer_off.push(self.offset_ns[p])
+                peer_hrtt.push(self.half_rtt_ns[p])
+            }
+        }
+        if peer_off.len() + 1 < self.quorum_replication { return }
+        if (now_mono - self.win_mono_ns) < CLOCK_WINDOW_MIN_NS { return }
+
+        let mut tol = MAX_CLOCK_TOLERANCE_NS
+        let mut have_sync = false
+        let mut final_lo = 0
+        let mut final_hi = 0
+        let mut done_tol = false
+        let mut rounds = 0
+        while !done_tol && rounds < 64 {
+            if tol == 0 { done_tol = true }
+            rounds += 1
+            let mut lo_list: List[Int] = List.new()
+            let mut hi_list: List[Int] = List.new()
+            lo_list.push(-tol)
+            hi_list.push(tol)
+            for k in 0..peer_off.len() {
+                let err_w = peer_hrtt[k] + tol
+                lo_list.push(peer_off[k] - err_w)
+                hi_list.push(peer_off[k] + err_w)
+            }
+            let n_iv = lo_list.len()
+            let mut best_cnt = 0
+            let mut best_lo = 0
+            let mut best_hi = 0
+            for i in 0..n_iv {
+                let x = lo_list[i]
+                let mut cnt = 0
+                let mut min_r = 9223372036854775807
+                for j in 0..n_iv {
+                    if lo_list[j] <= x && x <= hi_list[j] {
+                        cnt += 1
+                        if hi_list[j] < min_r { min_r = hi_list[j] }
+                    }
+                }
+                if cnt > best_cnt || (cnt == best_cnt && (min_r - x) < (best_hi - best_lo)) {
+                    best_cnt = cnt
+                    best_lo = x
+                    best_hi = min_r
+                }
+            }
+            if best_cnt < self.quorum_replication { break }
+            have_sync = true
+            final_lo = best_lo
+            final_hi = best_hi
+            tol = tol / 2
+        }
+        if have_sync {
+            self.epoch_valid = true
+            self.epoch_mono_ns = self.win_mono_ns
+            self.epoch_wall_ns = self.win_wall_ns
+            self.epoch_lo_ns = final_lo
+            self.epoch_hi_ns = final_hi
+            self.win_mono_ns = now_mono + 1
+            self.win_wall_ns = os.clock_unix_ns()
+            for p in 0..self.replica_count { self.valid[p] = 0 }
+        }
+    }
+}

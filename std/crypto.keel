@@ -267,3 +267,7 @@ pub fn jwt_verify(token: String, secret: String) -> String ! Err {
     }
     ok(base64url_decode(parts.get(1)))
 }
+
+pub fn aegis128l_u128(data: String) -> U128 {
+    unsafe { os.crypto_aegis128l_u128(data) }
+}

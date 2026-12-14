@@ -59,7 +59,8 @@ struct KeelSlab {
     struct KeelSlab *next;
     size_t cap;
     size_t used;
-    uint8_t data[];
+    size_t _pad16;
+    _Alignas(16) uint8_t data[];
 };
 
 typedef struct {
@@ -194,8 +195,8 @@ void keel_arena_destroy(KeelArena *a) {
 }
 
 static void *arena_alloc(KeelArena *a, size_t size) {
-    size_t aligned = (size + 7u) & ~7u;
-    if (aligned == 0) aligned = 8;
+    size_t aligned = (size + 15u) & ~(size_t)15u;
+    if (aligned == 0) aligned = 16;
 
     if (a->max_bytes > 0 && a->total_allocated + aligned > a->max_bytes) {
         keel_trap("task memory budget exceeded");
@@ -227,10 +228,10 @@ static void *arena_alloc(KeelArena *a, size_t size) {
 }
 
 static void arena_shrink_tail(KeelArena *a, void *ptr, size_t old_size, size_t new_size) {
-    size_t old_aligned = (old_size + 7u) & ~7u;
-    if (old_aligned == 0) old_aligned = 8;
-    size_t new_aligned = (new_size + 7u) & ~7u;
-    if (new_aligned == 0) new_aligned = 8;
+    size_t old_aligned = (old_size + 15u) & ~(size_t)15u;
+    if (old_aligned == 0) old_aligned = 16;
+    size_t new_aligned = (new_size + 15u) & ~(size_t)15u;
+    if (new_aligned == 0) new_aligned = 16;
     if (new_aligned >= old_aligned || !a->cur) return;
     if ((uint8_t *)ptr + old_aligned == a->cur->data + a->cur->used) {
         size_t diff = old_aligned - new_aligned;
@@ -439,6 +440,7 @@ typedef enum {
     FIBER_WAITING_TIMER,
     FIBER_WAITING_IO_TIMER,
     FIBER_WAITING_PACE,
+    FIBER_WAITING_ASYNC_IO,
     FIBER_DONE
 } FiberState;
 
@@ -490,6 +492,7 @@ struct KeelSched {
     KeelFiber *wake_head;
     KeelFiber *wake_tail;
     _Atomic bool wake_pending;
+    _Atomic int32_t aio_pending;
     int free_fiber_count;
     int active_fibers;
     bool running;
@@ -798,6 +801,8 @@ static inline void sched_drain_wakes(KeelSched *s) {
         if (wf->state == FIBER_WAITING_PACE) {
             sched_remove_timer(s, wf);
             sched_push_ready(s, wf);
+        } else if (wf->state == FIBER_WAITING_ASYNC_IO) {
+            sched_push_ready(s, wf);
         }
         wf = next;
     }
@@ -1065,6 +1070,7 @@ static void *worker_thread_main(void *arg) {
     sched.kq = kqueue();
     pthread_mutex_init(&sched.wake_mu, NULL);
     atomic_store_explicit(&sched.wake_pending, false, memory_order_relaxed);
+    atomic_store_explicit(&sched.aio_pending, 0, memory_order_relaxed);
     if (sched.kq >= 0) {
         struct kevent uev;
         EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
@@ -1085,6 +1091,13 @@ static void *worker_thread_main(void *arg) {
 
     sched.stopping = true;
     outbuf_detach_sched(&sched);
+    /* Wait for all in-flight async I/O operations targeting this scheduler/fibers
+       before resuming parked fibers or tearing down stacks and kqueue. */
+    while (atomic_load_explicit(&sched.aio_pending, memory_order_acquire) > 0) {
+        struct timespec ts = { 0, 100000 };
+        nanosleep(&ts, NULL);
+    }
+    sched_drain_wakes(&sched);
     /* Resume parked handlers on their own stacks so task cancellation can
        release their resources before their stack mappings disappear. */
     while (sched.active_head) {
@@ -5243,14 +5256,23 @@ int64_t keel_slab_new(int64_t cap) {
     s->ptr = (uint8_t *)ptr;
     s->len = 0;
     s->cap = (int64_t)aligned_cap;
+    s->refcount = 1;
     return (int64_t)(uintptr_t)s;
+}
+
+static void keel_slab_retain(int64_t h) {
+    if (!h) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    __atomic_add_fetch(&s->refcount, 1, __ATOMIC_RELAXED);
 }
 
 void keel_slab_free(int64_t h) {
     if (!h) return;
     KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
-    free(s->ptr);
-    free(s);
+    if (__atomic_sub_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(s->ptr);
+        free(s);
+    }
 }
 
 void keel_slab_zero(int64_t h, int64_t off, int64_t len) {
@@ -5726,6 +5748,414 @@ void keel_os_spawn_thread(KeelClosure fn, int64_t arg) {
 
 void keel_stdout_flush(void) {
     fflush(stdout);
+}
+
+/* =========================================================================
+ * Native U128 String Formatting
+ * ========================================================================= */
+
+KeelStr keel_str_from_u128(KeelU128 v) {
+    char tmp[48];
+    int pos = 47;
+    tmp[pos] = '\0';
+    if (v == 0) {
+        tmp[--pos] = '0';
+    } else {
+        while (v > 0) {
+            tmp[--pos] = (char)('0' + (int)(v % 10));
+            v /= 10;
+        }
+    }
+    int len = 47 - pos;
+    char *out = (char *)keel_alloc((size_t)len + 1);
+    memcpy(out, tmp + pos, (size_t)len + 1);
+    return (KeelStr){ .ptr = out, .len = (int64_t)len };
+}
+
+/* =========================================================================
+ * Fiber-Integrated Non-Blocking Async Direct I/O & Concurrent IoBatch Pool
+ * ========================================================================= */
+
+enum {
+    KEEL_AIO_PREAD = 1,
+    KEEL_AIO_PWRITE = 2,
+    KEEL_AIO_FSYNC = 3
+};
+
+typedef struct KeelAsyncWaiter {
+    _Atomic int32_t remaining;
+    _Atomic bool all_ok;
+    KeelSched *sched;
+    KeelFiber *fiber;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool use_cond;
+    bool signaled;
+} KeelAsyncWaiter;
+
+typedef struct KeelAsyncOp {
+    int kind;
+    int fd;
+    uint8_t *buf;
+    size_t len;
+    off_t file_off;
+    int64_t slab_h;
+    bool ok;
+    KeelAsyncWaiter *waiter;
+    struct KeelAsyncOp *next;
+} KeelAsyncOp;
+
+#define KEEL_AIO_WORKERS 4
+static pthread_once_t g_aio_once = PTHREAD_ONCE_INIT;
+static _Atomic int32_t g_aio_workers_started = 0;
+static pthread_mutex_t g_aio_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_aio_cv = PTHREAD_COND_INITIALIZER;
+static KeelAsyncOp *g_aio_head = NULL;
+static KeelAsyncOp *g_aio_tail = NULL;
+
+static void sched_wake_async_fiber(KeelSched *s, KeelFiber *f) {
+    pthread_mutex_lock(&s->wake_mu);
+    f->next_wake = NULL;
+    if (s->wake_tail) s->wake_tail->next_wake = f;
+    else s->wake_head = f;
+    s->wake_tail = f;
+    atomic_store_explicit(&s->wake_pending, true, memory_order_release);
+    pthread_mutex_unlock(&s->wake_mu);
+    if (s->kq >= 0) {
+        struct kevent uev;
+        EV_SET(&uev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+        kevent(s->kq, &uev, 1, NULL, 0, NULL);
+    }
+}
+
+static bool keel_aio_exec_one(const KeelAsyncOp *op) {
+    if (op->kind == KEEL_AIO_PREAD) {
+        return pread_all_fd(op->fd, op->buf, op->len, op->file_off);
+    } else if (op->kind == KEEL_AIO_PWRITE) {
+        return pwrite_all_fd(op->fd, op->buf, op->len, op->file_off);
+    } else if (op->kind == KEEL_AIO_FSYNC) {
+        return darwin_full_fsync(op->fd);
+    }
+    return false;
+}
+
+static void *keel_aio_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_aio_mu);
+        while (!g_aio_head) {
+            pthread_cond_wait(&g_aio_cv, &g_aio_mu);
+        }
+        KeelAsyncOp *op = g_aio_head;
+        g_aio_head = op->next;
+        if (!g_aio_head) g_aio_tail = NULL;
+        pthread_mutex_unlock(&g_aio_mu);
+
+        bool ok = keel_aio_exec_one(op);
+        op->ok = ok;
+        if (op->slab_h) {
+            keel_slab_free(op->slab_h);
+            op->slab_h = 0;
+        }
+        KeelAsyncWaiter *w = op->waiter;
+        if (!ok) {
+            atomic_store_explicit(&w->all_ok, false, memory_order_release);
+        }
+        if (atomic_fetch_sub_explicit(&w->remaining, 1, memory_order_acq_rel) == 1) {
+            if (w->sched && w->fiber) {
+                KeelSched *ws = w->sched;
+                sched_wake_async_fiber(ws, w->fiber);
+                atomic_fetch_sub_explicit(&ws->aio_pending, 1, memory_order_acq_rel);
+            } else if (w->use_cond) {
+                pthread_mutex_lock(&w->mu);
+                w->signaled = true;
+                pthread_cond_signal(&w->cv);
+                pthread_mutex_unlock(&w->mu);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void keel_aio_init_once(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int started = 0;
+    for (int i = 0; i < KEEL_AIO_WORKERS; i++) {
+        pthread_t th;
+        if (pthread_create(&th, &attr, keel_aio_worker_main, NULL) == 0) {
+            started++;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    atomic_store_explicit(&g_aio_workers_started, started, memory_order_release);
+}
+
+static bool keel_aio_exec_inline_all(KeelAsyncOp *ops, int count) {
+    bool all_ok = true;
+    for (int i = 0; i < count; i++) {
+        ops[i].ok = keel_aio_exec_one(&ops[i]);
+        if (ops[i].slab_h) {
+            keel_slab_free(ops[i].slab_h);
+            ops[i].slab_h = 0;
+        }
+        if (!ops[i].ok) all_ok = false;
+    }
+    return all_ok;
+}
+
+static bool keel_aio_submit_and_wait(KeelAsyncOp *ops, int count) {
+    if (count <= 0) return true;
+    KeelSched *s = tls_sched;
+    /* Force synchronous execution once the scheduler is stopping so shutdown
+     * destructors/defers can never enqueue async I/O after the shutdown drain. */
+    if (s && s->stopping) {
+        return keel_aio_exec_inline_all(ops, count);
+    }
+    KeelTask *ct = cur_task();
+    /* Never yield a fiber to sibling fibers on the same OS thread while holding
+     * a pthread mutex/rwlock (`held_lock_count > 0`), which could deadlock if a
+     * sibling fiber attempts to lock the same non-recursive mutex. Multi-op
+     * IoBatches still execute concurrently across the async worker pool via condvar. */
+    KeelFiber *f = (s && s->current && (!ct || ct->held_lock_count == 0)) ? s->current : NULL;
+
+    /* Fast path: single op on a non-fiber OS thread avoids pthread wakeup overhead */
+    if (!f && count == 1) {
+        return keel_aio_exec_inline_all(ops, 1);
+    }
+
+    pthread_once(&g_aio_once, keel_aio_init_once);
+    /* Fallback: if no async worker threads could be created, execute inline instead of hanging */
+    if (atomic_load_explicit(&g_aio_workers_started, memory_order_acquire) <= 0) {
+        return keel_aio_exec_inline_all(ops, count);
+    }
+
+    KeelAsyncWaiter waiter;
+    atomic_init(&waiter.remaining, count);
+    atomic_init(&waiter.all_ok, true);
+    waiter.sched = f ? s : NULL;
+    waiter.fiber = f;
+    waiter.use_cond = (f == NULL);
+    waiter.signaled = false;
+    if (waiter.use_cond) {
+        pthread_mutex_init(&waiter.mu, NULL);
+        pthread_cond_init(&waiter.cv, NULL);
+    }
+
+    for (int i = 0; i < count; i++) {
+        ops[i].ok = false;
+        ops[i].waiter = &waiter;
+        ops[i].next = (i + 1 < count) ? &ops[i + 1] : NULL;
+    }
+
+    if (f) {
+        f->consec_reads = 0;
+        f->state = FIBER_WAITING_ASYNC_IO;
+        atomic_fetch_add_explicit(&s->aio_pending, 1, memory_order_acq_rel);
+    }
+
+    pthread_mutex_lock(&g_aio_mu);
+    if (g_aio_tail) g_aio_tail->next = &ops[0];
+    else g_aio_head = &ops[0];
+    g_aio_tail = &ops[count - 1];
+    if (count == 1) pthread_cond_signal(&g_aio_cv);
+    else pthread_cond_broadcast(&g_aio_cv);
+    pthread_mutex_unlock(&g_aio_mu);
+
+    if (f) {
+        sched_yield_current();
+    } else {
+        pthread_mutex_lock(&waiter.mu);
+        while (!waiter.signaled) {
+            pthread_cond_wait(&waiter.cv, &waiter.mu);
+        }
+        pthread_mutex_unlock(&waiter.mu);
+        pthread_cond_destroy(&waiter.cv);
+        pthread_mutex_destroy(&waiter.mu);
+    }
+
+    return atomic_load_explicit(&waiter.all_ok, memory_order_acquire);
+}
+
+bool keel_slab_pread_async(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!h || fd < 0 || len < 0 || file_off < 0) return false;
+    if (len == 0) return true;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    keel_slab_retain(h);
+    KeelAsyncOp op = {
+        .kind = KEEL_AIO_PREAD,
+        .fd = (int)fd,
+        .buf = s->ptr + off,
+        .len = (size_t)len,
+        .file_off = (off_t)file_off,
+        .slab_h = h,
+        .ok = false,
+        .waiter = NULL,
+        .next = NULL
+    };
+    return keel_aio_submit_and_wait(&op, 1);
+}
+
+bool keel_slab_pwrite_async(int64_t h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!h || fd < 0 || len < 0 || file_off < 0) return false;
+    if (len == 0) return true;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    keel_slab_retain(h);
+    KeelAsyncOp op = {
+        .kind = KEEL_AIO_PWRITE,
+        .fd = (int)fd,
+        .buf = s->ptr + off,
+        .len = (size_t)len,
+        .file_off = (off_t)file_off,
+        .slab_h = h,
+        .ok = false,
+        .waiter = NULL,
+        .next = NULL
+    };
+    return keel_aio_submit_and_wait(&op, 1);
+}
+
+bool keel_fs_direct_full_fsync_async(int64_t fd) {
+    if (fd < 0) return false;
+    KeelAsyncOp op = {
+        .kind = KEEL_AIO_FSYNC,
+        .fd = (int)fd,
+        .buf = NULL,
+        .len = 0,
+        .file_off = 0,
+        .slab_h = 0,
+        .ok = false,
+        .waiter = NULL,
+        .next = NULL
+    };
+    return keel_aio_submit_and_wait(&op, 1);
+}
+
+typedef struct KeelIoBatch {
+    KeelAsyncOp *ops;
+    bool *results;
+    int cap;
+    int len;
+    int last_count;
+    bool invalid;
+} KeelIoBatch;
+
+static void keel_iobatch_release_slabs(KeelIoBatch *b, int count) {
+    for (int i = 0; i < count; i++) {
+        if (b->ops[i].slab_h) {
+            keel_slab_free(b->ops[i].slab_h);
+            b->ops[i].slab_h = 0;
+        }
+    }
+}
+
+int64_t keel_iobatch_new(int64_t cap) {
+    if (cap < 4) cap = 4;
+    KeelIoBatch *b = (KeelIoBatch *)malloc(sizeof(KeelIoBatch));
+    if (!b) keel_trap("out of memory");
+    b->ops = (KeelAsyncOp *)malloc((size_t)cap * sizeof(KeelAsyncOp));
+    b->results = (bool *)calloc((size_t)cap, sizeof(bool));
+    if (!b->ops || !b->results) { free(b->ops); free(b->results); free(b); keel_trap("out of memory"); }
+    b->cap = (int)cap;
+    b->len = 0;
+    b->last_count = 0;
+    b->invalid = false;
+    return (int64_t)(uintptr_t)b;
+}
+
+void keel_iobatch_reset(int64_t bh) {
+    if (!bh) return;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    keel_iobatch_release_slabs(b, b->len);
+    b->len = 0;
+    b->last_count = 0;
+    b->invalid = false;
+}
+
+static void keel_iobatch_push(KeelIoBatch *b, KeelAsyncOp op) {
+    if (b->len >= b->cap) {
+        int nc = b->cap * 2;
+        KeelAsyncOp *no = (KeelAsyncOp *)realloc(b->ops, (size_t)nc * sizeof(KeelAsyncOp));
+        if (!no) keel_trap("out of memory");
+        b->ops = no;
+        bool *nr = (bool *)realloc(b->results, (size_t)nc * sizeof(bool));
+        if (!nr) keel_trap("out of memory");
+        b->results = nr;
+        b->cap = nc;
+    }
+    b->ops[b->len++] = op;
+}
+
+void keel_iobatch_add_pread(int64_t bh, int64_t slab_h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!bh) return;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    if (!slab_h || fd < 0 || len < 0 || file_off < 0) { b->invalid = true; return; }
+    if (len == 0) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)slab_h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    keel_slab_retain(slab_h);
+    KeelAsyncOp op = { KEEL_AIO_PREAD, (int)fd, s->ptr + off, (size_t)len, (off_t)file_off, slab_h, false, NULL, NULL };
+    keel_iobatch_push(b, op);
+}
+
+void keel_iobatch_add_pwrite(int64_t bh, int64_t slab_h, int64_t fd, int64_t file_off, int64_t off, int64_t len) {
+    if (!bh) return;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    if (!slab_h || fd < 0 || len < 0 || file_off < 0) { b->invalid = true; return; }
+    if (len == 0) return;
+    KeelByteSlab *s = (KeelByteSlab *)(uintptr_t)slab_h;
+    if (off < 0 || off + len > s->cap) keel_bounds_trap();
+    keel_slab_retain(slab_h);
+    KeelAsyncOp op = { KEEL_AIO_PWRITE, (int)fd, s->ptr + off, (size_t)len, (off_t)file_off, slab_h, false, NULL, NULL };
+    keel_iobatch_push(b, op);
+}
+
+void keel_iobatch_add_fsync(int64_t bh, int64_t fd) {
+    if (!bh) return;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    if (fd < 0) { b->invalid = true; return; }
+    KeelAsyncOp op = { KEEL_AIO_FSYNC, (int)fd, NULL, 0, 0, 0, false, NULL, NULL };
+    keel_iobatch_push(b, op);
+}
+
+bool keel_iobatch_submit_wait(int64_t bh) {
+    if (!bh) return false;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    bool inv = b->invalid;
+    int n = b->len;
+    b->invalid = false;
+    if (inv) {
+        b->len = 0;
+        b->last_count = 0;
+        keel_iobatch_release_slabs(b, n);
+        return false;
+    }
+    bool all_ok = keel_aio_submit_and_wait(b->ops, n);
+    b->len = 0;
+    b->last_count = n;
+    for (int i = 0; i < n; i++) {
+        b->results[i] = b->ops[i].ok;
+    }
+    keel_iobatch_release_slabs(b, n);
+    return all_ok;
+}
+
+bool keel_iobatch_op_ok(int64_t bh, int64_t idx) {
+    if (!bh) return false;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    return idx >= 0 && idx < b->last_count && b->results[idx];
+}
+
+void keel_iobatch_free(int64_t bh) {
+    if (!bh) return;
+    KeelIoBatch *b = (KeelIoBatch *)(uintptr_t)bh;
+    keel_iobatch_release_slabs(b, b->len);
+    free(b->results);
+    free(b->ops);
+    free(b);
 }
 
 

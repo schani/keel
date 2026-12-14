@@ -4,7 +4,7 @@ import std.os
 import std.net
 import std.cli
 import std.bytes
-import u128
+import hash128
 import types
 import protocol
 import storage
@@ -115,7 +115,7 @@ fn cmd_format(argc: Int) {
         eprintln("error: format requires --replica=<idx> --replica-count=<n> <path>")
         os.exit_code(1)
     }
-    let cluster_opt = u128.parse_dec(cluster_str)
+    let cluster_opt = hash128.parse_dec_u128(cluster_str)
     if cluster_opt.is_none() {
         eprintln("error: invalid --cluster value: " + cluster_str)
         os.exit_code(1)
@@ -127,7 +127,7 @@ fn cmd_format(argc: Int) {
         os.exit_code(1)
     }
 
-    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, 0, 0)
+    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, types.SyncFence.Clean, 0)
     if res.is_err() {
         eprintln("fatal: format failed for " + path)
         os.exit_code(1)
@@ -137,11 +137,11 @@ fn cmd_format(argc: Int) {
 // Upstream `replica_reformat.zig:3-21, 81-178`: before formatting a replacement replica datafile,
 // commit `PIPELINE_PREPARE_QUEUE_MAX` (1 OP_REGISTER + 7 OP_NOOP) requests through the live cluster
 // and fence the replacement datafile at `safe_view = client.view + 2`!
-fn recover_safe_view(cluster: u128.U128, addrs: List[replica.PeerAddr], replica_idx: Int) -> Int {
+fn recover_safe_view(cluster: U128, addrs: List[replica.PeerAddr], replica_idx: Int) -> Int {
     let mut cli_lo = os.clock_unix_ns() ^ ((replica_idx + 1) * 2654435761)
     let cli_hi = os.clock_mono_ns() | 1
     if cli_lo == 0 { cli_lo = 1 }
-    let client_id = u128.U128 { lo: cli_lo, hi: cli_hi }
+    let client_id = U128.from_parts(cli_lo, cli_hi)
 
     let n = addrs.len()
     let mut fds: Vec[Int] = Vec.filled(n, -1)
@@ -158,7 +158,7 @@ fn recover_safe_view(cluster: u128.U128, addrs: List[replica.PeerAddr], replica_
     let req_slab = bytes.ByteSlab.new(types.HEADER_SIZE)
     let mut cur_view = 0
     let mut session = 0
-    let mut parent = u128.U128.zero()
+    let mut parent = U128.zero()
     let deadline_ns = os.clock_mono_ns() + 20000000000 // 20s timeout
 
     for step in 0..types.PIPELINE_PREPARE_QUEUE_MAX {
@@ -211,9 +211,9 @@ fn recover_safe_view(cluster: u128.U128, addrs: List[replica.PeerAddr], replica_
                         let f = v.slice(0, msz)
                         if protocol.verify_header_checksum(f, 0) {
                             if let Some(h) = protocol.parse_header(f, 0) {
-                                if h.cluster.eq(cluster) && protocol.verify_body_checksum(f, 0, msz) {
+                                if h.cluster == cluster && protocol.verify_body_checksum(f, 0, msz) {
                                     if h.view > cur_view { cur_view = h.view }
-                                    if h.command == types.CMD_REPLY && h.f3.eq(client_id) && h.request == step {
+                                    if h.command == types.CMD_REPLY && h.f3 == client_id && h.request == step {
                                         if step == 0 { session = h.u2 }
                                         parent = h.f2
                                         if h.view > cur_view { cur_view = h.view }
@@ -245,7 +245,7 @@ fn cmd_recover(argc: Int) {
         eprintln("error: recover requires --addresses=<addrs> --replica=<idx> --replica-count=<n> <path>")
         os.exit_code(1)
     }
-    let cluster_opt = u128.parse_dec(cluster_str)
+    let cluster_opt = hash128.parse_dec_u128(cluster_str)
     if cluster_opt.is_none() {
         eprintln("error: invalid --cluster value: " + cluster_str)
         os.exit_code(1)
@@ -270,7 +270,7 @@ fn cmd_recover(argc: Int) {
     // Upstream `replica_reformat.zig:5-21`: format identically to `format` (sync_needed = 0) EXCEPT
     // `view = safe_view = client.view + 2`, so the replacement boots into STATUS_VIEW_CHANGE at
     // `safe_view` able to vote `(log_view = 0, op = 0)` without losing writes OR deadlocking with 1 donor!
-    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, 0, safe_view)
+    let res = storage.format_datafile(path, cluster_opt.unwrap(), r_idx, r_cnt, !dev_mode, types.SyncFence.Clean, safe_view)
     if res.is_err() {
         eprintln("fatal: recover format failed for " + path)
         os.exit_code(1)

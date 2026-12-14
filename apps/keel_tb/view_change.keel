@@ -1,0 +1,76 @@
+module view_change
+
+// 3-phase VSR View-Change state (ExitView -> JoinView w/ full suffix -> View)
+// cleanly encapsulated from normal-path ReplicaCore fields.
+
+pub struct ViewChangeState {
+    pub exit_view_mask: Int
+    pub exit_view_window_start_ns: Int
+    pub jv_view: Int
+    pub jv_mask: Int
+    pub jv_win_log_view: Int
+    pub jv_win_op: Int
+    pub jv_win_commit: Int
+    pub jv_win_ckpt_op: Int
+    pub jv_win_ckpt_id: U128
+    pub jv_win_parent: U128
+    pub jv_win_headers: String     // concatenated 256B prepare headers of winning suffix
+    pub jv_replica_ckpt: Vec[Int]  // checkpoint_op reported by each peer in JoinView
+    pub target_op: Int
+    pub target_commit: Int
+    pub target_ckpt_op: Int
+    pub target_ckpt_id: U128
+    pub target_parent: U128
+    pub target_headers: String     // canonical winning post-checkpoint headers
+    pub repairing: Bool
+    pub repair_last_progress_ns: Int
+}
+
+impl ViewChangeState {
+    pub fn new(replica_count: Int) -> ViewChangeState {
+        ViewChangeState {
+            exit_view_mask: 0,
+            exit_view_window_start_ns: 0,
+            jv_view: -1,
+            jv_mask: 0,
+            jv_win_log_view: -1,
+            jv_win_op: -1,
+            jv_win_commit: 0,
+            jv_win_ckpt_op: 0,
+            jv_win_ckpt_id: U128.zero(),
+            jv_win_parent: U128.zero(),
+            jv_win_headers: "",
+            jv_replica_ckpt: Vec.filled(replica_count, -1),
+            target_op: 0,
+            target_commit: 0,
+            target_ckpt_op: 0,
+            target_ckpt_id: U128.zero(),
+            target_parent: U128.zero(),
+            target_headers: "",
+            repairing: false,
+            repair_last_progress_ns: 0
+        }
+    }
+
+    pub fn reset_exit_window(mut self) {
+        self.exit_view_mask = 0
+        self.exit_view_window_start_ns = 0
+    }
+
+    pub fn reset_for_view(mut self, target_view: Int, replica_count: Int) {
+        self.exit_view_mask = 0
+        self.exit_view_window_start_ns = 0
+        self.jv_view = target_view
+        self.jv_mask = 0
+        self.jv_win_log_view = -1
+        self.jv_win_op = -1
+        self.jv_win_commit = 0
+        self.jv_win_ckpt_op = 0
+        self.jv_win_ckpt_id = U128.zero()
+        self.jv_win_parent = U128.zero()
+        self.jv_win_headers = ""
+        for p in 0..replica_count { self.jv_replica_ckpt[p] = -1 }
+        self.repairing = false
+        self.target_headers = ""
+    }
+}

@@ -1,6 +1,7 @@
 module std.fs
 
 import std.os
+import std.bytes
 
 // RAII filesystem handles, buffered writers, and path helpers.
 
@@ -211,6 +212,12 @@ impl DirectFile {
         unsafe { os.fs_direct_full_fsync(fd) }
     }
 
+    pub fn full_fsync_async(self) -> Bool {
+        let fd = self.raw_fd()
+        if fd < 0 { return false }
+        unsafe { os.fs_direct_full_fsync_async(fd) }
+    }
+
     pub fn close(mut self) {
         let fd = self.raw_fd()
         if fd >= 0 {
@@ -221,5 +228,48 @@ impl DirectFile {
 
     pub fn drop(mut self) {
         self.close()
+    }
+}
+
+// Fiber-integrated concurrent non-blocking Direct I/O batch (submits ops across I/O pool
+// and wakes the calling fiber via kqueue EVFILT_USER on completion).
+pub struct IoBatch {
+    handle: IoBatchHandle
+}
+
+impl IoBatch {
+    pub fn new(cap: Int) -> IoBatch {
+        IoBatch { handle: unsafe { os.iobatch_new(cap) } }
+    }
+
+    pub fn reset(self) {
+        unsafe { os.iobatch_reset(self.handle) }
+    }
+
+    pub fn add_pread(self, slab: bytes.ByteSlab, fd: Int, file_off: Int, off: Int, len: Int) {
+        unsafe { os.iobatch_add_pread(self.handle, slab.raw_handle(), fd, file_off, off, len) }
+    }
+
+    pub fn add_pwrite(self, slab: bytes.ByteSlab, fd: Int, file_off: Int, off: Int, len: Int) {
+        unsafe { os.iobatch_add_pwrite(self.handle, slab.raw_handle(), fd, file_off, off, len) }
+    }
+
+    pub fn add_fsync(self, fd: Int) {
+        unsafe { os.iobatch_add_fsync(self.handle, fd) }
+    }
+
+    pub fn submit_wait(self) -> Bool {
+        unsafe { os.iobatch_submit_wait(self.handle) }
+    }
+
+    pub fn op_ok(self, idx: Int) -> Bool {
+        unsafe { os.iobatch_op_ok(self.handle, idx) }
+    }
+
+    pub fn drop(mut self) {
+        if unsafe { os.raw_IoBatchHandle(self.handle) } != 0 {
+            unsafe { os.iobatch_free(self.handle) }
+            self.handle = unsafe { os.make_IoBatchHandle(0) }
+        }
     }
 }

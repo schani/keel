@@ -249,7 +249,12 @@ pub opaque type ByteSlabHandle
 pub @unsafe extern "C" fn make_ByteSlabHandle(raw: Int) -> ByteSlabHandle = "keel_handle_identity"
 pub @unsafe extern "C" fn raw_ByteSlabHandle(h: ByteSlabHandle) -> Int = "keel_handle_identity"
 
+pub opaque type IoBatchHandle
+pub @unsafe extern "C" fn make_IoBatchHandle(raw: Int) -> IoBatchHandle = "keel_handle_identity"
+pub @unsafe extern "C" fn raw_IoBatchHandle(h: IoBatchHandle) -> Int = "keel_handle_identity"
+
 pub @unsafe extern "C" fn crypto_aegis128l(data: String, inout out_hi: Int) -> Int = "keel_crypto_aegis128l"
+pub @unsafe extern "C" fn crypto_aegis128l_u128(data: String) -> U128 = "keel_crypto_aegis128l_u128"
 
 pub @unsafe extern "C" fn slab_new(cap: Int) -> ByteSlabHandle = "keel_slab_new"
 pub @unsafe extern "C" fn slab_free(h: ByteSlabHandle) -> Unit = "keel_slab_free"
@@ -267,19 +272,34 @@ pub @unsafe extern "C" fn slab_get_u32_le(h: ByteSlabHandle, off: Int) -> Int = 
 pub @unsafe extern "C" fn slab_set_u32_le(h: ByteSlabHandle, off: Int, v: Int) -> Unit = "keel_slab_set_u32_le"
 pub @unsafe extern "C" fn slab_get_u64_le(h: ByteSlabHandle, off: Int) -> Int = "keel_slab_get_u64_le"
 pub @unsafe extern "C" fn slab_set_u64_le(h: ByteSlabHandle, off: Int, v: Int) -> Unit = "keel_slab_set_u64_le"
+pub @unsafe extern "C" fn slab_get_u128_le(h: ByteSlabHandle, off: Int) -> U128 = "keel_slab_get_u128_le"
+pub @unsafe extern "C" fn slab_set_u128_le(h: ByteSlabHandle, off: Int, v: U128) -> Unit = "keel_slab_set_u128_le"
 pub @unsafe extern "C" fn slab_view(h: ByteSlabHandle, off: Int, len: Int) -> String = "keel_slab_view"
 pub @unsafe extern "C" fn slab_aegis128l(h: ByteSlabHandle, off: Int, len: Int, inout out_hi: Int) -> Int = "keel_slab_aegis128l"
+pub @unsafe extern "C" fn slab_aegis128l_u128(h: ByteSlabHandle, off: Int, len: Int) -> U128 = "keel_slab_aegis128l_u128"
 pub @unsafe extern "C" fn slab_pwrite_fd(h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Bool = "keel_slab_pwrite_fd"
 pub @unsafe extern "C" fn slab_pread_fd(h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Bool = "keel_slab_pread_fd"
+pub @unsafe extern "C" fn slab_pwrite_async(h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Bool = "keel_slab_pwrite_async"
+pub @unsafe extern "C" fn slab_pread_async(h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Bool = "keel_slab_pread_async"
 
 pub @unsafe extern "C" fn fs_direct_open(path: String, create: Bool, size_min: Int, direct_io: Bool) -> Int = "keel_fs_direct_open"
 pub @unsafe extern "C" fn fs_direct_pwrite_zeros(fd: Int, offset: Int, len: Int) -> Bool = "keel_fs_direct_pwrite_zeros"
 pub @unsafe extern "C" fn fs_direct_full_fsync(fd: Int) -> Bool = "keel_fs_direct_full_fsync"
+pub @unsafe extern "C" fn fs_direct_full_fsync_async(fd: Int) -> Bool = "keel_fs_direct_full_fsync_async"
 pub @unsafe extern "C" fn fs_direct_fsize(fd: Int) -> Int = "keel_fs_direct_fsize"
 pub @unsafe extern "C" fn fs_direct_ftruncate(fd: Int, size: Int) -> Bool = "keel_fs_direct_ftruncate"
 pub @unsafe extern "C" fn fs_direct_close(fd: Int) -> Unit = "keel_fs_direct_close"
 pub @unsafe extern "C" fn fs_direct_pread_str(fd: Int, offset: Int, len: Int) -> String = "keel_fs_direct_pread_str"
 pub @unsafe extern "C" fn fs_direct_pwrite_str(fd: Int, offset: Int, data: String) -> Bool = "keel_fs_direct_pwrite_str"
+
+pub @unsafe extern "C" fn iobatch_new(cap: Int) -> IoBatchHandle = "keel_iobatch_new"
+pub @unsafe extern "C" fn iobatch_reset(bh: IoBatchHandle) -> Unit = "keel_iobatch_reset"
+pub @unsafe extern "C" fn iobatch_add_pread(bh: IoBatchHandle, slab_h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Unit = "keel_iobatch_add_pread"
+pub @unsafe extern "C" fn iobatch_add_pwrite(bh: IoBatchHandle, slab_h: ByteSlabHandle, fd: Int, file_off: Int, off: Int, len: Int) -> Unit = "keel_iobatch_add_pwrite"
+pub @unsafe extern "C" fn iobatch_add_fsync(bh: IoBatchHandle, fd: Int) -> Unit = "keel_iobatch_add_fsync"
+pub @unsafe extern "C" fn iobatch_submit_wait(bh: IoBatchHandle) -> Bool = "keel_iobatch_submit_wait"
+pub @unsafe extern "C" fn iobatch_op_ok(bh: IoBatchHandle, idx: Int) -> Bool = "keel_iobatch_op_ok"
+pub @unsafe extern "C" fn iobatch_free(bh: IoBatchHandle) -> Unit = "keel_iobatch_free"
 
 pub @unsafe extern "C" fn net_serve_bound(host: String, port: Int, workers: Int, on_ready: fn(Int) -> Unit, handler: fn(Int) -> Unit, watch_stdin: Bool) -> Int = "keel_net_serve_bound"
 pub @unsafe extern "C" fn net_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Int = "keel_net_connect_timeout"

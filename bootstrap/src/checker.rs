@@ -368,13 +368,13 @@ pub(crate) fn concurrency_safe(
         visiting: &mut HashSet<(String, Concurrency)>,
     ) -> bool {
         match ty {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Byte | Ty::Unit | Ty::Err | Ty::Str | Ty::Bytes => true,
+            Ty::Int | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Float | Ty::Bool | Ty::Byte | Ty::Unit | Ty::Err | Ty::Str | Ty::Bytes => true,
             Ty::Option(t) | Ty::Result(t) => visit(t, property, fields, visiting),
             Ty::Tuple(ts) => ts.iter().all(|t| visit(t, property, fields, visiting)),
             Ty::Struct(n) | Ty::Enum(n) | Ty::Newtype(n) => {
                 match n.as_str() {
                     "m_std_net__OutBuf" | "m_std_sync__AtomicInt" | "m_std_lmdb__Env" | "m_std_sql__Db" | "m_std_sql__DbOwner" => return matches!(property, Sendable | Syncable),
-                    "m_std_net__BytesBuf" | "m_std_bytes__ByteSlab" | "m_std_fs__DirectFile" => return property == Sendable,
+                    "m_std_net__BytesBuf" | "m_std_bytes__ByteSlab" | "m_std_fs__DirectFile" | "m_std_fs__IoBatch" => return property == Sendable,
                     "m_std_fs__File" | "m_std_fs__BufWriter" | "m_std_lmdb__Txn" | "m_std_lmdb__Cursor" | "m_std_sql__Tx" => return false,
                     _ => {}
                 }

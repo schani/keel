@@ -136,8 +136,8 @@ fn deeper(a: Int, b: Int) -> Int { if a > b { a } else { b } }
 
 fn scoped(mi: Int, name: String) -> String { mi.to_string() + "/" + name }
 
-fn numeric(t: String) -> Bool { t == "Int" || t == "Byte" || t == "Float" }
-fn integral(t: String) -> Bool { t == "Int" || t == "Byte" }
+fn numeric(t: String) -> Bool { t == "Int" || t == "Byte" || t == "U16" || t == "U32" || t == "U64" || t == "U128" || t == "Float" }
+fn integral(t: String) -> Bool { t == "Int" || t == "Byte" || t == "U16" || t == "U32" || t == "U64" }
 
 fn guard_type(t: String) -> Bool {
     t.starts_with("MutexGuard:") || t.starts_with("RwReadGuard:") || t.starts_with("RwWriteGuard:")
@@ -160,7 +160,7 @@ impl TypeChecker {
         if ty_is_shared(t) || t.starts_with("Weak:") { return rule != "freezable" && self.transferable(ty_inner(t), "Syncable", seen)? }
         if t == "Struct:m_std_sync__AtomicInt" || t == "Struct:m_std_net__OutBuf" ||
            t == "Struct:m_std_lmdb__Env" || (t == "Struct:m_std_sql__Db" || t == "Struct:m_std_sql__DbOwner") { return rule == "Sendable" || rule == "Syncable" }
-        if t == "Struct:m_std_net__BytesBuf" || t == "Struct:m_std_bytes__ByteSlab" || t == "Struct:m_std_fs__DirectFile" { return rule == "Sendable" }
+        if t == "Struct:m_std_net__BytesBuf" || t == "Struct:m_std_bytes__ByteSlab" || t == "Struct:m_std_fs__DirectFile" || t == "Struct:m_std_fs__IoBatch" { return rule == "Sendable" }
         if t.starts_with("Own:") {
             return rule != "Syncable" && self.transferable(ty_inner(t), rule, seen)?
         }
@@ -383,7 +383,7 @@ impl TypeChecker {
         self.closure_capture = shallower(self.closure_capture, b.view_level)
         let arc = self.arc_handle(b.ty)
         let bytes = b.ty == "String" || b.ty == "Bytes"
-        let scalar = primitive(b.ty) || bytes
+        let scalar = primitive(b.ty) || self.is_unit_enum(b.ty) || bytes
         let safe = if ty_is_fn(b.ty) { b.worker_safe }
                    else { b.view.borrows.len() == 0 && self.transferable(b.ty, "Syncable", Map.new())? }
         if self.closure_worker_error == "" && (b.writable || b.view_inout || !safe) {
@@ -883,7 +883,7 @@ impl TypeChecker {
     }
 
     fn view_data(mut self, eid: Int, t: String, got: ViewInfo, binding: String) -> ViewInfo ! String {
-        if !self.view_carries_value(t) && (primitive(t) || !self.protected_view(got)) {
+        if !self.view_carries_value(t) && (primitive(t) || self.is_unit_enum(t) || !self.protected_view(got)) {
             if got.owners.len() > 0 || got.borrows.len() > 0 { self.view_expr.remove(eid.to_string()) }
             return empty_view()
         }
@@ -1165,6 +1165,9 @@ impl TypeChecker {
         }
         let mut cacheable = true
         if rid >= 0 && it.params.len() > 0 && self.prog.pool.params.get(it.params.get(0)).is_mut {
+            if self.is_packed_field_lvalue(rid) {
+                return Err("cannot call mut self method on a @packed struct field")
+            }
             cacheable = false
         }
         for aid in args {
@@ -1568,8 +1571,12 @@ impl TypeChecker {
         }
         if args.len() > 0 { return Err("unexpected type arguments on " + n) }
         if n == "Int" || n == "Int32" || n == "Int64" { return "Int" }
+        if n == "U16" || n == "UInt16" { return "U16" }
+        if n == "U32" || n == "UInt32" { return "U32" }
+        if n == "U64" || n == "UInt64" { return "U64" }
+        if n == "U128" || n == "UInt128" { return "U128" }
         if n == "Float" || n == "Float64" { return "Float" }
-        if n == "Byte" || n == "UInt8" { return "Byte" }
+        if n == "Byte" || n == "U8" || n == "UInt8" { return "Byte" }
         if n == "Error" || n == "Err" { return "Err" }
         if n == "Bool" || n == "Unit" || n == "String" || n == "Bytes" || n == "Buf" { return n }
         let iid = self.names.get(scoped(mi, n))
@@ -1578,6 +1585,33 @@ impl TypeChecker {
             if k == ITEM_STRUCT || k == ITEM_ENUM || k == ITEM_OPAQUE_TYPE { return self.nominal_ty(iid.unwrap()) }
         }
         Err("unknown type '" + n + "'")
+    }
+
+    fn is_packed_struct(self, iid: Int) -> Bool {
+        let it = self.prog.pool.items.get(iid)
+        if it.kind != ITEM_STRUCT { return false }
+        for aid in it.attrs { if self.prog.pool.attrs.get(aid).name == "packed" { return true } }
+        false
+    }
+
+    fn is_packed_pod(self, ty: String) -> Bool {
+        if ty == "Int" || ty == "Byte" || ty == "U16" || ty == "U32" || ty == "U64" || ty == "U128" { return true }
+        if ty_is_struct(ty) {
+            let iid = self.nominal.get(ty)
+            if iid.is_some() { return self.is_packed_struct(iid.unwrap()) }
+        }
+        false
+    }
+
+    fn is_unit_enum(self, ty: String) -> Bool {
+        if !ty_is_enum(ty) { return false }
+        let iid = self.nominal.get(ty)
+        if iid.is_none() { return false }
+        let it = self.prog.pool.items.get(iid.unwrap())
+        for vid in it.variants {
+            if self.prog.pool.variants.get(vid).fields.len() > 0 { return false }
+        }
+        true
     }
 
     fn unsafe_fn(self, item: ItemNode) -> Bool {
@@ -1695,10 +1729,15 @@ impl TypeChecker {
 
     fn require(self, want: String, got: String, eid: Int) -> Unit ! String {
         if want == "" || want == got || got == "Never" { return }
-        if want == "Int" && got == "Byte" { return }
-        if want == "Byte" && got == "Int" && eid >= 0 {
+        if want == "Int" && (got == "Byte" || got == "U16" || got == "U32" || got == "U64") { return }
+        if (want == "Byte" || want == "U16" || want == "U32" || want == "U64") && got == "Int" && eid >= 0 {
             let e = self.prog.pool.exprs.get(eid)
-            if e.kind == EXPR_INT && e.i1 >= 0 && e.i1 <= 255 { return }
+            if e.kind == EXPR_INT {
+                if want == "Byte" && e.i1 >= 0 && e.i1 <= 255 { return }
+                if want == "U16" && e.i1 >= 0 && e.i1 <= 65535 { return }
+                if want == "U32" && e.i1 >= 0 && e.i1 <= 4294967295 { return }
+                if want == "U64" && e.i1 >= 0 { return }
+            }
         }
         if (ty_is_opt(want) && !ty_is_opt(got)) || (ty_is_res(want) && !ty_is_res(got)) {
             return self.require(ty_inner(want), got, eid)
@@ -2060,6 +2099,26 @@ impl TypeChecker {
         if self.oldest(eid) < self.arena_depth { return Err("cannot pass outer arena storage as inout") }
     }
 
+    fn is_packed_field_lvalue(self, eid: Int) -> Bool {
+        let mut cur = eid
+        while cur >= 0 {
+            let e = self.prog.pool.exprs.get(cur)
+            if e.kind != EXPR_FIELD { return false }
+            let mut t = self.expr_types.get(e.a)
+            while ty_is_shared(t) || ty_is_own(t) || ty_is_box(t) || guard_type(t) || t.starts_with("Frozen:") {
+                t = ty_inner(t)
+            }
+            if ty_is_struct(t) {
+                let iid = self.nominal.get(t)
+                if iid.is_some() && self.is_packed_struct(iid.unwrap()) {
+                    return true
+                }
+            }
+            cur = e.a
+        }
+        false
+    }
+
     fn arguments(mut self, args: List[Int], params: List[String], offset: Int) -> Unit ! String {
         if args.len() != params.len() - offset {
             return Err("expected " + (params.len() - offset).to_string() + " arguments, got " + args.len().to_string())
@@ -2076,6 +2135,9 @@ impl TypeChecker {
                 self.assign_target = target
                 if self.readonly_lvalue(arg.a) {
                     return Err("cannot pass a read-only projection as inout")
+                }
+                if self.is_packed_field_lvalue(arg.a) {
+                    return Err("cannot pass a @packed struct field as inout")
                 }
                 self.inout_region(arg.a, actual)?
                 if ty_inner(t) != actual { return Err("inout type mismatch: expected " + ty_inner(t) + ", got " + actual) }
@@ -2196,8 +2258,11 @@ impl TypeChecker {
             return "Bytes"
         } else if op >= BOP_EQ && op <= BOP_GTE {
             if (integral(left) && integral(right)) || (left == right && (numeric(left) || left == "String" || left == "Bytes")) { return "Bool" }
-            if (op == BOP_EQ || op == BOP_NEQ) && left == right && (left == "Bool" || ty_is_shared(left) || ty_is_box(left) || left.starts_with("Opaque:")) { return "Bool" }
+            if (op == BOP_EQ || op == BOP_NEQ) && left == right && (left == "Bool" || ty_is_shared(left) || ty_is_box(left) || left.starts_with("Opaque:") || self.is_unit_enum(left)) { return "Bool" }
+        } else if left == "U128" && (right == "U128" || ((op == BOP_SHL || op == BOP_SHR || op == BOP_USHR) && integral(right))) {
+            return "U128"
         } else if integral(left) && integral(right) {
+            if left == right && (left == "U16" || left == "U32" || left == "U64") { return left }
             return "Int"
         } else if op <= BOP_DIV && left == "Float" && right == "Float" {
             return "Float"
@@ -2261,6 +2326,23 @@ impl TypeChecker {
 
     fn static_builtin(mut self, base: String, name: String, args: List[Int], want: String) -> String ! String {
         let hint = if ty_is_opt(want) || ty_is_res(want) { ty_inner(want) } else { want }
+        if base == "U128" {
+            if name == "zero" || name == "max" {
+                if args.len() != 0 { return Err("expected zero arguments to U128." + name) }
+                return "U128"
+            }
+            if name == "from_int" {
+                if args.len() != 1 { return Err("expected one argument to U128.from_int") }
+                let _ = self.expr(args.get(0), "Int")?
+                return "U128"
+            }
+            if name == "from_parts" {
+                if args.len() != 2 { return Err("expected two arguments to U128.from_parts") }
+                let _ = self.expr(args.get(0), "Int")?
+                let _ = self.expr(args.get(1), "Int")?
+                return "U128"
+            }
+        }
         if base == "Buf" && name == "new" {
             if args.len() > 1 { return Err("Buf.new accepts at most one capacity") }
             if args.len() == 1 { let _ = self.expr(args.get(0), "Int")? }
@@ -2367,6 +2449,25 @@ impl TypeChecker {
                 let k = self.prog.pool.items.get(owner.unwrap()).kind
                 if k == ITEM_STRUCT || k == ITEM_ENUM || k == ITEM_OPAQUE_TYPE {
                     let t = self.nominal_ty(owner.unwrap())
+                    if k == ITEM_STRUCT && self.is_packed_struct(owner.unwrap()) {
+                        if m == "size_bytes" {
+                            if e.kids.len() != 0 { return Err("expected zero arguments to size_bytes") }
+                            return "Int"
+                        }
+                        if m == "from_slab" {
+                            if e.kids.len() != 2 { return Err("expected two arguments to from_slab") }
+                            let _ = self.expr(e.kids.get(0), "Struct:m_std_bytes__ByteSlab")?
+                            let _ = self.expr(e.kids.get(1), "Int")?
+                            return t
+                        }
+                        if m == "from_bytes" {
+                            if e.kids.len() != 2 { return Err("expected two arguments to from_bytes") }
+                            let bty = self.expr(e.kids.get(0), "")?
+                            if bty != "String" && bty != "Bytes" { return Err("from_bytes expects String or Bytes, got " + bty) }
+                            let _ = self.expr(e.kids.get(1), "Int")?
+                            return t
+                        }
+                    }
                     let method = self.methods.get(t + "." + m)
                     if method.is_some() {
                         let result = self.named_call(method.unwrap(), t, e.kids, 0)?
@@ -2477,11 +2578,23 @@ impl TypeChecker {
                 return ty_fn_ret(s)
             }
             let owner_ty = if self.projected(receiver) || receiver.starts_with("Own:") { ty_inner(receiver) } else { receiver }
+            if m == "to_slab" && ty_is_struct(owner_ty) {
+                let siid = self.nominal.get(owner_ty)
+                if siid.is_some() && self.is_packed_struct(siid.unwrap()) {
+                    if e.kids.len() != 2 { return Err("expected two arguments to to_slab") }
+                    let _ = self.expr(e.kids.get(0), "Struct:m_std_bytes__ByteSlab")?
+                    let _ = self.expr(e.kids.get(1), "Int")?
+                    return "Unit"
+                }
+            }
             let method = self.methods.get(owner_ty + "." + m)
             if method.is_some() {
                 let params = self.prog.pool.items.get(method.unwrap()).params
                 if (readonly_type(receiver) || self.projection_readonly(callee.a)) && params.len() > 0 && self.prog.pool.params.get(params.get(0)).is_mut {
                     return Err("cannot mutate a read-only projection")
+                }
+                if params.len() > 0 && self.prog.pool.params.get(params.get(0)).is_mut && self.is_packed_field_lvalue(callee.a) {
+                    return Err("cannot call mut self method on a @packed struct field")
                 }
                 self.check_alias_argument(callee.a, receiver)?
                 if self.arena_depth > 0 && self.oldest(callee.a) < self.arena_depth && self.ty_uses_arena(receiver)? {
@@ -2900,7 +3013,7 @@ impl TypeChecker {
         if k == EXPR_UNARY {
             let t = self.expr(e.a, "")?
             if e.i1 == 2 && t == "Bool" { return "Bool" }
-            if e.i1 == 1 && numeric(t) || e.i1 == 3 && integral(t) { return if t == "Byte" { "Int" } else { t } }
+            if e.i1 == 1 && numeric(t) || e.i1 == 3 && (integral(t) || t == "U128") { return if t == "Byte" { "Int" } else { t } }
             return Err("invalid unary operand " + t)
         }
         if k == EXPR_BINARY {
@@ -2923,7 +3036,7 @@ impl TypeChecker {
         if k == EXPR_CAST {
             let from = self.expr(e.a, "")?
             let to = self.resolve(self.current, e.b)?
-            if numeric(from) && numeric(to) || from == "Bool" && to == "Int" { return to }
+            if numeric(from) && numeric(to) || from == "Bool" && to == "Int" || (to == "Int" && self.is_unit_enum(from)) { return to }
             return Err("illegal cast from " + from + " to " + to)
         }
         if k == EXPR_INOUT { return Err("inout requires an inout parameter") }
@@ -3255,6 +3368,7 @@ impl TypeChecker {
             return
         }
         if it.kind == ITEM_STRUCT || it.kind == ITEM_ENUM {
+            let packed = it.kind == ITEM_STRUCT && self.is_packed_struct(iid)
             let mut fields = it.fields
             for vid in it.variants {
                 for fid in self.prog.pool.variants.get(vid).fields { fields.push(fid) }
@@ -3263,6 +3377,9 @@ impl TypeChecker {
                 let f = self.prog.pool.fields.get(fid)
                 let ty = self.resolve(self.current, f.ty_id)?
                 self.validate_concurrent_type(ty)?
+                if packed && !self.is_packed_pod(ty) {
+                    return Err("@packed struct '" + it.name + "' field '" + f.name + "' has non-POD type " + ty)
+                }
                 if f.default_expr >= 0 { let _ = self.expr(f.default_expr, ty)? }
             }
             return

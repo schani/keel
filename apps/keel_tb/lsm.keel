@@ -1,7 +1,7 @@
 module lsm
 
 import std.bytes
-import u128
+import hash128
 import storage
 
 // Bounded, disk-backed, copy-on-write LSM-tree engine built on 16 KiB AEGIS-128L
@@ -60,17 +60,17 @@ pub fn mix_u128_b(lo: Int, hi: Int) -> Int {
 
 fn key128_cmp(a_hi: Int, a_lo: Int, b_hi: Int, b_lo: Int) -> Int {
     if a_hi != b_hi {
-        return if u128.u64_lt(a_hi, b_hi) { -1 } else { 1 }
+        return if (a_hi as U64) < (b_hi as U64) { -1 } else { 1 }
     }
     if a_lo != b_lo {
-        return if u128.u64_lt(a_lo, b_lo) { -1 } else { 1 }
+        return if (a_lo as U64) < (b_lo as U64) { -1 } else { 1 }
     }
     0
 }
 
 fn idx_cmp(ak: Int, ats: Int, bk: Int, bts: Int) -> Int {
     if ak != bk {
-        return if u128.u64_lt(ak, bk) { -1 } else { 1 }
+        return if (ak as U64) < (bk as U64) { -1 } else { 1 }
     }
     if ats != bts {
         return if ats < bts { -1 } else { 1 }
@@ -113,6 +113,19 @@ pub struct MapRun {
 //   Stage 3: Write Bloom blocks + dir (<= 32 blocks/slice, LsmMap only)
 //   Stage 4: Write L1/L2 fence tree (<= 32 index blocks/slice)
 //   Stage 5: Free old run blocks (<= 32 index/bloom blocks/slice) & swap `self.runs`
+pub enum MergeStage {
+    LoadRuns,
+    PrepareBloom,
+    MergeEntries,
+    WriteBloom,
+    WriteIndex,
+    SwapRuns,
+    FlushCollect,
+    FlushSort,
+    FlushAllocBloom,
+    FlushWriteData,
+}
+
 pub struct MergeJob {
     pub active: Bool
     pub is_flush: Bool
@@ -125,7 +138,7 @@ pub struct MergeJob {
     pub rad_phase: Int
     pub rad_i: Int
     pub rad_cnt: Vec[Int]
-    pub stage: Int
+    pub stage: MergeStage
     pub out_tier: Int
     pub drop_tombstones: Bool
     pub n_bloom: Int
@@ -197,7 +210,7 @@ impl MergeJob {
         MergeJob {
             active: false, is_flush: false, fl_sorted: true, fl_ts_mono: true, fl_from_tmp: false,
             fl_key_or: 0, fl_key_and: -1, rad_shift: 0, rad_phase: 0, rad_i: 0, rad_cnt: Vec.filled(256, 0),
-            stage: 0, out_tier: 0, drop_tombstones: false, n_bloom: 0,
+            stage: MergeStage.LoadRuns, out_tier: 0, drop_tombstones: false, n_bloom: 0,
             sub_s: 0, sub_i: 0, sub_base: 0,
             fl_w: 1, fl_pos: 0, fl_ma: 0, fl_mb: 0, fl_mout: -1, fl_mcopy: -1,
             fl_a: Vec.new(), fl_b: Vec.new(), fl_v: Vec.new(),
@@ -227,7 +240,7 @@ impl MergeJob {
         self.rad_shift = 0
         self.rad_phase = 0
         self.rad_i = 0
-        self.stage = 0
+        self.stage = MergeStage.LoadRuns
         self.out_tier = 0
         self.drop_tombstones = false
         self.n_bloom = 0
@@ -672,7 +685,7 @@ impl MergeJob {
 
 pub struct LsmMap {
     pub mem_cap: Int
-    pub mem: u128.Hash128         // O(1) active memtable (capped at mem_cap entries!)
+    pub mem: hash128.Hash128      // O(1) active memtable (capped at mem_cap entries!)
     pub mem_keys_lo: Vec[Int]     // parallel log of inserted/updated keys in active memtable
     pub mem_keys_hi: Vec[Int]
     pub mem_count: Int
@@ -691,7 +704,7 @@ impl LsmMap {
         if cap < 1024 { cap = 1024 }
         LsmMap {
             mem_cap: cap,
-            mem: u128.Hash128.with_capacity(cap * 2),
+            mem: hash128.Hash128.with_capacity(cap * 2),
             mem_keys_lo: Vec.with_cap(cap),
             mem_keys_hi: Vec.with_cap(cap),
             mem_count: 0,
@@ -740,7 +753,7 @@ impl LsmMap {
             self.merge.reset()
             self.merge.active = true
             self.merge.is_flush = true
-            self.merge.stage = 10
+            self.merge.stage = MergeStage.FlushCollect
             self.merge.sub_i = 0
             return true
         }
@@ -1293,7 +1306,7 @@ impl LsmMap {
                 let k = chosen.len()
                 self.merge.reset()
                 self.merge.active = true
-                self.merge.stage = 0
+                self.merge.stage = MergeStage.LoadRuns
                 self.merge.out_tier = found_tier + 1
                 self.merge.drop_tombstones = (chosen[k - 1] == self.runs.len() - 1)
                 let mut est_entries = 0
@@ -1311,7 +1324,7 @@ impl LsmMap {
 
             let k = self.merge.idxs.len()
             let n_bloom = self.merge.n_bloom
-            if self.merge.stage == 10 {
+            if self.merge.stage == MergeStage.FlushCollect {
                 // Sliced memtable extraction (<= 16,384 entries/slice) for multi-node!
                 let kn = self.mem_keys_lo.len()
                 let end_i = if max_entries <= 0 || (kn - self.merge.sub_i) <= max_entries { kn } else { self.merge.sub_i + max_entries }
@@ -1333,7 +1346,7 @@ impl LsmMap {
                 }
                 self.merge.sub_i = end_i
                 if end_i < kn { return false }
-                self.mem = u128.Hash128.new()
+                self.mem = hash128.Hash128.new()
                 self.mem_keys_lo.clear()
                 self.mem_keys_hi.clear()
                 self.mem_count = 0
@@ -1347,17 +1360,17 @@ impl LsmMap {
                 if nb_bl > 680 { nb_bl = 680 }
                 self.merge.n_bloom = nb_bl
                 self.merge.fl_w = 1; self.merge.fl_pos = 0; self.merge.fl_mout = -1; self.merge.fl_mcopy = -1
-                self.merge.stage = if self.merge.fl_sorted { 12 } else { 11 }
+                self.merge.stage = if self.merge.fl_sorted { MergeStage.FlushAllocBloom } else { MergeStage.FlushSort }
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 11 {
+            if self.merge.stage == MergeStage.FlushSort {
                 if !self.merge.step_sort_triples(true, max_entries) { return false }
-                self.merge.stage = 12
+                self.merge.stage = MergeStage.FlushAllocBloom
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 12 {
+            if self.merge.stage == MergeStage.FlushAllocBloom {
                 let mut made = 0
                 while self.merge.bloom_slabs.len() < n_bloom && (max_entries <= 0 || made < 32) {
                     let bs = bytes.ByteSlab.new(storage.GRID_BLOCK_SIZE)
@@ -1377,11 +1390,11 @@ impl LsmMap {
                 }
                 self.merge.sub_i = 0
                 self.merge.out_blks = 0
-                self.merge.stage = 13
+                self.merge.stage = MergeStage.FlushWriteData
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 13 {
+            if self.merge.stage == MergeStage.FlushWriteData {
                 // Write <= 32 Tier-0 data blocks per slice + populate Bloom slabs (zero copy-back!)
                 let n = self.merge.fl_v.len()
                 let use_tmp = self.merge.fl_from_tmp
@@ -1428,11 +1441,11 @@ impl LsmMap {
                 self.merge.fl_a.clear(); self.merge.fl_b.clear(); self.merge.fl_v.clear()
                 self.merge.fl_ta.clear(); self.merge.fl_tb.clear(); self.merge.fl_tv.clear()
                 self.merge.sub_i = 0
-                self.merge.stage = 3
+                self.merge.stage = MergeStage.WriteBloom
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 0 {
+            if self.merge.stage == MergeStage.LoadRuns {
                 // Stage 0: Collect input data block descriptors in <= 32 index-block slices!
                 let r = self.runs[self.merge.idxs[self.merge.sub_s]]
                 if !self.merge.step_collect_run(inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count, max_entries) {
@@ -1444,12 +1457,12 @@ impl LsmMap {
                     if max_entries > 0 { return false }
                     continue
                 }
-                self.merge.stage = 1
+                self.merge.stage = MergeStage.PrepareBloom
                 self.merge.sub_i = 0
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 1 {
+            if self.merge.stage == MergeStage.PrepareBloom {
                 // Stage 1: Allocate <= 32 Bloom slabs per slice
                 let mut made = 0
                 while self.merge.bloom_slabs.len() < n_bloom && (max_entries <= 0 || made < 32) {
@@ -1460,11 +1473,11 @@ impl LsmMap {
                 }
                 if self.merge.bloom_slabs.len() < n_bloom { return false }
                 self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
-                self.merge.stage = 2
+                self.merge.stage = MergeStage.MergeEntries
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 2 {
+            if self.merge.stage == MergeStage.MergeEntries {
                 let drop_tomb = self.merge.drop_tombstones
                 let mut processed = 0
                 let mut finished_merge = false
@@ -1576,11 +1589,11 @@ impl LsmMap {
                 }
                 self.merge.sub_s = 0
                 self.merge.sub_i = 0
-                self.merge.stage = if self.merge.total_out > 0 { 3 } else { 5 }
+                self.merge.stage = if self.merge.total_out > 0 { MergeStage.WriteBloom } else { MergeStage.SwapRuns }
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 3 {
+            if self.merge.stage == MergeStage.WriteBloom {
                 // Stage 3: Write Bloom blocks in <= 32 block slices!
                 if n_bloom == 1 {
                     let (bo, bc1, bc2) = disk.write_grid_block(storage.BLOCK_KIND_LSM_BLOOM, 0, 1, 0, 0, self.merge.bloom_slabs[0])
@@ -1607,11 +1620,11 @@ impl LsmMap {
                 }
                 self.merge.bloom_slabs.clear()
                 self.merge.sub_i = 0
-                self.merge.stage = 4
+                self.merge.stage = MergeStage.WriteIndex
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 4 {
+            if self.merge.stage == MergeStage.WriteIndex {
                 // Stage 4: Write L1/L2 fence tree in <= 32 index-block slices!
                 if !self.merge.step_write_fence(self.idx_slab, inout disk, max_entries) {
                     return false
@@ -1641,7 +1654,7 @@ impl LsmMap {
                 }
                 self.merge.sub_s = 0
                 self.merge.sub_i = 0
-                self.merge.stage = 5
+                self.merge.stage = MergeStage.SwapRuns
                 if max_entries > 0 { return false }
                 continue
             }
@@ -2046,7 +2059,7 @@ impl LsmIndex64 {
             self.merge.reset()
             self.merge.active = true
             self.merge.is_flush = true
-            self.merge.stage = 10
+            self.merge.stage = MergeStage.FlushCollect
             self.merge.sub_i = 0
             return true
         }
@@ -2206,7 +2219,7 @@ impl LsmIndex64 {
         let rcnt = self.runs.len()
         for ri in 0..rcnt {
             let run = self.runs[ri]
-            if u128.u64_lt(key, run.min_key) || u128.u64_lt(run.max_key, key) { continue }
+            if (key as U64) < (run.min_key as U64) || (run.max_key as U64) < (key as U64) { continue }
             let (trunc, last_ts) = LsmIndex64.scan_run_key(inout disk, run, key, ts_min, ts_max, reversed, max_collect, all_ts, all_v)
             if trunc {
                 any_trunc = true
@@ -2535,7 +2548,7 @@ impl LsmIndex64 {
                 let k = chosen.len()
                 self.merge.reset()
                 self.merge.active = true
-                self.merge.stage = 0
+                self.merge.stage = MergeStage.LoadRuns
                 self.merge.out_tier = found_tier + 1
                 for s in 0..k {
                     self.merge.idxs.push(chosen[s])
@@ -2545,7 +2558,7 @@ impl LsmIndex64 {
             }
 
             let k = self.merge.idxs.len()
-            if self.merge.stage == 10 {
+            if self.merge.stage == MergeStage.FlushCollect {
                 // Bounded memtable extraction (<= 16,384 entries/slice) for multi-node!
                 let n = self.mem_k.len()
                 let end_i = if max_entries <= 0 || (n - self.merge.sub_i) <= max_entries { n } else { self.merge.sub_i + max_entries }
@@ -2582,14 +2595,14 @@ impl LsmIndex64 {
                     self.merge.max_a = self.merge.fl_a[n - 1]; self.merge.max_b = self.merge.fl_b[n - 1]
                     self.merge.sub_i = 0
                     self.merge.out_blks = 0
-                    self.merge.stage = 13
+                    self.merge.stage = MergeStage.FlushWriteData
                 } else {
-                    self.merge.stage = 11
+                    self.merge.stage = MergeStage.FlushSort
                 }
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 11 {
+            if self.merge.stage == MergeStage.FlushSort {
                 let done_s = if self.merge.fl_ts_mono && self.merge.fl_a.len() >= 64 {
                     self.merge.step_radix_sort(max_entries)
                 } else {
@@ -2607,11 +2620,11 @@ impl LsmIndex64 {
                 }
                 self.merge.sub_i = 0
                 self.merge.out_blks = 0
-                self.merge.stage = 13
+                self.merge.stage = MergeStage.FlushWriteData
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 13 {
+            if self.merge.stage == MergeStage.FlushWriteData {
                 // Write <= 32 Tier-0 secondary-index data blocks per slice (zero copy-back!)
                 let n = self.merge.fl_v.len()
                 let use_tmp = self.merge.fl_from_tmp
@@ -2655,11 +2668,11 @@ impl LsmIndex64 {
                 self.merge.fl_a.clear(); self.merge.fl_b.clear(); self.merge.fl_v.clear()
                 self.merge.fl_ta.clear(); self.merge.fl_tb.clear(); self.merge.fl_tv.clear()
                 self.merge.sub_i = 0
-                self.merge.stage = 4
+                self.merge.stage = MergeStage.WriteIndex
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 0 {
+            if self.merge.stage == MergeStage.LoadRuns {
                 let r = self.runs[self.merge.idxs[self.merge.sub_s]]
                 if !self.merge.step_collect_run(inout disk, r.idx_levels, r.idx_off, r.idx_clo, r.idx_chi, r.idx_count, max_entries) {
                     return false
@@ -2671,11 +2684,11 @@ impl LsmIndex64 {
                     continue
                 }
                 self.work_slab.zero(0, storage.GRID_BLOCK_SIZE)
-                self.merge.stage = 2
+                self.merge.stage = MergeStage.MergeEntries
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 2 {
+            if self.merge.stage == MergeStage.MergeEntries {
                 let mut processed = 0
                 let mut finished_merge = false
                 let r_dslot: Vec[Int] = Vec.filled(k, -1)
@@ -2767,11 +2780,11 @@ impl LsmIndex64 {
                 }
                 self.merge.sub_s = 0
                 self.merge.sub_i = 0
-                self.merge.stage = if self.merge.total_out > 0 { 4 } else { 5 }
+                self.merge.stage = if self.merge.total_out > 0 { MergeStage.WriteIndex } else { MergeStage.SwapRuns }
                 if max_entries > 0 { return false }
                 continue
             }
-            if self.merge.stage == 4 {
+            if self.merge.stage == MergeStage.WriteIndex {
                 if !self.merge.step_write_fence(self.idx_slab, inout disk, max_entries) {
                     return false
                 }
@@ -2798,7 +2811,7 @@ impl LsmIndex64 {
                 }
                 self.merge.sub_s = 0
                 self.merge.sub_i = 0
-                self.merge.stage = 5
+                self.merge.stage = MergeStage.SwapRuns
                 if max_entries > 0 { return false }
                 continue
             }

@@ -423,3 +423,95 @@ test "std.crypto AEGIS-128L vectors, ByteSlab, and DirectFile" {
         assert_eq(rslab.get_u32_le(8), 0xCAFEBABE)
     }
 }
+
+@packed
+struct PackedWireRecord {
+    id: U128
+    amount: U128
+    timestamp: U64
+    ledger: U32
+    code: U16
+    flags: U16
+}
+
+test "packed struct zero-copy ByteSlab/Bytes I/O, U128 AEGIS, and async IoBatch" {
+    assert_eq(PackedWireRecord.size_bytes(), 48)
+    let slab = bytes.ByteSlab.new(16384)
+    slab.zero(0, 16384)
+
+    let rec = PackedWireRecord {
+        id: U128.from_parts(0x1122334455667788, 0x0102030405060708),
+        amount: U128.from_int(999999),
+        timestamp: 1700000000 as U64,
+        ledger: 7 as U32,
+        code: 42 as U16,
+        flags: 3 as U16,
+    }
+    rec.to_slab(slab, 64)
+    let back = PackedWireRecord.from_slab(slab, 64)
+    assert(back.id == rec.id)
+    assert(back.amount == rec.amount)
+    assert_eq(back.timestamp as Int, 1700000000)
+    assert_eq(back.ledger as Int, 7)
+    assert_eq(back.code as Int, 42)
+    assert_eq(back.flags as Int, 3)
+
+    let frame = slab.view(64, PackedWireRecord.size_bytes())
+    let from_b = PackedWireRecord.from_bytes(frame, 0)
+    assert(from_b.id == rec.id)
+    assert_eq(from_b.code as Int, 42)
+
+    let mac_u = slab.aegis128l_u128(64, 48)
+    let (mac_lo, mac_hi) = slab.aegis128l(64, 48)
+    assert(mac_u == U128.from_parts(mac_lo, mac_hi))
+
+    let p = "/tmp/keel_async_io_test_" + uuid.v4() + ".dat"
+    defer fs.remove(p)
+    let df = fs.DirectFile.create(p, 16384, true).unwrap()
+    let batch = fs.IoBatch.new(4)
+    for k in 0..4 {
+        slab.set_u128_le(k * 4096, U128.from_int(1000 + k))
+        batch.add_pwrite(slab, df.raw_fd(), k * 4096, k * 4096, 4096)
+    }
+    assert(batch.submit_wait())
+    assert(df.full_fsync_async())
+
+    let rslab = bytes.ByteSlab.new(16384)
+    rslab.zero(0, 16384)
+    for k in 0..4 {
+        batch.add_pread(rslab, df.raw_fd(), k * 4096, k * 4096, 4096)
+    }
+    assert(batch.submit_wait())
+    for k in 0..4 {
+        assert(batch.op_ok(k))
+        assert(rslab.get_u128_le(k * 4096) == U128.from_int(1000 + k))
+    }
+
+    // Per-op failure isolation: reading past EOF fails only that op, never contaminating valid ops
+    batch.add_pread(rslab, df.raw_fd(), 0, 0, 4096)
+    batch.add_pread(rslab, df.raw_fd(), 65536, 4096, 4096)
+    assert(!batch.submit_wait())
+    assert(batch.op_ok(0))
+    assert(!batch.op_ok(1))
+
+    // Slab refcount safety: dropping slab before submit_wait keeps buffer valid until batch completes
+    let drop_batch = fs.IoBatch.new(2)
+    {
+        let tmp_slab = bytes.ByteSlab.new(4096)
+        drop_batch.add_pread(tmp_slab, df.raw_fd(), 0, 0, 4096)
+    }
+    assert(drop_batch.submit_wait())
+    assert(drop_batch.op_ok(0))
+
+    // 16-byte aligned arena List[U128] & native U64 unsigned arithmetic
+    let mut u128s: List[U128] = List.new()
+    for i in 0..8 {
+        u128s.push(U128.from_parts(i * 17 + 1, i * 31 + 2))
+    }
+    for i in 0..8 {
+        assert(u128s[i] == U128.from_parts(i * 17 + 1, i * 31 + 2))
+    }
+    let ua: U64 = 100 as U64
+    let ub: U64 = 25 as U64
+    assert_eq((ua + ub) as Int, 125)
+}

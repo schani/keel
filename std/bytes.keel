@@ -30,17 +30,29 @@ impl ByteSlab {
     pub fn set_u32_le(self, off: Int, v: Int) { unsafe { os.slab_set_u32_le(self.handle, off, v) } }
     pub fn get_u64_le(self, off: Int) -> Int { unsafe { os.slab_get_u64_le(self.handle, off) } }
     pub fn set_u64_le(self, off: Int, v: Int) { unsafe { os.slab_set_u64_le(self.handle, off, v) } }
+    pub fn get_u128_le(self, off: Int) -> U128 { unsafe { os.slab_get_u128_le(self.handle, off) } }
+    pub fn set_u128_le(self, off: Int, v: U128) { unsafe { os.slab_set_u128_le(self.handle, off, v) } }
     pub fn view(self, off: Int, len: Int) -> String { unsafe { os.slab_view(self.handle, off, len) } }
     pub fn aegis128l(self, off: Int, len: Int) -> (Int, Int) {
         let mut hi = 0
         let lo = unsafe { os.slab_aegis128l(self.handle, off, len, inout hi) }
         (lo, hi)
     }
+    pub fn aegis128l_u128(self, off: Int, len: Int) -> U128 {
+        unsafe { os.slab_aegis128l_u128(self.handle, off, len) }
+    }
+    pub fn raw_handle(self) -> ByteSlabHandle { self.handle }
     pub fn pwrite_fd(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
         unsafe { os.slab_pwrite_fd(self.handle, fd, file_off, off, len) }
     }
     pub fn pread_fd(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
         unsafe { os.slab_pread_fd(self.handle, fd, file_off, off, len) }
+    }
+    pub fn pwrite_async(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
+        unsafe { os.slab_pwrite_async(self.handle, fd, file_off, off, len) }
+    }
+    pub fn pread_async(self, fd: Int, file_off: Int, off: Int, len: Int) -> Bool {
+        unsafe { os.slab_pread_async(self.handle, fd, file_off, off, len) }
     }
 
     pub fn drop(mut self) {

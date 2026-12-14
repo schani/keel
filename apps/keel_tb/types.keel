@@ -1,11 +1,63 @@
 module types
 
 import std.bytes
-import u128
 
 // Exact TigerBeetle 0.18.1 wire types, constants, flags, status codes,
-// and MultiBatchDecoder / MultiBatchEncoder matching src/tigerbeetle.zig
-// and src/vsr/multi_batch.zig bit-for-bit.
+// @packed wire records, typed state enums, and MultiBatchDecoder / MultiBatchEncoder
+// matching src/tigerbeetle.zig and src/vsr/multi_batch.zig bit-for-bit.
+
+pub enum ReplicaStatus {
+    Normal,
+    ViewChange,
+    Recovering,
+    RecoveringHead,
+}
+
+pub enum SyncFence {
+    Clean,
+    BitrotSync,
+    NonVotingHead,
+    ViewRepair,
+    VotingSync,
+    VotingPostSyncHead,
+    VotingSyncRecovered,
+    VotingPostSyncRecovered,
+}
+
+pub enum WalTruncMode {
+    None,
+    RecoveringHead,
+    ViewChange,
+}
+
+pub fn sync_fence_from_int(v: Int) -> SyncFence {
+    if v == 1 { return SyncFence.BitrotSync }
+    if v == 2 { return SyncFence.NonVotingHead }
+    if v == 3 { return SyncFence.ViewRepair }
+    if v == 4 { return SyncFence.VotingSync }
+    if v == 5 { return SyncFence.VotingPostSyncHead }
+    if v == 6 { return SyncFence.VotingSyncRecovered }
+    if v == 7 { return SyncFence.VotingPostSyncRecovered }
+    SyncFence.Clean
+}
+
+pub fn sync_fence_to_int(f: SyncFence) -> Int { f as Int }
+
+pub fn sync_fence_needs_sync(f: SyncFence) -> Bool {
+    f == SyncFence.BitrotSync || f == SyncFence.VotingSync || f == SyncFence.VotingSyncRecovered
+}
+
+pub fn sync_fence_is_post_sync_head(f: SyncFence) -> Bool {
+    f == SyncFence.VotingPostSyncHead || f == SyncFence.VotingPostSyncRecovered
+}
+
+pub fn sync_fence_is_voting_sync(f: SyncFence) -> Bool {
+    f == SyncFence.VotingSync || f == SyncFence.VotingSyncRecovered
+}
+
+pub fn empty_checksum() -> U128 {
+    U128.from_parts(EMPTY_CHECKSUM_LO, EMPTY_CHECKSUM_HI)
+}
 
 // ============================================================================
 // Core Protocol & Cluster Constants
@@ -352,16 +404,94 @@ pub fn transfer_status_is_transient(status: Int) -> Bool {
 }
 
 // ============================================================================
-// Wire Record Structs & Binary Codecs
+// @packed Wire Record Structs & Zero-Copy Binary Codecs
 // ============================================================================
 
+@packed
+pub struct AccountWire {
+    pub id: U128
+    pub debits_pending: U128
+    pub debits_posted: U128
+    pub credits_pending: U128
+    pub credits_posted: U128
+    pub user_data_128: U128
+    pub user_data_64: U64
+    pub user_data_32: U32
+    pub reserved: U32
+    pub ledger: U32
+    pub code: U16
+    pub flags: U16
+    pub timestamp: U64
+}
+
+@packed
+pub struct TransferWire {
+    pub id: U128
+    pub debit_account_id: U128
+    pub credit_account_id: U128
+    pub amount: U128
+    pub pending_id: U128
+    pub user_data_128: U128
+    pub user_data_64: U64
+    pub user_data_32: U32
+    pub timeout: U32
+    pub ledger: U32
+    pub code: U16
+    pub flags: U16
+    pub timestamp: U64
+}
+
+@packed
+pub struct AccountFilterWire {
+    pub account_id: U128
+    pub user_data_128: U128
+    pub user_data_64: U64
+    pub user_data_32: U32
+    pub code: U16
+    pub res0: U16
+    pub res1: U64
+    pub res2: U128
+    pub res3: U128
+    pub res4: U128
+    pub timestamp_min: U64
+    pub timestamp_max: U64
+    pub limit: U32
+    pub flags: U32
+}
+
+@packed
+pub struct QueryFilterWire {
+    pub user_data_128: U128
+    pub user_data_64: U64
+    pub user_data_32: U32
+    pub ledger: U32
+    pub code: U16
+    pub res0: U16
+    pub res1: U32
+    pub timestamp_min: U64
+    pub timestamp_max: U64
+    pub limit: U32
+    pub flags: U32
+}
+
+@packed
+pub struct ChangeEventsFilterWire {
+    pub timestamp_min: U64
+    pub timestamp_max: U64
+    pub limit: U32
+    pub res0: U32
+    pub res1: U64
+    pub res2: U128
+    pub res3: U128
+}
+
 pub struct Account {
-    pub id: u128.U128
-    pub debits_pending: u128.U128
-    pub debits_posted: u128.U128
-    pub credits_pending: u128.U128
-    pub credits_posted: u128.U128
-    pub user_data_128: u128.U128
+    pub id: U128
+    pub debits_pending: U128
+    pub debits_posted: U128
+    pub credits_pending: U128
+    pub credits_posted: U128
+    pub user_data_128: U128
     pub user_data_64: Int
     pub user_data_32: Int
     pub reserved: Int
@@ -371,72 +501,58 @@ pub struct Account {
     pub timestamp: Int
 }
 
-pub fn decode_account(body: String, off: Int) -> Account {
-    let bs = body.as_bytes()
+fn account_from_wire(w: AccountWire) -> Account {
     Account {
-        id: u128.U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) },
-        debits_pending: u128.U128 { lo: bs.u64_le(off + 16), hi: bs.u64_le(off + 24) },
-        debits_posted: u128.U128 { lo: bs.u64_le(off + 32), hi: bs.u64_le(off + 40) },
-        credits_pending: u128.U128 { lo: bs.u64_le(off + 48), hi: bs.u64_le(off + 56) },
-        credits_posted: u128.U128 { lo: bs.u64_le(off + 64), hi: bs.u64_le(off + 72) },
-        user_data_128: u128.U128 { lo: bs.u64_le(off + 80), hi: bs.u64_le(off + 88) },
-        user_data_64: bs.u64_le(off + 96),
-        user_data_32: bs.u32_le(off + 104),
-        reserved: bs.u32_le(off + 108),
-        ledger: bs.u32_le(off + 112),
-        code: bs.u16_le(off + 116),
-        flags: bs.u16_le(off + 118),
-        timestamp: bs.u64_le(off + 120)
+        id: w.id,
+        debits_pending: w.debits_pending,
+        debits_posted: w.debits_posted,
+        credits_pending: w.credits_pending,
+        credits_posted: w.credits_posted,
+        user_data_128: w.user_data_128,
+        user_data_64: w.user_data_64 as Int,
+        user_data_32: w.user_data_32 as Int,
+        reserved: w.reserved as Int,
+        ledger: w.ledger as Int,
+        code: w.code as Int,
+        flags: w.flags as Int,
+        timestamp: w.timestamp as Int
     }
+}
+
+pub fn decode_account(body: String, off: Int) -> Account {
+    account_from_wire(AccountWire.from_bytes(body, off))
 }
 
 pub fn encode_account_slab(slab: bytes.ByteSlab, off: Int, a: Account) {
-    slab.set_u64_le(off, a.id.lo)
-    slab.set_u64_le(off + 8, a.id.hi)
-    slab.set_u64_le(off + 16, a.debits_pending.lo)
-    slab.set_u64_le(off + 24, a.debits_pending.hi)
-    slab.set_u64_le(off + 32, a.debits_posted.lo)
-    slab.set_u64_le(off + 40, a.debits_posted.hi)
-    slab.set_u64_le(off + 48, a.credits_pending.lo)
-    slab.set_u64_le(off + 56, a.credits_pending.hi)
-    slab.set_u64_le(off + 64, a.credits_posted.lo)
-    slab.set_u64_le(off + 72, a.credits_posted.hi)
-    slab.set_u64_le(off + 80, a.user_data_128.lo)
-    slab.set_u64_le(off + 88, a.user_data_128.hi)
-    slab.set_u64_le(off + 96, a.user_data_64)
-    slab.set_u32_le(off + 104, a.user_data_32)
-    slab.set_u32_le(off + 108, a.reserved)
-    slab.set_u32_le(off + 112, a.ledger)
-    slab.set_u16_le(off + 116, a.code)
-    slab.set_u16_le(off + 118, a.flags)
-    slab.set_u64_le(off + 120, a.timestamp)
+    let w = AccountWire {
+        id: a.id,
+        debits_pending: a.debits_pending,
+        debits_posted: a.debits_posted,
+        credits_pending: a.credits_pending,
+        credits_posted: a.credits_posted,
+        user_data_128: a.user_data_128,
+        user_data_64: a.user_data_64 as U64,
+        user_data_32: a.user_data_32 as U32,
+        reserved: a.reserved as U32,
+        ledger: a.ledger as U32,
+        code: a.code as U16,
+        flags: a.flags as U16,
+        timestamp: a.timestamp as U64
+    }
+    w.to_slab(slab, off)
 }
 
 pub fn decode_account_slab(slab: bytes.ByteSlab, off: Int) -> Account {
-    Account {
-        id: u128.U128 { lo: slab.get_u64_le(off), hi: slab.get_u64_le(off + 8) },
-        debits_pending: u128.U128 { lo: slab.get_u64_le(off + 16), hi: slab.get_u64_le(off + 24) },
-        debits_posted: u128.U128 { lo: slab.get_u64_le(off + 32), hi: slab.get_u64_le(off + 40) },
-        credits_pending: u128.U128 { lo: slab.get_u64_le(off + 48), hi: slab.get_u64_le(off + 56) },
-        credits_posted: u128.U128 { lo: slab.get_u64_le(off + 64), hi: slab.get_u64_le(off + 72) },
-        user_data_128: u128.U128 { lo: slab.get_u64_le(off + 80), hi: slab.get_u64_le(off + 88) },
-        user_data_64: slab.get_u64_le(off + 96),
-        user_data_32: slab.get_u32_le(off + 104),
-        reserved: slab.get_u32_le(off + 108),
-        ledger: slab.get_u32_le(off + 112),
-        code: slab.get_u16_le(off + 116),
-        flags: slab.get_u16_le(off + 118),
-        timestamp: slab.get_u64_le(off + 120)
-    }
+    account_from_wire(AccountWire.from_slab(slab, off))
 }
 
 pub struct Transfer {
-    pub id: u128.U128
-    pub debit_account_id: u128.U128
-    pub credit_account_id: u128.U128
-    pub amount: u128.U128
-    pub pending_id: u128.U128
-    pub user_data_128: u128.U128
+    pub id: U128
+    pub debit_account_id: U128
+    pub credit_account_id: U128
+    pub amount: U128
+    pub pending_id: U128
+    pub user_data_128: U128
     pub user_data_64: Int
     pub user_data_32: Int
     pub timeout: Int
@@ -446,68 +562,54 @@ pub struct Transfer {
     pub timestamp: Int
 }
 
-pub fn decode_transfer(body: String, off: Int) -> Transfer {
-    let bs = body.as_bytes()
+fn transfer_from_wire(w: TransferWire) -> Transfer {
     Transfer {
-        id: u128.U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) },
-        debit_account_id: u128.U128 { lo: bs.u64_le(off + 16), hi: bs.u64_le(off + 24) },
-        credit_account_id: u128.U128 { lo: bs.u64_le(off + 32), hi: bs.u64_le(off + 40) },
-        amount: u128.U128 { lo: bs.u64_le(off + 48), hi: bs.u64_le(off + 56) },
-        pending_id: u128.U128 { lo: bs.u64_le(off + 64), hi: bs.u64_le(off + 72) },
-        user_data_128: u128.U128 { lo: bs.u64_le(off + 80), hi: bs.u64_le(off + 88) },
-        user_data_64: bs.u64_le(off + 96),
-        user_data_32: bs.u32_le(off + 104),
-        timeout: bs.u32_le(off + 108),
-        ledger: bs.u32_le(off + 112),
-        code: bs.u16_le(off + 116),
-        flags: bs.u16_le(off + 118),
-        timestamp: bs.u64_le(off + 120)
+        id: w.id,
+        debit_account_id: w.debit_account_id,
+        credit_account_id: w.credit_account_id,
+        amount: w.amount,
+        pending_id: w.pending_id,
+        user_data_128: w.user_data_128,
+        user_data_64: w.user_data_64 as Int,
+        user_data_32: w.user_data_32 as Int,
+        timeout: w.timeout as Int,
+        ledger: w.ledger as Int,
+        code: w.code as Int,
+        flags: w.flags as Int,
+        timestamp: w.timestamp as Int
     }
+}
+
+pub fn decode_transfer(body: String, off: Int) -> Transfer {
+    transfer_from_wire(TransferWire.from_bytes(body, off))
 }
 
 pub fn encode_transfer_slab(slab: bytes.ByteSlab, off: Int, t: Transfer) {
-    slab.set_u64_le(off, t.id.lo)
-    slab.set_u64_le(off + 8, t.id.hi)
-    slab.set_u64_le(off + 16, t.debit_account_id.lo)
-    slab.set_u64_le(off + 24, t.debit_account_id.hi)
-    slab.set_u64_le(off + 32, t.credit_account_id.lo)
-    slab.set_u64_le(off + 40, t.credit_account_id.hi)
-    slab.set_u64_le(off + 48, t.amount.lo)
-    slab.set_u64_le(off + 56, t.amount.hi)
-    slab.set_u64_le(off + 64, t.pending_id.lo)
-    slab.set_u64_le(off + 72, t.pending_id.hi)
-    slab.set_u64_le(off + 80, t.user_data_128.lo)
-    slab.set_u64_le(off + 88, t.user_data_128.hi)
-    slab.set_u64_le(off + 96, t.user_data_64)
-    slab.set_u32_le(off + 104, t.user_data_32)
-    slab.set_u32_le(off + 108, t.timeout)
-    slab.set_u32_le(off + 112, t.ledger)
-    slab.set_u16_le(off + 116, t.code)
-    slab.set_u16_le(off + 118, t.flags)
-    slab.set_u64_le(off + 120, t.timestamp)
+    let w = TransferWire {
+        id: t.id,
+        debit_account_id: t.debit_account_id,
+        credit_account_id: t.credit_account_id,
+        amount: t.amount,
+        pending_id: t.pending_id,
+        user_data_128: t.user_data_128,
+        user_data_64: t.user_data_64 as U64,
+        user_data_32: t.user_data_32 as U32,
+        timeout: t.timeout as U32,
+        ledger: t.ledger as U32,
+        code: t.code as U16,
+        flags: t.flags as U16,
+        timestamp: t.timestamp as U64
+    }
+    w.to_slab(slab, off)
 }
 
 pub fn decode_transfer_slab(slab: bytes.ByteSlab, off: Int) -> Transfer {
-    Transfer {
-        id: u128.U128 { lo: slab.get_u64_le(off), hi: slab.get_u64_le(off + 8) },
-        debit_account_id: u128.U128 { lo: slab.get_u64_le(off + 16), hi: slab.get_u64_le(off + 24) },
-        credit_account_id: u128.U128 { lo: slab.get_u64_le(off + 32), hi: slab.get_u64_le(off + 40) },
-        amount: u128.U128 { lo: slab.get_u64_le(off + 48), hi: slab.get_u64_le(off + 56) },
-        pending_id: u128.U128 { lo: slab.get_u64_le(off + 64), hi: slab.get_u64_le(off + 72) },
-        user_data_128: u128.U128 { lo: slab.get_u64_le(off + 80), hi: slab.get_u64_le(off + 88) },
-        user_data_64: slab.get_u64_le(off + 96),
-        user_data_32: slab.get_u32_le(off + 104),
-        timeout: slab.get_u32_le(off + 108),
-        ledger: slab.get_u32_le(off + 112),
-        code: slab.get_u16_le(off + 116),
-        flags: slab.get_u16_le(off + 118),
-        timestamp: slab.get_u64_le(off + 120)
-    }
+    transfer_from_wire(TransferWire.from_slab(slab, off))
 }
 
 pub struct AccountFilter {
-    pub account_id: u128.U128
-    pub user_data_128: u128.U128
+    pub account_id: U128
+    pub user_data_128: U128
     pub user_data_64: Int
     pub user_data_32: Int
     pub code: Int
@@ -519,27 +621,25 @@ pub struct AccountFilter {
 }
 
 pub fn decode_account_filter(body: String, off: Int) -> AccountFilter {
-    let bs = body.as_bytes()
-    let mut res_ok = true
-    for i in 0..58 {
-        if bs[off + 46 + i] != (0 as Byte) { res_ok = false }
-    }
+    let w = AccountFilterWire.from_bytes(body, off)
+    let res_ok = (w.res0 as Int) == 0 && (w.res1 as Int) == 0 &&
+                 w.res2.is_zero() && w.res3.is_zero() && w.res4.is_zero()
     AccountFilter {
-        account_id: u128.U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) },
-        user_data_128: u128.U128 { lo: bs.u64_le(off + 16), hi: bs.u64_le(off + 24) },
-        user_data_64: bs.u64_le(off + 32),
-        user_data_32: bs.u32_le(off + 40),
-        code: bs.u16_le(off + 44),
-        timestamp_min: bs.u64_le(off + 104),
-        timestamp_max: bs.u64_le(off + 112),
-        limit: bs.u32_le(off + 120),
-        flags: bs.u32_le(off + 124),
+        account_id: w.account_id,
+        user_data_128: w.user_data_128,
+        user_data_64: w.user_data_64 as Int,
+        user_data_32: w.user_data_32 as Int,
+        code: w.code as Int,
+        timestamp_min: w.timestamp_min as Int,
+        timestamp_max: w.timestamp_max as Int,
+        limit: w.limit as Int,
+        flags: w.flags as Int,
         reserved_ok: res_ok
     }
 }
 
 pub struct QueryFilter {
-    pub user_data_128: u128.U128
+    pub user_data_128: U128
     pub user_data_64: Int
     pub user_data_32: Int
     pub ledger: Int
@@ -552,21 +652,18 @@ pub struct QueryFilter {
 }
 
 pub fn decode_query_filter(body: String, off: Int) -> QueryFilter {
-    let bs = body.as_bytes()
-    let mut res_ok = true
-    for i in 0..6 {
-        if bs[off + 34 + i] != (0 as Byte) { res_ok = false }
-    }
+    let w = QueryFilterWire.from_bytes(body, off)
+    let res_ok = (w.res0 as Int) == 0 && (w.res1 as Int) == 0
     QueryFilter {
-        user_data_128: u128.U128 { lo: bs.u64_le(off), hi: bs.u64_le(off + 8) },
-        user_data_64: bs.u64_le(off + 16),
-        user_data_32: bs.u32_le(off + 24),
-        ledger: bs.u32_le(off + 28),
-        code: bs.u16_le(off + 32),
-        timestamp_min: bs.u64_le(off + 40),
-        timestamp_max: bs.u64_le(off + 48),
-        limit: bs.u32_le(off + 56),
-        flags: bs.u32_le(off + 60),
+        user_data_128: w.user_data_128,
+        user_data_64: w.user_data_64 as Int,
+        user_data_32: w.user_data_32 as Int,
+        ledger: w.ledger as Int,
+        code: w.code as Int,
+        timestamp_min: w.timestamp_min as Int,
+        timestamp_max: w.timestamp_max as Int,
+        limit: w.limit as Int,
+        flags: w.flags as Int,
         reserved_ok: res_ok
     }
 }
@@ -579,15 +676,13 @@ pub struct ChangeEventsFilter {
 }
 
 pub fn decode_change_events_filter(body: String, off: Int) -> ChangeEventsFilter {
-    let bs = body.as_bytes()
-    let mut res_ok = true
-    for i in 0..44 {
-        if bs[off + 20 + i] != (0 as Byte) { res_ok = false }
-    }
+    let w = ChangeEventsFilterWire.from_bytes(body, off)
+    let res_ok = (w.res0 as Int) == 0 && (w.res1 as Int) == 0 &&
+                 w.res2.is_zero() && w.res3.is_zero()
     ChangeEventsFilter {
-        timestamp_min: bs.u64_le(off),
-        timestamp_max: bs.u64_le(off + 8),
-        limit: bs.u32_le(off + 16),
+        timestamp_min: w.timestamp_min as Int,
+        timestamp_max: w.timestamp_max as Int,
+        limit: w.limit as Int,
         reserved_ok: res_ok
     }
 }

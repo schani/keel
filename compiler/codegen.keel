@@ -13,6 +13,7 @@ struct FieldInfo {
 struct StructInfo {
     c_name: String,
     keel_name: String,
+    is_packed: Bool,
     fields: List[FieldInfo],
 }
 
@@ -263,7 +264,31 @@ impl Codegen {
             let id = self.next_tmp().to_string()
             let ptr = "__assign_" + id
             let rhs = "__rhs_" + id
-            return "int64_t " + rhs + " = " + value + ";\nint64_t *" + ptr + " = &(" + target + ");\n*" + ptr + " = " + helper + "(*" + ptr + ", " + rhs + ");\n"
+            let cur = "__cur_" + id
+            return "int64_t " + rhs + " = (int64_t)(" + value + ");\nvoid *" + ptr + " = (void *)&(" + target + ");\nint64_t " + cur + ";\nmemcpy(&" + cur + ", " + ptr + ", sizeof(" + cur + "));\n" + cur + " = " + helper + "(" + cur + ", " + rhs + ");\nmemcpy(" + ptr + ", &" + cur + ", sizeof(" + cur + "));\n"
+        }
+        if op == 5 && ty == "U128" {
+            let id = self.next_tmp().to_string()
+            let ptr = "__assign_" + id
+            let rhs = "__rhs_" + id
+            let cur = "__cur_" + id
+            return "KeelU128 " + rhs + " = (" + value + ");\nvoid *" + ptr + " = (void *)&(" + target + ");\nKeelU128 " + cur + ";\nmemcpy(&" + cur + ", " + ptr + ", sizeof(" + cur + "));\n" + cur + " = keel_u128_div(" + cur + ", " + rhs + ");\nmemcpy(" + ptr + ", &" + cur + ", sizeof(" + cur + "));\n"
+        }
+        if op == 5 && (ty == "Byte" || ty == "U16" || ty == "U32" || ty == "U64") {
+            let ct = self.c_type(ty)
+            let id = self.next_tmp().to_string()
+            let ptr = "__assign_" + id
+            let rhs = "__rhs_" + id
+            let cur = "__cur_" + id
+            return "uint64_t " + rhs + " = (uint64_t)(" + value + ");\nvoid *" + ptr + " = (void *)&(" + target + ");\n" + ct + " " + cur + ";\nmemcpy(&" + cur + ", " + ptr + ", sizeof(" + cur + "));\n" + cur + " = (" + ct + ")keel_div_u64((uint64_t)" + cur + ", " + rhs + ");\nmemcpy(" + ptr + ", &" + cur + ", sizeof(" + cur + "));\n"
+        }
+        if ty == "U16" && op >= 2 && op != 5 {
+            let bop = if op == 2 { "+" } else if op == 3 { "-" } else if op == 4 { "*" } else if op == 6 { "|" } else if op == 7 { "&" } else { "^" }
+            let id = self.next_tmp().to_string()
+            let ptr = "__assign_" + id
+            let rhs = "__rhs_" + id
+            let cur = "__cur_" + id
+            return "uint32_t " + rhs + " = (uint32_t)(" + value + ");\nvoid *" + ptr + " = (void *)&(" + target + ");\nuint16_t " + cur + ";\nmemcpy(&" + cur + ", " + ptr + ", sizeof(" + cur + "));\n" + cur + " = (uint16_t)(((uint32_t)" + cur + ") " + bop + " " + rhs + ");\nmemcpy(" + ptr + ", &" + cur + ", sizeof(" + cur + "));\n"
         }
         if op == 1 {
             let drop = self.emit_value_drop(ty, "__old")
@@ -362,9 +387,13 @@ impl Codegen {
         }
         let nm = tn.name
         if nm == "Int" || nm == "Int64" || nm == "Int32" { return "Int" }
+        if nm == "U16" || nm == "UInt16" { return "U16" }
+        if nm == "U32" || nm == "UInt32" { return "U32" }
+        if nm == "U64" || nm == "UInt64" { return "U64" }
+        if nm == "U128" || nm == "UInt128" { return "U128" }
         if nm == "Float" || nm == "Float64" { return "Float" }
         if nm == "Bool" { return "Bool" }
-        if nm == "Byte" || nm == "UInt8" { return "Byte" }
+        if nm == "Byte" || nm == "U8" || nm == "UInt8" { return "Byte" }
         if nm == "String" { return "String" }
         if nm == "Bytes" { return "Bytes" }
         if nm == "Unit" { return "Unit" }
@@ -450,9 +479,39 @@ impl Codegen {
         ""
     }
 
+    fn is_unit_enum(self, ty: String) -> Bool {
+        if !ty_is_enum(ty) { return false }
+        let ecn = ty.slice(5, ty.len())
+        if !self.enums.has(ecn) { return false }
+        let ei = self.enums.get(ecn).unwrap()
+        for vi in ei.variants {
+            if vi.fields.len() > 0 { return false }
+        }
+        true
+    }
+
+    fn emit_packed_static_call(mut self, tcn: String, field: String, arg_ids: List[Int]) -> Option[ExprRes] ! String {
+        if !self.structs.has(tcn) { return None }
+        if !self.structs.get(tcn).unwrap().is_packed { return None }
+        if field == "size_bytes" {
+            return Some(ExprRes { pre: "", code: "((int64_t)sizeof(" + tcn + "))", ty: "Int" })
+        }
+        if field == "from_slab" {
+            let e0 = self.emit_expr(arg_ids.get(0), "")?
+            let e1 = self.emit_expr(arg_ids.get(1), "Int")?
+            return Some(ExprRes { pre: e0.pre + e1.pre, code: "__keel_from_slab_" + tcn + "((" + e0.code + ").handle, " + e1.code + ")", ty: "Struct:" + tcn })
+        }
+        if field == "from_bytes" {
+            let e0 = self.emit_expr(arg_ids.get(0), "")?
+            let e1 = self.emit_expr(arg_ids.get(1), "Int")?
+            return Some(ExprRes { pre: e0.pre + e1.pre, code: "__keel_from_bytes_" + tcn + "(" + e0.code + ", " + e1.code + ")", ty: "Struct:" + tcn })
+        }
+        None
+    }
+
     fn packed_box(self, ty: String) -> Bool {
         if ty_is_struct(ty) { return self.single_int_field(ty.slice(7, ty.len())) == "" }
-        ty_is_enum(ty) || ty_is_tuple(ty) || ty_is_res(ty) || ty_is_opt(ty) && !ty_is_opt_handle(ty) || ty_is_list(ty) || ty_is_map(ty) || ty_is_int_map(ty) || ty_is_set(ty) || ty == "Err"
+        ty == "U128" || ty_is_enum(ty) || ty_is_tuple(ty) || ty_is_res(ty) || ty_is_opt(ty) && !ty_is_opt_handle(ty) || ty_is_list(ty) || ty_is_map(ty) || ty_is_int_map(ty) || ty_is_set(ty) || ty == "Err"
     }
 
     fn pack_heap_value(mut self, expr_c: String, ty: String) -> String {
@@ -470,7 +529,7 @@ impl Codegen {
 
     fn pack_shared_i64(self, expr_c: String, ty: String) -> String {
         if ty == "Int" || ty_is_vec_like(ty) || ty_is_hmap_like(ty) || ty_is_hset_like(ty) { return expr_c }
-        if ty == "Bool" || ty == "Byte" { return "((int64_t)(" + expr_c + "))" }
+        if ty == "Bool" || ty == "Byte" || ty == "U16" || ty == "U32" || ty == "U64" { return "((int64_t)(" + expr_c + "))" }
         if ty == "Float" { return "keel_float_to_bits(" + expr_c + ")" }
         if ty_is_handle(ty) || ty_is_lock(ty) || ty_is_frozen(ty) || ty_is_box(ty) || ty_is_opt_handle(ty) { return "((int64_t)(intptr_t)(" + expr_c + "))" }
         if ty_is_struct(ty) {
@@ -497,6 +556,9 @@ impl Codegen {
         if ty == "Int" || ty_is_vec_like(ty) || ty_is_hmap_like(ty) || ty_is_hset_like(ty) { return expr_c }
         if ty == "Bool" { return "((" + expr_c + ") != 0)" }
         if ty == "Byte" { return "((uint8_t)(" + expr_c + "))" }
+        if ty == "U16" { return "((uint16_t)(" + expr_c + "))" }
+        if ty == "U32" { return "((uint32_t)(" + expr_c + "))" }
+        if ty == "U64" { return "((uint64_t)(" + expr_c + "))" }
         if ty == "Float" { return "keel_bits_to_float(" + expr_c + ")" }
         if ty_is_opt_handle(ty) {
             let ct = self.c_type(ty)
@@ -1082,6 +1144,10 @@ impl Codegen {
 
     fn c_type(mut self, ty: String) -> String {
         if ty == "Int" || ty == "Unit" || ty == "Unknown" || ty == "" || ty.starts_with("Opaque:") { return "int64_t" }
+        if ty == "U16" { return "uint16_t" }
+        if ty == "U32" { return "uint32_t" }
+        if ty == "U64" { return "uint64_t" }
+        if ty == "U128" { return "KeelU128" }
         if ty == "Float" { return "double" }
         if ty == "Bool" { return "bool" }
         if ty == "Byte" { return "uint8_t" }
@@ -1186,7 +1252,9 @@ impl Codegen {
     fn val_to_str(self, expr_c: String, ty: String) -> String {
         if ty == "String" || ty == "Bytes" { return expr_c }
         if ty == "Int" { return "keel_str_from_int(" + expr_c + ")" }
-        if ty == "Byte" { return "keel_str_from_int((int64_t)(" + expr_c + "))" }
+        if ty == "Byte" || ty == "U16" || ty == "U32" { return "keel_str_from_int((int64_t)(" + expr_c + "))" }
+        if ty == "U64" { return "keel_str_from_u128((KeelU128)(" + expr_c + "))" }
+        if ty == "U128" { return "keel_str_from_u128(" + expr_c + ")" }
         if ty == "Float" { return "keel_str_from_float(" + expr_c + ")" }
         if ty == "Bool" { return "keel_str_from_bool(" + expr_c + ")" }
         if ty == "Err" { return "(" + expr_c + ").public_msg" }
@@ -1399,7 +1467,11 @@ impl Codegen {
                         let _ = self.c_type(fty) // pre-register wrapper types
                         flist.push(FieldInfo { name: fn_node.name, ty: fty, field_id: fid })
                     }
-                    self.structs.set(cn, StructInfo { c_name: cn, keel_name: it.name, fields: flist })
+                    let mut is_packed = false
+                    for aid in it.attrs {
+                        if self.prog.pool.attrs.get(aid).name == "packed" { is_packed = true }
+                    }
+                    self.structs.set(cn, StructInfo { c_name: cn, keel_name: it.name, is_packed: is_packed, fields: flist })
                     self.struct_order.push(cn)
                 } else if it.kind == ITEM_ENUM {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
@@ -1607,7 +1679,11 @@ impl Codegen {
                 if it.kind == ITEM_STRUCT {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
                     let si = self.structs.get(cn).unwrap()
-                    c.push("struct " + cn + " {\n")
+                    if si.is_packed {
+                        c.push("struct __attribute__((packed)) " + cn + " {\n")
+                    } else {
+                        c.push("struct " + cn + " {\n")
+                    }
                     if si.fields.len() == 0 {
                         c.push("    uint8_t _empty;\n")
                     } else {
@@ -1616,7 +1692,13 @@ impl Codegen {
                             c.push("    " + fct + " " + sanitize_ident(fi.name) + ";\n")
                         }
                     }
-                    c.push("};\n\n")
+                    c.push("};\n")
+                    if si.is_packed {
+                        c.push("static inline " + cn + " __keel_from_slab_" + cn + "(int64_t h, int64_t off) { " + cn + " v; memcpy(&v, keel_slab_ptr_checked(h, off, (int64_t)sizeof(" + cn + ")), sizeof(" + cn + ")); return v; }\n")
+                        c.push("static inline " + cn + " __keel_from_bytes_" + cn + "(KeelStr s, int64_t off) { " + cn + " v; memcpy(&v, keel_str_ptr_checked(s, off, (int64_t)sizeof(" + cn + ")), sizeof(" + cn + ")); return v; }\n")
+                        c.push("static inline void __keel_to_slab_" + cn + "(" + cn + " v, int64_t h, int64_t off) { memcpy(keel_slab_ptr_checked(h, off, (int64_t)sizeof(" + cn + ")), &v, sizeof(" + cn + ")); }\n")
+                    }
+                    c.push("\n")
                 } else if it.kind == ITEM_ENUM {
                     let cn = lm.c_prefix + sanitize_ident(it.name)
                     let ei = self.enums.get(cn).unwrap()
@@ -2268,8 +2350,9 @@ impl Codegen {
                         if st.op == 1 {
                             return eo.pre + ei.pre + ev.pre + "keel_strvec_set(" + eo.code + ", " + ei.code + ", " + vc + ");\n"
                         }
+                        let ov = "__svo_" + self.next_tmp().to_string()
                         let iv = "__svi_" + self.next_tmp().to_string()
-                        return eo.pre + ei.pre + ev.pre + "int64_t " + iv + " = " + ei.code + ";\nkeel_strvec_set(" + eo.code + ", " + iv + ", keel_str_concat(keel_strvec_get(" + eo.code + ", " + iv + "), " + vc + "));\n"
+                        return eo.pre + "int64_t " + ov + " = " + eo.code + ";\n" + ei.pre + "int64_t " + iv + " = " + ei.code + ";\n" + ev.pre + "keel_strvec_set(" + ov + ", " + iv + ", keel_str_concat(keel_strvec_get(" + ov + ", " + iv + "), " + vc + "));\n"
                     }
                     if st.op == 1 {
                         let moved = self.mark_moved_any(st.expr_id)
@@ -2282,13 +2365,24 @@ impl Codegen {
                         let acc = "(*keel_intvec_get_ptr_mut(" + eo.code + ", " + ei.code + "))"
                         return eo.pre + ei.pre + ev.pre + "int64_t " + tmp + " = " + vc + ";\n" + self.emit_assign(acc, tmp, elem_ty, st.op)
                     }
+                    let ov = "__svo_" + self.next_tmp().to_string()
                     let iv = "__svi_" + self.next_tmp().to_string()
-                    let raw = "keel_intvec_get(" + eo.code + ", " + iv + ")"
+                    let raw = "keel_intvec_get(" + ov + ", " + iv + ")"
                     let cur = self.unpack_shared_i64(raw, elem_ty)
+                    let ect = self.c_type(elem_ty)
                     let bop = if st.op == 2 { "+" } else if st.op == 3 { "-" } else if st.op == 4 { "*" } else if st.op == 5 { "/" } else if st.op == 6 { "|" } else if st.op == 7 { "&" } else { "^" }
-                    let next_e = "((" + cur + ") " + bop + " (" + vc + "))"
-                    let packed = self.pack_shared_i64(next_e, elem_ty)
-                    return eo.pre + ei.pre + ev.pre + "int64_t " + iv + " = " + ei.code + ";\nkeel_intvec_set(" + eo.code + ", " + iv + ", " + packed + ");\n"
+                    let next_e = if st.op == 5 && elem_ty == "U128" {
+                        "keel_u128_div((" + cur + "), (" + vc + "))"
+                    } else if st.op == 5 && (elem_ty == "Byte" || elem_ty == "U16" || elem_ty == "U32" || elem_ty == "U64") {
+                        "(" + ect + ")keel_div_u64((uint64_t)(" + cur + "), (uint64_t)(" + vc + "))"
+                    } else if elem_ty == "U16" {
+                        "((uint16_t)(((uint32_t)(" + cur + ")) " + bop + " ((uint32_t)(" + vc + "))))"
+                    } else {
+                        "((" + cur + ") " + bop + " (" + vc + "))"
+                    }
+                    let nv = "__svv_" + self.next_tmp().to_string()
+                    let packed = self.pack_heap_value(nv, elem_ty)
+                    return eo.pre + "int64_t " + ov + " = " + eo.code + ";\n" + ei.pre + "int64_t " + iv + " = " + ei.code + ";\n" + ev.pre + ect + " " + nv + " = " + next_e + ";\nkeel_intvec_set(" + ov + ", " + iv + ", " + packed + ");\n"
                 }
             }
             let et = self.emit_expr(st.target_id, "")?
@@ -2453,7 +2547,7 @@ impl Codegen {
     }
 
     fn pack_map_val(mut self, vc: String, vt: String) -> ExprRes {
-        if vt == "Int" || vt == "Bool" || vt == "Byte" || vt == "Unit" || vt.starts_with("Opaque:") {
+        if vt == "Int" || vt == "Bool" || vt == "Byte" || vt == "U16" || vt == "U32" || vt == "U64" || vt == "Unit" || vt.starts_with("Opaque:") {
             return ExprRes { pre: "", code: "(int64_t)(" + vc + ")", ty: "Int" }
         }
         let ct = self.c_type(vt)
@@ -2468,6 +2562,9 @@ impl Codegen {
         if vt == "Int" || vt == "Unit" || vt.starts_with("Opaque:") { return raw_var }
         if vt == "Bool" { return "(" + raw_var + " != 0)" }
         if vt == "Byte" { return "((uint8_t)" + raw_var + ")" }
+        if vt == "U16" { return "((uint16_t)" + raw_var + ")" }
+        if vt == "U32" { return "((uint32_t)" + raw_var + ")" }
+        if vt == "U64" { return "((uint64_t)" + raw_var + ")" }
         let ct = self.c_type(vt)
         "(*(" + ct + " *)(intptr_t)" + raw_var + ")"
     }
@@ -2547,6 +2644,11 @@ impl Codegen {
                 if elem_ty == "Int" {
                     let ei = self.emit_expr(e.b, "Int")?
                     return ExprRes { pre: eo.pre + ei.pre, code: "(*keel_intvec_get_ptr_mut(" + eo.code + ", " + ei.code + "))", ty: "Int" }
+                }
+                if self.packed_box(elem_ty) {
+                    let ei = self.emit_expr(e.b, "Int")?
+                    let ect = self.c_type(elem_ty)
+                    return ExprRes { pre: eo.pre + ei.pre, code: "(*(" + ect + " *)(intptr_t)keel_intvec_get(" + eo.code + ", " + ei.code + "))", ty: elem_ty }
                 }
             }
             return self.emit_expr(eid, expected)
@@ -2708,9 +2810,16 @@ impl Codegen {
                 if er.ty == "Int" || er.ty == "Byte" {
                     return ExprRes { pre: er.pre, code: "keel_neg_i64(" + er.code + ")", ty: "Int" }
                 }
+                if er.ty == "U16" {
+                    return ExprRes { pre: er.pre, code: "((uint16_t)(-((uint32_t)(" + er.code + "))))", ty: "U16" }
+                }
                 return ExprRes { pre: er.pre, code: "(-(" + er.code + "))", ty: er.ty }
             }
             if e.i1 == 2 { return ExprRes { pre: er.pre, code: "(!(" + er.code + "))", ty: "Bool" } }
+            if er.ty == "U128" { return ExprRes { pre: er.pre, code: "(~((KeelU128)(" + er.code + ")))", ty: "U128" } }
+            if er.ty == "U64" { return ExprRes { pre: er.pre, code: "(~((uint64_t)(" + er.code + ")))", ty: "U64" } }
+            if er.ty == "U32" { return ExprRes { pre: er.pre, code: "((uint32_t)(~((uint32_t)(" + er.code + "))))", ty: "U32" } }
+            if er.ty == "U16" { return ExprRes { pre: er.pre, code: "((uint16_t)(~((uint16_t)(" + er.code + "))))", ty: "U16" } }
             let ty = if er.ty == "Byte" { "Int" } else { er.ty }
             return ExprRes { pre: er.pre, code: "(~((int64_t)(" + er.code + ")))", ty: ty }
         }
@@ -2720,10 +2829,11 @@ impl Codegen {
             self.push_cleanup_scope(false, List.new())
             let left = self.emit_expr(e.a, "")?
             let el = self.stabilize_borrowed_arg(e.a, left, inout drops)
-            let right = self.emit_expr(e.b, el.ty)?
+            let rhs_exp = if el.ty == "Int" || el.ty == "Byte" || el.ty == "U16" || el.ty == "U32" || el.ty == "U64" || el.ty == "U128" || el.ty == "Float" { "" } else { el.ty }
+            let right = self.emit_expr(e.b, rhs_exp)?
             let er = self.stabilize_borrowed_arg(e.b, right, inout drops)
             let _ = self.pop_cleanup_scope()
-            if drops.len() > 0 && (op == BOP_EQ || op == BOP_NEQ) {
+            if drops.len() > 0 && (op == BOP_EQ || op == BOP_NEQ) && !(el.ty == "U64" && er.ty == "Int") && !(el.ty == "Int" && er.ty == "U64") {
                 let cmp = if op == BOP_EQ { " == " } else { " != " }
                 return self.finish_borrowed_call(el.pre + er.pre, "((" + el.code + ")" + cmp + "(" + er.code + "))", "Bool", drops.join(""))
             }
@@ -2748,10 +2858,30 @@ impl Codegen {
                 if op == BOP_GT { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") > 0)", ty: "Bool" } }
                 if op == BOP_GTE { return ExprRes { pre: pre, code: "(keel_str_cmp(" + el.code + ", " + er.code + ") >= 0)", ty: "Bool" } }
             }
+            if self.is_unit_enum(el.ty) && el.ty == er.ty && (op == BOP_EQ || op == BOP_NEQ) {
+                let cmp = if op == BOP_EQ { "==" } else { "!=" }
+                return ExprRes { pre: pre, code: "((" + el.code + ").tag " + cmp + " (" + er.code + ").tag)", ty: "Bool" }
+            }
+            if el.ty == "U128" {
+                if op == BOP_DIV { return ExprRes { pre: pre, code: "keel_u128_div(" + el.code + ", " + er.code + ")", ty: "U128" } }
+                if op == BOP_MOD { return ExprRes { pre: pre, code: "keel_u128_mod(" + el.code + ", " + er.code + ")", ty: "U128" } }
+                if op == BOP_SHL {
+                    if er.ty == "U128" { return ExprRes { pre: pre, code: "keel_u128_shl_u(" + el.code + ", " + er.code + ")", ty: "U128" } }
+                    return ExprRes { pre: pre, code: "keel_u128_shl(" + el.code + ", (int64_t)(" + er.code + "))", ty: "U128" }
+                }
+                if op == BOP_SHR || op == BOP_USHR {
+                    if er.ty == "U128" { return ExprRes { pre: pre, code: "keel_u128_shr_u(" + el.code + ", " + er.code + ")", ty: "U128" } }
+                    return ExprRes { pre: pre, code: "keel_u128_shr(" + el.code + ", (int64_t)(" + er.code + "))", ty: "U128" }
+                }
+            }
             let mut ops = "+"
             let mut rty = el.ty
+            let el_int = el.ty == "Int" || el.ty == "Byte" || el.ty == "U16" || el.ty == "U32" || el.ty == "U64"
+            let er_int = er.ty == "Int" || er.ty == "Byte" || er.ty == "U16" || er.ty == "U32" || er.ty == "U64"
             if el.ty == "Float" || er.ty == "Float" { rty = "Float" }
-            else if el.ty == "Byte" || er.ty == "Byte" { rty = "Int" }
+            else if (el.ty == "U16" || el.ty == "U32" || el.ty == "U64") && el.ty == er.ty { rty = el.ty }
+            else if el.ty == "U128" { rty = "U128" }
+            else if el_int && er_int { rty = "Int" }
             if op == BOP_ADD { ops = "+" }
             else if op == BOP_SUB { ops = "-" }
             else if op == BOP_MUL { ops = "*" }
@@ -2768,12 +2898,43 @@ impl Codegen {
             else if op == BOP_BITAND { ops = "&" }
             else if op == BOP_BITOR { ops = "|" }
             else if op == BOP_BITXOR { ops = "^" }
+            else if op == BOP_SHL { ops = "<<" }
+            else if op == BOP_SHR { ops = ">>" }
+            let has_u64 = el.ty == "U64" || er.ty == "U64"
+            let both_unsigned = (el.ty == "U16" || el.ty == "U32" || el.ty == "U64") && el.ty == er.ty
+            if (op == BOP_DIV || op == BOP_MOD) && (has_u64 || both_unsigned) {
+                let ufn = if op == BOP_DIV { "keel_div_u64" } else { "keel_mod_u64" }
+                let call = ufn + "((uint64_t)(" + el.code + "), (uint64_t)(" + er.code + "))"
+                if el.ty == "U16" && er.ty == "U16" { return ExprRes { pre: pre, code: "(uint16_t)(" + call + ")", ty: "U16" } }
+                if el.ty == "U32" && er.ty == "U32" { return ExprRes { pre: pre, code: "(uint32_t)(" + call + ")", ty: "U32" } }
+                if el.ty == "U64" && er.ty == "U64" { return ExprRes { pre: pre, code: call, ty: "U64" } }
+                return ExprRes { pre: pre, code: "(int64_t)(" + call + ")", ty: "Int" }
+            }
+            if op == BOP_SHL || op == BOP_SHR || op == BOP_USHR {
+                let is_shl = op == BOP_SHL
+                if rty == "U16" {
+                    let f = if is_shl { "keel_shl_u16" } else { "keel_shr_u16" }
+                    return ExprRes { pre: pre, code: f + "((uint16_t)(" + el.code + "), (uint64_t)(" + er.code + "))", ty: "U16" }
+                }
+                if rty == "U32" {
+                    let f = if is_shl { "keel_shl_u32" } else { "keel_shr_u32" }
+                    return ExprRes { pre: pre, code: f + "((uint32_t)(" + el.code + "), (uint64_t)(" + er.code + "))", ty: "U32" }
+                }
+                if rty == "U64" {
+                    let f = if is_shl { "keel_shl_u64" } else { "keel_shr_u64" }
+                    return ExprRes { pre: pre, code: f + "((uint64_t)(" + el.code + "), (uint64_t)(" + er.code + "))", ty: "U64" }
+                }
+                if has_u64 {
+                    let f = if is_shl { "keel_shl_u64" } else { "keel_shr_u64" }
+                    return ExprRes { pre: pre, code: "(int64_t)(" + f + "((uint64_t)(" + el.code + "), (uint64_t)(" + er.code + ")))", ty: "Int" }
+                }
+            }
             let mut helper = ""
-            if op == BOP_SHL { helper = "keel_shl_i64"; rty = "Int" }
-            else if op == BOP_SHR { helper = "keel_shr_i64"; rty = "Int" }
-            else if op == BOP_USHR { helper = "keel_ushr64"; rty = "Int" }
-            else if rty == "Int" {
-                if op == BOP_ADD { helper = "keel_add_i64" }
+            if op == BOP_USHR { helper = "keel_ushr64"; rty = "Int" }
+            else if rty == "Int" && !has_u64 {
+                if op == BOP_SHL { helper = "keel_shl_i64" }
+                else if op == BOP_SHR { helper = "keel_shr_i64" }
+                else if op == BOP_ADD { helper = "keel_add_i64" }
                 else if op == BOP_SUB { helper = "keel_sub_i64" }
                 else if op == BOP_MUL { helper = "keel_mul_i64" }
                 else if op == BOP_DIV { helper = "keel_div_i64" }
@@ -2781,6 +2942,23 @@ impl Codegen {
             }
             if helper.len() > 0 {
                 return ExprRes { pre: pre, code: helper + "(" + el.code + ", " + er.code + ")", ty: rty }
+            }
+            if op >= BOP_EQ && op <= BOP_GTE {
+                if el.ty == "U64" && er.ty == "Int" {
+                    return ExprRes { pre: pre, code: "(keel_cmp_u64_i64((uint64_t)(" + el.code + "), (int64_t)(" + er.code + ")) " + ops + " 0)", ty: "Bool" }
+                }
+                if el.ty == "Int" && er.ty == "U64" {
+                    return ExprRes { pre: pre, code: "(keel_cmp_i64_u64((int64_t)(" + el.code + "), (uint64_t)(" + er.code + ")) " + ops + " 0)", ty: "Bool" }
+                }
+            }
+            if rty == "Int" && has_u64 {
+                return ExprRes { pre: pre, code: "((int64_t)(((uint64_t)(" + el.code + ")) " + ops + " ((uint64_t)(" + er.code + "))))", ty: "Int" }
+            }
+            if rty == "Int" && !has_u64 && (el.ty != "Int" || er.ty != "Int") {
+                return ExprRes { pre: pre, code: "(((int64_t)(" + el.code + ")) " + ops + " ((int64_t)(" + er.code + ")))", ty: "Int" }
+            }
+            if rty == "U16" {
+                return ExprRes { pre: pre, code: "((uint16_t)(((uint32_t)(" + el.code + ")) " + ops + " ((uint32_t)(" + er.code + "))))", ty: "U16" }
             }
             return ExprRes { pre: pre, code: "((" + el.code + ") " + ops + " (" + er.code + "))", ty: rty }
         }
@@ -2796,11 +2974,29 @@ impl Codegen {
                 }
             }
             let er = self.emit_lvalue_expr(e.a, expected)?
+            if inner_n.kind == EXPR_INDEX {
+                let mut ot = self.expr_types.get(inner_n.a.to_string()).unwrap_or("")
+                if ot.starts_with("MutexGuard:") || ot.starts_with("RwWriteGuard:") || ot.starts_with("RwReadGuard:") || ot.starts_with("Frozen:") {
+                    ot = ty_inner(ot)
+                }
+                if ot == "String" || ot == "Bytes" {
+                    return Err("cannot pass " + ot + " byte element as inout")
+                }
+                if ty_is_vec_like(ot) && er.ty != "Int" && !self.packed_box(er.ty) {
+                    return Err("cannot pass Vec[" + er.ty + "] element as inout")
+                }
+            }
             return ExprRes { pre: er.pre, code: "(&(" + er.code + "))", ty: er.ty }
         }
         if e.kind == EXPR_CAST {
             let er = self.emit_expr(e.a, "")?
             let dst_ty = self.resolve_type(self.cur_mod, e.b)
+            if dst_ty == "Int" && self.is_unit_enum(er.ty) {
+                return ExprRes { pre: er.pre, code: "((int64_t)((" + er.code + ").tag))", ty: "Int" }
+            }
+            if dst_ty == "U128" && er.ty == "Int" {
+                return ExprRes { pre: er.pre, code: "((KeelU128)(uint64_t)(" + er.code + "))", ty: "U128" }
+            }
             let sct = self.c_type(er.ty)
             let dct = self.c_type(dst_ty)
             if sct == dct {
@@ -2932,6 +3128,29 @@ impl Codegen {
                         for vi in ei.variants {
                             if vi.name == e.s1 {
                                 return ExprRes { pre: "", code: "((" + ecn + "){ .tag = " + vi.tag.to_string() + " })", ty: "Enum:" + ecn }
+                            }
+                        }
+                    }
+                }
+            }
+            // Qualified enum unit variant: mod.MyEnum.Variant
+            if obj_node.kind == EXPR_FIELD {
+                let m_node = self.prog.pool.exprs.get(obj_node.a)
+                if m_node.kind == EXPR_IDENT {
+                    let mk = self.mk_key(self.cur_mod, m_node.s1)
+                    if self.mod_alias_lookup.has(mk) {
+                        let tm = self.mod_alias_lookup.get(mk).unwrap()
+                        let tk = self.mk_key(tm, obj_node.s1)
+                        if self.type_lookup.has(tk) {
+                            let tv = self.type_lookup.get(tk).unwrap()
+                            if tv.starts_with("E:") {
+                                let ecn = tv.slice(2, tv.len())
+                                let ei = self.enums.get(ecn).unwrap()
+                                for vi in ei.variants {
+                                    if vi.name == e.s1 {
+                                        return ExprRes { pre: "", code: "((" + ecn + "){ .tag = " + vi.tag.to_string() + " })", ty: "Enum:" + ecn }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3866,12 +4085,23 @@ impl Codegen {
                 self.push_cleanup_scope(false, List.new())
                 let a = self.emit_expr(e.kids.get(0), "")?
                 let ea = self.stabilize_borrowed_arg(e.kids.get(0), a, inout drops)
-                let b = self.emit_expr(e.kids.get(1), ea.ty)?
+                let b_exp = if ea.ty == "Int" || ea.ty == "Byte" || ea.ty == "U16" || ea.ty == "U32" || ea.ty == "U64" || ea.ty == "U128" || ea.ty == "Float" { "" } else { ea.ty }
+                let b = self.emit_expr(e.kids.get(1), b_exp)?
                 let eb = self.stabilize_borrowed_arg(e.kids.get(1), b, inout drops)
                 let _ = self.pop_cleanup_scope()
                 self.check_nominal_compat(ea.ty, eb.ty, e.line)?
                 let mut pre = ea.pre + eb.pre
-                let eq_c = if ea.ty == "String" || ea.ty == "Bytes" { "keel_str_eq(" + ea.code + ", " + eb.code + ")" } else { "((" + ea.code + ") == (" + eb.code + "))" }
+                let eq_c = if ea.ty == "String" || ea.ty == "Bytes" {
+                    "keel_str_eq(" + ea.code + ", " + eb.code + ")"
+                } else if ea.ty == "U64" && eb.ty == "Int" {
+                    "(keel_cmp_u64_i64((uint64_t)(" + ea.code + "), (int64_t)(" + eb.code + ")) == 0)"
+                } else if ea.ty == "Int" && eb.ty == "U64" {
+                    "(keel_cmp_i64_u64((int64_t)(" + ea.code + "), (uint64_t)(" + eb.code + ")) == 0)"
+                } else if self.is_unit_enum(ea.ty) && ea.ty == eb.ty {
+                    "((" + ea.code + ").tag == (" + eb.code + ").tag)"
+                } else {
+                    "((" + ea.code + ") == (" + eb.code + "))"
+                }
                 pre = pre + "if (!" + eq_c + ") keel_trap(\"assert_eq failed\");\n" + drops.join("")
                 return ExprRes { pre: pre, code: "0", ty: "Unit" }
             }
@@ -4135,6 +4365,19 @@ impl Codegen {
                     let inner = if ty_is_heap_map(expected) && ty_inner(expected) != "Unknown" { ty_inner(expected) } else { "Int" }
                     return ExprRes { pre: "", code: self.tracked_heap_init("keel_strmap_", "keel_strmap_new()", inner), ty: "HeapMap:" + inner }
                 }
+                if base == "U128" {
+                    if field == "zero" { return ExprRes { pre: "", code: "((KeelU128)0)", ty: "U128" } }
+                    if field == "max" { return ExprRes { pre: "", code: "(~(KeelU128)0)", ty: "U128" } }
+                    if field == "from_int" {
+                        let e0 = self.emit_expr(e.kids.get(0), "Int")?
+                        return ExprRes { pre: e0.pre, code: "((KeelU128)(uint64_t)(" + e0.code + "))", ty: "U128" }
+                    }
+                    if field == "from_parts" {
+                        let e0 = self.emit_expr(e.kids.get(0), "Int")?
+                        let e1 = self.emit_expr(e.kids.get(1), "Int")?
+                        return ExprRes { pre: e0.pre + e1.pre, code: "keel_u128_from_parts(" + e0.code + ", " + e1.code + ")", ty: "U128" }
+                    }
+                }
                 if base == "HeapSet" && field == "new" {
                     let inner = if ty_is_heap_set(expected) && ty_inner(expected) != "Unknown" { ty_inner(expected) } else { "String" }
                     let ctor = if inner == "String" { "keel_strmap_new()" } else { self.tracked_heap_init("keel_hintmap_", "keel_hintmap_new()", inner) }
@@ -4163,6 +4406,10 @@ impl Codegen {
                         let er_opt = self.try_emit_enum_ctor(tcn, field, e.kids)?
                         if er_opt.is_some() { return er_opt.unwrap() }
                     }
+                    if tv.starts_with("S:") {
+                        let pr_opt = self.emit_packed_static_call(tcn, field, e.kids)?
+                        if pr_opt.is_some() { return pr_opt.unwrap() }
+                    }
                     let mkey = tcn + "::" + field
                     if self.methods.has(mkey) {
                         return self.emit_direct_call(self.methods.get(mkey).unwrap(), e.kids, e.line)
@@ -4184,6 +4431,10 @@ impl Codegen {
                             if tv.starts_with("E:") {
                                 let er_opt = self.try_emit_enum_ctor(tcn, field, e.kids)?
                                 if er_opt.is_some() { return er_opt.unwrap() }
+                            }
+                            if tv.starts_with("S:") {
+                                let pr_opt = self.emit_packed_static_call(tcn, field, e.kids)?
+                                if pr_opt.is_some() { return pr_opt.unwrap() }
                             }
                             let mkey = tcn + "::" + field
                             if self.methods.has(mkey) {
@@ -5097,7 +5348,34 @@ impl Codegen {
                 return ExprRes { pre: pre.finish(), code: "keel_clz64(" + oc + ")", ty: "Int" }
             }
         }
-        if (ot == "Int" || ot == "Float" || ot == "Bool" || ot == "Byte") && method == "to_string" {
+        if ty_is_struct(ot) && method == "to_slab" {
+            let scn = ot.slice(7, ot.len())
+            if self.structs.has(scn) && self.structs.get(scn).unwrap().is_packed {
+                let e0 = self.emit_expr(arg_ids.get(0), "")?
+                let e1 = self.emit_expr(arg_ids.get(1), "Int")?
+                pre.push(e0.pre)
+                pre.push(e1.pre)
+                pre.push("__keel_to_slab_" + scn + "(" + oc + ", (" + e0.code + ").handle, " + e1.code + ");\n")
+                return ExprRes { pre: pre.finish(), code: "0", ty: "Unit" }
+            }
+        }
+        if ot == "U128" {
+            if method == "lo" { return ExprRes { pre: pre.finish(), code: "keel_u128_lo(" + oc + ")", ty: "Int" } }
+            if method == "hi" { return ExprRes { pre: pre.finish(), code: "keel_u128_hi(" + oc + ")", ty: "Int" } }
+            if method == "is_zero" { return ExprRes { pre: pre.finish(), code: "((" + oc + ") == (KeelU128)0)", ty: "Bool" } }
+            if method == "add_overflows" {
+                let arg = self.emit_expr(arg_ids.get(0), "U128")?
+                pre.push(arg.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_u128_add_overflows(" + oc + ", " + arg.code + ")", ty: "Bool" }
+            }
+            if method == "sub_underflows" {
+                let arg = self.emit_expr(arg_ids.get(0), "U128")?
+                pre.push(arg.pre)
+                return ExprRes { pre: pre.finish(), code: "keel_u128_sub_underflows(" + oc + ", " + arg.code + ")", ty: "Bool" }
+            }
+            if method == "to_string" { return ExprRes { pre: pre.finish(), code: "keel_str_from_u128(" + oc + ")", ty: "String" } }
+        }
+        if (ot == "Int" || ot == "U16" || ot == "U32" || ot == "U64" || ot == "Float" || ot == "Bool" || ot == "Byte") && method == "to_string" {
             return ExprRes { pre: pre.finish(), code: self.val_to_str(oc, ot), ty: "String" }
         }
 

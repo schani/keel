@@ -167,6 +167,10 @@ pub fn ty_make_fn(params: List[String], ret: String) -> String {
 
 pub fn ty_mangle(t: String) -> String {
     if t == "Int" { return "Int" }
+    if t == "U16" { return "U16" }
+    if t == "U32" { return "U32" }
+    if t == "U64" { return "U64" }
+    if t == "U128" { return "U128" }
     if t == "Float" { return "Float" }
     if t == "Bool" { return "Bool" }
     if t == "Byte" { return "Byte" }

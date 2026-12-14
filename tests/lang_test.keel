@@ -1282,3 +1282,114 @@ test "reassigned and moved owners leave one live cleanup" {
     }
     assert_eq(counter.drops.load(), 2)
 }
+
+enum SmallState {
+    Idle,
+    Active,
+    Closed,
+}
+
+@packed
+struct UnalignedPacked {
+    tag: Byte
+    val16: U16
+    val64: Int
+    val128: U128
+}
+
+test "native U128 arithmetic, overflow checks, and unit enum equality" {
+    let z = U128.zero()
+    let m = U128.max()
+    assert(z.is_zero())
+    assert(!m.is_zero())
+    assert(z < m)
+    assert(m > z)
+
+    let a = U128.from_parts(-1, 0) // 2^64 - 1
+    let one = U128.from_int(1)
+    let b = a + one
+    assert_eq(b.lo(), 0)
+    assert_eq(b.hi(), 1)
+    assert(!a.add_overflows(one))
+    assert(m.add_overflows(one))
+    assert(!b.sub_underflows(a))
+    assert(a.sub_underflows(b))
+    assert_eq((b - one), a)
+    assert_eq((one << 64), b)
+    assert_eq((b >> 64), one)
+    assert_eq(U128.from_int(123456789).to_string(), "123456789")
+
+    let s1 = SmallState.Active
+    let s2 = SmallState.Active
+    let s3 = SmallState.Closed
+    assert(s1 == s2)
+    assert(s1 != s3)
+    assert_eq(s1 as Int, 1)
+    assert_eq(s3 as Int, 2)
+
+    // Unsigned U64/Int parity (both operand orders), checked U32/U16 div/mod, and inferred Byte + Byte -> Int
+    let u64_half = (-1 as U64) / 2
+    assert_eq(u64_half, 9223372036854775807)
+    let neg_x = -5
+    let two_u64: U64 = 2 as U64
+    assert_eq(neg_x / two_u64, 9223372036854775805)
+    assert_eq(neg_x % two_u64, 1)
+    assert_eq(((20 as U32) / (3 as U32)) as Int, 6)
+    assert_eq(((20 as U32) % (3 as U32)) as Int, 2)
+    let mixed_w = (65535 as U16) + (1 as U32)
+    assert_eq(mixed_w, 65536)
+    let mixed_u32 = (4294967295 as U32) + (1 as U16)
+    assert_eq(mixed_u32, 4294967296)
+    assert_eq((20 as U16) / (3 as U32), 6)
+    assert_eq((20 as U32) % (3 as U16), 2)
+    let mut div_i = -5
+    div_i /= two_u64
+    assert_eq(div_i, -2)
+    let mut div_u: U32 = 20 as U32
+    div_u /= 3 as U32
+    assert_eq(div_u as Int, 6)
+    let vu: Vec[U128] = Vec.new()
+    vu.push(U128.from_int(20))
+    vu[0] += U128.from_int(5)
+    vu[0] /= U128.from_int(5)
+    assert_eq(vu[0], U128.from_int(5))
+    let vu32: Vec[U32] = Vec.new()
+    vu32.push(20 as U32)
+    vu32[0] /= 3 as U32
+    assert_eq(vu32[0] as Int, 6)
+    assert_eq((~(4294967295 as U32)) as Int, 0)
+    assert_eq((~(65535 as U16)) as Int, 0)
+    assert_eq(((65535 as U16) + (1 as U16)) as Int, 0)
+    assert_eq(((1 as U16) << (32 as U16)) as Int, 0)
+    let mut u16m: U16 = 65535 as U16
+    u16m *= 65535 as U16
+    let u0: U64 = 0 as U64
+    let u0_m1 = u0 - 1
+    assert(u0_m1 < 0)
+    assert((u0 - 1) < 0)
+    assert((u0 + (-1)) < 0)
+    assert(((1 as U64) - 2) < 0)
+    assert(u0 > -1)
+    assert(u0 > (if true { -1 } else { 1 }))
+    assert(u0 > (match 0 { _ => -1 }))
+    assert(-1 < u0)
+    assert(!((-1 as U64) == -1))
+    assert(((65535 as U16) | (4294967295 as U32)) == 4294967295)
+    assert_eq(u16m as Int, 1)
+    let mut up = UnalignedPacked { tag: 1 as Byte, val16: 65535 as U16, val64: 40, val128: U128.from_int(30) }
+    up.val16 *= 65535 as U16
+    up.val64 /= 5
+    up.val128 /= U128.from_int(6)
+    assert_eq(up.val16 as Int, 1)
+    assert_eq(up.val64, 8)
+    assert_eq(up.val128, U128.from_int(5))
+    assert_eq((1 as U32) << 64, 1)
+    assert_eq((1 as U16) >> 64, 1)
+    assert_eq(~U128.zero(), U128.max())
+    assert_eq(U128.from_parts(0, 1) >>> U128.from_int(1), U128.from_int(1) << 63)
+    assert_eq(U128.from_parts(0, 1) >>> 1, U128.from_int(1) << 63)
+    assert_eq(U128.from_int(1) >>> U128.from_parts(0, 1), U128.zero())
+    assert_eq(U128.from_int(1) << U128.from_parts(0, 1), U128.zero())
+    let bsum = (200 as Byte) + (100 as Byte)
+    assert_eq(bsum, 300)
+}

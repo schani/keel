@@ -1,0 +1,52 @@
+module scrubber
+
+// Bounded Grid bitrot repair request tracker: ensures incoming CMD_BLOCK frames
+// are accepted ONLY when matching an outstanding locally verified repair request.
+
+pub struct RepairTracker {
+    pub off: Vec[Int]
+    pub clo: Vec[Int]
+    pub chi: Vec[Int]
+}
+
+impl RepairTracker {
+    pub fn new() -> RepairTracker {
+        RepairTracker {
+            off: Vec.new(),
+            clo: Vec.new(),
+            chi: Vec.new()
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.off.clear()
+        self.clo.clear()
+        self.chi.clear()
+    }
+
+    pub fn record(mut self, disk_off: Int, clo: Int, chi: Int) {
+        for i in 0..self.off.len() {
+            if self.off[i] == disk_off && self.clo[i] == clo && self.chi[i] == chi {
+                return
+            }
+        }
+        if self.off.len() < 256 {
+            self.off.push(disk_off)
+            self.clo.push(clo)
+            self.chi.push(chi)
+        }
+    }
+
+    pub fn consume(mut self, disk_off: Int, clo: Int, chi: Int) -> Bool {
+        let n = self.off.len()
+        for i in 0..n {
+            if self.off[i] == disk_off && self.clo[i] == clo && self.chi[i] == chi {
+                self.off.remove_swap(i)
+                self.clo.remove_swap(i)
+                self.chi.remove_swap(i)
+                return true
+            }
+        }
+        false
+    }
+}

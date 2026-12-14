@@ -110,6 +110,12 @@ pub fn method_sig(ty: String, method: String, nargs: Int) -> String {
         if method == "popcount" || method == "ctz" || method == "clz" || method == "wrapping_neg" { return sig("", "Int") }
         if method == "wrapping_add" || method == "wrapping_sub" || method == "wrapping_mul" { return sig("Int", "Int") }
     }
-    if (ty == "Int" || ty == "Float" || ty == "Bool" || ty == "Byte") && method == "to_string" { return sig("", "String") }
+    if ty == "U128" {
+        if method == "lo" || method == "hi" { return sig("", "Int") }
+        if method == "is_zero" { return sig("", "Bool") }
+        if method == "add_overflows" || method == "sub_underflows" { return sig("U128", "Bool") }
+        if method == "to_string" { return sig("", "String") }
+    }
+    if (ty == "Int" || ty == "U16" || ty == "U32" || ty == "U64" || ty == "Float" || ty == "Bool" || ty == "Byte") && method == "to_string" { return sig("", "String") }
     ""
 }

@@ -86,6 +86,7 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub is_pub: bool,
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub line: usize,

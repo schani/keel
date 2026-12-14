@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub enum Ty {
     Protected(Protection, Box<Ty>),
     Int,
+    U16,
+    U32,
+    U64,
+    U128,
     Float,
     Bool,
     Byte,
@@ -62,6 +66,7 @@ enum TypeKind {
 struct StructInfo {
     c_name: String,
     keel_name: String,
+    is_packed: bool,
     fields: Vec<(String, Ty, Vec<Attr>, Option<Expr>)>,
 }
 
@@ -161,6 +166,8 @@ pub struct Codegen<'a> {
     type_error: std::cell::RefCell<Option<String>>,
     worker_callbacks: HashSet<String>,
     owned_projections: HashSet<usize>,
+    packed_field_exprs: HashSet<usize>,
+    unaddressable_index_exprs: HashSet<usize>,
     string_loans: HashMap<String, HashSet<String>>,
     string_loan_exprs: HashMap<usize, HashSet<String>>,
     cleanup_scopes: Vec<CleanupScope>,
@@ -220,6 +227,8 @@ fn generate_checked_pass(prog: &LoadedProgram, test_mode: bool, readonly: HashSe
         type_error: Default::default(),
         worker_callbacks: HashSet::new(),
         owned_projections: HashSet::new(),
+        packed_field_exprs: HashSet::new(),
+        unaddressable_index_exprs: HashSet::new(),
         string_loans: HashMap::new(),
         string_loan_exprs: HashMap::new(),
         cleanup_scopes: Vec::new(),
@@ -356,6 +365,10 @@ impl<'a> Codegen<'a> {
     fn c_type(&mut self, ty: &Ty) -> String {
         match ty {
             Ty::Int | Ty::Unit | Ty::Opaque(_) => "int64_t".to_string(),
+            Ty::U16 => "uint16_t".to_string(),
+            Ty::U32 => "uint32_t".to_string(),
+            Ty::U64 => "uint64_t".to_string(),
+            Ty::U128 => "KeelU128".to_string(),
             Ty::Float => "double".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Byte => "uint8_t".to_string(),
@@ -407,6 +420,10 @@ impl<'a> Codegen<'a> {
     fn mangle_ty(&self, ty: &Ty) -> String {
         match ty {
             Ty::Int => "Int".to_string(),
+            Ty::U16 => "U16".to_string(),
+            Ty::U32 => "U32".to_string(),
+            Ty::U64 => "U64".to_string(),
+            Ty::U128 => "U128".to_string(),
             Ty::Float => "Float".to_string(),
             Ty::Bool => "Bool".to_string(),
             Ty::Byte => "Byte".to_string(),
@@ -441,6 +458,50 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn is_packed_pod_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => true,
+            Ty::Struct(cn) => self.structs.get(cn).is_some_and(|s| s.is_packed),
+            _ => false,
+        }
+    }
+
+    fn is_unit_enum(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Enum(cn) => self.enums.get(cn).is_some_and(|e| e.variants.iter().all(|v| v.fields.is_empty())),
+            _ => false,
+        }
+    }
+
+    fn emit_packed_static_call(
+        &mut self,
+        tcn: &str,
+        field: &str,
+        args: &[CallArg],
+    ) -> Result<Option<(String, String, Ty)>, String> {
+        let is_packed = self.structs.get(tcn).is_some_and(|s| s.is_packed);
+        if !is_packed { return Ok(None); }
+        match field {
+            "size_bytes" => {
+                if !args.is_empty() { return Err("size_bytes expects 0 arguments".into()); }
+                Ok(Some((String::new(), format!("((int64_t)sizeof({}))", tcn), Ty::Int)))
+            }
+            "from_slab" => {
+                if args.len() != 2 { return Err("from_slab expects 2 arguments (slab, offset)".into()); }
+                let (p0, c0, _) = self.emit_expr(&args[0].value, None)?;
+                let (p1, c1, _) = self.emit_expr(&args[1].value, Some(&Ty::Int))?;
+                Ok(Some((format!("{}{}", p0, p1), format!("__keel_from_slab_{}(({}).handle, {})", tcn, c0, c1), Ty::Struct(tcn.to_string()))))
+            }
+            "from_bytes" => {
+                if args.len() != 2 { return Err("from_bytes expects 2 arguments (bytes, offset)".into()); }
+                let (p0, c0, _) = self.emit_expr(&args[0].value, None)?;
+                let (p1, c1, _) = self.emit_expr(&args[1].value, Some(&Ty::Int))?;
+                Ok(Some((format!("{}{}", p0, p1), format!("__keel_from_bytes_{}({}, {})", tcn, c0, c1), Ty::Struct(tcn.to_string()))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn single_int_field(&self, scn: &str) -> Option<String> {
         let si = self.structs.get(scn)?;
         if si.fields.len() == 1 && si.fields[0].1 == Ty::Int {
@@ -454,7 +515,7 @@ impl<'a> Codegen<'a> {
         match ty {
             Ty::Option(inner) if Self::has_niche(inner) => self.pack_shared_i64(expr_c, inner),
             Ty::Int | Ty::Unit | Ty::Opaque(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => expr_c.to_string(),
-            Ty::Bool | Ty::Byte => format!("((int64_t)({}))", expr_c),
+            Ty::Bool | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64 => format!("((int64_t)({}))", expr_c),
             Ty::Float => format!("keel_float_to_bits({})", expr_c),
             Ty::Newtype(cn) => {
                 let base = self.newtype_base(cn);
@@ -478,6 +539,9 @@ impl<'a> Codegen<'a> {
             Ty::Int | Ty::Unit | Ty::Opaque(_) | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) => expr_c.to_string(),
             Ty::Bool => format!("(({}) != 0)", expr_c),
             Ty::Byte => format!("((uint8_t)({}))", expr_c),
+            Ty::U16 => format!("((uint16_t)({}))", expr_c),
+            Ty::U32 => format!("((uint32_t)({}))", expr_c),
+            Ty::U64 => format!("((uint64_t)({}))", expr_c),
             Ty::Float => format!("keel_bits_to_float({})", expr_c),
             Ty::Newtype(cn) => {
                 let base = self.newtype_base(cn);
@@ -528,7 +592,7 @@ impl<'a> Codegen<'a> {
     fn heap_element_boxed(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Struct(cn) => self.single_int_field(cn).is_none(),
-            Ty::Tuple(_) | Ty::Enum(_) | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Result(_) => true,
+            Ty::Tuple(_) | Ty::Enum(_) | Ty::U128 | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Result(_) => true,
             Ty::Option(inner) => !Self::has_niche(inner),
             _ => false,
         }
@@ -788,7 +852,7 @@ impl<'a> Codegen<'a> {
                 let ent = format!("({}).hdr->entries[{}]", value, i);
                 let raw = format!("{}.val", ent);
                 let key = if int { String::new() } else { self.snapshot_code(&format!("{}.key", ent), &Ty::Str, mode) };
-                let raw_copy = if matches!(inner, Ty::Int | Ty::Unit | Ty::Bool | Ty::Byte) { String::new() }
+                let raw_copy = if matches!(inner, Ty::Int | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Unit | Ty::Bool | Ty::Byte) { String::new() }
                     else if drop {
                         let unpacked = self.unpack_map_val(&raw, inner);
                         format!("{}free((void *)(intptr_t){});\n", self.snapshot_code(&unpacked, inner, mode), raw)
@@ -964,6 +1028,28 @@ impl<'a> Codegen<'a> {
     fn emit_owned_expr(&mut self, expr: &Expr, hint: Option<&Ty>) -> Result<(String, String, Ty), String> {
         let (pre, value, ty) = self.emit_expr(expr, hint)?;
         self.take_expression(expr, pre, value, ty)
+    }
+
+    fn is_packed_field_place(&self, expr: &Expr) -> bool {
+        let mut cur = expr;
+        while let Expr::Field { obj, .. } = cur {
+            let t = self.place_type(obj);
+            let mut base = &t;
+            loop {
+                match base {
+                    Ty::Own(i) | Ty::Shared(i) | Ty::Boxed(i) => base = i,
+                    Ty::Protected(_, i) => base = i,
+                    _ => break,
+                }
+            }
+            if let Ty::Struct(c) = base {
+                if self.structs.get(c).is_some_and(|s| s.is_packed) {
+                    return true;
+                }
+            }
+            cur = obj;
+        }
+        false
     }
 
     fn place_type(&self, expr: &Expr) -> Ty {
@@ -1257,9 +1343,13 @@ impl<'a> Codegen<'a> {
                 }
                 match name.as_str() {
                     "Int" | "Int64" | "Timestamp" | "Duration" => Ty::Int,
+                    "U16" | "UInt16" => Ty::U16,
+                    "U32" | "UInt32" => Ty::U32,
+                    "U64" | "UInt64" => Ty::U64,
+                    "U128" | "UInt128" => Ty::U128,
                     "Float" | "Float64" => Ty::Float,
                     "Bool" => Ty::Bool,
-                    "Byte" => Ty::Byte,
+                    "Byte" | "U8" | "UInt8" => Ty::Byte,
                     "String" | "Uuid" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Unit" => Ty::Unit,
@@ -1495,6 +1585,7 @@ impl<'a> Codegen<'a> {
                 match item {
                     Item::Struct(s) => {
                         let cn = format!("{}{}", m.c_prefix, s.name);
+                        let is_packed = s.attrs.iter().any(|a| a.name == "packed");
                         let fields = s
                             .fields
                             .iter()
@@ -1505,6 +1596,7 @@ impl<'a> Codegen<'a> {
                             StructInfo {
                                 c_name: cn,
                                 keel_name: s.name.clone(),
+                                is_packed,
                                 fields,
                             },
                         );
@@ -1878,7 +1970,16 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         let ordered_types = self.topo_sort_types();
         for tname in &ordered_types {
             if let Some(si) = self.structs.get(tname).cloned() {
-                c.push_str(&format!("struct {} {{\n", si.c_name));
+                if si.is_packed {
+                    for (fname, fty, _, _) in &si.fields {
+                        if !self.is_packed_pod_ty(fty) {
+                            return Err(format!("@packed struct '{}' field '{}' has non-POD type {:?}", si.keel_name, fname, fty));
+                        }
+                    }
+                    c.push_str(&format!("struct __attribute__((packed)) {} {{\n", si.c_name));
+                } else {
+                    c.push_str(&format!("struct {} {{\n", si.c_name));
+                }
                 if si.fields.is_empty() {
                     c.push_str("    uint8_t _empty;\n");
                 } else {
@@ -1887,7 +1988,22 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         c.push_str(&format!("    {} {};\n", ct, fname));
                     }
                 }
-                c.push_str("};\n\n");
+                c.push_str("};\n");
+                if si.is_packed {
+                    c.push_str(&format!(
+                        "static inline {0} __keel_from_slab_{0}(int64_t h, int64_t off) {{ {0} v; memcpy(&v, keel_slab_ptr_checked(h, off, (int64_t)sizeof({0})), sizeof({0})); return v; }}\n",
+                        si.c_name
+                    ));
+                    c.push_str(&format!(
+                        "static inline {0} __keel_from_bytes_{0}(KeelStr s, int64_t off) {{ {0} v; memcpy(&v, keel_str_ptr_checked(s, off, (int64_t)sizeof({0})), sizeof({0})); return v; }}\n",
+                        si.c_name
+                    ));
+                    c.push_str(&format!(
+                        "static inline void __keel_to_slab_{0}({0} v, int64_t h, int64_t off) {{ memcpy(keel_slab_ptr_checked(h, off, (int64_t)sizeof({0})), &v, sizeof({0})); }}\n",
+                        si.c_name
+                    ));
+                }
+                c.push('\n');
             } else if let Some(ei) = self.enums.get(tname).cloned() {
                 c.push_str(&format!("struct {} {{\n    int32_t tag;\n", ei.c_name));
                 let has_payload = ei.variants.iter().any(|v| !v.fields.is_empty());
@@ -2578,6 +2694,45 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             po, pre_v, acc, acc, v_coerced
                         ));
                     }
+                    if *op == AssignOp::Div {
+                        let eff_t = match &fty {
+                            Ty::Newtype(cn) => self.newtype_base(cn),
+                            other => other.clone(),
+                        };
+                        let ct = self.c_type(&fty);
+                        let id = self.next_tmp();
+                        if eff_t == Ty::Int {
+                            return Ok(format!(
+                                "{}{}{{ int64_t __rhs_{} = (int64_t)({}); void *__ptr_{} = (void *)&({}); {} __cur_{}; memcpy(&__cur_{}, __ptr_{}, sizeof(__cur_{})); __cur_{} = keel_div_i64(__cur_{}, __rhs_{}); memcpy(__ptr_{}, &__cur_{}, sizeof(__cur_{})); }}\n",
+                                po, pre_v, id, v_coerced, id, acc, ct, id, id, id, id, id, id, id, id, id, id
+                            ));
+                        }
+                        if eff_t == Ty::U128 {
+                            return Ok(format!(
+                                "{}{}{{ KeelU128 __rhs_{} = ({}); void *__ptr_{} = (void *)&({}); KeelU128 __cur_{}; memcpy(&__cur_{}, __ptr_{}, sizeof(__cur_{})); __cur_{} = keel_u128_div(__cur_{}, __rhs_{}); memcpy(__ptr_{}, &__cur_{}, sizeof(__cur_{})); }}\n",
+                                po, pre_v, id, v_coerced, id, acc, id, id, id, id, id, id, id, id, id, id
+                            ));
+                        }
+                        if matches!(eff_t, Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64) {
+                            return Ok(format!(
+                                "{}{}{{ uint64_t __rhs_{} = (uint64_t)({}); void *__ptr_{} = (void *)&({}); {} __cur_{}; memcpy(&__cur_{}, __ptr_{}, sizeof(__cur_{})); __cur_{} = ({})keel_div_u64((uint64_t)__cur_{}, __rhs_{}); memcpy(__ptr_{}, &__cur_{}, sizeof(__cur_{})); }}\n",
+                                po, pre_v, id, v_coerced, id, acc, ct, id, id, id, id, id, ct, id, id, id, id, id
+                            ));
+                        }
+                    }
+                    if *op != AssignOp::Set && *op != AssignOp::Div && fty == Ty::U16 {
+                        let bop = match op {
+                            AssignOp::Add => "+",
+                            AssignOp::Sub => "-",
+                            AssignOp::Mul => "*",
+                            _ => "+",
+                        };
+                        let id = self.next_tmp();
+                        return Ok(format!(
+                            "{}{}{{ uint32_t __rhs_{} = (uint32_t)({}); void *__ptr_{} = (void *)&({}); uint16_t __cur_{}; memcpy(&__cur_{}, __ptr_{}, sizeof(__cur_{})); __cur_{} = (uint16_t)(((uint32_t)__cur_{}) {} __rhs_{}); memcpy(__ptr_{}, &__cur_{}, sizeof(__cur_{})); }}\n",
+                            po, pre_v, id, v_coerced, id, acc, id, id, id, id, id, id, bop, id, id, id, id
+                        ));
+                    }
                     let op_s = match op {
                         AssignOp::Set => "=",
                         AssignOp::Add => "+=",
@@ -2609,13 +2764,28 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 po, pi, pre_v, ect, tmp, v_coerced, oc, ic, tmp, ect
                             ));
                         }
+                        let ov = format!("__lo_{}", self.next_tmp());
                         let iv = format!("__li_{}", self.next_tmp());
                         let cur_expr = format!(
-                            "(*({} *)keel_list_get_ptr_sized({}, {}, (int32_t)sizeof({})))",
-                            ect, oc, iv, ect
+                            "(*({} *)keel_list_get_ptr_sized((*{}), {}, (int32_t)sizeof({})))",
+                            ect, ov, iv, ect
                         );
                         let rhs = if *elem_t == Ty::Str && *op == AssignOp::Add {
                             format!("keel_str_concat({}, {})", cur_expr, v_coerced)
+                        } else if *op == AssignOp::Div {
+                            let eff_e = match elem_t.as_ref() {
+                                Ty::Newtype(cn) => self.newtype_base(cn),
+                                other => other.clone(),
+                            };
+                            if eff_e == Ty::Int {
+                                format!("keel_div_i64((int64_t)({}), (int64_t)({}))", cur_expr, v_coerced)
+                            } else if eff_e == Ty::U128 {
+                                format!("keel_u128_div(({}), ({}))", cur_expr, v_coerced)
+                            } else if matches!(eff_e, Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64) {
+                                format!("({})keel_div_u64((uint64_t)({}), (uint64_t)({}))", ect, cur_expr, v_coerced)
+                            } else {
+                                format!("(({}) / ({}))", cur_expr, v_coerced)
+                            }
                         } else {
                             let op_s = match op {
                                 AssignOp::Add => "+",
@@ -2624,11 +2794,15 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 AssignOp::Div => "/",
                                 AssignOp::Set => "=",
                             };
-                            format!("(({}) {} ({}))", cur_expr, op_s, v_coerced)
+                            if *elem_t == Ty::U16 {
+                                format!("((uint16_t)(((uint32_t)({})) {} ((uint32_t)({}))))", cur_expr, op_s, v_coerced)
+                            } else {
+                                format!("(({}) {} ({}))", cur_expr, op_s, v_coerced)
+                            }
                         };
                         return Ok(format!(
-                            "{}{}{}int64_t {} = {};\n{} {} = {};\nkeel_list_set_sized(&{}, {}, &{}, (int32_t)sizeof({}));\n",
-                            po, pi, pre_v, iv, ic, ect, tmp, rhs, oc, iv, tmp, ect
+                            "{}KeelList *{} = &({});\n{}int64_t {} = {};\n{}{} {} = {};\nkeel_list_set_sized({}, {}, &{}, (int32_t)sizeof({}));\n",
+                            po, ov, oc, pi, iv, ic, pre_v, ect, tmp, rhs, ov, iv, tmp, ect
                         ));
                     }
                     if let Ty::Vec(elem_t) = ot {
@@ -2645,10 +2819,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                     po, pi, pre_v, oc, ic, v_coerced
                                 ));
                             }
+                            let ov = format!("__svo_{}", self.next_tmp());
                             let iv = format!("__svi_{}", self.next_tmp());
                             return Ok(format!(
-                                "{}{}{}int64_t {} = {};\nkeel_strvec_set({}, {}, keel_str_concat(keel_strvec_get({}, {}), {}));\n",
-                                po, pi, pre_v, iv, ic, oc, iv, oc, iv, v_coerced
+                                "{}int64_t {} = {};\n{}int64_t {} = {};\n{}keel_strvec_set({}, {}, keel_str_concat(keel_strvec_get({}, {}), {}));\n",
+                                po, ov, oc, pi, iv, ic, pre_v, ov, iv, ov, iv, v_coerced
                             ));
                         }
                         if *op == AssignOp::Set {
@@ -2658,21 +2833,45 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 po, pi, pre_v, oc, ic, packed
                             ));
                         }
+                        let ov = format!("__svo_{}", self.next_tmp());
                         let iv = format!("__svi_{}", self.next_tmp());
-                        let raw = format!("keel_intvec_get({}, {})", oc, iv);
-                        let cur_expr = self.unpack_shared_i64(&raw, &elem_t);
-                        let op_s = match op {
-                            AssignOp::Add => "+",
-                            AssignOp::Sub => "-",
-                            AssignOp::Mul => "*",
-                            AssignOp::Div => "/",
-                            AssignOp::Set => "=",
+                        let raw = format!("keel_intvec_get({}, {})", ov, iv);
+                        let cur_expr = self.heap_element_unpack(&raw, &elem_t);
+                        let ect = self.c_type(&elem_t);
+                        let next_expr = if *op == AssignOp::Div {
+                            let eff_e = match elem_t.as_ref() {
+                                Ty::Newtype(cn) => self.newtype_base(cn),
+                                other => other.clone(),
+                            };
+                            if eff_e == Ty::Int {
+                                format!("keel_div_i64((int64_t)({}), (int64_t)({}))", cur_expr, v_coerced)
+                            } else if eff_e == Ty::U128 {
+                                format!("keel_u128_div(({}), ({}))", cur_expr, v_coerced)
+                            } else if matches!(eff_e, Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64) {
+                                format!("({})keel_div_u64((uint64_t)({}), (uint64_t)({}))", ect, cur_expr, v_coerced)
+                            } else {
+                                format!("(({}) / ({}))", cur_expr, v_coerced)
+                            }
+                        } else {
+                            let op_s = match op {
+                                AssignOp::Add => "+",
+                                AssignOp::Sub => "-",
+                                AssignOp::Mul => "*",
+                                AssignOp::Div => "/",
+                                AssignOp::Set => "=",
+                            };
+                            if *elem_t == Ty::U16 {
+                                format!("((uint16_t)(((uint32_t)({})) {} ((uint32_t)({}))))", cur_expr, op_s, v_coerced)
+                            } else {
+                                format!("(({}) {} ({}))", cur_expr, op_s, v_coerced)
+                            }
                         };
-                        let next_expr = format!("(({}) {} ({}))", cur_expr, op_s, v_coerced);
-                        let packed = self.pack_shared_i64(&next_expr, &elem_t);
+                        let nv = format!("__svv_{}", self.next_tmp());
+                        let mut pack_pre = String::new();
+                        let packed = self.heap_element_pack(&mut pack_pre, &nv, &elem_t);
                         return Ok(format!(
-                            "{}{}{}int64_t {} = {};\nkeel_intvec_set({}, {}, {});\n",
-                            po, pi, pre_v, iv, ic, oc, iv, packed
+                            "{}int64_t {} = {};\n{}int64_t {} = {};\n{}{} {} = {};\n{}keel_intvec_set({}, {}, {});\n",
+                            po, ov, oc, pi, iv, ic, pre_v, ect, nv, next_expr, pack_pre, ov, iv, packed
                         ));
                     }
                 }
@@ -2744,6 +2943,45 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     return Ok(format!(
                         "{}{}{} = keel_str_concat({}, {});\n",
                         pre_t, pre_v, t_c, t_c, v_coerced
+                    ));
+                }
+                if *op == AssignOp::Div {
+                    let eff_t = match &t_ty {
+                        Ty::Newtype(cn) => self.newtype_base(cn),
+                        other => other.clone(),
+                    };
+                    let ct = self.c_type(&t_ty);
+                    let id = self.next_tmp();
+                    if eff_t == Ty::Int {
+                        return Ok(format!(
+                            "{}{}{}{{ int64_t __rhs_{} = (int64_t)({}); {} *__ptr_{} = &({}); *__ptr_{} = keel_div_i64(*__ptr_{}, __rhs_{}); }}\n",
+                            pre_t, pre_v, "", id, v_coerced, ct, id, t_c, id, id, id
+                        ));
+                    }
+                    if eff_t == Ty::U128 {
+                        return Ok(format!(
+                            "{}{}{{ KeelU128 __rhs_{} = ({}); KeelU128 *__ptr_{} = &({}); *__ptr_{} = keel_u128_div(*__ptr_{}, __rhs_{}); }}\n",
+                            pre_t, pre_v, id, v_coerced, id, t_c, id, id, id
+                        ));
+                    }
+                    if matches!(eff_t, Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64) {
+                        return Ok(format!(
+                            "{}{}{{ uint64_t __rhs_{} = (uint64_t)({}); {} *__ptr_{} = &({}); *__ptr_{} = ({})keel_div_u64((uint64_t)(*__ptr_{}), __rhs_{}); }}\n",
+                            pre_t, pre_v, id, v_coerced, ct, id, t_c, id, ct, id, id
+                        ));
+                    }
+                }
+                if *op != AssignOp::Set && *op != AssignOp::Div && t_ty == Ty::U16 {
+                    let bop = match op {
+                        AssignOp::Add => "+",
+                        AssignOp::Sub => "-",
+                        AssignOp::Mul => "*",
+                        _ => "+",
+                    };
+                    let id = self.next_tmp();
+                    return Ok(format!(
+                        "{}{}{{ uint32_t __rhs_{} = (uint32_t)({}); uint16_t *__ptr_{} = &({}); *__ptr_{} = (uint16_t)(((uint32_t)(*__ptr_{})) {} __rhs_{}); }}\n",
+                        pre_t, pre_v, id, v_coerced, id, t_c, id, id, bop, id
                     ));
                 }
                 Ok(format!("{}{}{} {} {};\n", pre_t, pre_v, t_c, op_s, v_coerced))
@@ -2958,7 +3196,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         ))
                     } else {
                         let raw = format!("keel_intvec_get({}, {})", lv, idxv);
-                        let unpacked = self.unpack_shared_i64(&raw, &elem_ty);
+                        let unpacked = self.heap_element_unpack(&raw, &elem_ty);
                         Ok(format!(
                             "{}int64_t {} = {};\nint64_t {} = keel_intvec_len({});\nfor (int64_t {} = 0; {} < {}; {}++) {{\n{} {} = {};\n{}{}}}\n",
                             pi, lv, ic, lenv, lv, idxv, idxv, lenv, idxv, ect, iv, unpacked, tuple_bind_c, bc
@@ -3000,6 +3238,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
         let addr = expr as *const Expr as usize;
         self.string_loan_exprs.remove(&addr);
         self.owned_projections.remove(&addr);
+        self.packed_field_exprs.remove(&addr);
+        self.unaddressable_index_exprs.remove(&addr);
         let result = self.emit_expr_inner(expr, expected)?;
         if let Expr::Call { callee, .. } = expr {
             if let Expr::Field { obj, field, .. } = callee.as_ref() {
@@ -3009,7 +3249,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
             }
         }
-        let tracks_guard = !matches!(result.2, Ty::Int | Ty::Byte | Ty::Bool | Ty::Float | Ty::Unit |
+        let tracks_guard = !matches!(result.2, Ty::Int | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Byte | Ty::Bool | Ty::Float | Ty::Unit |
             Ty::Shared(_) | Ty::Weak(_) | Ty::Protected(Protection::Frozen, _));
         let mut sources = if tracks_guard || self.type_carries_string(&result.2, &mut HashSet::new()) {
             self.string_loan_sources(expr)
@@ -3143,7 +3383,15 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     return Err(format!("unary operator is not supported on {:?}", et));
                 }
                 match op {
-                    UnaryOp::Neg => Ok((pre, format!("(-({}))", ec), et)),
+                    UnaryOp::Neg => {
+                        if et == Ty::U16 {
+                            Ok((pre, format!("((uint16_t)(-((uint32_t)({}))))", ec), Ty::U16))
+                        } else if et == Ty::Byte {
+                            Ok((pre, format!("(-((int64_t)({})))", ec), Ty::Int))
+                        } else {
+                            Ok((pre, format!("(-({}))", ec), et))
+                        }
+                    }
                     UnaryOp::Not => Ok((pre, format!("(!({}))", ec), Ty::Bool)),
                 }
             }
@@ -3151,7 +3399,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             Expr::Binary { op, left, right, line } => {
                 let (pl, lc, lt) = self.emit_expr(left, None)?;
                 let entry = if matches!(op, BinOp::And | BinOp::Or) { Some(self.moved.clone()) } else { None };
-                let (pr, rc, rt) = self.emit_expr(right, Some(&lt))?;
+                let rhs_exp = if matches!(lt, Ty::Int | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Float) { None } else { Some(&lt) };
+                let (pr, rc, rt) = self.emit_expr(right, rhs_exp)?;
                 if let Some(entry) = entry { self.moved.extend(entry); }
                 if !pr.is_empty() && matches!(op, BinOp::And | BinOp::Or) {
                     let result = format!("__short_{}", self.next_tmp());
@@ -3202,11 +3451,51 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         _ => {}
                     }
                 }
-                if *op == BinOp::Div && eff_lt == Ty::Int {
-                    return Ok((pre, format!("keel_div_i64({}, {})", lc, rc), lt));
+                if self.is_unit_enum(&eff_lt) && eff_lt == eff_rt && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let cmp = if *op == BinOp::Eq { "==" } else { "!=" };
+                    return Ok((pre, format!("(({}).tag {} ({}).tag)", lc, cmp, rc), Ty::Bool));
                 }
-                if *op == BinOp::Mod && eff_lt == Ty::Int {
-                    return Ok((pre, format!("keel_mod_i64({}, {})", lc, rc), lt));
+                if eff_lt == Ty::U128 {
+                    match op {
+                        BinOp::Div => return Ok((pre, format!("keel_u128_div({}, {})", lc, rc), Ty::U128)),
+                        BinOp::Mod => return Ok((pre, format!("keel_u128_mod({}, {})", lc, rc), Ty::U128)),
+                        BinOp::Shl => {
+                            if eff_rt == Ty::U128 {
+                                return Ok((pre, format!("keel_u128_shl_u({}, {})", lc, rc), Ty::U128));
+                            }
+                            return Ok((pre, format!("keel_u128_shl({}, (int64_t)({}))", lc, rc), Ty::U128));
+                        }
+                        BinOp::Shr => {
+                            if eff_rt == Ty::U128 {
+                                return Ok((pre, format!("keel_u128_shr_u({}, {})", lc, rc), Ty::U128));
+                            }
+                            return Ok((pre, format!("keel_u128_shr({}, (int64_t)({}))", lc, rc), Ty::U128));
+                        }
+                        _ => {}
+                    }
+                }
+                let has_u64 = eff_lt == Ty::U64 || eff_rt == Ty::U64;
+                let both_unsigned = matches!(eff_lt, Ty::U16 | Ty::U32 | Ty::U64) && eff_lt == eff_rt;
+                if *op == BinOp::Div || *op == BinOp::Mod {
+                    let ufn = if *op == BinOp::Div { "keel_div_u64" } else { "keel_mod_u64" };
+                    let sfn = if *op == BinOp::Div { "keel_div_i64" } else { "keel_mod_i64" };
+                    if has_u64 || both_unsigned {
+                        let call = format!("{}((uint64_t)({}), (uint64_t)({}))", ufn, lc, rc);
+                        if eff_lt == Ty::U16 && eff_rt == Ty::U16 {
+                            return Ok((pre, format!("(uint16_t)({})", call), Ty::U16));
+                        }
+                        if eff_lt == Ty::U32 && eff_rt == Ty::U32 {
+                            return Ok((pre, format!("(uint32_t)({})", call), Ty::U32));
+                        }
+                        if eff_lt == Ty::U64 && eff_rt == Ty::U64 {
+                            return Ok((pre, call, Ty::U64));
+                        }
+                        return Ok((pre, format!("(int64_t)({})", call), Ty::Int));
+                    }
+                    if eff_lt != Ty::Float && eff_rt != Ty::Float {
+                        let res_ty = if matches!(lt, Ty::Newtype(_)) && eff_lt == Ty::Int && eff_rt == Ty::Int { lt } else { Ty::Int };
+                        return Ok((pre, format!("{}({}, {})", sfn, lc, rc), res_ty));
+                    }
                 }
                 let op_s = match op {
                     BinOp::Add => "+",
@@ -3233,18 +3522,66 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     _ => {
                         if eff_lt == Ty::Float || eff_rt == Ty::Float {
                             if matches!(lt, Ty::Newtype(_)) { lt } else { Ty::Float }
-                        } else if (eff_lt == Ty::Byte && eff_rt == Ty::Int) || (eff_lt == Ty::Int && eff_rt == Ty::Byte) {
-                            Ty::Int
+                        } else if matches!(eff_lt, Ty::U16 | Ty::U32 | Ty::U64) && eff_lt == eff_rt {
+                            eff_lt.clone()
+                        } else if eff_lt == Ty::U128 {
+                            Ty::U128
+                        } else if matches!(eff_lt, Ty::Int | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64)
+                            && matches!(eff_rt, Ty::Int | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64) {
+                            if matches!(lt, Ty::Newtype(_)) && eff_lt == Ty::Int && eff_rt == Ty::Int { lt } else { Ty::Int }
                         } else {
                             lt
                         }
                     }
                 };
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    let is_shl = *op == BinOp::Shl;
+                    if res_ty == Ty::U16 {
+                        let f = if is_shl { "keel_shl_u16" } else { "keel_shr_u16" };
+                        return Ok((pre, format!("{}((uint16_t)({}), (uint64_t)({}))", f, lc, rc), Ty::U16));
+                    }
+                    if res_ty == Ty::U32 {
+                        let f = if is_shl { "keel_shl_u32" } else { "keel_shr_u32" };
+                        return Ok((pre, format!("{}((uint32_t)({}), (uint64_t)({}))", f, lc, rc), Ty::U32));
+                    }
+                    if res_ty == Ty::U64 {
+                        let f = if is_shl { "keel_shl_u64" } else { "keel_shr_u64" };
+                        return Ok((pre, format!("{}((uint64_t)({}), (uint64_t)({}))", f, lc, rc), Ty::U64));
+                    }
+                    if has_u64 {
+                        let f = if is_shl { "keel_shl_u64" } else { "keel_shr_u64" };
+                        return Ok((pre, format!("(int64_t)({}((uint64_t)({}), (uint64_t)({})))", f, lc, rc), Ty::Int));
+                    }
+                    if res_ty == Ty::Int {
+                        let f = if is_shl { "keel_shl_i64" } else { "keel_shr_i64" };
+                        return Ok((pre, format!("{}((int64_t)({}), (int64_t)({}))", f, lc, rc), Ty::Int));
+                    }
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    if eff_lt == Ty::U64 && eff_rt == Ty::Int {
+                        return Ok((pre, format!("(keel_cmp_u64_i64((uint64_t)({}), (int64_t)({})) {} 0)", lc, rc, op_s), Ty::Bool));
+                    }
+                    if eff_lt == Ty::Int && eff_rt == Ty::U64 {
+                        return Ok((pre, format!("(keel_cmp_i64_u64((int64_t)({}), (uint64_t)({})) {} 0)", lc, rc, op_s), Ty::Bool));
+                    }
+                }
+                if res_ty == Ty::Int && has_u64 && !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or) {
+                    return Ok((pre, format!("((int64_t)(((uint64_t)({})) {} ((uint64_t)({}))))", lc, op_s, rc), res_ty));
+                }
+                if res_ty == Ty::Int && !has_u64 && !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or) {
+                    return Ok((pre, format!("(((int64_t)({})) {} ((int64_t)({})))", lc, op_s, rc), res_ty));
+                }
+                if res_ty == Ty::U16 {
+                    return Ok((pre, format!("((uint16_t)(((uint32_t)({})) {} ((uint32_t)({}))))", lc, op_s, rc), res_ty));
+                }
                 Ok((pre, format!("(({}) {} ({}))", lc, op_s, rc), res_ty))
             }
 
             Expr::Inout { expr: inner, .. } => {
                 self.check_writable(inner)?;
+                if self.is_packed_field_place(inner) {
+                    return Err("cannot pass a @packed struct field as inout".into());
+                }
                 if let Expr::Ident(name, _) = inner.as_ref() {
                     if let Some(lv) = self.lookup_var(name) {
                         if lv.is_ptr {
@@ -3256,6 +3593,13 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let result = self.emit_expr(inner, expected);
                 self.inout_place = saved;
                 let (pre, ic, it) = result?;
+                let inner_addr = inner.as_ref() as *const Expr as usize;
+                if self.packed_field_exprs.contains(&inner_addr) {
+                    return Err("cannot pass a @packed struct field as inout".into());
+                }
+                if self.unaddressable_index_exprs.contains(&inner_addr) {
+                    return Err(format!("cannot pass indexed {:?} element as inout", it));
+                }
                 if matches!(it, Ty::Str | Ty::Bytes) && self.heap_place(inner) && !self.guard_place(inner) {
                     return Err("cannot pass a heap-owned string field as inout".into());
                 }
@@ -3282,6 +3626,12 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     if et == base {
                         return Ok((pre, ec, target_ty));
                     }
+                }
+                if target_ty == Ty::Int && self.is_unit_enum(&et) {
+                    return Ok((pre, format!("((int64_t)(({}).tag))", ec), Ty::Int));
+                }
+                if target_ty == Ty::U128 && et == Ty::Int {
+                    return Ok((pre, format!("((KeelU128)(uint64_t)({}))", ec), Ty::U128));
                 }
                 if target_ty == Ty::Str {
                     return Ok((pre, self.val_to_str_expr(&ec, &et), Ty::Str));
@@ -3340,6 +3690,17 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let (po, oc, cleanup) = self.stage_protected(obj, po, oc, &ot);
                 let is_protected = matches!(ot, Ty::Protected(k, _) if k.projects());
                 let (po, oc, ot) = self.project_protected(po, oc, ot);
+                let obj_addr = obj.as_ref() as *const Expr as usize;
+                let obj_is_packed = match &ot {
+                    Ty::Struct(scn) => self.structs.get(scn).is_some_and(|s| s.is_packed),
+                    Ty::Boxed(inner) | Ty::Own(inner) | Ty::Shared(inner) => {
+                        matches!(inner.as_ref(), Ty::Struct(scn) if self.structs.get(scn).is_some_and(|s| s.is_packed))
+                    }
+                    _ => false,
+                };
+                if obj_is_packed || self.packed_field_exprs.contains(&obj_addr) {
+                    self.packed_field_exprs.insert(expr as *const Expr as usize);
+                }
                 let result: Result<_, String> = match &ot {
                     Ty::Struct(scn) => {
                         let fty = self
@@ -3394,6 +3755,17 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 let (po, oc, cleanup) = self.stage_protected(obj, po, oc, &ot);
                 let is_protected = matches!(ot, Ty::Protected(k, _) if k.projects());
                 let (po, oc, ot) = self.project_protected(po, oc, ot);
+                let obj_addr = obj.as_ref() as *const Expr as usize;
+                let obj_is_packed = match &ot {
+                    Ty::Struct(scn) => self.structs.get(scn).is_some_and(|s| s.is_packed),
+                    Ty::Boxed(inner) | Ty::Own(inner) | Ty::Shared(inner) => {
+                        matches!(inner.as_ref(), Ty::Struct(scn) if self.structs.get(scn).is_some_and(|s| s.is_packed))
+                    }
+                    _ => false,
+                };
+                if obj_is_packed || self.packed_field_exprs.contains(&obj_addr) {
+                    self.packed_field_exprs.insert(expr as *const Expr as usize);
+                }
                 self.cleanup_scopes.push(CleanupScope { cleanups: vec![cleanup.clone()], is_loop: false });
                 let (pi, ic, _) = self.emit_expr(idx, Some(&Ty::Int))?;
                 self.cleanup_scopes.pop();
@@ -3411,16 +3783,24 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         if self.inout_place && *elem_t == Ty::Int {
                             Ok((pre, format!("(*keel_intvec_get_ptr_mut({}, {}))", oc, ic), Ty::Int))
                         } else if *elem_t == Ty::Str {
+                            self.unaddressable_index_exprs.insert(expr as *const Expr as usize);
                             Ok((pre, format!("keel_strvec_get({}, {})", oc, ic), Ty::Str))
                         } else if *elem_t == Ty::Bytes {
+                            self.unaddressable_index_exprs.insert(expr as *const Expr as usize);
                             Ok((pre, format!("keel_strvec_get({}, {})", oc, ic), Ty::Bytes))
                         } else {
+                            if *elem_t != Ty::Int && !self.heap_element_boxed(&elem_t) {
+                                self.unaddressable_index_exprs.insert(expr as *const Expr as usize);
+                            }
                             let raw = format!("keel_intvec_get({}, {})", oc, ic);
                             let unpacked = self.heap_element_unpack(&raw, &elem_t);
                             Ok((pre, unpacked, *elem_t))
                         }
                     }
-                    Ty::Str | Ty::Bytes => Ok((pre, format!("keel_str_byte_at({}, {})", oc, ic), Ty::Byte)),
+                    Ty::Str | Ty::Bytes => {
+                        self.unaddressable_index_exprs.insert(expr as *const Expr as usize);
+                        Ok((pre, format!("keel_str_byte_at({}, {})", oc, ic), Ty::Byte))
+                    }
                     _ => Ok((pre, format!("({})[{}]", oc, ic), Ty::Unknown)),
                 };
                 let result = result?;
@@ -3847,7 +4227,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             format!("(int64_t)({})", vc_coerced)
                         }
                         Ty::Bool => format!("(int64_t)(({}) ? 1 : 0)", vc_coerced),
-                        Ty::Byte => format!("(int64_t)({})", vc_coerced),
+                        Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64 => format!("(int64_t)({})", vc_coerced),
                         Ty::Float => format!("keel_float_to_bits({})", vc_coerced),
                         Ty::Shared(_) | Ty::Own(_) | Ty::Weak(_) | Ty::Boxed(_) => {
                             format!("(int64_t)(intptr_t)({})", vc_coerced)
@@ -4767,19 +5147,30 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 }
                 "assert_eq" => {
                     let (p1, c1, t1) = self.emit_expr(&args[0].value, None)?;
-                    let (p2, c2, t2) = self.emit_expr(&args[1].value, Some(&t1))?;
+                    let rhs_exp = if matches!(t1, Ty::Int | Ty::Byte | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Float) { None } else { Some(&t1) };
+                    let (p2, c2, t2) = self.emit_expr(&args[1].value, rhs_exp)?;
                     self.check_nominal_compat(&t1, &t2, line)?;
                     let eff_t1 = match &t1 {
                         Ty::Newtype(cn) => self.newtype_base(cn),
                         other => other.clone(),
                     };
+                    let eff_t2 = match &t2 {
+                        Ty::Newtype(cn) => self.newtype_base(cn),
+                        other => other.clone(),
+                    };
                     let cond = if eff_t1 == Ty::Str || eff_t1 == Ty::Bytes {
                         format!("keel_str_eq({}, {})", c1, c2)
+                    } else if eff_t1 == Ty::U64 && eff_t2 == Ty::Int {
+                        format!("(keel_cmp_u64_i64((uint64_t)({}), (int64_t)({})) == 0)", c1, c2)
+                    } else if eff_t1 == Ty::Int && eff_t2 == Ty::U64 {
+                        format!("(keel_cmp_i64_u64((int64_t)({}), (uint64_t)({})) == 0)", c1, c2)
+                    } else if self.is_unit_enum(&eff_t1) && eff_t1 == eff_t2 {
+                        format!("(({}).tag == ({}).tag)", c1, c2)
                     } else {
                         format!("(({}) == ({}))", c1, c2)
                     };
                     let s1 = self.val_to_str_expr(&c1, &t1);
-                    let s2 = self.val_to_str_expr(&c2, &t1);
+                    let s2 = self.val_to_str_expr(&c2, &t2);
                     return Ok((
                         format!(
                             "{}{}if (!({})) {{\n    KeelBuf *__ab = keel_buf_new(64);\n    keel_buf_push_str(__ab, KEEL_STR(\"assert_eq failed at line {}: \"));\n    keel_buf_push_str(__ab, {});\n    keel_buf_push_str(__ab, KEEL_STR(\" != \"));\n    keel_buf_push_str(__ab, {});\n    keel_trap_str(keel_buf_finish(__ab));\n}}\n",
@@ -5005,27 +5396,22 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             Some((c, t))
                         } else { None };
                         let inner = hint.cloned().or_else(|| item.as_ref().map(|(_, t)| t.clone())).unwrap_or(Ty::Int);
+                        let item = item.map(|(v, vt)| (self.coerce_ret(v, &vt, &inner), inner.clone()));
                         if field == "filled" { self.check_heap_element(&inner)?; }
                         let ty = Ty::Vec(Box::new(inner.clone()));
                         let string = matches!(inner, Ty::Str | Ty::Bytes);
                         let prefix = if string { "strvec" } else { "intvec" };
-                        let alloc = match (&count, &item) {
-                            (Some(n), Some((v, _))) if string => format!("keel_strvec_filled({}, {})", n, v),
-                            (Some(n), Some((v, _))) if !self.has_ownership(&inner) && !self.heap_element_boxed(&inner) =>
-                                format!("keel_intvec_filled({}, {})", n, self.pack_shared_i64(v, &inner)),
-                            (Some(n), _) => format!("keel_{}_new_cap({})", prefix, n),
-                            _ => format!("keel_{}_new()", prefix),
-                        };
-                        let ctor = if string { alloc } else { self.heap_element_track(&alloc, prefix, &inner) };
-                        if let (Some(n), Some((v, _))) = (count, item) {
+                        if let (Some(n), Some((v, _))) = (&count, &item) {
                             if !string && (self.has_ownership(&inner) || self.heap_element_boxed(&inner)) {
                                 if self.ownership_kinds(&inner).1 { return Err("cannot fill Vec with an affine value".to_string()); }
                                 let ct = self.c_type(&inner);
-                                let vname = format!("__fill_v_{}", self.next_tmp());
                                 let len = format!("__fill_n_{}", self.next_tmp());
+                                let vname = format!("__fill_v_{}", self.next_tmp());
                                 let tmp = format!("__fill_{}", self.next_tmp());
                                 let ix = format!("__fill_i_{}", self.next_tmp());
-                                pre.push_str(&format!("{} {} = {};\nint64_t {} = {};\nint64_t {} = {};\nfor (int64_t {} = 0; {} < {}; ++{}) {{\n", ct, vname, v, len, n, tmp, ctor, ix, ix, len, ix));
+                                let alloc = format!("keel_{}_new_cap({})", prefix, len);
+                                let ctor = self.heap_element_track(&alloc, prefix, &inner);
+                                pre.push_str(&format!("int64_t {} = {};\n{} {} = {};\nint64_t {} = {};\nfor (int64_t {} = 0; {} < {}; ++{}) {{\n", len, n, ct, vname, v, tmp, ctor, ix, ix, len, ix));
                                 pre.push_str(&self.ownership_code(&vname, &inner, "retain"));
                                 let packed = self.heap_element_pack(&mut pre, &vname, &inner);
                                 pre.push_str(&format!("keel_intvec_push({}, {});\n}}\n", tmp, packed));
@@ -5035,6 +5421,14 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                 return Ok((pre, tmp, ty));
                             }
                         }
+                        let alloc = match (&count, &item) {
+                            (Some(n), Some((v, _))) if string => format!("keel_strvec_filled({}, {})", n, v),
+                            (Some(n), Some((v, _))) if !self.has_ownership(&inner) && !self.heap_element_boxed(&inner) =>
+                                format!("keel_intvec_filled({}, {})", n, self.pack_shared_i64(v, &inner)),
+                            (Some(n), _) => format!("keel_{}_new_cap({})", prefix, n),
+                            _ => format!("keel_{}_new()", prefix),
+                        };
+                        let ctor = if string { alloc } else { self.heap_element_track(&alloc, prefix, &inner) };
                         return Ok((pre, ctor, ty));
                     }
                     ("HeapMap", "new") => {
@@ -5046,6 +5440,25 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let alloc = format!("keel_{}_new()", kind);
                         let ctor = if matches!(inner, Ty::Str | Ty::Bytes) { alloc } else { self.heap_element_track(&alloc, kind, &inner) };
                         return Ok((String::new(), ctor, Ty::HeapMap(Box::new(inner), int)));
+                    }
+                    ("U128", "zero") => {
+                        if !args.is_empty() { return Err("U128.zero expects 0 arguments".into()); }
+                        return Ok((String::new(), "((KeelU128)0)".to_string(), Ty::U128));
+                    }
+                    ("U128", "max") => {
+                        if !args.is_empty() { return Err("U128.max expects 0 arguments".into()); }
+                        return Ok((String::new(), "(~(KeelU128)0)".to_string(), Ty::U128));
+                    }
+                    ("U128", "from_int") => {
+                        if args.len() != 1 { return Err("U128.from_int expects 1 argument".into()); }
+                        let (p0, c0, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                        return Ok((p0, format!("((KeelU128)(uint64_t)({}))", c0), Ty::U128));
+                    }
+                    ("U128", "from_parts") => {
+                        if args.len() != 2 { return Err("U128.from_parts expects 2 arguments (lo, hi)".into()); }
+                        let (p0, c0, _) = self.emit_expr(&args[0].value, Some(&Ty::Int))?;
+                        let (p1, c1, _) = self.emit_expr(&args[1].value, Some(&Ty::Int))?;
+                        return Ok((format!("{}{}", p0, p1), format!("keel_u128_from_parts({}, {})", c0, c1), Ty::U128));
                     }
                     ("HeapSet", "new") => {
                         if !args.is_empty() { return Err("HeapSet.new expects no arguments".to_string()); }
@@ -5093,6 +5506,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                             }
                         }
                     }
+                    if kind == TypeKind::Struct {
+                        if let Some(res) = self.emit_packed_static_call(&tcn, field, args)? {
+                            return Ok(res);
+                        }
+                    }
                     if let Some(sig) = self.methods.get(&(tcn.clone(), field.clone())).cloned() {
                         return self.emit_direct_call(&sig, args, line);
                     }
@@ -5114,6 +5532,11 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                                     if let Some(v) = ei.variants.iter().find(|v| v.name == *field) {
                                         return self.emit_enum_ctor(&ei, v, args);
                                     }
+                                }
+                            }
+                            if kind == TypeKind::Struct {
+                                if let Some(res) = self.emit_packed_static_call(&tcn, field, args)? {
+                                    return Ok(res);
                                 }
                             }
                             if let Some(sig) = self.methods.get(&(tcn.clone(), field.clone())).cloned() {
@@ -5195,6 +5618,16 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     _ => false,
                 };
                 if mutates { return Err(format!("line {}: .{}() mutates a read-only projection", line, field)); }
+            }
+            let obj_addr = obj.as_ref() as *const Expr as usize;
+            if self.packed_field_exprs.contains(&obj_addr) || self.is_packed_field_place(obj) {
+                if let Ty::Struct(n) = &ot {
+                    if let Some(sig) = self.methods.get(&(n.clone(), field.clone())) {
+                        if Self::has_heap_receiver(sig) {
+                            return Err(format!("line {}: cannot call mut self method .{}() on a @packed struct field", line, field));
+                        }
+                    }
+                }
             }
             // Check if field is a Ty::Fn on a struct or tuple
             let field_fn_ty: Option<(String, Vec<Ty>, Ty)> = match &ot {
@@ -5286,6 +5719,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                     Ty::Int | Ty::Vec(_) | Ty::HeapMap(..) | Ty::HeapSet(_) | Ty::Unit => raw,
                     Ty::Bool => format!("({} != 0)", raw),
                     Ty::Byte => format!("((uint8_t){})", raw),
+                    Ty::U16 => format!("((uint16_t){})", raw),
+                    Ty::U32 => format!("((uint32_t){})", raw),
+                    Ty::U64 => format!("((uint64_t){})", raw),
                     Ty::Float => format!("keel_bits_to_float({})", raw),
                     Ty::Shared(_) | Ty::Own(_) | Ty::Weak(_) | Ty::Boxed(_) => {
                         let ct = self.c_type(&cap.ty);
@@ -6097,7 +6533,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         if is_str {
                             pre.push_str(&format!("keel_strvec_set({}, {}, {});\n", oc, c1, c2));
                         } else {
-                            let packed = self.heap_element_pack(&mut pre, &c2, &t2);
+                            let c2 = self.coerce_ret(c2, &t2, &inner);
+                            let packed = self.heap_element_pack(&mut pre, &c2, &inner);
                             pre.push_str(&format!("keel_intvec_set({}, {}, {});\n", oc, c1, packed));
                         }
                         Ok((pre, "0".to_string(), Ty::Unit))
@@ -6108,7 +6545,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         if is_str {
                             pre.push_str(&format!("keel_strvec_push({}, {});\n", oc, c1));
                         } else {
-                            let packed = self.heap_element_pack(&mut pre, &c1, &t1);
+                            let c1 = self.coerce_ret(c1, &t1, &inner);
+                            let packed = self.heap_element_pack(&mut pre, &c1, &inner);
                             pre.push_str(&format!("keel_intvec_push({}, {});\n", oc, packed));
                         }
                         Ok((pre, "0".to_string(), Ty::Unit))
@@ -6121,6 +6559,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         Ok((pre, "0".to_string(), Ty::Unit))
                     }
                     "remove_val" => {
+                        if self.heap_element_boxed(&inner) || is_str {
+                            return Err("remove_val requires a scalar or handle element".into());
+                        }
                         let (p1, c1, t1) = self.emit_expr(&args[0].value, Some(&inner))?;
                         pre.push_str(&p1);
                         let packed = self.pack_shared_i64(&c1, &t1);
@@ -6169,8 +6610,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let tmp = format!("__heap_get_{}", self.next_tmp());
                         let ct = self.c_type(&inner);
                         let (p_default, default) = if method == "get_or" {
-                            let (p, value, _) = self.emit_expr(&args[1].value, Some(&inner))?;
-                            (p, value)
+                            let (p, value, dt) = self.emit_expr(&args[1].value, Some(&inner))?;
+                            (p, self.coerce_ret(value, &dt, &inner))
                         } else { (String::new(), format!("({}){{0}}", ct)) };
                         let found = if string {
                             format!("keel_{}_get_str({}, {}, (KeelStr){{0}})", kind, oc, key)
@@ -6185,7 +6626,8 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                         let (pv, val, t) = self.emit_owned_expr(&args[1].value, Some(&inner))?;
                         pre.push_str(&p);
                         pre.push_str(&pv);
-                        let storage = if string { val } else { self.heap_element_pack(&mut pre, &val, &t) };
+                        let val = self.coerce_ret(val, &t, &inner);
+                        let storage = if string { val } else { self.heap_element_pack(&mut pre, &val, &inner) };
                         pre.push_str(&format!("keel_{}_set{}({}, {}, {});\n", kind, suffix, oc, key, storage));
                         Ok((pre, "0".to_string(), Ty::Unit))
                     }
@@ -6273,7 +6715,35 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
                 Ok((pre, format!("keel_{}_i64({})", method, operands), Ty::Int))
             }
 
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Byte => match method {
+            Ty::Struct(ref cn) if method == "to_slab" && self.structs.get(cn).is_some_and(|s| s.is_packed) => {
+                if args.len() != 2 { return Err("to_slab expects 2 arguments (slab, offset)".into()); }
+                let (p0, c0, _) = self.emit_expr(&args[0].value, None)?;
+                let (p1, c1, _) = self.emit_expr(&args[1].value, Some(&Ty::Int))?;
+                pre.push_str(&p0);
+                pre.push_str(&p1);
+                pre.push_str(&format!("__keel_to_slab_{}({}, ({}).handle, {});\n", cn, oc, c0, c1));
+                Ok((pre, "0".to_string(), Ty::Unit))
+            }
+
+            Ty::U128 => match method {
+                "lo" => Ok((pre, format!("keel_u128_lo({})", oc), Ty::Int)),
+                "hi" => Ok((pre, format!("keel_u128_hi({})", oc), Ty::Int)),
+                "is_zero" => Ok((pre, format!("(({}) == (KeelU128)0)", oc), Ty::Bool)),
+                "add_overflows" => {
+                    let (p0, c0, _) = self.emit_expr(&args[0].value, Some(&Ty::U128))?;
+                    pre.push_str(&p0);
+                    Ok((pre, format!("keel_u128_add_overflows({}, {})", oc, c0), Ty::Bool))
+                }
+                "sub_underflows" => {
+                    let (p0, c0, _) = self.emit_expr(&args[0].value, Some(&Ty::U128))?;
+                    pre.push_str(&p0);
+                    Ok((pre, format!("keel_u128_sub_underflows({}, {})", oc, c0), Ty::Bool))
+                }
+                "to_string" => Ok((pre, format!("keel_str_from_u128({})", oc), Ty::Str)),
+                _ => Err(format!("unknown U128 method '{}'", method)),
+            },
+
+            Ty::Int | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Float | Ty::Bool | Ty::Byte => match method {
                 "to_string" => Ok((pre, self.val_to_str_expr(&oc, &ot), Ty::Str)),
                 _ => Err(format!("unknown primitive method '{}'", method)),
             },
@@ -6566,7 +7036,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
     fn val_to_str_expr(&self, expr_c: &str, ty: &Ty) -> String {
         match ty {
             Ty::Str | Ty::Bytes => expr_c.to_string(),
-            Ty::Int => format!("keel_str_from_int({})", expr_c),
+            Ty::Int | Ty::U16 | Ty::U32 => format!("keel_str_from_int((int64_t)({}))", expr_c),
+            Ty::U64 => format!("keel_str_from_u128((KeelU128)({}))", expr_c),
+            Ty::U128 => format!("keel_str_from_u128({})", expr_c),
             Ty::Float => format!("keel_str_from_float({})", expr_c),
             Ty::Bool => format!("keel_str_from_bool({})", expr_c),
             Ty::Byte => format!("keel_str_from_byte({})", expr_c),
@@ -6625,7 +7097,7 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
 
     fn pack_map_val(&mut self, pre: &mut String, vc: &str, vt: &Ty) -> String {
         match vt {
-            Ty::Int | Ty::Bool | Ty::Byte | Ty::Unit => format!("(int64_t)({})", vc),
+            Ty::Int | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Bool | Ty::Byte | Ty::Unit => format!("(int64_t)({})", vc),
             _ => {
                 let ct = self.c_type(vt);
                 let bv = format!("__mb_{}", self.next_tmp());
@@ -6644,6 +7116,9 @@ static KeelStr keel_list_join(KeelList l, KeelStr sep) {
             Ty::Int | Ty::Unit => raw_var.to_string(),
             Ty::Bool => format!("({} != 0)", raw_var),
             Ty::Byte => format!("((uint8_t){})", raw_var),
+            Ty::U16 => format!("((uint16_t){})", raw_var),
+            Ty::U32 => format!("((uint32_t){})", raw_var),
+            Ty::U64 => format!("((uint64_t){})", raw_var),
             _ => {
                 let ct = self.c_type(vt);
                 format!("(*({} *)(intptr_t){})", ct, raw_var)

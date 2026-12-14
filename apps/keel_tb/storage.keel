@@ -5,7 +5,7 @@ import std.fs
 import std.net
 import std.bytes
 import std.crypto
-import u128
+import hash128
 import types
 import protocol
 
@@ -153,20 +153,53 @@ pub fn sector_ceil(n: Int) -> Int {
 // SuperBlock Metadata (v2: parent hash-chain, durable view/log_view, free-list)
 // ============================================================================
 
+@packed
+pub struct SuperBlockWire {
+    pub checksum: U128            // 0..16
+    pub magic: U64                // 16..24
+    pub version: U32              // 24..28
+    pub view: U32                 // 28..32
+    pub cluster: U128             // 32..48
+    pub sequence: U64             // 48..56
+    pub replica_index: Byte       // 56
+    pub replica_count: Byte       // 57
+    pub sync_needed: Byte         // 58
+    pub pad59: Byte               // 59
+    pub log_view: U32             // 60..64
+    pub commit_min: U64           // 64..72
+    pub checkpoint_op: U64        // 72..80
+    pub checkpoint_id: U128       // 80..96
+    pub manifest_offset: U64      // 96..104
+    pub manifest_csum_lo: U64     // 104..112
+    pub grid_cursor: U64          // 112..120
+    pub commit_timestamp: U64     // 120..128
+    pub account_count: U64        // 128..136
+    pub transfer_count: U64       // 136..144
+    pub event_count: U64          // 144..152
+    pub pending_count: U64        // 152..160
+    pub manifest_csum_hi: U64     // 160..168
+    pub parent_checksum: U128     // 168..184
+    pub parent: U128              // 184..200
+    pub commit_max: U64           // 200..208
+    pub free_list_offset: U64     // 208..216
+    pub free_list_csum_lo: U64    // 216..224
+    pub free_list_csum_hi: U64    // 224..232
+}
+
 pub struct SuperBlockData {
-    pub checksum: u128.U128
-    pub parent: u128.U128
-    pub cluster: u128.U128
+    pub checksum: U128
+    pub parent: U128
+    pub cluster: U128
     pub sequence: Int
     pub replica_index: Int
     pub replica_count: Int
     pub view: Int
     pub log_view: Int
-    pub sync_needed: Int          // 0=clean, 1=bitrot sync, 2=nonvoting head, 3=view repair, 4/6=voting sync, 5/7=voting post-sync head
+    pub sync_needed: types.SyncFence
     pub commit_min: Int
     pub commit_max: Int
     pub checkpoint_op: Int
-    pub checkpoint_id: u128.U128
+    pub checkpoint_id: U128
     pub manifest_offset: Int
     pub manifest_csum_lo: Int
     pub manifest_csum_hi: Int
@@ -179,14 +212,14 @@ pub struct SuperBlockData {
     pub transfer_count: Int
     pub event_count: Int
     pub pending_count: Int
-    pub parent_checksum: u128.U128 // prepare checksum at checkpoint_op
+    pub parent_checksum: U128 // prepare checksum at checkpoint_op
 }
 
-pub fn default_superblock(cluster: u128.U128, replica_index: Int,
-                          replica_count: Int, sync_needed: Int) -> SuperBlockData {
+pub fn default_superblock(cluster: U128, replica_index: Int,
+                          replica_count: Int, sync_needed: types.SyncFence) -> SuperBlockData {
     SuperBlockData {
-        checksum: u128.U128.zero(),
-        parent: u128.U128.zero(),
+        checksum: U128.zero(),
+        parent: U128.zero(),
         cluster: cluster,
         sequence: 1,
         replica_index: replica_index,
@@ -197,7 +230,7 @@ pub fn default_superblock(cluster: u128.U128, replica_index: Int,
         commit_min: 0,
         commit_max: 0,
         checkpoint_op: 0,
-        checkpoint_id: u128.U128.zero(),
+        checkpoint_id: U128.zero(),
         manifest_offset: 0,
         manifest_csum_lo: 0,
         manifest_csum_hi: 0,
@@ -214,7 +247,7 @@ pub fn default_superblock(cluster: u128.U128, replica_index: Int,
     }
 }
 
-fn write_superblock_quorum(file: fs.DirectFile, sb_slab: bytes.ByteSlab, seq: Int, csum: u128.U128) -> Bool {
+fn write_superblock_quorum(file: fs.DirectFile, sb_slab: bytes.ByteSlab, seq: Int, csum: U128) -> Bool {
     for copy in 0..SUPERBLOCK_COPIES {
         let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
         // Upstream superblock.zig:1174-1204: write and durably sync EACH copy before
@@ -227,16 +260,20 @@ fn write_superblock_quorum(file: fs.DirectFile, sb_slab: bytes.ByteSlab, seq: In
             return false
         }
     }
-    let mut verified = 0
+    // Verify all 4 SuperBlock copies concurrently via fiber-async IoBatch!
+    let vslab = bytes.ByteSlab.new(SUPERBLOCK_COPIES * SUPERBLOCK_SECTOR_SIZE)
+    let batch = fs.IoBatch.new(SUPERBLOCK_COPIES)
     for copy in 0..SUPERBLOCK_COPIES {
         let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
-        if sb_slab.pread_fd(file.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
-            if let Some(chk) = decode_superblock(sb_slab) {
-                if chk.sequence == seq &&
-                   chk.checksum.lo == csum.lo &&
-                   chk.checksum.hi == csum.hi {
-                    verified += 1
-                }
+        batch.add_pread(vslab, file.raw_fd(), off, copy * SUPERBLOCK_SECTOR_SIZE, SUPERBLOCK_SECTOR_SIZE)
+    }
+    let _ = batch.submit_wait()
+    let mut verified = 0
+    for copy in 0..SUPERBLOCK_COPIES {
+        if !batch.op_ok(copy) { continue }
+        if let Some(chk) = decode_superblock_at(vslab, copy * SUPERBLOCK_SECTOR_SIZE) {
+            if chk.sequence == seq && chk.checksum == csum {
+                verified += 1
             }
         }
     }
@@ -247,9 +284,9 @@ fn persist_sync_needed_on_bitrot(file: fs.DirectFile, sb: SuperBlockData, sb_sla
     if !file.full_fsync() { return false }
     let mut s = sb
     // P1-3 FIX: In a 2-replica cluster (quorum_replication == 2), the sole healthy peer holds
-    // every committed op and requires this replica's non-primary vote (`sync_needed = 4`) to elect
-    // itself primary and heal us; in N >= 3 clusters, the remaining N-1 peers form quorum alone (`1`).
-    s.sync_needed = if sb.replica_count == 2 { 4 } else { 1 }
+    // every committed op and requires this replica's non-primary vote (`VotingSync`) to elect
+    // itself primary and heal us; in N >= 3 clusters, the remaining N-1 peers form quorum alone (`BitrotSync`).
+    s.sync_needed = if sb.replica_count == 2 { types.SyncFence.VotingSync } else { types.SyncFence.BitrotSync }
     s.sequence = sb.sequence + 1
     s.parent = sb.checksum
     let csum = encode_superblock(sb_slab, s)
@@ -265,9 +302,10 @@ fn fetch_peer_grid_block(peer_hosts: Vec[String], peer_ports: Vec[Int], sb: Supe
                          expected_lo: Int, expected_hi: Int) -> String {
     let n = peer_hosts.len()
     if n <= 1 || sb.replica_count <= 1 { return "" }
+    let expected_csum = U128.from_parts(expected_lo, expected_hi)
     let req_len = protocol.build_get_blocks_direct(
         aux_slab, 0, sb.cluster, sb.view, sb.replica_index,
-        u128.U128 { lo: expected_lo, hi: expected_hi }, disk_off
+        expected_csum, disk_off
     )
     let req_str = aux_slab.view(0, req_len).copy()
     let want = types.HEADER_SIZE + GRID_BLOCK_SIZE
@@ -293,8 +331,8 @@ fn fetch_peer_grid_block(peer_hosts: Vec[String], peer_ports: Vec[Int], sb: Supe
                             let f = v.slice(0, msz)
                             if protocol.verify_header_checksum(f, 0) && protocol.verify_body_checksum(f, 0, msz) {
                                 if let Some(h) = protocol.parse_header(f, 0) {
-                                    if h.command == types.CMD_BLOCK && h.cluster.eq(sb.cluster) &&
-                                       h.u1 == disk_off && h.f1.lo == expected_lo && h.f1.hi == expected_hi {
+                                    if h.command == types.CMD_BLOCK && h.cluster == sb.cluster &&
+                                       h.u1 == disk_off && h.f1 == expected_csum {
                                         found = f.slice(types.HEADER_SIZE, msz).copy()
                                     }
                                 }
@@ -329,80 +367,83 @@ fn write_verified_repair_block(file: fs.DirectFile, grid_slab: bytes.ByteSlab, d
     file.full_fsync()
 }
 
-pub fn encode_superblock(slab: bytes.ByteSlab, sb: SuperBlockData) -> u128.U128 {
+pub fn encode_superblock(slab: bytes.ByteSlab, sb: SuperBlockData) -> U128 {
     slab.zero(0, SUPERBLOCK_SECTOR_SIZE)
-    slab.set_u64_le(16, SUPERBLOCK_MAGIC)
-    slab.set_u32_le(24, SUPERBLOCK_VERSION)
-    slab.set_u32_le(28, sb.view)
-    slab.set_u64_le(32, sb.cluster.lo)
-    slab.set_u64_le(40, sb.cluster.hi)
-    slab.set_u64_le(48, sb.sequence)
-    slab.set_u8(56, sb.replica_index)
-    slab.set_u8(57, sb.replica_count)
-    slab.set_u8(58, sb.sync_needed)
-    slab.set_u32_le(60, sb.log_view)
-    slab.set_u64_le(64, sb.commit_min)
-    slab.set_u64_le(72, sb.checkpoint_op)
-    slab.set_u64_le(80, sb.checkpoint_id.lo)
-    slab.set_u64_le(88, sb.checkpoint_id.hi)
-    slab.set_u64_le(96, sb.manifest_offset)
-    slab.set_u64_le(104, sb.manifest_csum_lo)
-    slab.set_u64_le(112, sb.grid_cursor)
-    slab.set_u64_le(120, sb.commit_timestamp)
-    slab.set_u64_le(128, sb.account_count)
-    slab.set_u64_le(136, sb.transfer_count)
-    slab.set_u64_le(144, sb.event_count)
-    slab.set_u64_le(152, sb.pending_count)
-    slab.set_u64_le(160, sb.manifest_csum_hi)
-    slab.set_u64_le(168, sb.parent_checksum.lo)
-    slab.set_u64_le(176, sb.parent_checksum.hi)
-    slab.set_u64_le(184, sb.parent.lo)
-    slab.set_u64_le(192, sb.parent.hi)
-    slab.set_u64_le(200, sb.commit_max)
-    slab.set_u64_le(208, sb.free_list_offset)
-    slab.set_u64_le(216, sb.free_list_csum_lo)
-    slab.set_u64_le(224, sb.free_list_csum_hi)
-    let (clo, chi) = slab.aegis128l(16, SUPERBLOCK_SECTOR_SIZE - 16)
-    slab.set_u64_le(0, clo)
-    slab.set_u64_le(8, chi)
-    u128.U128 { lo: clo, hi: chi }
+    let w = SuperBlockWire {
+        checksum: U128.zero(),
+        magic: SUPERBLOCK_MAGIC as U64,
+        version: SUPERBLOCK_VERSION as U32,
+        view: sb.view as U32,
+        cluster: sb.cluster,
+        sequence: sb.sequence as U64,
+        replica_index: sb.replica_index as Byte,
+        replica_count: sb.replica_count as Byte,
+        sync_needed: (sb.sync_needed as Int) as Byte,
+        pad59: 0 as Byte,
+        log_view: sb.log_view as U32,
+        commit_min: sb.commit_min as U64,
+        checkpoint_op: sb.checkpoint_op as U64,
+        checkpoint_id: sb.checkpoint_id,
+        manifest_offset: sb.manifest_offset as U64,
+        manifest_csum_lo: sb.manifest_csum_lo as U64,
+        grid_cursor: sb.grid_cursor as U64,
+        commit_timestamp: sb.commit_timestamp as U64,
+        account_count: sb.account_count as U64,
+        transfer_count: sb.transfer_count as U64,
+        event_count: sb.event_count as U64,
+        pending_count: sb.pending_count as U64,
+        manifest_csum_hi: sb.manifest_csum_hi as U64,
+        parent_checksum: sb.parent_checksum,
+        parent: sb.parent,
+        commit_max: sb.commit_max as U64,
+        free_list_offset: sb.free_list_offset as U64,
+        free_list_csum_lo: sb.free_list_csum_lo as U64,
+        free_list_csum_hi: sb.free_list_csum_hi as U64
+    }
+    w.to_slab(slab, 0)
+    let csum = slab.aegis128l_u128(16, SUPERBLOCK_SECTOR_SIZE - 16)
+    slab.set_u128_le(0, csum)
+    csum
+}
+
+pub fn decode_superblock_at(slab: bytes.ByteSlab, base_off: Int) -> Option[SuperBlockData] {
+    let w = SuperBlockWire.from_slab(slab, base_off)
+    let calc = slab.aegis128l_u128(base_off + 16, SUPERBLOCK_SECTOR_SIZE - 16)
+    if w.checksum != calc { return None }
+    if (w.magic as Int) != SUPERBLOCK_MAGIC { return None }
+    if (w.version as Int) != SUPERBLOCK_VERSION { return None }
+    Some(SuperBlockData {
+        checksum: w.checksum,
+        parent: w.parent,
+        cluster: w.cluster,
+        sequence: w.sequence as Int,
+        replica_index: w.replica_index as Int,
+        replica_count: w.replica_count as Int,
+        view: w.view as Int,
+        log_view: w.log_view as Int,
+        sync_needed: types.sync_fence_from_int(w.sync_needed as Int),
+        commit_min: w.commit_min as Int,
+        commit_max: w.commit_max as Int,
+        checkpoint_op: w.checkpoint_op as Int,
+        checkpoint_id: w.checkpoint_id,
+        manifest_offset: w.manifest_offset as Int,
+        manifest_csum_lo: w.manifest_csum_lo as Int,
+        manifest_csum_hi: w.manifest_csum_hi as Int,
+        free_list_offset: w.free_list_offset as Int,
+        free_list_csum_lo: w.free_list_csum_lo as Int,
+        free_list_csum_hi: w.free_list_csum_hi as Int,
+        grid_cursor: w.grid_cursor as Int,
+        commit_timestamp: w.commit_timestamp as Int,
+        account_count: w.account_count as Int,
+        transfer_count: w.transfer_count as Int,
+        event_count: w.event_count as Int,
+        pending_count: w.pending_count as Int,
+        parent_checksum: w.parent_checksum
+    })
 }
 
 pub fn decode_superblock(slab: bytes.ByteSlab) -> Option[SuperBlockData] {
-    let expected_lo = slab.get_u64_le(0)
-    let expected_hi = slab.get_u64_le(8)
-    let (calc_lo, calc_hi) = slab.aegis128l(16, SUPERBLOCK_SECTOR_SIZE - 16)
-    if expected_lo != calc_lo || expected_hi != calc_hi { return None }
-    if slab.get_u64_le(16) != SUPERBLOCK_MAGIC { return None }
-    if slab.get_u32_le(24) != SUPERBLOCK_VERSION { return None }
-    Some(SuperBlockData {
-        checksum: u128.U128 { lo: expected_lo, hi: expected_hi },
-        parent: u128.U128 { lo: slab.get_u64_le(184), hi: slab.get_u64_le(192) },
-        cluster: u128.U128 { lo: slab.get_u64_le(32), hi: slab.get_u64_le(40) },
-        sequence: slab.get_u64_le(48),
-        replica_index: slab.get_u8(56),
-        replica_count: slab.get_u8(57),
-        view: slab.get_u32_le(28),
-        log_view: slab.get_u32_le(60),
-        sync_needed: slab.get_u8(58),
-        commit_min: slab.get_u64_le(64),
-        commit_max: slab.get_u64_le(200),
-        checkpoint_op: slab.get_u64_le(72),
-        checkpoint_id: u128.U128 { lo: slab.get_u64_le(80), hi: slab.get_u64_le(88) },
-        manifest_offset: slab.get_u64_le(96),
-        manifest_csum_lo: slab.get_u64_le(104),
-        manifest_csum_hi: slab.get_u64_le(160),
-        free_list_offset: slab.get_u64_le(208),
-        free_list_csum_lo: slab.get_u64_le(216),
-        free_list_csum_hi: slab.get_u64_le(224),
-        grid_cursor: slab.get_u64_le(112),
-        commit_timestamp: slab.get_u64_le(120),
-        account_count: slab.get_u64_le(128),
-        transfer_count: slab.get_u64_le(136),
-        event_count: slab.get_u64_le(144),
-        pending_count: slab.get_u64_le(152),
-        parent_checksum: u128.U128 { lo: slab.get_u64_le(168), hi: slab.get_u64_le(176) }
-    })
+    decode_superblock_at(slab, 0)
 }
 
 // ============================================================================
@@ -659,8 +700,8 @@ pub struct DiskStorage {
     pub peer_ports: Vec[Int]
 }
 
-pub fn format_datafile(path: String, cluster: u128.U128, replica_index: Int,
-                       replica_count: Int, direct_io: Bool, sync_needed: Int,
+pub fn format_datafile(path: String, cluster: U128, replica_index: Int,
+                       replica_count: Int, direct_io: Bool, sync_needed: types.SyncFence,
                        initial_view: Int) -> Bool ! Err {
     let df = fs.DirectFile.create(path, DATA_FILE_SIZE_MIN, direct_io)?
     if !df.pwrite_zeros(ZONE_SUPERBLOCK_OFF, ZONE_SUPERBLOCK_SIZE) {
@@ -715,20 +756,24 @@ impl DiskStorage {
         let fsize = df.size()
         let sb_slab = bytes.ByteSlab.new(SUPERBLOCK_SECTOR_SIZE)
 
-        // Read all 4 SuperBlock copies and require a TRUE open quorum (>= 2 matching valid copies).
-        // A single torn/higher-sequence copy is NEVER preferred over a 2+ copy quorum!
+        // Read all 4 SuperBlock copies concurrently via fiber-async IoBatch and require >= 2/4 open quorum!
         let mut valid: List[Int] = List.filled(SUPERBLOCK_COPIES, 0)
         let mut parsed_sbs: List[SuperBlockData] = List.new()
         for _ in 0..SUPERBLOCK_COPIES {
-            parsed_sbs.push(default_superblock(u128.U128.zero(), 0, 1, 0))
+            parsed_sbs.push(default_superblock(U128.zero(), 0, 1, types.SyncFence.Clean))
         }
+        let open_slab = bytes.ByteSlab.new(SUPERBLOCK_COPIES * SUPERBLOCK_SECTOR_SIZE)
+        let open_batch = fs.IoBatch.new(SUPERBLOCK_COPIES)
         for copy in 0..SUPERBLOCK_COPIES {
             let off = ZONE_SUPERBLOCK_OFF + copy * SUPERBLOCK_COPY_SIZE
-            if sb_slab.pread_fd(df.raw_fd(), off, 0, SUPERBLOCK_SECTOR_SIZE) {
-                if let Some(p) = decode_superblock(sb_slab) {
-                    valid[copy] = 1
-                    parsed_sbs[copy] = p
-                }
+            open_batch.add_pread(open_slab, df.raw_fd(), off, copy * SUPERBLOCK_SECTOR_SIZE, SUPERBLOCK_SECTOR_SIZE)
+        }
+        let _ = open_batch.submit_wait()
+        for copy in 0..SUPERBLOCK_COPIES {
+            if !open_batch.op_ok(copy) { continue }
+            if let Some(p) = decode_superblock_at(open_slab, copy * SUPERBLOCK_SECTOR_SIZE) {
+                valid[copy] = 1
+                parsed_sbs[copy] = p
             }
         }
 
@@ -741,9 +786,7 @@ impl DiskStorage {
             let mut seen = false
             for k in 0..q_idx.len() {
                 let ck = parsed_sbs[q_idx[k]]
-                if ck.sequence == ci.sequence &&
-                   ck.checksum.lo == ci.checksum.lo &&
-                   ck.checksum.hi == ci.checksum.hi {
+                if ck.sequence == ci.sequence && ck.checksum == ci.checksum {
                     seen = true
                     break
                 }
@@ -753,9 +796,7 @@ impl DiskStorage {
             for j in 0..SUPERBLOCK_COPIES {
                 if valid[j] == 1 {
                     let cj = parsed_sbs[j]
-                    if cj.sequence == ci.sequence &&
-                       cj.checksum.lo == ci.checksum.lo &&
-                       cj.checksum.hi == ci.checksum.hi {
+                    if cj.sequence == ci.sequence && cj.checksum == ci.checksum {
                         matches += 1
                     }
                 }
@@ -770,14 +811,11 @@ impl DiskStorage {
         }
         let mut best_idx = q_idx[0]
         if q_idx.len() >= 2 {
-            // 2-vs-2 split: ONLY legal if higher-sequence quorum is the direct parent-chained
-            // successor of the lower-sequence quorum (torn mid-write across 4 copies).
-            // Any other 2-vs-2 split is a SuperBlock fork -> FAIL CLOSED!
             let a = parsed_sbs[q_idx[0]]
             let b = parsed_sbs[q_idx[1]]
-            if a.sequence == b.sequence + 1 && a.parent.eq(b.checksum) {
+            if a.sequence == b.sequence + 1 && a.parent == b.checksum {
                 best_idx = q_idx[0]
-            } else if b.sequence == a.sequence + 1 && b.parent.eq(a.checksum) {
+            } else if b.sequence == a.sequence + 1 && b.parent == a.checksum {
                 best_idx = q_idx[1]
             } else {
                 return err(http_err(500, "SUPERBLOCK_FORK",
@@ -793,9 +831,7 @@ impl DiskStorage {
             let mut needs = valid[copy] == 0
             if !needs {
                 let cp = parsed_sbs[copy]
-                if cp.sequence != best_sb.sequence ||
-                   cp.checksum.lo != best_sb.checksum.lo ||
-                   cp.checksum.hi != best_sb.checksum.hi {
+                if cp.sequence != best_sb.sequence || cp.checksum != best_sb.checksum {
                     needs = true
                 }
             }
@@ -857,7 +893,7 @@ impl DiskStorage {
         // Load persisted free-block pool if present (SKIP if sync_needed is 1/4/6, because an
         // interrupted in-place state sync may have overwritten old free-list blocks — P1-2!
         // Note: states 2/3/5/7 mean checkpoint + free-list committed cleanly.)
-        if best_sb.sync_needed != 1 && best_sb.sync_needed != 4 && best_sb.sync_needed != 6 &&
+        if !types.sync_fence_needs_sync(best_sb.sync_needed) &&
            best_sb.free_list_offset > 0 {
             if !ds.load_free_list(best_sb.free_list_offset,
                                   best_sb.free_list_csum_lo, best_sb.free_list_csum_hi) {
@@ -1110,7 +1146,7 @@ impl DiskStorage {
             }
             // If no reachable peer holds the physical block, durably persist `sync_needed`
             // (`4` for 2-node, `1` for N >= 3) before aborting so restart heals via checkpoint sync.
-            let target_sn = if self.sb.replica_count == 2 { 4 } else { 1 }
+            let target_sn = if self.sb.replica_count == 2 { types.SyncFence.VotingSync } else { types.SyncFence.BitrotSync }
             if self.sb.replica_count > 1 && self.sb.sync_needed != target_sn {
                 if !persist_sync_needed_on_bitrot(self.file, self.sb, self.sb_slab) {
                     eprintln("warning: failed to persist sync_needed quorum before bitrot abort")
@@ -1851,7 +1887,7 @@ impl DiskStorage {
     }
 
     // Write all 1,024 OP_RESERVED WAL headers in a single 256 KiB syscall.
-    pub fn clear_wal_headers_all(self, cluster: u128.U128) -> Bool {
+    pub fn clear_wal_headers_all(self, cluster: U128) -> Bool {
         for slot in 0..types.JOURNAL_SLOT_COUNT {
             let hdr_off = slot * types.HEADER_SIZE
             protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
@@ -1863,7 +1899,7 @@ impl DiskStorage {
     }
 
     // Reset a WAL slot to OP_RESERVED (fast path for bulk pre-SuperBlock wipe during checkpoint sync).
-    pub fn clear_wal_slot(self, slot: Int, cluster: u128.U128) -> Bool {
+    pub fn clear_wal_slot(self, slot: Int, cluster: U128) -> Bool {
         let hdr_off = slot * types.HEADER_SIZE
         protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
         self.wal_headers.set_u64_le(hdr_off + 224, slot)
@@ -1883,7 +1919,7 @@ impl DiskStorage {
     //    so power loss can NEVER leave an active header paired with a zeroed/torn prepare (`WAL_CORRUPT`)!
     // 2. Durably zero `wal_prepares[slot]` (`F_FULLFSYNC`) BEFORE caller moves to `slot - 1`,
     //    so backward tail truncation can NEVER leave a mid-tail WAL gap!
-    pub fn clear_wal_slot_durable(self, slot: Int, cluster: u128.U128) -> Bool {
+    pub fn clear_wal_slot_durable(self, slot: Int, cluster: U128) -> Bool {
         let hdr_off = slot * types.HEADER_SIZE
         protocol.init_header_slab(self.wal_headers, hdr_off, cluster, types.HEADER_SIZE, 0, 0, types.CMD_PREPARE, 0)
         self.wal_headers.set_u64_le(hdr_off + 224, slot)
@@ -1925,8 +1961,8 @@ impl DiskStorage {
                    hh.operation != types.OP_ROOT &&
                    hh.u1 > checkpoint_op {
                     hdr_has_active = true
-                    hdr_csum_lo = hh.checksum.lo
-                    hdr_csum_hi = hh.checksum.hi
+                    hdr_csum_lo = hh.checksum.lo()
+                    hdr_csum_hi = hh.checksum.hi()
                     hdr_op = hh.u1
                 }
             }
@@ -1961,8 +1997,8 @@ impl DiskStorage {
                             prep_valid = true
                             prep_size = ph.size
                             prep_op = ph.u1
-                            prep_clo = ph.checksum.lo
-                            prep_chi = ph.checksum.hi
+                            prep_clo = ph.checksum.lo()
+                            prep_chi = ph.checksum.hi()
                         }
                     }
                 }
@@ -2024,7 +2060,7 @@ impl DiskStorage {
 
     // Read cached ClientReply and verify BOTH AEGIS-128L checksums AND exact session context match!
     pub fn read_client_reply(self, client_slot: Int, reply_size: Int,
-                             expected_ctx: u128.U128, out_slab: bytes.ByteSlab) -> Bool {
+                             expected_ctx: U128, out_slab: bytes.ByteSlab) -> Bool {
         if client_slot < 0 || client_slot >= types.CLIENTS_MAX { return false }
         if reply_size < types.HEADER_SIZE || reply_size > types.MESSAGE_SIZE_MAX { return false }
         let aligned_len = sector_ceil(reply_size)
@@ -2035,7 +2071,7 @@ impl DiskStorage {
             return false
         }
         // Verify reply identity matches ClientSessions expected reply.context!
-        out_slab.get_u64_le(160) == expected_ctx.lo && out_slab.get_u64_le(168) == expected_ctx.hi
+        out_slab.get_u128_le(160) == expected_ctx
     }
 
     pub fn full_fsync(self) -> Bool {
