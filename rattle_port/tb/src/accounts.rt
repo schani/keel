@@ -1,0 +1,442 @@
+#![dialect(Rust)]
+//! Bounded disk-backed Account storage with fixed-capacity clock page cache
+//! (`--cache-accounts`) ported from `apps/keel_tb/accounts.keel`.
+//!
+//! Each 16 KiB Grid page holds `ACCOUNTS_PER_BLOCK = 127` accounts in exact 128-byte
+//! wire format. Modified pages are tracked in a canonical dirty set, sorted in ascending
+//! `page_id` order at checkpoint, and flushed copy-on-write for bit-for-bit identical
+//! Grid layouts across all replicas.
+
+use std::collections::HashMap;
+
+use crate::storage::{
+    self, DiskStorage, PagedBlockDir, ACCOUNTS_PER_BLOCK, BLOCK_KIND_ACCOUNTS,
+    BLOCK_KIND_BLOCKDIR, DIR_ENTRIES_PER_PAGE, DIR_ENTRY_SIZE, GRID_BLOCK_HEADER_SIZE,
+    GRID_BLOCK_SIZE,
+};
+use crate::types::{decode_account, encode_account, Account, SIZE_ACCOUNT};
+
+pub struct AccountStore {
+    pub account_count: usize,
+    pub max_pages: usize,
+    pub clock_hand: usize,
+    pub pages: Vec<Vec<u8>>,
+    pub slot_page_id: Vec<i64>,
+    pub slot_ref: Vec<u8>,
+    pub slot_dirty: Vec<u8>,
+    pub page_to_slot: HashMap<usize, usize>,
+    pub page_dir: PagedBlockDir,
+    pub content_hash_lo: u64,
+    pub content_hash_hi: u64,
+    pub dirty_pids: Vec<usize>,
+    pub dirty_set: HashMap<usize, bool>,
+    pub spill_pages: HashMap<usize, Vec<u8>>,
+    pub flush_cursor: usize,
+    pub io_slab: Vec<u8>,
+}
+
+impl AccountStore {
+    pub fn new(cache_accounts_bytes: usize) -> Self {
+        let max_pages = (cache_accounts_bytes / GRID_BLOCK_SIZE).clamp(16, 32_768);
+        Self {
+            account_count: 0,
+            max_pages,
+            clock_hand: 0,
+            pages: Vec::new(),
+            slot_page_id: Vec::new(),
+            slot_ref: Vec::new(),
+            slot_dirty: Vec::new(),
+            page_to_slot: HashMap::new(),
+            page_dir: PagedBlockDir::new(),
+            content_hash_lo: 0,
+            content_hash_hi: 0,
+            dirty_pids: Vec::new(),
+            dirty_set: HashMap::new(),
+            spill_pages: HashMap::new(),
+            flush_cursor: 0,
+            io_slab: vec![0u8; GRID_BLOCK_SIZE],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.account_count = 0;
+        self.clock_hand = 0;
+        self.pages.clear();
+        self.slot_page_id.clear();
+        self.slot_ref.clear();
+        self.slot_dirty.clear();
+        self.page_to_slot.clear();
+        self.page_dir.clear();
+        self.content_hash_lo = 0;
+        self.content_hash_hi = 0;
+        self.dirty_pids.clear();
+        self.dirty_set.clear();
+        self.spill_pages.clear();
+        self.flush_cursor = 0;
+    }
+
+    fn mark_page_dirty(&mut self, pid: usize) {
+        if !self.dirty_set.contains_key(&pid) {
+            self.dirty_set.insert(pid, true);
+            self.dirty_pids.push(pid);
+        }
+    }
+
+    fn get_page_disk_loc(&self, disk: &mut DiskStorage, page_id: usize) -> (u64, u64, u64) {
+        if page_id >= self.page_dir.total_blocks {
+            return (0, 0, 0);
+        }
+        let p_idx = page_id / DIR_ENTRIES_PER_PAGE;
+        let in_p = page_id % DIR_ENTRIES_PER_PAGE;
+        let full_pages = self.page_dir.page_offsets.len();
+        if p_idx == full_pages {
+            return (
+                self.page_dir.tail_offsets[in_p],
+                self.page_dir.tail_clo[in_p],
+                self.page_dir.tail_chi[in_p],
+            );
+        }
+        let poff = self.page_dir.page_offsets[p_idx];
+        let pclo = self.page_dir.page_clo[p_idx];
+        let pchi = self.page_dir.page_chi[p_idx];
+        let cslot = disk.ensure_grid_block(poff, pclo, pchi);
+        let eo = GRID_BLOCK_HEADER_SIZE + in_p * DIR_ENTRY_SIZE;
+        (
+            disk.cache.get_u64_le(cslot, eo),
+            disk.cache.get_u64_le(cslot, eo + 8),
+            disk.cache.get_u64_le(cslot, eo + 16),
+        )
+    }
+
+    fn set_page_disk_loc(
+        &mut self,
+        disk: &mut DiskStorage,
+        page_id: usize,
+        new_off: u64,
+        new_clo: u64,
+        new_chi: u64,
+        acct_cnt: u32,
+        new_hlo: u64,
+        new_hhi: u64,
+    ) {
+        while self.page_dir.total_blocks <= page_id {
+            self.page_dir.tail_offsets.push(0);
+            self.page_dir.tail_clo.push(0);
+            self.page_dir.tail_chi.push(0);
+            self.page_dir.tail_min_ts.push(0);
+            self.page_dir.tail_max_ts.push(0);
+            self.page_dir.tail_counts.push(0);
+            self.page_dir.total_blocks += 1;
+            self.page_dir.tail_dirty = true;
+            if self.page_dir.tail_offsets.len() == DIR_ENTRIES_PER_PAGE {
+                self.flush_dir_page(disk);
+            }
+        }
+        let p_idx = page_id / DIR_ENTRIES_PER_PAGE;
+        let in_p = page_id % DIR_ENTRIES_PER_PAGE;
+        let full_pages = self.page_dir.page_offsets.len();
+        if p_idx == full_pages {
+            let old_off = self.page_dir.tail_offsets[in_p];
+            if old_off > 0 && old_off != new_off {
+                disk.defer_free_block(old_off);
+            }
+            let old_hlo = self.page_dir.tail_min_ts[in_p];
+            let old_hhi = self.page_dir.tail_max_ts[in_p];
+            self.content_hash_lo ^= old_hlo ^ new_hlo;
+            self.content_hash_hi ^= old_hhi ^ new_hhi;
+            self.page_dir.tail_offsets[in_p] = new_off;
+            self.page_dir.tail_clo[in_p] = new_clo;
+            self.page_dir.tail_chi[in_p] = new_chi;
+            self.page_dir.tail_min_ts[in_p] = new_hlo;
+            self.page_dir.tail_max_ts[in_p] = new_hhi;
+            self.page_dir.tail_counts[in_p] = acct_cnt;
+            self.page_dir.tail_dirty = true;
+            return;
+        }
+        let poff = self.page_dir.page_offsets[p_idx];
+        let pclo = self.page_dir.page_clo[p_idx];
+        let pchi = self.page_dir.page_chi[p_idx];
+        let cslot = disk.ensure_grid_block(poff, pclo, pchi);
+        disk.cache
+            .copy_slice_to(cslot, 0, &mut self.io_slab, 0, GRID_BLOCK_SIZE);
+        let eo = GRID_BLOCK_HEADER_SIZE + in_p * DIR_ENTRY_SIZE;
+        let old_off = crate::types::read_u64_le(&self.io_slab, eo);
+        if old_off > 0 && old_off != new_off {
+            disk.defer_free_block(old_off);
+        }
+        let old_hlo = crate::types::read_u64_le(&self.io_slab, eo + 24);
+        let old_hhi = crate::types::read_u64_le(&self.io_slab, eo + 32);
+        self.content_hash_lo ^= old_hlo ^ new_hlo;
+        self.content_hash_hi ^= old_hhi ^ new_hhi;
+        crate::types::write_u64_le(&mut self.io_slab, eo, new_off);
+        crate::types::write_u64_le(&mut self.io_slab, eo + 8, new_clo);
+        crate::types::write_u64_le(&mut self.io_slab, eo + 16, new_chi);
+        crate::types::write_u64_le(&mut self.io_slab, eo + 24, new_hlo);
+        crate::types::write_u64_le(&mut self.io_slab, eo + 32, new_hhi);
+        crate::types::write_u64_le(&mut self.io_slab, eo + 40, acct_cnt as u64);
+        let (npoff, npclo, npchi) = disk.write_grid_block(
+            BLOCK_KIND_BLOCKDIR,
+            p_idx as u64,
+            DIR_ENTRIES_PER_PAGE as u32,
+            0,
+            0,
+            &mut self.io_slab,
+        );
+        disk.defer_free_block(poff);
+        self.page_dir.page_offsets[p_idx] = npoff;
+        self.page_dir.page_clo[p_idx] = npclo;
+        self.page_dir.page_chi[p_idx] = npchi;
+    }
+
+    fn flush_dir_page(&mut self, disk: &mut DiskStorage) {
+        let n = self.page_dir.tail_offsets.len();
+        self.io_slab.fill(0);
+        for i in 0..n {
+            let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE;
+            crate::types::write_u64_le(&mut self.io_slab, eo, self.page_dir.tail_offsets[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 8, self.page_dir.tail_clo[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 16, self.page_dir.tail_chi[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 24, self.page_dir.tail_min_ts[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 32, self.page_dir.tail_max_ts[i]);
+            crate::types::write_u64_le(
+                &mut self.io_slab,
+                eo + 40,
+                self.page_dir.tail_counts[i] as u64,
+            );
+        }
+        let old = self.page_dir.tail_disk_off;
+        let (poff, pclo, pchi) = disk.write_grid_block(
+            BLOCK_KIND_BLOCKDIR,
+            self.page_dir.page_offsets.len() as u64,
+            n as u32,
+            0,
+            0,
+            &mut self.io_slab,
+        );
+        if old > 0 {
+            disk.defer_free_block(old);
+        }
+        self.page_dir.page_offsets.push(poff);
+        self.page_dir.page_clo.push(pclo);
+        self.page_dir.page_chi.push(pchi);
+        self.page_dir.page_min_ts.push(0);
+        self.page_dir.page_max_ts.push(0);
+        self.page_dir.tail_offsets.clear();
+        self.page_dir.tail_clo.clear();
+        self.page_dir.tail_chi.clear();
+        self.page_dir.tail_min_ts.clear();
+        self.page_dir.tail_max_ts.clear();
+        self.page_dir.tail_counts.clear();
+        self.page_dir.tail_disk_off = 0;
+        self.page_dir.tail_disk_clo = 0;
+        self.page_dir.tail_disk_chi = 0;
+        self.page_dir.tail_dirty = false;
+    }
+
+    fn ensure_page(&mut self, disk: &mut DiskStorage, page_id: usize, is_new: bool) -> usize {
+        if let Some(&hit) = self.page_to_slot.get(&page_id) {
+            self.slot_ref[hit] = 1;
+            return hit;
+        }
+        let slot = if self.pages.len() < self.max_pages {
+            let s = self.pages.len();
+            self.pages.push(vec![0u8; GRID_BLOCK_SIZE]);
+            self.slot_page_id.push(page_id as i64);
+            self.slot_ref.push(1);
+            self.slot_dirty.push(0);
+            s
+        } else {
+            loop {
+                let h = self.clock_hand;
+                self.clock_hand = (self.clock_hand + 1) % self.max_pages;
+                if self.slot_ref[h] == 0 {
+                    let old_pid = self.slot_page_id[h];
+                    if old_pid >= 0 {
+                        let upid = old_pid as usize;
+                        if self.slot_dirty[h] != 0 {
+                            self.spill_pages.insert(upid, self.pages[h].clone());
+                            self.slot_dirty[h] = 0;
+                        }
+                        self.page_to_slot.remove(&upid);
+                    }
+                    self.slot_page_id[h] = page_id as i64;
+                    self.slot_ref[h] = 1;
+                    self.slot_dirty[h] = 0;
+                    break h;
+                }
+                self.slot_ref[h] = 0;
+            }
+        };
+        if let Some(spilled) = self.spill_pages.remove(&page_id) {
+            self.pages[slot].copy_from_slice(&spilled);
+            self.slot_dirty[slot] = 1;
+        } else if is_new {
+            self.pages[slot].fill(0);
+            self.slot_dirty[slot] = 0;
+        } else {
+            let (doff, clo, chi) = self.get_page_disk_loc(disk, page_id);
+            if doff > 0 {
+                let gslot = disk.ensure_grid_block(doff, clo, chi);
+                disk.cache
+                    .copy_slice_to(gslot, 0, &mut self.pages[slot], 0, GRID_BLOCK_SIZE);
+            } else {
+                self.pages[slot].fill(0);
+            }
+        }
+        self.page_to_slot.insert(page_id, slot);
+        slot
+    }
+
+    pub fn load(&mut self, disk: &mut DiskStorage, acct_slot: usize) -> Account {
+        let pid = acct_slot / ACCOUNTS_PER_BLOCK;
+        let in_p = acct_slot % ACCOUNTS_PER_BLOCK;
+        let cslot = self.ensure_page(disk, pid, false);
+        let off = GRID_BLOCK_HEADER_SIZE + in_p * SIZE_ACCOUNT;
+        decode_account(&self.pages[cslot], off)
+    }
+
+    pub fn store(&mut self, disk: &mut DiskStorage, acct_slot: usize, a: &Account) {
+        let pid = acct_slot / ACCOUNTS_PER_BLOCK;
+        let in_p = acct_slot % ACCOUNTS_PER_BLOCK;
+        let cslot = self.ensure_page(disk, pid, false);
+        let off = GRID_BLOCK_HEADER_SIZE + in_p * SIZE_ACCOUNT;
+        encode_account(&mut self.pages[cslot], off, a);
+        if self.slot_dirty[cslot] == 0 {
+            self.slot_dirty[cslot] = 1;
+            self.mark_page_dirty(pid);
+        }
+    }
+
+    pub fn append(&mut self, disk: &mut DiskStorage, a: &Account) -> usize {
+        let acct_slot = self.account_count;
+        let pid = acct_slot / ACCOUNTS_PER_BLOCK;
+        let in_p = acct_slot % ACCOUNTS_PER_BLOCK;
+        let is_new = in_p == 0
+            && pid >= self.page_dir.total_blocks
+            && !self.spill_pages.contains_key(&pid);
+        let cslot = self.ensure_page(disk, pid, is_new);
+        let off = GRID_BLOCK_HEADER_SIZE + in_p * SIZE_ACCOUNT;
+        encode_account(&mut self.pages[cslot], off, a);
+        if self.slot_dirty[cslot] == 0 {
+            self.slot_dirty[cslot] = 1;
+            self.mark_page_dirty(pid);
+        }
+        self.account_count += 1;
+        acct_slot
+    }
+
+    pub fn truncate(&mut self, disk: &mut DiskStorage, target_count: usize) {
+        let old_pages = (self.account_count + ACCOUNTS_PER_BLOCK - 1) / ACCOUNTS_PER_BLOCK;
+        let new_pages = (target_count + ACCOUNTS_PER_BLOCK - 1) / ACCOUNTS_PER_BLOCK;
+        self.account_count = target_count;
+        if target_count > 0 {
+            let last_pid = (target_count - 1) / ACCOUNTS_PER_BLOCK;
+            let cslot = self.ensure_page(disk, last_pid, false);
+            self.slot_dirty[cslot] = 1;
+            self.mark_page_dirty(last_pid);
+        }
+        for pid in new_pages..old_pages {
+            if let Some(&hit) = self.page_to_slot.get(&pid) {
+                self.pages[hit].fill(0);
+                self.slot_dirty[hit] = 0;
+            }
+            self.dirty_set.remove(&pid);
+            self.spill_pages.remove(&pid);
+            if pid < self.page_dir.total_blocks {
+                self.set_page_disk_loc(disk, pid, 0, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+
+    /// Flush dirty account pages in canonical ascending `page_id` order for bit-identical
+    /// physical Grid layouts across all replicas.
+    pub fn flush_dirty_pages(&mut self, disk: &mut DiskStorage) -> (u64, u64, u64) {
+        self.dirty_pids.sort_unstable();
+        let pids: Vec<usize> = self.dirty_pids.drain(..).collect();
+        for pid in pids {
+            if self.dirty_set.remove(&pid).is_some() {
+                if let Some(&hit) = self.page_to_slot.get(&pid) {
+                    self.io_slab.copy_from_slice(&self.pages[hit]);
+                    self.slot_dirty[hit] = 0;
+                } else if let Some(sp) = self.spill_pages.remove(&pid) {
+                    self.io_slab.copy_from_slice(&sp);
+                } else {
+                    continue;
+                }
+                let first_slot = pid * ACCOUNTS_PER_BLOCK;
+                let cnt = self
+                    .account_count
+                    .saturating_sub(first_slot)
+                    .min(ACCOUNTS_PER_BLOCK);
+                let used_end = GRID_BLOCK_HEADER_SIZE + cnt * SIZE_ACCOUNT;
+                if used_end < GRID_BLOCK_SIZE {
+                    self.io_slab[used_end..GRID_BLOCK_SIZE].fill(0);
+                }
+                let (hlo, hhi) = if cnt > 0 {
+                    storage::content_hash_grid_block(
+                        &mut self.io_slab,
+                        BLOCK_KIND_ACCOUNTS,
+                        first_slot as u64,
+                        cnt as u32,
+                        0,
+                        0,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let (doff, clo, chi) = disk.write_grid_block(
+                    BLOCK_KIND_ACCOUNTS,
+                    first_slot as u64,
+                    cnt as u32,
+                    0,
+                    0,
+                    &mut self.io_slab,
+                );
+                self.set_page_disk_loc(disk, pid, doff, clo, chi, cnt as u32, hlo, hhi);
+            }
+        }
+        self.flush_cursor = 0;
+        let n = self.page_dir.tail_offsets.len();
+        if n == 0 {
+            return (0, 0, 0);
+        }
+        if !self.page_dir.tail_dirty && self.page_dir.tail_disk_off > 0 {
+            return (
+                self.page_dir.tail_disk_off,
+                self.page_dir.tail_disk_clo,
+                self.page_dir.tail_disk_chi,
+            );
+        }
+        self.io_slab.fill(0);
+        for i in 0..n {
+            let eo = GRID_BLOCK_HEADER_SIZE + i * DIR_ENTRY_SIZE;
+            crate::types::write_u64_le(&mut self.io_slab, eo, self.page_dir.tail_offsets[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 8, self.page_dir.tail_clo[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 16, self.page_dir.tail_chi[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 24, self.page_dir.tail_min_ts[i]);
+            crate::types::write_u64_le(&mut self.io_slab, eo + 32, self.page_dir.tail_max_ts[i]);
+            crate::types::write_u64_le(
+                &mut self.io_slab,
+                eo + 40,
+                self.page_dir.tail_counts[i] as u64,
+            );
+        }
+        let old = self.page_dir.tail_disk_off;
+        let (doff, clo, chi) = disk.write_grid_block(
+            BLOCK_KIND_BLOCKDIR,
+            self.page_dir.page_offsets.len() as u64,
+            n as u32,
+            0,
+            0,
+            &mut self.io_slab,
+        );
+        if old > 0 {
+            disk.defer_free_block(old);
+        }
+        self.page_dir.tail_disk_off = doff;
+        self.page_dir.tail_disk_clo = clo;
+        self.page_dir.tail_disk_chi = chi;
+        self.page_dir.tail_dirty = false;
+        (doff, clo, chi)
+    }
+}

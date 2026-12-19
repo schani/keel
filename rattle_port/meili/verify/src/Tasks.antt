@@ -1,0 +1,179 @@
+-- Formal specification and correctness proofs for Meilisearch durable task queue
+-- and monotonic task status state machine (Enqueued -> Processing -> Succeeded | Failed).
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- ============================================================================
+-- Task Status State Machine
+-- ============================================================================
+
+pub data TaskStatus : Type 0 where
+  Enqueued Processing Succeeded Failed : TaskStatus
+
+pub data TaskEvent : Type 0 where
+  Start Succeed Fail : TaskEvent
+
+-- Deterministic state machine transition:
+--   Enqueued   + Start   -> Processing
+--   Processing + Succeed -> Succeeded
+--   Processing + Fail    -> Failed
+--   Succeeded  + _       -> Succeeded (absorbing terminal state)
+--   Failed     + _       -> Failed    (absorbing terminal state)
+pub step_status : TaskStatus → TaskEvent → TaskStatus
+step_status Enqueued Start = Processing
+step_status Enqueued Succeed = Enqueued
+step_status Enqueued Fail = Enqueued
+step_status Processing Start = Processing
+step_status Processing Succeed = Succeeded
+step_status Processing Fail = Failed
+step_status Succeeded _ = Succeeded
+step_status Failed _ = Failed
+
+pub apply_events : TaskStatus → List TaskEvent → TaskStatus
+apply_events s [] = s
+apply_events s (ev ∷ evs) = apply_events (step_status s ev) evs
+
+-- Discriminator codes proving distinctness of TaskStatus constructors
+abbrev status_is_terminal : TaskStatus → Type 0
+status_is_terminal Enqueued = ⊥
+status_is_terminal Processing = ⊥
+status_is_terminal Succeeded = Unit
+status_is_terminal Failed = Unit
+
+pub succeeded_ne_enqueued : Succeeded ≢ Enqueued
+succeeded_ne_enqueued h = subst status_is_terminal h tt
+
+pub succeeded_ne_processing : Succeeded ≢ Processing
+succeeded_ne_processing h = subst status_is_terminal h tt
+
+pub failed_ne_enqueued : Failed ≢ Enqueued
+failed_ne_enqueued h = subst status_is_terminal h tt
+
+pub failed_ne_processing : Failed ≢ Processing
+failed_ne_processing h = subst status_is_terminal h tt
+
+-- Theorem 1a: Succeeded is an absorbing state under any sequence of events.
+pub succeeded_absorbing :
+    (evs : List TaskEvent) → apply_events Succeeded evs ≡ Succeeded
+unfolding apply_events step_status
+succeeded_absorbing [] = refl
+succeeded_absorbing (Start ∷ evs) = succeeded_absorbing evs
+succeeded_absorbing (Succeed ∷ evs) = succeeded_absorbing evs
+succeeded_absorbing (Fail ∷ evs) = succeeded_absorbing evs
+
+-- Theorem 1b: Failed is an absorbing state under any sequence of events.
+pub failed_absorbing :
+    (evs : List TaskEvent) → apply_events Failed evs ≡ Failed
+unfolding apply_events step_status
+failed_absorbing [] = refl
+failed_absorbing (Start ∷ evs) = failed_absorbing evs
+failed_absorbing (Succeed ∷ evs) = failed_absorbing evs
+failed_absorbing (Fail ∷ evs) = failed_absorbing evs
+
+-- Theorem 1 (combined): Terminal states Succeeded and Failed are absorbing
+-- and never transition back to Enqueued or Processing.
+pub terminal_states_absorbing :
+    (evs : List TaskEvent) →
+    (apply_events Succeeded evs ≡ Succeeded)
+    × (apply_events Failed evs ≡ Failed)
+    × (apply_events Succeeded evs ≢ Enqueued)
+    × (apply_events Succeeded evs ≢ Processing)
+    × (apply_events Failed evs ≢ Enqueued)
+    × (apply_events Failed evs ≢ Processing)
+terminal_states_absorbing evs =
+  let hs = succeeded_absorbing evs in
+  let hf = failed_absorbing evs in
+  ( hs
+  , hf
+  , λ he. succeeded_ne_enqueued (sym hs ∙ he)
+  , λ hp. succeeded_ne_processing (sym hs ∙ hp)
+  , λ he. failed_ne_enqueued (sym hf ∙ he)
+  , λ hp. failed_ne_processing (sym hf ∙ hp)
+  )
+  where
+    infixr 20 ◌∙◌
+    ◌∙◌ : {A : Type 0} {x y z : A} → x ≡ y → y ≡ z → x ≡ z
+    ◌∙◌ = std.Path.◌∙◌
+
+-- ============================================================================
+-- Durable Task Queue & Strictly Monotonic UID Assignment
+-- ============================================================================
+
+pub record Task : Type 0 where
+  pub uid : ℕ
+  pub status : TaskStatus
+
+pub record TaskQueue : Type 0 where
+  pub next_uid : ℕ
+  pub tasks : List Task
+
+abbrev pub empty_queue : TaskQueue
+empty_queue = record { next_uid = 0; tasks = [] }
+
+abbrev pub enqueue : TaskQueue → TaskQueue × ℕ
+enqueue q =
+  let t : Task = record { uid = q.next_uid; status = Enqueued } in
+  (record { next_uid = suc q.next_uid; tasks = t ∷ q.tasks }, q.next_uid)
+
+-- Every task in the queue has UID strictly below `bound`.
+abbrev pub AllUidsBelow : ℕ → List Task → Type 0
+AllUidsBelow _ [] = Unit
+AllUidsBelow bound (t ∷ ts) = (t.uid < bound) × AllUidsBelow bound ts
+
+-- No task in `ts` has UID `u`.
+abbrev pub FreshUid : ℕ → List Task → Type 0
+FreshUid _ [] = Unit
+FreshUid u (t ∷ ts) = (t.uid ≢ u) × FreshUid u ts
+
+-- All tasks in `ts` have pairwise distinct UIDs.
+abbrev pub UniqueUids : List Task → Type 0
+UniqueUids [] = Unit
+UniqueUids (t ∷ ts) = FreshUid t.uid ts × UniqueUids ts
+
+abbrev pub QueueValid : TaskQueue → Type 0
+QueueValid q = AllUidsBelow q.next_uid q.tasks × UniqueUids q.tasks
+
+pub all_uids_below_suc :
+    (bound : ℕ) (ts : List Task) →
+    AllUidsBelow bound ts → AllUidsBelow (suc bound) ts
+all_uids_below_suc _ [] _ = tt
+all_uids_below_suc bound (t ∷ ts) (hlt, hrest) =
+  (omega hlt, all_uids_below_suc bound ts hrest)
+
+pub fresh_of_all_below :
+    (bound : ℕ) (ts : List Task) →
+    AllUidsBelow bound ts → FreshUid bound ts
+fresh_of_all_below _ [] _ = tt
+fresh_of_all_below bound (t ∷ ts) (hlt, hrest) =
+  (λ heq. absurd (omega (hlt, heq)), fresh_of_all_below bound ts hrest)
+
+pub empty_queue_valid : QueueValid empty_queue
+empty_queue_valid = (tt, tt)
+
+-- Theorem 2: Enqueuing strictly increases `next_uid`, preserves `QueueValid`
+-- (all task UIDs remain unique and strictly below the new `next_uid`),
+-- and consecutive enqueues assign strictly increasing distinct UIDs.
+pub task_uids_strictly_monotonic :
+    (q : TaskQueue) → QueueValid q →
+    let r1 = enqueue q in
+    let r2 = enqueue r1.0 in
+    (q.next_uid < r1.0.next_uid)
+    × (r1.1 < r2.1)
+    × (r1.1 ≢ r2.1)
+    × QueueValid r1.0
+    × QueueValid r2.0
+task_uids_strictly_monotonic q (hbelow, huniq) =
+  let hbelow1 : AllUidsBelow (suc q.next_uid) (record { uid = q.next_uid; status = Enqueued } ∷ q.tasks) =
+    (omega, all_uids_below_suc q.next_uid q.tasks hbelow) in
+  let hfresh1 : FreshUid q.next_uid q.tasks = fresh_of_all_below q.next_uid q.tasks hbelow in
+  let huniq1 : UniqueUids (record { uid = q.next_uid; status = Enqueued } ∷ q.tasks) = (hfresh1, huniq) in
+  let hq1 : QueueValid (enqueue q).0 = (hbelow1, huniq1) in
+  let hbelow2 : AllUidsBelow (suc (suc q.next_uid))
+      (record { uid = suc q.next_uid; status = Enqueued } ∷ record { uid = q.next_uid; status = Enqueued } ∷ q.tasks) =
+    (omega, all_uids_below_suc (suc q.next_uid) (record { uid = q.next_uid; status = Enqueued } ∷ q.tasks) hbelow1) in
+  let hfresh2 = fresh_of_all_below (suc q.next_uid) (record { uid = q.next_uid; status = Enqueued } ∷ q.tasks) hbelow1 in
+  let hq2 : QueueValid (enqueue (enqueue q).0).0 = (hbelow2, (hfresh2, huniq1)) in
+  (omega, omega, λ heq. absurd (omega heq), hq1, hq2)

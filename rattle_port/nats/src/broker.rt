@@ -1,0 +1,903 @@
+//! Thread-safe NATS 2.x Broker in idiomatic Rattle (ported from `apps/keel_nats/broker.keel`).
+//!
+//! Pure subscription eligibility and auto-unsub state transitions carry Rattle contracts
+//! (`#[total]`, `ensures`) matching `specs/Lib.antt` and `verify/src/Broker.antt`.
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+
+use crate::protocol::{self, ConnectOpts};
+use crate::sublist::{self, Sublist};
+use crate::types::{Client, ClientSubs, Delivery, OutBuf, Sub};
+
+const STAGE_FLUSH_BYTES: usize = 65536;
+const STAGE_DIRECT_BYTES: usize = 1024;
+const STAGE_BUF_INIT: usize = 73728;
+const STAGE_MAX_SLOTS: usize = 64;
+
+// ============================================================================
+// Pure Contract-Verified Delivery & Auto-Unsub Rules
+// ============================================================================
+
+/// Pure delivery eligibility predicate (active, echo-suppression, and `max_msgs` cap).
+#[total]
+pub fn can_deliver_logic(
+    active: bool,
+    sub_cid: u64,
+    pub_cid: u64,
+    pub_echo: bool,
+    delivered: u64,
+    max_msgs: Option<u64>,
+) -> bool
+    ensures { result ≡ specs.can_deliver_spec active sub_cid pub_cid pub_echo delivered max_msgs }
+{
+    if !active {
+        return false;
+    }
+    if !pub_echo && sub_cid == pub_cid {
+        return false;
+    }
+    match max_msgs {
+        None => true,
+        Some(k) => delivered < k,
+    }
+}
+
+/// Pure auto-unsub continuation predicate after recording `next_delivered` messages.
+#[total]
+pub fn still_active_after_delivery(next_delivered: u64, max_msgs: Option<u64>) -> bool
+    ensures { result ≡ specs.still_active_after_delivery next_delivered max_msgs }
+{
+    match max_msgs {
+        None => true,
+        Some(k) => next_delivered < k,
+    }
+}
+
+/// Constant-time byte-slice equality for authentication token/credential verification.
+#[total]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+// ============================================================================
+// Broker State & Per-Chunk Multi-Subscriber Coalescing Stage
+// ============================================================================
+
+pub struct BrokerState {
+    pub sl: Box<Sublist>,
+    pub clients_by_cid: HashMap<u64, Arc<Client>>,
+}
+
+pub struct Broker {
+    pub info_prefix: String,
+    pub max_payload: usize,
+    /// `0` = none, `1` = token, `2` = user+pass
+    pub auth_mode: u8,
+    pub auth_token: String,
+    pub auth_user: String,
+    pub auth_pass: String,
+    pub state: RwLock<BrokerState>,
+    pub next_cid: AtomicU64,
+    pub rng_state: AtomicU64,
+    pub in_msgs: AtomicI64,
+    pub out_msgs: AtomicI64,
+    pub in_bytes: AtomicI64,
+    pub out_bytes: AtomicI64,
+    pub total_conns: AtomicI64,
+    pub active_conns: AtomicI64,
+    pub active_subs: AtomicI64,
+}
+
+/// Per-chunk multi-subscriber coalescing stage. Valid strictly inside a single `RwLock` read batch.
+pub struct PubStage {
+    pub obs: Vec<Arc<OutBuf>>,
+    pub bufs: Vec<Vec<u8>>,
+    pub chunk_hint: usize,
+    pub last_subj: String,
+    pub last_bkt: Option<usize>,
+    pub wild_matches: Vec<Arc<Sub>>,
+    pub next_slot: usize,
+}
+
+pub fn new_stage() -> PubStage {
+    PubStage {
+        obs: Vec::new(),
+        bufs: Vec::new(),
+        chunk_hint: 0,
+        last_subj: String::new(),
+        last_bkt: None,
+        wild_matches: Vec::new(),
+        next_slot: 0,
+    }
+}
+
+pub fn new_stage_hint(chunk_bytes: usize) -> PubStage {
+    PubStage {
+        obs: Vec::new(),
+        bufs: Vec::new(),
+        chunk_hint: chunk_bytes,
+        last_subj: String::new(),
+        last_bkt: None,
+        wild_matches: Vec::new(),
+        next_slot: 0,
+    }
+}
+
+pub fn invalidate_cache(st: &mut PubStage) {
+    st.last_subj.clear();
+    st.last_bkt = None;
+    st.wild_matches.clear();
+}
+
+pub fn push_touched_unique(touched: &mut Vec<Arc<OutBuf>>, ob: &Arc<OutBuf>) {
+    let n = touched.len();
+    if n > 0 && OutBuf::same(&touched[n - 1], ob) {
+        return;
+    }
+    for existing in touched.iter() {
+        if OutBuf::same(existing, ob) {
+            return;
+        }
+    }
+    touched.push(Arc::clone(ob));
+}
+
+#[unconfined]
+pub fn flush_stage(st: &mut PubStage, touched: &mut Vec<Arc<OutBuf>>) {
+    invalidate_cache(st);
+    let n = st.obs.len();
+    if n == 0 {
+        return;
+    }
+    let hint = st.chunk_hint;
+    for i in 0..n {
+        if !st.bufs[i].is_empty() {
+            let ob = &st.obs[i];
+            let ok = ob.append(&st.bufs[i]);
+            st.bufs[i].clear();
+            if ok {
+                push_touched_unique(touched, ob);
+            }
+        }
+    }
+    *st = new_stage_hint(hint);
+}
+
+#[unconfined]
+fn stage_append2(
+    st: &mut PubStage,
+    ob: &Arc<OutBuf>,
+    max_pending: usize,
+    force_direct: bool,
+    a: &[u8],
+    b: &[u8],
+    touched: &mut Vec<Arc<OutBuf>>,
+) -> bool {
+    let n = st.obs.len();
+    let mut idx: Option<usize> = None;
+
+    if n > 0 && st.next_slot < n && OutBuf::same(&st.obs[st.next_slot], ob) {
+        idx = Some(st.next_slot);
+    } else {
+        for i in 0..n {
+            if OutBuf::same(&st.obs[i], ob) {
+                idx = Some(i);
+                break;
+            }
+        }
+        if idx.is_none() {
+            if force_direct || b.len() >= STAGE_DIRECT_BYTES || n >= STAGE_MAX_SLOTS {
+                let ok = ob.append2(a, b);
+                if ok {
+                    push_touched_unique(touched, ob);
+                }
+                return ok;
+            }
+            let new_idx = n;
+            st.obs.push(Arc::clone(ob));
+            let cap_max = if n == 0 { STAGE_BUF_INIT } else { 16384 };
+            let mut init_cap = if st.chunk_hint > 0 { st.chunk_hint + 256 } else { cap_max };
+            if init_cap < 2048 {
+                init_cap = 2048;
+            }
+            if init_cap > cap_max {
+                init_cap = cap_max;
+            }
+            st.bufs.push(Vec::with_capacity(init_cap));
+            idx = Some(new_idx);
+        }
+    }
+
+    let slot = idx.unwrap();
+    st.next_slot = if slot + 1 < st.obs.len() { slot + 1 } else { 0 };
+    let sb = &mut st.bufs[slot];
+    let add_bytes = a.len() + b.len();
+    let cur_pending_i = ob.pending_if_open();
+    if cur_pending_i < 0 {
+        return false;
+    }
+    let cur_pending = cur_pending_i as usize;
+    let near_or_over_pending = max_pending > 0
+        && (cur_pending >= max_pending / 2 || cur_pending + sb.len() + add_bytes > max_pending);
+
+    if force_direct || b.len() >= STAGE_DIRECT_BYTES || near_or_over_pending {
+        if !sb.is_empty() {
+            let ok_prev = ob.append(sb);
+            sb.clear();
+            if !ok_prev {
+                return false;
+            }
+        }
+        let ok = ob.append2(a, b);
+        if ok {
+            push_touched_unique(touched, ob);
+        }
+        return ok;
+    }
+
+    sb.extend_from_slice(a);
+    sb.extend_from_slice(b);
+    if sb.len() >= STAGE_FLUSH_BYTES {
+        let ok = ob.append(sb);
+        sb.clear();
+        if !ok {
+            return false;
+        }
+        push_touched_unique(touched, ob);
+    }
+    true
+}
+
+fn fast_rand_index(rng: &AtomicU64, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut x = rng.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as usize) % len
+}
+
+fn server_id_hex(port: u16) -> String {
+    let mut id = String::from("RATTLE");
+    let hex = b"0123456789ABCDEF";
+    let mut seed: u64 = 0x5241_5454_4C45_0000 ^ (port as u64);
+    for _ in 0..12 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        id.push(hex[((seed >> 60) & 0xF) as usize] as char);
+    }
+    id
+}
+
+pub fn new_broker(
+    host: &str,
+    port: u16,
+    max_payload: usize,
+    auth_token: String,
+    auth_user: String,
+    auth_pass: String,
+) -> Arc<Broker> {
+    let auth_mode: u8 = if !auth_token.is_empty() {
+        1
+    } else if !auth_user.is_empty() {
+        2
+    } else {
+        0
+    };
+    let sid = server_id_hex(port);
+    Arc::new(Broker {
+        info_prefix: protocol::info_prefix(
+            &sid,
+            "rattle-nats",
+            host,
+            port,
+            max_payload,
+            auth_mode != 0,
+        ),
+        max_payload,
+        auth_mode,
+        auth_token,
+        auth_user,
+        auth_pass,
+        state: RwLock::new(BrokerState {
+            sl: Box::new(sublist::new_sublist()),
+            clients_by_cid: HashMap::new(),
+        }),
+        next_cid: AtomicU64::new(0),
+        rng_state: AtomicU64::new(0x1234_5678_9ABC_DEF1),
+        in_msgs: AtomicI64::new(0),
+        out_msgs: AtomicI64::new(0),
+        in_bytes: AtomicI64::new(0),
+        out_bytes: AtomicI64::new(0),
+        total_conns: AtomicI64::new(0),
+        active_conns: AtomicI64::new(0),
+        active_subs: AtomicI64::new(0),
+    })
+}
+
+fn is_sub_eligible_rlocked(sub: &Arc<Sub>, pub_cli: &Arc<Client>, pub_flags: u64) -> bool {
+    let active = sub.active.load(Ordering::Relaxed) != 0;
+    let pub_echo = protocol::has_flag(pub_flags, protocol::FLAG_ECHO);
+    let max_raw = sub.max_msgs.load(Ordering::Relaxed);
+    let max_opt = if max_raw >= 0 { Some(max_raw as u64) } else { None };
+    let delivered = sub.delivered.load(Ordering::Relaxed).max(0) as u64;
+    if !can_deliver_logic(active, sub.client_id, pub_cli.cid, pub_echo, delivered, max_opt) {
+        return false;
+    }
+    sub.out.is_valid() && !sub.out.is_closed()
+}
+
+#[unconfined]
+fn deliver_sub_rlocked(
+    sub: &Arc<Sub>,
+    pub_cli: &Arc<Client>,
+    pub_flags: u64,
+    subject: &str,
+    reply: &str,
+    hdr_len: usize,
+    fast_tail: &[u8],
+    payload_and_crlf: &[u8],
+    payload_bytes: usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+    st: &mut PubStage,
+) -> bool {
+    if sub.active.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if !protocol::has_flag(pub_flags, protocol::FLAG_ECHO) && sub.client_id == pub_cli.cid {
+        return false;
+    }
+
+    let max_msgs = sub.max_msgs.load(Ordering::Relaxed);
+    let mut reserved: i64 = 0;
+    if max_msgs >= 0 {
+        reserved = sub.delivered.fetch_add(1, Ordering::AcqRel) + 1;
+        if reserved > max_msgs {
+            let _ = sub.delivered.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+    }
+
+    let max_p = sub.delivery.max_pending;
+    let force_direct = (max_msgs >= 0)
+        || (!reply.is_empty() && protocol::has_flag(pub_flags, protocol::FLAG_NO_RESPONDERS));
+
+    let enqueued: bool;
+    let mut sent_payload_bytes = payload_bytes;
+
+    if hdr_len == 0 {
+        if !fast_tail.is_empty() && !sub.prefix.is_empty() {
+            enqueued = stage_append2(
+                st,
+                &sub.out,
+                max_p,
+                force_direct,
+                sub.prefix.as_bytes(),
+                fast_tail,
+                touched,
+            );
+        } else {
+            let hdr = protocol::msg_header(subject, &sub.sid, reply, payload_bytes);
+            enqueued = stage_append2(
+                st,
+                &sub.out,
+                max_p,
+                force_direct,
+                hdr.as_bytes(),
+                payload_and_crlf,
+                touched,
+            );
+        }
+    } else if protocol::has_flag(
+        sub.delivery.flags.load(Ordering::Relaxed) as u64,
+        protocol::FLAG_HEADERS,
+    ) {
+        let hdr = protocol::hmsg_header(subject, &sub.sid, reply, hdr_len, payload_bytes);
+        enqueued = stage_append2(
+            st,
+            &sub.out,
+            max_p,
+            force_direct,
+            hdr.as_bytes(),
+            payload_and_crlf,
+            touched,
+        );
+    } else {
+        let body_len = payload_bytes - hdr_len;
+        sent_payload_bytes = body_len;
+        let body_crlf = &payload_and_crlf[hdr_len..];
+        let hdr = protocol::msg_header(subject, &sub.sid, reply, body_len);
+        enqueued = stage_append2(
+            st,
+            &sub.out,
+            max_p,
+            force_direct,
+            hdr.as_bytes(),
+            body_crlf,
+            touched,
+        );
+    }
+
+    if !enqueued {
+        if max_msgs >= 0 {
+            let _ = sub.delivered.fetch_sub(1, Ordering::AcqRel);
+        }
+        return false;
+    }
+
+    if max_msgs >= 0 {
+        if !still_active_after_delivery(reserved as u64, Some(max_msgs as u64)) {
+            exhausted.push(Arc::clone(sub));
+        }
+    } else {
+        let _ = sub.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = sub.delivery.out_msgs.fetch_add(1, Ordering::Relaxed);
+    let _ = sub.delivery.out_bytes.fetch_add(sent_payload_bytes as i64, Ordering::Relaxed);
+    true
+}
+
+#[unconfined]
+fn send_no_responders_rlocked(
+    state: &RwLockReadGuard<'_, BrokerState>,
+    pub_cli: &Arc<Client>,
+    subject: &str,
+    reply: &str,
+    touched: &mut Vec<Arc<OutBuf>>,
+    st: &mut PubStage,
+) {
+    if pub_cli.out.is_closed() {
+        return;
+    }
+    for sub in state.sl.match_all(reply) {
+        if sub.active.load(Ordering::Relaxed) != 0
+            && sub.client_id == pub_cli.cid
+            && sub.queue.is_empty()
+        {
+            let frame = protocol::no_responders_frame(reply, &sub.sid, subject);
+            let _ = stage_append2(
+                st,
+                &pub_cli.out,
+                pub_cli.delivery.max_pending,
+                true,
+                frame.as_bytes(),
+                b"",
+                touched,
+            );
+            let _ = pub_cli.delivery.out_msgs.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+#[unconfined]
+fn deliver_wild_queue_groups(
+    rng: &AtomicU64,
+    q_subs: &[Arc<Sub>],
+    pub_cli: &Arc<Client>,
+    pub_flags: u64,
+    subject: &str,
+    reply: &str,
+    hdr_len: usize,
+    fast_tail: &[u8],
+    payload_and_crlf: &[u8],
+    payload_bytes: usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+    st: &mut PubStage,
+) -> usize {
+    let qn = q_subs.len();
+    if qn == 0 {
+        return 0;
+    }
+    let mut delivered = 0usize;
+    let mut handled: Vec<String> = Vec::new();
+    for i in 0..qn {
+        let gname = &q_subs[i].queue;
+        let mut seen = false;
+        for h in &handled {
+            if h == gname {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            continue;
+        }
+        handled.push(gname.clone());
+
+        let mut group: Vec<Arc<Sub>> = Vec::new();
+        for j in i..qn {
+            if &q_subs[j].queue == gname {
+                group.push(Arc::clone(&q_subs[j]));
+            }
+        }
+        let glen = group.len();
+        let start = fast_rand_index(rng, glen);
+        for k in 0..glen {
+            let sub = &group[(start + k) % glen];
+            if deliver_sub_rlocked(
+                sub,
+                pub_cli,
+                pub_flags,
+                subject,
+                reply,
+                hdr_len,
+                fast_tail,
+                payload_and_crlf,
+                payload_bytes,
+                touched,
+                exhausted,
+                st,
+            ) {
+                delivered += 1;
+                break;
+            }
+        }
+    }
+    delivered
+}
+
+pub fn info_for_client(b: &Arc<Broker>, cid: u64, connect_info: bool) -> String {
+    protocol::info_line(&b.info_prefix, cid, connect_info)
+}
+
+pub fn check_auth(b: &Arc<Broker>, opts: &ConnectOpts) -> bool {
+    if b.auth_mode == 0 {
+        return true;
+    }
+    if b.auth_mode == 1 {
+        return constant_time_eq(opts.auth_token.as_bytes(), b.auth_token.as_bytes());
+    }
+    constant_time_eq(opts.user.as_bytes(), b.auth_user.as_bytes())
+        && constant_time_eq(opts.pass.as_bytes(), b.auth_pass.as_bytes())
+}
+
+#[unconfined]
+pub fn register_client(b: &Arc<Broker>, stream: TcpStream, max_pending: usize) -> Arc<Client> {
+    let ob = OutBuf::new(stream, max_pending);
+    let cid = b.next_cid.fetch_add(1, Ordering::AcqRel) + 1;
+    let authed = b.auth_mode == 0;
+    let init_flags = protocol::pack_flags(true, false, false, true, true, authed);
+    let cli = Arc::new(Client {
+        cid,
+        out: ob,
+        delivery: Arc::new(Delivery {
+            max_pending,
+            flags: AtomicI64::new(init_flags as i64),
+            out_msgs: AtomicI64::new(0),
+            out_bytes: AtomicI64::new(0),
+        }),
+        in_msgs: AtomicI64::new(0),
+        in_bytes: AtomicI64::new(0),
+        subs: Mutex::new(ClientSubs {
+            subs: Vec::new(),
+            by_sid: HashMap::new(),
+        }),
+    });
+    {
+        let mut state = b.state.write().unwrap();
+        state.clients_by_cid.insert(cid, Arc::clone(&cli));
+    }
+    let _ = b.total_conns.fetch_add(1, Ordering::Relaxed);
+    let _ = b.active_conns.fetch_add(1, Ordering::Relaxed);
+    cli
+}
+
+pub fn set_client_flags(cli: &Arc<Client>, flags: u64) {
+    cli.delivery.flags.store(flags as i64, Ordering::Release);
+}
+
+pub fn subscribe(b: &Arc<Broker>, cli: &Arc<Client>, subject: &str, queue: &str, sid: &str) {
+    let prefix = if protocol::has_wildcard(subject.as_bytes()) {
+        String::new()
+    } else {
+        let mut header = String::with_capacity(subject.len() + sid.len() + 6);
+        header.push_str("MSG ");
+        header.push_str(subject);
+        header.push(' ');
+        header.push_str(sid);
+        header.push(' ');
+        header
+    };
+
+    let mut state = b.state.write().unwrap();
+    let mut subs = cli.subs.lock().unwrap();
+    if subs.by_sid.contains_key(sid) {
+        return;
+    }
+    let sub = Arc::new(Sub {
+        client: Arc::downgrade(cli),
+        client_id: cli.cid,
+        delivery: Arc::clone(&cli.delivery),
+        out: Arc::clone(&cli.out),
+        sid: sid.to_string(),
+        subject: subject.to_string(),
+        queue: queue.to_string(),
+        prefix,
+        delivered: AtomicI64::new(0),
+        max_msgs: AtomicI64::new(-1),
+        active: AtomicI64::new(1),
+    });
+    subs.by_sid.insert(sid.to_string(), Arc::clone(&sub));
+    subs.subs.push(Arc::clone(&sub));
+    state.sl.insert(sub);
+    let _ = b.active_subs.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn unsubscribe(b: &Arc<Broker>, cli: &Arc<Client>, sid: &str, max_msgs: usize) {
+    let mut state = b.state.write().unwrap();
+    let mut subs = cli.subs.lock().unwrap();
+    if let Some(sub) = subs.by_sid.get(sid).cloned() {
+        if max_msgs > 0 {
+            let max_i = max_msgs as i64;
+            sub.max_msgs.store(max_i, Ordering::Release);
+            if sub.delivered.load(Ordering::Acquire) < max_i {
+                return;
+            }
+        }
+        sub.active.store(0, Ordering::Release);
+        state.sl.remove(&sub);
+        let _ = b.active_subs.fetch_sub(1, Ordering::Relaxed);
+        subs.by_sid.remove(&sub.sid);
+        let mut idx = 0;
+        while idx < subs.subs.len() {
+            if Arc::ptr_eq(&subs.subs[idx], &sub) {
+                subs.subs.swap_remove(idx);
+                break;
+            }
+            idx += 1;
+        }
+    }
+}
+
+pub fn cleanup_exhausted(b: &Arc<Broker>, exhausted: &mut Vec<Arc<Sub>>) {
+    if exhausted.is_empty() {
+        return;
+    }
+    {
+        let mut state = b.state.write().unwrap();
+        for sub in exhausted.iter() {
+            let max_msgs = sub.max_msgs.load(Ordering::Relaxed);
+            if sub.active.load(Ordering::Relaxed) != 0
+                && max_msgs >= 0
+                && sub.delivered.load(Ordering::Acquire) >= max_msgs
+            {
+                if let Some(cli) = sub.client.upgrade() {
+                    let mut subs = cli.subs.lock().unwrap();
+                    sub.active.store(0, Ordering::Release);
+                    state.sl.remove(sub);
+                    let _ = b.active_subs.fetch_sub(1, Ordering::Relaxed);
+                    subs.by_sid.remove(&sub.sid);
+                    let mut idx = 0;
+                    while idx < subs.subs.len() {
+                        if Arc::ptr_eq(&subs.subs[idx], sub) {
+                            subs.subs.swap_remove(idx);
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    exhausted.clear();
+}
+
+#[unconfined]
+pub fn remove_client(b: &Arc<Broker>, cli: &Arc<Client>) {
+    remove_client_by_cid(b, cli.cid);
+}
+
+#[unconfined]
+pub fn remove_client_by_cid(b: &Arc<Broker>, cid: u64) {
+    let ob_opt: Option<Arc<OutBuf>> = {
+        let mut state = b.state.write().unwrap();
+        if let Some(cli) = state.clients_by_cid.remove(&cid) {
+            {
+                let subs = cli.subs.lock().unwrap();
+                for sub in &subs.subs {
+                    if sub.active.load(Ordering::Relaxed) != 0 {
+                        sub.active.store(0, Ordering::Release);
+                        state.sl.remove(sub);
+                        let _ = b.active_subs.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Some(Arc::clone(&cli.out))
+        } else {
+            None
+        }
+    };
+
+    if let Some(ob) = ob_opt {
+        ob.close();
+        let _ = b.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Fast publish path executed while holding the broker state read lock.
+#[unconfined]
+pub fn publish_rlocked(
+    b: &Arc<Broker>,
+    state: &RwLockReadGuard<'_, BrokerState>,
+    pub_cli: &Arc<Client>,
+    pub_flags: u64,
+    subject: &str,
+    reply: &str,
+    hdr_len: usize,
+    fast_tail: &[u8],
+    payload_and_crlf: &[u8],
+    payload_bytes: usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+    st: &mut PubStage,
+) -> usize {
+    let mut delivered = 0usize;
+
+    if !state.sl.has_wildcards() {
+        let bkt_idx = if st.last_subj != subject {
+            let idx = state.sl.bucket_index(subject);
+            st.last_subj.clear();
+            st.last_subj.push_str(subject);
+            st.last_bkt = idx;
+            idx
+        } else {
+            st.last_bkt
+        };
+
+        if let Some(bi) = bkt_idx {
+            let bkt = &state.sl.buckets[bi];
+            for sub in &bkt.normal {
+                if deliver_sub_rlocked(
+                    sub,
+                    pub_cli,
+                    pub_flags,
+                    subject,
+                    reply,
+                    hdr_len,
+                    fast_tail,
+                    payload_and_crlf,
+                    payload_bytes,
+                    touched,
+                    exhausted,
+                    st,
+                ) {
+                    delivered += 1;
+                }
+            }
+            for qv in &bkt.qvecs {
+                let glen = qv.len();
+                if glen == 0 {
+                    continue;
+                }
+                let start = fast_rand_index(&b.rng_state, glen);
+                for k in 0..glen {
+                    let sub = &qv[(start + k) % glen];
+                    if deliver_sub_rlocked(
+                        sub,
+                        pub_cli,
+                        pub_flags,
+                        subject,
+                        reply,
+                        hdr_len,
+                        fast_tail,
+                        payload_and_crlf,
+                        payload_bytes,
+                        touched,
+                        exhausted,
+                        st,
+                    ) {
+                        delivered += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        if st.last_subj != subject {
+            st.wild_matches = state.sl.match_all(subject);
+            st.last_subj.clear();
+            st.last_subj.push_str(subject);
+        }
+        let matches_snapshot = st.wild_matches.clone();
+        let mut has_queue = false;
+        for sub in &matches_snapshot {
+            if sub.queue.is_empty() {
+                if deliver_sub_rlocked(
+                    sub,
+                    pub_cli,
+                    pub_flags,
+                    subject,
+                    reply,
+                    hdr_len,
+                    fast_tail,
+                    payload_and_crlf,
+                    payload_bytes,
+                    touched,
+                    exhausted,
+                    st,
+                ) {
+                    delivered += 1;
+                }
+            } else {
+                has_queue = true;
+            }
+        }
+        if has_queue {
+            let mut q_subs: Vec<Arc<Sub>> = Vec::new();
+            for sub in &matches_snapshot {
+                if !sub.queue.is_empty() && is_sub_eligible_rlocked(sub, pub_cli, pub_flags) {
+                    q_subs.push(Arc::clone(sub));
+                }
+            }
+            delivered += deliver_wild_queue_groups(
+                &b.rng_state,
+                &q_subs,
+                pub_cli,
+                pub_flags,
+                subject,
+                reply,
+                hdr_len,
+                fast_tail,
+                payload_and_crlf,
+                payload_bytes,
+                touched,
+                exhausted,
+                st,
+            );
+        }
+    }
+
+    if delivered == 0
+        && !reply.is_empty()
+        && protocol::has_flag(pub_flags, protocol::FLAG_NO_RESPONDERS)
+        && protocol::has_flag(pub_flags, protocol::FLAG_HEADERS)
+    {
+        send_no_responders_rlocked(state, pub_cli, subject, reply, touched, st);
+    }
+
+    delivered
+}
+
+pub fn add_stats(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    in_m: usize,
+    out_m: usize,
+    in_b: usize,
+    out_b: usize,
+) {
+    if in_m > 0 {
+        let _ = b.in_msgs.fetch_add(in_m as i64, Ordering::Relaxed);
+        let _ = cli.in_msgs.fetch_add(in_m as i64, Ordering::Relaxed);
+    }
+    if out_m > 0 {
+        let _ = b.out_msgs.fetch_add(out_m as i64, Ordering::Relaxed);
+    }
+    if in_b > 0 {
+        let _ = b.in_bytes.fetch_add(in_b as i64, Ordering::Relaxed);
+        let _ = cli.in_bytes.fetch_add(in_b as i64, Ordering::Relaxed);
+    }
+    if out_b > 0 {
+        let _ = b.out_bytes.fetch_add(out_b as i64, Ordering::Relaxed);
+    }
+}

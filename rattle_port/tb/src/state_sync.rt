@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+//! Bounded-memory LIFO DFS checkpoint state transfer (`ReplicaStatus::Recovering`)
+//! and incremental metadata loader ported from `apps/keel_tb/state_sync.keel`.
+
+use crate::storage::{
+    DiskStorage, SuperBlockData, DIR_ENTRY_SIZE, GRID_BLOCK_HEADER_SIZE, ZONE_GRID_OFF,
+};
+
+pub const KIND_LEAF: u8 = 0;
+pub const KIND_MANIFEST: u8 = 1;
+pub const KIND_DIR_CHAIN: u8 = 2;
+pub const KIND_DIR_PAGE: u8 = 3;
+pub const KIND_NEXT_CHAIN: u8 = 4;
+pub const KIND_LSM_MAP_DESC: u8 = 5;
+pub const KIND_LSM_IDX_DESC: u8 = 6;
+pub const KIND_FENCE_L2: u8 = 7;
+pub const KIND_FENCE_L1: u8 = 8;
+pub const KIND_BLOOM_DIR: u8 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncMetaStage {
+    FreeList,
+    ExpHeap,
+    AcctDir,
+    TxDir,
+    EvDir,
+    Lsm1,
+    Lsm2,
+    Lsm3,
+    Done,
+}
+
+#[total]
+pub fn next_meta_stage(s: SyncMetaStage) -> SyncMetaStage {
+    match s {
+        SyncMetaStage::FreeList => SyncMetaStage::ExpHeap,
+        SyncMetaStage::ExpHeap => SyncMetaStage::AcctDir,
+        SyncMetaStage::AcctDir => SyncMetaStage::TxDir,
+        SyncMetaStage::TxDir => SyncMetaStage::EvDir,
+        SyncMetaStage::EvDir => SyncMetaStage::Lsm1,
+        SyncMetaStage::Lsm1 => SyncMetaStage::Lsm2,
+        SyncMetaStage::Lsm2 => SyncMetaStage::Lsm3,
+        SyncMetaStage::Lsm3 | SyncMetaStage::Done => SyncMetaStage::Done,
+    }
+}
+
+pub struct SyncState {
+    pub active: bool,
+    pub auth_view: u32,
+    pub auth_ckpt_op: i64,
+    pub auth_ckpt_id: u128,
+    pub target_sb: SuperBlockData,
+    pub sb_cand: SuperBlockData,
+    pub sb_mask: u64,
+    pub donor_replica: i32,
+    pub donor_mask: u64,
+    pub next_unsent: usize,
+    pub last_progress_ns: i64,
+    pub retry_rr: usize,
+    pub q_off: Vec<u64>,
+    pub q_clo: Vec<u64>,
+    pub q_chi: Vec<u64>,
+    pub q_kind: Vec<u8>,
+    pub q_done: Vec<u8>,
+    pub q_sent_ns: Vec<i64>,
+    pub remaining: usize,
+    pub cursor: usize,
+    pub inflight: usize,
+    pub inflight_idxs: Vec<usize>,
+    /// Bounded-memory LIFO interior node stack (`grid_blocks_missing.zig:104-109`)
+    pub int_off: Vec<u64>,
+    pub int_clo: Vec<u64>,
+    pub int_chi: Vec<u64>,
+    pub int_kind: Vec<u8>,
+    pub wal_clear_cursor: usize,
+    pub meta_stage: SyncMetaStage,
+    pub meta_off: u64,
+    pub meta_clo: u64,
+    pub meta_chi: u64,
+    pub meta_first: bool,
+}
+
+impl SyncState {
+    pub fn new(sb: SuperBlockData, now_mono: i64) -> Self {
+        Self {
+            active: false,
+            auth_view: 0,
+            auth_ckpt_op: -1,
+            auth_ckpt_id: 0,
+            target_sb: sb.clone(),
+            sb_cand: sb,
+            sb_mask: 0,
+            donor_replica: -1,
+            donor_mask: 0,
+            next_unsent: 0,
+            last_progress_ns: now_mono,
+            retry_rr: 0,
+            q_off: Vec::new(),
+            q_clo: Vec::new(),
+            q_chi: Vec::new(),
+            q_kind: Vec::new(),
+            q_done: Vec::new(),
+            q_sent_ns: Vec::new(),
+            remaining: 0,
+            cursor: 0,
+            inflight: 0,
+            inflight_idxs: Vec::new(),
+            int_off: Vec::new(),
+            int_clo: Vec::new(),
+            int_chi: Vec::new(),
+            int_kind: Vec::new(),
+            wal_clear_cursor: 0,
+            meta_stage: SyncMetaStage::Done,
+            meta_off: 0,
+            meta_clo: 0,
+            meta_chi: 0,
+            meta_first: true,
+        }
+    }
+
+    pub fn clear_queues(&mut self) {
+        self.q_off.clear();
+        self.q_clo.clear();
+        self.q_chi.clear();
+        self.q_kind.clear();
+        self.q_done.clear();
+        self.q_sent_ns.clear();
+        self.int_off.clear();
+        self.int_clo.clear();
+        self.int_chi.clear();
+        self.int_kind.clear();
+        self.inflight_idxs.clear();
+        self.remaining = 0;
+        self.cursor = 0;
+        self.next_unsent = 0;
+        self.inflight = 0;
+    }
+
+    pub fn enqueue_block(&mut self, disk_off: u64, clo: u64, chi: u64, kind: u8) {
+        if disk_off < ZONE_GRID_OFF {
+            return;
+        }
+        if kind != KIND_LEAF {
+            self.int_off.push(disk_off);
+            self.int_clo.push(clo);
+            self.int_chi.push(chi);
+            self.int_kind.push(kind);
+            self.remaining += 1;
+            return;
+        }
+        self.q_off.push(disk_off);
+        self.q_clo.push(clo);
+        self.q_chi.push(chi);
+        self.q_kind.push(kind);
+        self.q_done.push(0);
+        self.q_sent_ns.push(0);
+        self.remaining += 1;
+    }
+
+    pub fn compact_queue(&mut self) {
+        let total = self.q_off.len();
+        if total < 1024 {
+            return;
+        }
+        let mut w = 0usize;
+        let mut new_next = 0usize;
+        for r in 0..total {
+            if r == self.next_unsent {
+                new_next = w;
+            }
+            if self.q_done[r] != 0 {
+                continue;
+            }
+            if w != r {
+                self.q_off[w] = self.q_off[r];
+                self.q_clo[w] = self.q_clo[r];
+                self.q_chi[w] = self.q_chi[r];
+                self.q_kind[w] = self.q_kind[r];
+                self.q_done[w] = 0;
+                self.q_sent_ns[w] = self.q_sent_ns[r];
+                for j in 0..self.inflight_idxs.len() {
+                    if self.inflight_idxs[j] == r {
+                        self.inflight_idxs[j] = w;
+                    }
+                }
+            }
+            w += 1;
+        }
+        if self.next_unsent >= total {
+            new_next = w;
+        }
+        self.q_off.truncate(w);
+        self.q_clo.truncate(w);
+        self.q_chi.truncate(w);
+        self.q_kind.truncate(w);
+        self.q_done.truncate(w);
+        self.q_sent_ns.truncate(w);
+        self.next_unsent = new_next;
+    }
+
+    pub fn refill_from_interior(&mut self) {
+        while (self.q_off.len() - self.next_unsent) < 256 && !self.int_off.is_empty() {
+            let off = self.int_off.pop().unwrap();
+            let clo = self.int_clo.pop().unwrap();
+            let chi = self.int_chi.pop().unwrap();
+            let kind = self.int_kind.pop().unwrap();
+            self.q_off.push(off);
+            self.q_clo.push(clo);
+            self.q_chi.push(chi);
+            self.q_kind.push(kind);
+            self.q_done.push(0);
+            self.q_sent_ns.push(0);
+        }
+    }
+
+    pub fn expand_children(&mut self, disk: &DiskStorage, cslot: usize, kind: u8) {
+        let b = GRID_BLOCK_HEADER_SIZE;
+        match kind {
+            KIND_MANIFEST => {
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 64), disk.cache.get_u64_le(cslot, b + 72), disk.cache.get_u64_le(cslot, b + 80), KIND_DIR_CHAIN);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 88), disk.cache.get_u64_le(cslot, b + 96), disk.cache.get_u64_le(cslot, b + 104), KIND_DIR_CHAIN);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 112), disk.cache.get_u64_le(cslot, b + 120), disk.cache.get_u64_le(cslot, b + 128), KIND_DIR_CHAIN);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 136), disk.cache.get_u64_le(cslot, b + 144), disk.cache.get_u64_le(cslot, b + 152), KIND_LEAF);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 168), disk.cache.get_u64_le(cslot, b + 176), disk.cache.get_u64_le(cslot, b + 184), KIND_LEAF);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 200), disk.cache.get_u64_le(cslot, b + 208), disk.cache.get_u64_le(cslot, b + 216), KIND_LEAF);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 224), disk.cache.get_u64_le(cslot, b + 232), disk.cache.get_u64_le(cslot, b + 240), KIND_NEXT_CHAIN);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 248), disk.cache.get_u64_le(cslot, b + 256), disk.cache.get_u64_le(cslot, b + 264), KIND_LSM_MAP_DESC);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 272), disk.cache.get_u64_le(cslot, b + 280), disk.cache.get_u64_le(cslot, b + 288), KIND_LSM_IDX_DESC);
+                self.enqueue_block(disk.cache.get_u64_le(cslot, b + 296), disk.cache.get_u64_le(cslot, b + 304), disk.cache.get_u64_le(cslot, b + 312), KIND_LSM_IDX_DESC);
+                if self.target_sb.free_list_offset > 0 {
+                    self.enqueue_block(
+                        self.target_sb.free_list_offset,
+                        self.target_sb.free_list_csum_lo,
+                        self.target_sb.free_list_csum_hi,
+                        KIND_NEXT_CHAIN,
+                    );
+                }
+            }
+            KIND_DIR_CHAIN => {
+                let cnt = disk.cache.get_u64_le(cslot, b + 8) as usize;
+                let toff = disk.cache.get_u64_le(cslot, b + 16);
+                if toff > 0 {
+                    self.enqueue_block(toff, disk.cache.get_u64_le(cslot, b + 24), disk.cache.get_u64_le(cslot, b + 32), KIND_DIR_PAGE);
+                }
+                let noff = disk.cache.get_u64_le(cslot, b + 48);
+                if noff > 0 {
+                    self.enqueue_block(noff, disk.cache.get_u64_le(cslot, b + 56), disk.cache.get_u64_le(cslot, b + 64), KIND_DIR_CHAIN);
+                }
+                for i in 0..cnt {
+                    let eo = b + 72 + i * 40;
+                    self.enqueue_block(disk.cache.get_u64_le(cslot, eo), disk.cache.get_u64_le(cslot, eo + 8), disk.cache.get_u64_le(cslot, eo + 16), KIND_DIR_PAGE);
+                }
+            }
+            KIND_DIR_PAGE => {
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for j in 0..cnt {
+                    let eo = b + j * DIR_ENTRY_SIZE;
+                    self.enqueue_block(disk.cache.get_u64_le(cslot, eo), disk.cache.get_u64_le(cslot, eo + 8), disk.cache.get_u64_le(cslot, eo + 16), KIND_LEAF);
+                }
+            }
+            KIND_NEXT_CHAIN => {
+                let noff = disk.cache.get_u64_le(cslot, b);
+                if noff > 0 {
+                    self.enqueue_block(noff, disk.cache.get_u64_le(cslot, b + 8), disk.cache.get_u64_le(cslot, b + 16), KIND_NEXT_CHAIN);
+                }
+            }
+            KIND_LSM_MAP_DESC => {
+                let noff = disk.cache.get_u64_le(cslot, b);
+                if noff > 0 {
+                    self.enqueue_block(noff, disk.cache.get_u64_le(cslot, b + 8), disk.cache.get_u64_le(cslot, b + 16), KIND_LSM_MAP_DESC);
+                }
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for r in 0..cnt {
+                    let eo = b + 24 + r * 152;
+                    let ilvl = disk.cache.get_u64_le(cslot, eo + 64);
+                    self.enqueue_block(
+                        disk.cache.get_u64_le(cslot, eo + 72),
+                        disk.cache.get_u64_le(cslot, eo + 80),
+                        disk.cache.get_u64_le(cslot, eo + 88),
+                        if ilvl == 2 { KIND_FENCE_L2 } else { KIND_FENCE_L1 },
+                    );
+                    let boff = disk.cache.get_u64_le(cslot, eo + 104);
+                    let bblks = disk.cache.get_u64_le(cslot, eo + 128);
+                    if boff > 0 {
+                        self.enqueue_block(
+                            boff,
+                            disk.cache.get_u64_le(cslot, eo + 112),
+                            disk.cache.get_u64_le(cslot, eo + 120),
+                            if bblks > 1 { KIND_BLOOM_DIR } else { KIND_LEAF },
+                        );
+                    }
+                }
+            }
+            KIND_LSM_IDX_DESC => {
+                let noff = disk.cache.get_u64_le(cslot, b);
+                if noff > 0 {
+                    self.enqueue_block(noff, disk.cache.get_u64_le(cslot, b + 8), disk.cache.get_u64_le(cslot, b + 16), KIND_LSM_IDX_DESC);
+                }
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for r in 0..cnt {
+                    let eo = b + 24 + r * 120;
+                    let ilvl = disk.cache.get_u64_le(cslot, eo + 64);
+                    self.enqueue_block(
+                        disk.cache.get_u64_le(cslot, eo + 72),
+                        disk.cache.get_u64_le(cslot, eo + 80),
+                        disk.cache.get_u64_le(cslot, eo + 88),
+                        if ilvl == 2 { KIND_FENCE_L2 } else { KIND_FENCE_L1 },
+                    );
+                }
+            }
+            KIND_FENCE_L2 => {
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for j in 0..cnt {
+                    let eo = b + j * 40;
+                    self.enqueue_block(disk.cache.get_u64_le(cslot, eo + 16), disk.cache.get_u64_le(cslot, eo + 24), disk.cache.get_u64_le(cslot, eo + 32), KIND_FENCE_L1);
+                }
+            }
+            KIND_FENCE_L1 => {
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for j in 0..cnt {
+                    let eo = b + j * 40;
+                    self.enqueue_block(disk.cache.get_u64_le(cslot, eo + 16), disk.cache.get_u64_le(cslot, eo + 24), disk.cache.get_u64_le(cslot, eo + 32), KIND_LEAF);
+                }
+            }
+            KIND_BLOOM_DIR => {
+                let cnt = disk.cache.get_u32_le(cslot, 28) as usize;
+                for j in 0..cnt {
+                    let eo = b + j * 24;
+                    self.enqueue_block(disk.cache.get_u64_le(cslot, eo), disk.cache.get_u64_le(cslot, eo + 8), disk.cache.get_u64_le(cslot, eo + 16), KIND_LEAF);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn pick_donor(&mut self, replica_index: usize, replica_count: usize, primary_idx: usize) -> usize {
+        if self.donor_mask != 0 {
+            for k in 0..replica_count {
+                let p = (self.retry_rr + k) % replica_count;
+                if p != replica_index && (self.donor_mask & (1u64 << p)) != 0 {
+                    self.retry_rr = (p + 1) % replica_count;
+                    return p;
+                }
+            }
+        }
+        if self.donor_replica >= 0 && (self.donor_replica as usize) != replica_index {
+            return self.donor_replica as usize;
+        }
+        if primary_idx != replica_index {
+            return primary_idx;
+        }
+        (replica_index + 1) % replica_count
+    }
+}

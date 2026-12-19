@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! Rattle TigerBeetle 0.18.1 Replica — CLI entry point & crate root
+//! ported from `apps/keel_tb/main.keel`.
+//!
+//! Commands:
+//!   tb format [--cluster=<u128>] --replica=<idx> --replica-count=<n> [--development] <path>
+//!   tb start --addresses=<addrs> [--cache-grid=<size>] [--cache-accounts=<size>] [--development] <path>
+//!   tb recover --cluster=<u128> --addresses=<addrs> --replica=<idx> --replica-count=<n> <path>
+//!   tb version [--verbose]
+
+pub mod accounts;
+pub mod clock;
+pub mod lsm;
+pub mod protocol;
+pub mod replica;
+pub mod scrubber;
+pub mod state_machine;
+pub mod state_sync;
+pub mod storage;
+pub mod types;
+pub mod view_change;
+
+use std::env;
+use std::net::TcpListener;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+
+use crate::replica::PeerAddr;
+use crate::types::SyncFence;
+
+fn print_usage() {
+    println!("Usage:");
+    println!("  tb format [--cluster=<u128>] --replica=<index> --replica-count=<n> [--development] <path>");
+    println!("  tb start --addresses=<addrs> [--cache-grid=<size>] [--cache-accounts=<size>] [--development] <path>");
+    println!("  tb recover --cluster=<u128> --addresses=<addrs> --replica=<index> --replica-count=<n> <path>");
+    println!("  tb version [--verbose]");
+}
+
+fn parse_address_item(raw: &str) -> PeerAddr {
+    let s = raw.trim();
+    if s.is_empty() {
+        return PeerAddr {
+            host: "127.0.0.1".to_string(),
+            port: 3001,
+        };
+    }
+    if let Some(col) = s.find(':') {
+        let host = if col > 0 { &s[..col] } else { "127.0.0.1" };
+        let port = s[col + 1..].parse::<u16>().unwrap_or(3001);
+        PeerAddr {
+            host: host.to_string(),
+            port,
+        }
+    } else if let Ok(port) = s.parse::<u16>() {
+        PeerAddr {
+            host: "127.0.0.1".to_string(),
+            port,
+        }
+    } else {
+        PeerAddr {
+            host: s.to_string(),
+            port: 3001,
+        }
+    }
+}
+
+fn parse_addresses(spec: &str) -> Vec<PeerAddr> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_address_item)
+        .collect()
+}
+
+fn parse_byte_size(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if let Some(n) = s.strip_suffix("GiB") {
+        n.parse::<usize>().ok().map(|v| v * 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("MiB") {
+        n.parse::<usize>().ok().map(|v| v * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("KiB") {
+        n.parse::<usize>().ok().map(|v| v * 1024)
+    } else {
+        s.parse::<usize>().ok()
+    }
+}
+
+fn get_flag_val(args: &[String], prefix: &str, fallback: &str) -> String {
+    let eq = format!("{prefix}=");
+    let mut i = 2;
+    while i < args.len() {
+        if let Some(rest) = args[i].strip_prefix(&eq) {
+            return rest.to_string();
+        }
+        if args[i] == prefix && i + 1 < args.len() {
+            return args[i + 1].clone();
+        }
+        i += 1;
+    }
+    fallback.to_string()
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().skip(2).any(|a| a == flag)
+}
+
+fn find_positional_path(args: &[String]) -> String {
+    let mut path = String::new();
+    for a in args.iter().skip(2) {
+        if !a.starts_with('-') {
+            path = a.clone();
+        }
+    }
+    path
+}
+
+fn cmd_version(args: &[String]) {
+    println!("Rattle TigerBeetle version 0.18.1 (VSR + AEGIS-128L + AnTT-verified)");
+    if has_flag(args, "--verbose") {
+        println!("cluster.clients_max={}", types::CLIENTS_MAX);
+        println!("cluster.journal_slot_count={}", types::JOURNAL_SLOT_COUNT);
+        println!("cluster.message_size_max={}", types::MESSAGE_SIZE_MAX);
+        println!("cluster.superblock_copies={}", storage::SUPERBLOCK_COPIES);
+        println!("cluster.block_size={}", storage::GRID_BLOCK_SIZE);
+    }
+}
+
+fn cmd_format(args: &[String]) {
+    let cluster_str = get_flag_val(args, "--cluster", "0");
+    let replica_str = get_flag_val(args, "--replica", "");
+    let count_str = get_flag_val(args, "--replica-count", "");
+    let dev_mode = has_flag(args, "--development");
+    let path = find_positional_path(args);
+
+    if replica_str.is_empty() || count_str.is_empty() || path.is_empty() {
+        eprintln!("error: format requires --replica=<idx> --replica-count=<n> <path>");
+        std::process::exit(1);
+    }
+    let cluster = cluster_str.parse::<u128>().unwrap_or_else(|_| {
+        eprintln!("error: invalid --cluster value: {cluster_str}");
+        std::process::exit(1);
+    });
+    let r_idx = replica_str.parse::<u8>().unwrap_or(u8::MAX);
+    let r_cnt = count_str.parse::<u8>().unwrap_or(0);
+    if r_cnt < 1 || (r_cnt as usize) > types::REPLICAS_MAX || r_idx >= r_cnt {
+        eprintln!("error: invalid replica index/count");
+        std::process::exit(1);
+    }
+    if let Err(e) = storage::format_datafile(
+        &path,
+        cluster,
+        r_idx,
+        r_cnt,
+        !dev_mode,
+        SyncFence::Clean,
+        0,
+    ) {
+        eprintln!("fatal: format failed for {path}: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn cmd_recover(args: &[String]) {
+    let cluster_str = get_flag_val(args, "--cluster", "0");
+    let addr_spec = get_flag_val(args, "--addresses", "");
+    let replica_str = get_flag_val(args, "--replica", "");
+    let count_str = get_flag_val(args, "--replica-count", "");
+    let dev_mode = has_flag(args, "--development");
+    let path = find_positional_path(args);
+
+    let r_idx = replica_str.parse::<u8>().unwrap_or(u8::MAX);
+    let r_cnt = count_str.parse::<u8>().unwrap_or(0);
+    if r_cnt <= 2 {
+        eprintln!("error: --replica-count: 1- or 2- replica clusters don't support 'recover'");
+        std::process::exit(1);
+    }
+    let addrs = parse_addresses(&addr_spec);
+    if addrs.len() != r_cnt as usize || path.is_empty() {
+        eprintln!("error: invalid recover arguments");
+        std::process::exit(1);
+    }
+    let cluster = cluster_str.parse::<u128>().unwrap_or(0);
+    if let Err(e) = storage::format_datafile(
+        &path,
+        cluster,
+        r_idx,
+        r_cnt,
+        !dev_mode,
+        SyncFence::Clean,
+        2,
+    ) {
+        eprintln!("fatal: recover format failed for {path}: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn cmd_start(args: &[String]) {
+    let addr_spec = get_flag_val(args, "--addresses", "");
+    let cache_grid_str = get_flag_val(args, "--cache-grid", "1GiB");
+    let cache_accts_str = get_flag_val(args, "--cache-accounts", "128MiB");
+    let log_debug = has_flag(args, "--log-debug");
+    let path = find_positional_path(args);
+
+    let addrs = parse_addresses(&addr_spec);
+    if addrs.is_empty() || path.is_empty() {
+        eprintln!("error: start requires --addresses=<addrs> <path>");
+        std::process::exit(1);
+    }
+    let cache_grid_bytes = parse_byte_size(&cache_grid_str).unwrap_or(1024 * 1024 * 1024);
+    let cache_accts_bytes = parse_byte_size(&cache_accts_str).unwrap_or(128 * 1024 * 1024);
+
+    let rep = replica::create_replica(
+        &path,
+        addrs.clone(),
+        cache_grid_bytes,
+        cache_accts_bytes,
+        types::MESSAGE_BODY_SIZE_MAX,
+        log_debug,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("fatal: failed to open replica data file {path}: {e}");
+        std::process::exit(1);
+    });
+    if rep.replica_index >= addrs.len() {
+        eprintln!("fatal: replica index out of range for --addresses");
+        std::process::exit(1);
+    }
+    let my_addr = &addrs[rep.replica_index];
+    let bind_addr = format!("{}:{}", my_addr.host, my_addr.port);
+    let listener = TcpListener::bind(&bind_addr).unwrap_or_else(|e| {
+        eprintln!("fatal: failed to bind {bind_addr}: {e}");
+        std::process::exit(1);
+    });
+
+    let bg_rep = Arc::clone(&rep);
+    let _bg = thread::spawn(move || replica::background_loop(bg_rep));
+
+    for conn in listener.incoming() {
+        if let Ok(stream) = conn {
+            let r = Arc::clone(&rep);
+            thread::spawn(move || replica::handle_connection(r, stream));
+        }
+    }
+    rep.stopped.store(true, Ordering::Relaxed);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        std::process::exit(1);
+    }
+    match args[1].as_str() {
+        "-h" | "--help" => print_usage(),
+        "version" => cmd_version(&args),
+        "format" => cmd_format(&args),
+        "recover" => cmd_recover(&args),
+        "start" => cmd_start(&args),
+        other => {
+            eprintln!("error: unknown command: {other}");
+            print_usage();
+            std::process::exit(1);
+        }
+    }
+}

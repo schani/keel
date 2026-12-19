@@ -1,0 +1,467 @@
+//! Charabia-class Unicode text tokenization, diacritic & case folding, script-aware
+//! segmentation (Latin, Greek, Cyrillic, CJK, Kana, Hangul), bounded Damerau-Levenshtein
+//! typo edit distance, UTF-8-safe highlighting (`_formatted`), cropping, and match spans.
+
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub word: String,
+    pub start: usize,
+    pub len: usize,
+    pub pos: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+#[total]
+pub fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+}
+
+#[total]
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+// ============================================================================
+// Script Classification & Diacritic / Ligature Folding
+// ============================================================================
+
+const CAT_SEP: u8 = 0;
+const CAT_COMBINING: u8 = 1;
+const CAT_LATIN: u8 = 2;
+const CAT_GREEK: u8 = 3;
+const CAT_CYRILLIC: u8 = 4;
+const CAT_CJK_UNI: u8 = 5;
+const CAT_HIRAGANA: u8 = 6;
+const CAT_KATAKANA: u8 = 7;
+const CAT_HANGUL: u8 = 8;
+const CAT_OTHER: u8 = 9;
+
+#[total]
+pub fn classify_cp(cp: u32) -> u8 {
+    if cp < 128 {
+        return if is_ascii_word_byte(cp as u8) { CAT_LATIN } else { CAT_SEP };
+    }
+    if cp <= 0x00FF {
+        return if cp >= 0x00C0 && cp != 0x00D7 && cp != 0x00F7 { CAT_LATIN } else { CAT_SEP };
+    }
+    if cp <= 0x024F {
+        return CAT_LATIN;
+    }
+    if (0x0300..=0x036F).contains(&cp) {
+        return CAT_COMBINING;
+    }
+    if (0x0370..=0x03FF).contains(&cp) {
+        return if cp >= 0x0386 && cp != 0x0387 { CAT_GREEK } else { CAT_SEP };
+    }
+    if (0x0400..=0x04FF).contains(&cp) {
+        return CAT_CYRILLIC;
+    }
+    if (0x0530..=0x1DFF).contains(&cp) {
+        return CAT_OTHER;
+    }
+    if (0x1E00..=0x1EFF).contains(&cp) {
+        return CAT_LATIN;
+    }
+    if (0x1F00..=0x1FFF).contains(&cp) {
+        return CAT_GREEK;
+    }
+    if (0x2000..=0x2BFF).contains(&cp) || (0x3000..=0x303F).contains(&cp) {
+        return CAT_SEP;
+    }
+    if (0x3040..=0x309F).contains(&cp) {
+        return CAT_HIRAGANA;
+    }
+    if (0x30A0..=0x30FF).contains(&cp) {
+        return if cp == 0x30FB { CAT_SEP } else { CAT_KATAKANA };
+    }
+    if (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2FFFF).contains(&cp)
+    {
+        return CAT_CJK_UNI;
+    }
+    if (0xAC00..=0xD7AF).contains(&cp) {
+        return CAT_HANGUL;
+    }
+    if (0xFF10..=0xFF19).contains(&cp)
+        || (0xFF21..=0xFF3A).contains(&cp)
+        || (0xFF41..=0xFF5A).contains(&cp)
+    {
+        return CAT_LATIN;
+    }
+    if (0xFF66..=0xFF9F).contains(&cp) {
+        return CAT_KATAKANA;
+    }
+    CAT_SEP
+}
+
+#[total]
+fn push_norm_char(out: &mut String, ch: char) {
+    let cp = ch as u32;
+    if cp < 128 {
+        out.push(ascii_lower_byte(cp as u8) as char);
+        return;
+    }
+    if (0x0300..=0x036F).contains(&cp) {
+        return;
+    }
+    match cp {
+        0x00C0..=0x00C5 | 0x00E0..=0x00E5 => out.push('a'),
+        0x00C6 | 0x00E6 => out.push_str("ae"),
+        0x00C7 | 0x00E7 => out.push('c'),
+        0x00C8..=0x00CB | 0x00E8..=0x00EB => out.push('e'),
+        0x00CC..=0x00CF | 0x00EC..=0x00EF => out.push('i'),
+        0x00D0 | 0x00F0 => out.push('d'),
+        0x00D1 | 0x00F1 => out.push('n'),
+        0x00D2..=0x00D6 | 0x00D8 | 0x00F2..=0x00F6 | 0x00F8 => out.push('o'),
+        0x00D9..=0x00DC | 0x00F9..=0x00FC => out.push('u'),
+        0x00DD | 0x00FD | 0x00FF => out.push('y'),
+        0x00DE | 0x00FE => out.push_str("th"),
+        0x00DF | 0x1E9E => out.push_str("ss"),
+        0x0152 | 0x0153 => out.push_str("oe"),
+        0xFF10..=0xFF19 => out.push(((cp - 0xFEE0) as u8) as char),
+        0xFF21..=0xFF3A => out.push(((cp - 0xFEC0) as u8) as char),
+        0xFF41..=0xFF5A => out.push(((cp - 0xFEE0) as u8) as char),
+        _ => {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+#[total]
+pub fn normalize_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        push_norm_char(&mut out, ch);
+    }
+    out
+}
+
+#[total]
+pub fn ends_with_separator(s: &str) -> bool {
+    match s.chars().next_back() {
+        None => false,
+        Some(ch) => classify_cp(ch as u32) == CAT_SEP,
+    }
+}
+
+// ============================================================================
+// Charabia-Class Tokenizer (Token Spans + Hard-Separator Indexing Mode)
+// ============================================================================
+
+#[total]
+pub fn tokenize(s: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    while i < n {
+        let (byte_start, ch0) = chars[i];
+        let cat0 = classify_cp(ch0 as u32);
+        if cat0 == CAT_SEP || cat0 == CAT_COMBINING {
+            i += 1;
+            continue;
+        }
+        if cat0 == CAT_CJK_UNI {
+            let mut word = String::new();
+            push_norm_char(&mut word, ch0);
+            let blen = ch0.len_utf8();
+            out.push(Token {
+                word,
+                start: byte_start,
+                len: blen,
+                pos,
+            });
+            pos += 1;
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        push_norm_char(&mut word, ch0);
+        let mut byte_end = byte_start + ch0.len_utf8();
+        i += 1;
+        while i < n {
+            let (bi, ci) = chars[i];
+            let cat = classify_cp(ci as u32);
+            if cat == cat0 || cat == CAT_COMBINING {
+                push_norm_char(&mut word, ci);
+                byte_end = bi + ci.len_utf8();
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !word.is_empty() {
+            out.push(Token {
+                word,
+                start: byte_start,
+                len: byte_end - byte_start,
+                pos,
+            });
+            pos += 1;
+        }
+    }
+    out
+}
+
+#[total]
+pub fn tokenize_words(s: &str) -> Vec<String> {
+    tokenize(s).into_iter().map(|t| t.word).collect()
+}
+
+#[total]
+fn is_hard_sep_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '!' | '?' | ';' | '\n' | '\r' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '\u{3002}' | '\u{FF01}' | '\u{FF1F}' | '\u{FF1B}' | '\u{FF0C}' | '\u{3001}'
+    )
+}
+
+/// Indexing tokenizer that emits `""` markers across Charabia hard-separator boundaries
+/// so proximity pairs never bridge across sentences/clauses.
+#[total]
+pub fn tokenize_for_indexing(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut saw_word = false;
+    let mut pending_hard = false;
+
+    while i < n {
+        let ch0 = chars[i];
+        let cat0 = classify_cp(ch0 as u32);
+        if cat0 == CAT_SEP || cat0 == CAT_COMBINING {
+            if saw_word && (is_hard_sep_char(ch0) || (ch0 == ',' && i + 1 < n && chars[i + 1].is_whitespace())) {
+                pending_hard = true;
+            }
+            i += 1;
+            continue;
+        }
+        if pending_hard {
+            out.push(String::new());
+            pending_hard = false;
+        }
+        if cat0 == CAT_CJK_UNI {
+            let mut w = String::new();
+            push_norm_char(&mut w, ch0);
+            out.push(w);
+            saw_word = true;
+            i += 1;
+            continue;
+        }
+        let mut w = String::new();
+        push_norm_char(&mut w, ch0);
+        i += 1;
+        while i < n {
+            let ci = chars[i];
+            let cat = classify_cp(ci as u32);
+            if cat == cat0 || cat == CAT_COMBINING {
+                push_norm_char(&mut w, ci);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !w.is_empty() {
+            out.push(w);
+            saw_word = true;
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Bounded Optimal String Alignment / Damerau-Levenshtein Edit Distance
+// ============================================================================
+
+/// Returns the Damerau-Levenshtein distance between `a` and `b`, capped at `max_dist + 1`.
+#[total]
+pub fn damerau_dist(a: &str, b: &str, max_dist: usize) -> usize
+    ensures { specs.bounded_dist result max_dist }
+{
+    if a == b {
+        return 0;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    let diff = if m >= n { m - n } else { n - m };
+    if diff > max_dist {
+        return max_dist + 1;
+    }
+    if m == 0 {
+        return n.min(max_dist + 1);
+    }
+    if n == 0 {
+        return m.min(max_dist + 1);
+    }
+
+    let cap = max_dist + 1;
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=n {
+            let cost = if ac[i - 1] == bc[j - 1] { 0 } else { 1 };
+            let mut best = (prev1[j] + 1).min(cur[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            cur[j] = best.min(cap);
+            if cur[j] < row_min {
+                row_min = cur[j];
+            }
+        }
+        if row_min > max_dist {
+            return cap;
+        }
+        prev2.copy_from_slice(&prev1);
+        prev1.copy_from_slice(&cur);
+    }
+    prev1[n].min(cap)
+}
+
+#[total]
+pub fn max_typos_for_word(word_len: usize, typo_enabled: bool, one_typo: usize, two_typos: usize) -> usize
+    ensures { result ≤ 2 }
+{
+    if !typo_enabled {
+        return 0;
+    }
+    if word_len >= two_typos {
+        2
+    } else if word_len >= one_typo {
+        1
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// UTF-8-Safe Highlighting, Cropping & Match Positions
+// ============================================================================
+
+#[total]
+pub fn find_match_spans(
+    raw: &str,
+    query_words: &[String],
+    typo_enabled: bool,
+    one_typo: usize,
+    two_typos: usize,
+) -> Vec<MatchSpan> {
+    let toks = tokenize(raw);
+    let mut spans = Vec::new();
+    for tok in toks {
+        let mut matched = false;
+        for (qi, qw) in query_words.iter().enumerate() {
+            let is_last = qi + 1 == query_words.len();
+            if tok.word == *qw || (is_last && tok.word.starts_with(qw.as_str())) {
+                matched = true;
+                break;
+            }
+            let mt = max_typos_for_word(qw.chars().count(), typo_enabled, one_typo, two_typos);
+            if mt > 0 && damerau_dist(qw, &tok.word, mt) <= mt {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            spans.push(MatchSpan {
+                start: tok.start,
+                len: tok.len,
+            });
+        }
+    }
+    spans
+}
+
+#[total]
+pub fn highlight_and_crop(
+    raw: &str,
+    query_words: &[String],
+    do_highlight: bool,
+    pre_tag: &str,
+    post_tag: &str,
+    do_crop: bool,
+    crop_len: usize,
+    crop_marker: &str,
+    typo_enabled: bool,
+    one_typo: usize,
+    two_typos: usize,
+) -> String {
+    let spans = find_match_spans(raw, query_words, typo_enabled, one_typo, two_typos);
+    let mut base = String::from(raw);
+    if do_crop && crop_len > 0 {
+        let toks = tokenize(raw);
+        if toks.len() > crop_len {
+            let start_tok = if let Some(first_sp) = spans.first() {
+                let mut idx = 0usize;
+                for (ti, t) in toks.iter().enumerate() {
+                    if t.start >= first_sp.start {
+                        idx = ti.saturating_sub(crop_len / 2);
+                        break;
+                    }
+                }
+                idx.min(toks.len().saturating_sub(crop_len))
+            } else {
+                0
+            };
+            let end_tok = (start_tok + crop_len).min(toks.len());
+            let bstart = toks[start_tok].start;
+            let bend = toks[end_tok - 1].start + toks[end_tok - 1].len;
+            let mut cropped = String::new();
+            if start_tok > 0 {
+                cropped.push_str(crop_marker);
+            }
+            cropped.push_str(&raw[bstart..bend]);
+            if end_tok < toks.len() {
+                cropped.push_str(crop_marker);
+            }
+            base = cropped;
+        }
+    }
+    if !do_highlight {
+        return base;
+    }
+    let hl_spans = find_match_spans(&base, query_words, typo_enabled, one_typo, two_typos);
+    if hl_spans.is_empty() {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len() + hl_spans.len() * (pre_tag.len() + post_tag.len()));
+    let mut cursor = 0usize;
+    for sp in hl_spans {
+        if sp.start >= cursor && sp.start + sp.len <= base.len() {
+            out.push_str(&base[cursor..sp.start]);
+            out.push_str(pre_tag);
+            out.push_str(&base[sp.start..sp.start + sp.len]);
+            out.push_str(post_tag);
+            cursor = sp.start + sp.len;
+        }
+    }
+    out.push_str(&base[cursor..]);
+    out
+}

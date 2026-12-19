@@ -1,0 +1,571 @@
+-- Formal AArch64 (ARM64) user-mode processor model and operational semantics.
+-- Models 31 general-purpose 64-bit registers (X0..X30), SP/XZR distinction,
+-- NZCV condition flags, 64-bit PC, byte-addressable little-endian memory,
+-- Linux syscall trace, and 29 concrete ARMv8-A instructions.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_not, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-append
+from native.Nat use add-mul-mod_self_left, div-add-mod, le_refl, mod-eq_of_lt, mod-lt, mod-one, pow-add, zero-add
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- 64-bit word modulus
+
+abbrev pub W64_MOD : ℕ
+W64_MOD = 2 ^ 64
+
+abbrev pub W64_SIGN : ℕ
+W64_SIGN = 2 ^ 63
+
+abbrev pub mask64 : ℕ → ℕ
+mask64 n = n % W64_MOD
+
+-- ---- Registers (0..30 = X0..X30; 31 = SP or XZR depending on instruction)
+
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+abbrev pub X0 : Reg
+X0 = 0
+
+abbrev pub X1 : Reg
+X1 = 1
+
+abbrev pub X2 : Reg
+X2 = 2
+
+abbrev pub X3 : Reg
+X3 = 3
+
+abbrev pub X8 : Reg
+X8 = 8
+
+abbrev pub X9 : Reg
+X9 = 9
+
+abbrev pub X10 : Reg
+X10 = 10
+
+abbrev pub X11 : Reg
+X11 = 11
+
+abbrev pub X12 : Reg
+X12 = 12
+
+abbrev pub X13 : Reg
+X13 = 13
+
+abbrev pub X14 : Reg
+X14 = 14
+
+abbrev pub X15 : Reg
+X15 = 15
+
+abbrev pub X19 : Reg
+X19 = 19
+
+abbrev pub X28 : Reg
+X28 = 28
+
+abbrev pub X29 : Reg
+X29 = 29
+
+abbrev pub FP : Reg
+FP = 29
+
+abbrev pub X30 : Reg
+X30 = 30
+
+abbrev pub LR : Reg
+LR = 30
+
+abbrev pub SP : Reg
+SP = 31
+
+abbrev pub XZR : Reg
+XZR = 31
+
+-- ---- Condition codes and NZCV flags
+
+pub data Cond : Type 0 where
+  EQ NE LO HS LT GE : Cond
+
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+abbrev pub init_flags : Flags
+init_flags = record { n = false; z = false; c = false; v = false; }
+
+abbrev pub eval_cond : Cond → Flags → Bool
+eval_cond EQ f = f.z
+eval_cond NE f = not f.z
+eval_cond HS f = f.c
+eval_cond LO f = not f.c
+eval_cond GE f = beq f.n f.v
+eval_cond LT f = not (beq f.n f.v)
+
+-- Authentic AArch64 SUBS flag computation on 64-bit unsigned operands `a` and `b`.
+-- Note: C = 1 iff no unsigned borrow (a >= b), so LO = not C = (a < b).
+abbrev pub cmp_flags : ℕ → ℕ → Flags
+cmp_flags a b =
+    let a64 = mask64 a in
+    let b64 = mask64 b in
+    let res = (a64 + W64_MOD - b64) % W64_MOD in
+    let a_neg = leb W64_SIGN a64 in
+    let b_neg = leb W64_SIGN b64 in
+    let r_neg = leb W64_SIGN res in
+    record {
+      n = r_neg;
+      z = eqb a64 b64;
+      c = leb b64 a64;
+      v = not (beq a_neg b_neg) && not (beq a_neg r_neg);
+    }
+
+-- ---- Byte-addressable little-endian memory
+
+abbrev pub Mem : Type 0
+Mem = ℕ → ℕ
+
+abbrev pub load_byte : Mem → ℕ → ℕ
+load_byte mem addr = mem addr % 256
+
+abbrev pub store_byte : Mem → ℕ → ℕ → Mem
+store_byte mem addr val a = cond (eqb a addr) (val % 256) (mem a)
+
+abbrev pub load_bytes : (n : ℕ) → Mem → ℕ → ℕ
+load_bytes zero mem addr = 0
+load_bytes (suc n) mem addr = (mem addr % 256) + 256 * load_bytes n mem (addr + 1)
+
+abbrev pub store_bytes : (n : ℕ) → Mem → ℕ → ℕ → Mem
+store_bytes zero mem addr val = mem
+store_bytes (suc n) mem addr val =
+    store_bytes n (store_byte mem addr (val % 256)) (addr + 1) (val / 256)
+
+-- ---- Memory lemmas
+
+pub load_bytes_lt : (n : ℕ) (mem : Mem) (addr : ℕ) → load_bytes n mem addr < 2 ^ (8 * n)
+load_bytes_lt zero mem addr = omega
+load_bytes_lt (suc n) mem addr =
+    let ih = load_bytes_lt n mem (addr + 1) in
+    let idx_eq : 8 * suc n ≡ 8 + 8 * n = omega in
+    let step : 2 ^ (8 * suc n) ≡ 256 * 2 ^ (8 * n) =
+      ap (λ k. 2 ^ k) idx_eq ∙ pow-add 2 8 (8 * n) in
+    omega (ih, step)
+
+pub store_bytes_agree_outside : (n : ℕ) (mem : Mem) (addr val a : ℕ)
+    → (a < addr) ⊎ (addr + n ≤ a)
+    → store_bytes n mem addr val a ≡ mem a
+store_bytes_agree_outside zero mem addr val a _ = refl
+store_bytes_agree_outside (suc n) mem addr val a h =
+    let side : (a < addr + 1) ⊎ (addr + 1 + n ≤ a) =
+      elim h [ inl p ↦ inl omega | inr q ↦ inr omega ] in
+    let eq1 : store_bytes n (store_byte mem addr (val % 256)) (addr + 1) (val / 256) a
+        ≡ store_byte mem addr (val % 256) a =
+      store_bytes_agree_outside n (store_byte mem addr (val % 256)) (addr + 1) (val / 256) a side in
+    let neq : a ≢ addr = elim h [ inl p ↦ omega | inr q ↦ omega ] in
+    eq1 ∙ grind_qf
+
+pub load_bytes_agree : (n : ℕ) (m1 m2 : Mem) (addr : ℕ)
+    → ((a : ℕ) → addr ≤ a → a < addr + n → m1 a ≡ m2 a)
+    → load_bytes n m1 addr ≡ load_bytes n m2 addr
+load_bytes_agree zero m1 m2 addr _ = refl
+load_bytes_agree (suc n) m1 m2 addr h =
+    let head : m1 addr ≡ m2 addr = h addr (le_refl addr) omega in
+    let tail : load_bytes n m1 (addr + 1) ≡ load_bytes n m2 (addr + 1) =
+      load_bytes_agree n m1 m2 (addr + 1) λ a p q. h a omega omega in
+    ap (λ x. x % 256 + 256 * load_bytes n m1 (addr + 1)) head
+    ∙ ap (λ y. m2 addr % 256 + 256 * y) tail
+
+pub load_bytes_store_bytes_same : (n : ℕ) (mem : Mem) (addr val : ℕ)
+    → load_bytes n (store_bytes n mem addr val) addr ≡ val % 2 ^ (8 * n)
+load_bytes_store_bytes_same zero mem addr val = sym (mod-one val)
+load_bytes_store_bytes_same (suc n) mem addr val =
+    let m1 = store_byte mem addr (val % 256) in
+    let m2 = store_bytes n m1 (addr + 1) (val / 256) in
+    let b0 : m2 addr ≡ val % 256 =
+      store_bytes_agree_outside n m1 (addr + 1) (val / 256) addr (inl omega) ∙ grind_qf in
+    let rest : load_bytes n m2 (addr + 1) ≡ (val / 256) % 2 ^ (8 * n) =
+      load_bytes_store_bytes_same n m1 (addr + 1) (val / 256) in
+    let idx_eq : 8 * suc n ≡ 8 + 8 * n = omega in
+    let pow_eq : 2 ^ (8 * suc n) ≡ 256 * 2 ^ (8 * n) =
+      ap (λ k. 2 ^ k) idx_eq ∙ pow-add 2 8 (8 * n) in
+    let lhs : load_bytes (suc n) m2 addr ≡ val % 256 + 256 * ((val / 256) % 2 ^ (8 * n)) =
+      rw (b0, rest) omega in
+    let decomp : val ≡ (val % 256 + 256 * ((val / 256) % 2 ^ (8 * n)))
+        + 256 * 2 ^ (8 * n) * (val / 256 / 2 ^ (8 * n)) =
+      omega (div-add-mod val 256, div-add-mod (val / 256) (2 ^ (8 * n))) in
+    let rhs_lt : val % 256 + 256 * ((val / 256) % 2 ^ (8 * n)) < 256 * 2 ^ (8 * n) =
+      omega (mod-lt (val / 256) (two-pow-pos (8 * n))) in
+    let mod_split : val % (256 * 2 ^ (8 * n)) ≡ val % 256 + 256 * ((val / 256) % 2 ^ (8 * n)) =
+      let k = 256 * 2 ^ (8 * n) in
+      let q = val / 256 / 2 ^ (8 * n) in
+      let r = val % 256 + 256 * ((val / 256) % 2 ^ (8 * n)) in
+      ap (λ x. x % k) decomp ∙ add-mul-mod_self_left r k q ∙ mod-eq_of_lt rhs_lt in
+    lhs ∙ sym (ap (λ m. val % m) pow_eq ∙ mod_split)
+
+abbrev pub MemAgreeBelow : ℕ → Mem → Mem → Type 0
+MemAgreeBelow bound m1 m2 = (a : ℕ) → a < bound → m1 a ≡ m2 a
+
+-- ---- Syscall events and machine state
+
+pub record SyscallEvent : Type 0 where
+  pub num : ℕ
+  pub arg0 : ℕ
+  pub arg1 : ℕ
+  pub arg2 : ℕ
+
+pub record State : Type 0 where
+  pub regs : ℕ → ℕ
+  pub sp : ℕ
+  pub flags : Flags
+  pub pc : ℕ
+  pub mem : Mem
+  pub halted : Bool
+  pub trace : List SyscallEvent
+
+-- Read/write GPR (31 = XZR reads 0, writes are discarded)
+abbrev pub read_x : State → Reg → ℕ
+read_x s r = cond (eqb r 31) 0 (mask64 (s.regs r))
+
+abbrev pub write_x : State → Reg → ℕ → State
+write_x s r v =
+    cond (eqb r 31) s
+      (record s { regs = λ k. cond (eqb k r) (mask64 v) (s.regs k); })
+
+-- Read/write GPR or SP (31 = SP)
+abbrev pub read_xsp : State → Reg → ℕ
+read_xsp s r = cond (eqb r 31) (mask64 s.sp) (mask64 (s.regs r))
+
+abbrev pub write_xsp : State → Reg → ℕ → State
+write_xsp s r v =
+    cond (eqb r 31)
+      (record s { sp = mask64 v; })
+      (record s { regs = λ k. cond (eqb k r) (mask64 v) (s.regs k); })
+
+abbrev pub advance_pc : State → State
+advance_pc s = record s { pc = s.pc + 4; }
+
+-- PC-relative signed branch offset (in 4-byte instruction words)
+abbrev pub branch_pc : (bits pc imm : ℕ) → ℕ
+branch_pc bits pc imm =
+    cond (ltb imm (2 ^ (bits - 1)))
+      (pc + 4 * imm)
+      (pc - 4 * (2 ^ bits - imm))
+
+-- ---- Concrete AArch64 Instruction Set (29 instructions)
+
+pub data Inst : Type 0 where
+  -- Move wide & register move
+  MOVZ : (rd imm16 hw : ℕ) → Inst
+  MOVK : (rd imm16 hw : ℕ) → Inst
+  MOV : (rd rm : ℕ) → Inst
+  -- Arithmetic
+  ADD_REG : (rd rn rm : ℕ) → Inst
+  SUB_REG : (rd rn rm : ℕ) → Inst
+  ADD_IMM : (rd rn imm12 : ℕ) → Inst
+  SUB_IMM : (rd rn imm12 : ℕ) → Inst
+  MUL : (rd rn rm : ℕ) → Inst
+  UDIV : (rd rn rm : ℕ) → Inst
+  -- Bitwise & shifts
+  AND_REG : (rd rn rm : ℕ) → Inst
+  ORR_REG : (rd rn rm : ℕ) → Inst
+  EOR_REG : (rd rn rm : ℕ) → Inst
+  LSL_REG : (rd rn rm : ℕ) → Inst
+  LSR_REG : (rd rn rm : ℕ) → Inst
+  -- Comparisons & conditional set
+  CMP_REG : (rn rm : ℕ) → Inst
+  CMP_IMM : (rn imm12 : ℕ) → Inst
+  CSET : (rd : ℕ) (cc : Cond) → Inst
+  -- Loads & stores (unsigned immediate offset: scaled by 8 for 64-bit, by 1 for 8-bit)
+  LDR64 : (rt rn imm12 : ℕ) → Inst
+  STR64 : (rt rn imm12 : ℕ) → Inst
+  LDR8 : (rt rn imm12 : ℕ) → Inst
+  STR8 : (rt rn imm12 : ℕ) → Inst
+  -- Control flow & system
+  B : (imm26 : ℕ) → Inst
+  B_COND : (cc : Cond) (imm19 : ℕ) → Inst
+  CBZ : (rt imm19 : ℕ) → Inst
+  CBNZ : (rt imm19 : ℕ) → Inst
+  BL : (imm26 : ℕ) → Inst
+  RET : Inst
+  SVC : (imm16 : ℕ) → Inst
+  BRK : (imm16 : ℕ) → Inst
+
+-- ---- Single-instruction operational semantics
+
+abbrev pub movk_val : (old imm16 hw : ℕ) → ℕ
+movk_val old imm16 hw =
+    let shift = 16 * (hw % 4) in
+    let lane_mask = (2 ^ 16 - 1) * 2 ^ shift in
+    let cleared = bit_and (mask64 old) (bit_not 64 lane_mask) in
+    mask64 (bit_or cleared ((imm16 % 2 ^ 16) * 2 ^ shift))
+
+abbrev pub exec_inst : Inst → State → State
+exec_inst (MOVZ rd imm16 hw) s =
+    let v = (imm16 % 2 ^ 16) * 2 ^ (16 * (hw % 4)) in
+    advance_pc (write_x s rd v)
+exec_inst (MOVK rd imm16 hw) s =
+    let v = movk_val (read_x s rd) imm16 hw in
+    advance_pc (write_x s rd v)
+exec_inst (MOV rd rm) s =
+    advance_pc (write_x s rd (read_x s rm))
+exec_inst (ADD_REG rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn + read_x s rm))
+exec_inst (SUB_REG rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn + W64_MOD - read_x s rm))
+exec_inst (ADD_IMM rd rn imm12) s =
+    advance_pc (write_xsp s rd (read_xsp s rn + imm12 % 2 ^ 12))
+exec_inst (SUB_IMM rd rn imm12) s =
+    advance_pc (write_xsp s rd (read_xsp s rn + W64_MOD - imm12 % 2 ^ 12))
+exec_inst (MUL rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn * read_x s rm))
+exec_inst (UDIV rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn / read_x s rm))
+exec_inst (AND_REG rd rn rm) s =
+    advance_pc (write_x s rd (bit_and (read_x s rn) (read_x s rm)))
+exec_inst (ORR_REG rd rn rm) s =
+    advance_pc (write_x s rd (bit_or (read_x s rn) (read_x s rm)))
+exec_inst (EOR_REG rd rn rm) s =
+    advance_pc (write_x s rd (bit_xor (read_x s rn) (read_x s rm)))
+exec_inst (LSL_REG rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn * 2 ^ (read_x s rm % 64)))
+exec_inst (LSR_REG rd rn rm) s =
+    advance_pc (write_x s rd (read_x s rn / 2 ^ (read_x s rm % 64)))
+exec_inst (CMP_REG rn rm) s =
+    advance_pc (record s { flags = cmp_flags (read_x s rn) (read_x s rm); })
+exec_inst (CMP_IMM rn imm12) s =
+    advance_pc (record s { flags = cmp_flags (read_xsp s rn) (imm12 % 2 ^ 12); })
+exec_inst (CSET rd cc) s =
+    let v = cond (eval_cond cc s.flags) 1 0 in
+    advance_pc (write_x s rd v)
+exec_inst (LDR64 rt rn imm12) s =
+    let addr = mask64 (read_xsp s rn + 8 * (imm12 % 2 ^ 12)) in
+    advance_pc (write_x s rt (load_bytes 8 s.mem addr))
+exec_inst (STR64 rt rn imm12) s =
+    let addr = mask64 (read_xsp s rn + 8 * (imm12 % 2 ^ 12)) in
+    advance_pc (record s { mem = store_bytes 8 s.mem addr (read_x s rt); })
+exec_inst (LDR8 rt rn imm12) s =
+    let addr = mask64 (read_xsp s rn + imm12 % 2 ^ 12) in
+    advance_pc (write_x s rt (load_bytes 1 s.mem addr))
+exec_inst (STR8 rt rn imm12) s =
+    let addr = mask64 (read_xsp s rn + imm12 % 2 ^ 12) in
+    advance_pc (record s { mem = store_bytes 1 s.mem addr (read_x s rt); })
+exec_inst (B imm26) s =
+    record s { pc = branch_pc 26 s.pc (imm26 % 2 ^ 26); }
+exec_inst (B_COND cc imm19) s =
+    cond (eval_cond cc s.flags)
+      (record s { pc = branch_pc 19 s.pc (imm19 % 2 ^ 19); })
+      (advance_pc s)
+exec_inst (CBZ rt imm19) s =
+    cond (eqb (read_x s rt) 0)
+      (record s { pc = branch_pc 19 s.pc (imm19 % 2 ^ 19); })
+      (advance_pc s)
+exec_inst (CBNZ rt imm19) s =
+    cond (eqb (read_x s rt) 0)
+      (advance_pc s)
+      (record s { pc = branch_pc 19 s.pc (imm19 % 2 ^ 19); })
+exec_inst (BL imm26) s =
+    let s1 = write_x s LR (s.pc + 4) in
+    record s1 { pc = branch_pc 26 s.pc (imm26 % 2 ^ 26); }
+exec_inst RET s =
+    record s { pc = read_x s LR; }
+exec_inst (SVC _) s =
+    let ev : SyscallEvent =
+      record { num = read_x s X8; arg0 = read_x s X0; arg1 = read_x s X1; arg2 = read_x s X2; } in
+    let is_exit = eqb (read_x s X8) 94 in
+    record s {
+      pc = s.pc + 4;
+      halted = is_exit;
+      trace = ev ∷ s.trace;
+    }
+exec_inst (BRK _) s =
+    record s { halted = true; }
+
+-- ---- Instruction-list fetch / step / multi-step execution
+
+abbrev pub fetch_inst : (base : ℕ) → List Inst → (pc : ℕ) → Option Inst
+fetch_inst base prog pc =
+    cond (leb base pc && eqb ((pc - base) % 4) 0)
+      (get_elem? prog ((pc - base) / 4))
+      none
+
+abbrev pub step_prog : (base : ℕ) → List Inst → State → State
+step_prog base prog s =
+    cond s.halted s
+      (elim (fetch_inst base prog s.pc) [
+        | some inst ↦ exec_inst inst s
+        | none ↦ s
+      ])
+
+abbrev pub run_prog : (fuel base : ℕ) → List Inst → State → State
+run_prog zero base prog s = s
+run_prog (suc k) base prog s = run_prog k base prog (step_prog base prog s)
+
+pub run_prog_add : (k1 k2 base : ℕ) (prog : List Inst) (s : State)
+    → run_prog (k1 + k2) base prog s ≡ run_prog k2 base prog (run_prog k1 base prog s)
+run_prog_add zero k2 base prog s = ap (λ n. run_prog n base prog s) (zero-add k2)
+run_prog_add (suc k1) k2 base prog s =
+    let eq : suc k1 + k2 ≡ suc (k1 + k2) = omega in
+    ap (λ n. run_prog n base prog s) eq
+    ∙ run_prog_add k1 k2 base prog (step_prog base prog s)
+
+-- ---- Clean execution inside a code slice & compositionality
+
+pub get_elem_append_left : {A : Type 0} (xs ys : List A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get_elem_append_left [] ys i h = absurd omega
+get_elem_append_left (x ∷ xs) ys zero h = refl
+get_elem_append_left (x ∷ xs) ys (suc i) h = get_elem_append_left xs ys i omega
+
+pub get_elem_append_right : {A : Type 0} (xs ys : List A) (i : ℕ)
+    → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+get_elem_append_right [] ys i = ap (get_elem? ys) (zero-add i)
+get_elem_append_right (x ∷ xs) ys i =
+    let eq : suc (length xs) + i ≡ suc (length xs + i) = omega in
+    ap (get_elem? (x ∷ (xs ++ ys))) eq
+    ∙ get_elem_append_right xs ys i
+
+-- `InSlice base prog s` asserts that `s` is active and its PC points inside `prog`.
+abbrev pub InSlice : (base : ℕ) → List Inst → State → Type 0
+InSlice base prog s =
+    (s.halted ≡ false) × (base ≤ s.pc) × ((s.pc - base) % 4 ≡ 0) × ((s.pc - base) / 4 < length prog)
+
+-- `RunsClean fuel base prog s` asserts that `prog` takes `fuel` steps staying within `prog`
+-- at every step `i < fuel` and ends at the fall-through address `base + 4 * length prog`.
+pub record RunsClean (fuel base : ℕ) (prog : List Inst) (s : State) : Type 0 where
+  pub in_bounds : (i : ℕ) → i < fuel → InSlice base prog (run_prog i base prog s)
+  pub exit_pc : (run_prog fuel base prog s).pc ≡ base + 4 * length prog
+  pub exit_live : (run_prog fuel base prog s).halted ≡ false
+
+pub fetch_embed : (big_base : ℕ) (pre p suf : List Inst) (pc : ℕ)
+    → big_base + 4 * length pre ≤ pc
+    → (pc - (big_base + 4 * length pre)) % 4 ≡ 0
+    → (pc - (big_base + 4 * length pre)) / 4 < length p
+    → fetch_inst big_base (pre ++ (p ++ suf)) pc ≡ fetch_inst (big_base + 4 * length pre) p pc
+fetch_embed big_base pre p suf pc h_le h_mod h_lt =
+    let base = big_base + 4 * length pre in
+    let idx = (pc - base) / 4 in
+    let big_le : big_base ≤ pc = omega in
+    let big_mod : (pc - big_base) % 4 ≡ 0 = omega in
+    let big_idx : (pc - big_base) / 4 ≡ length pre + idx = omega in
+    let lhs_cond : (leb big_base pc && eqb ((pc - big_base) % 4) 0) ≡ true = grind_qf in
+    let rhs_cond : (leb base pc && eqb ((pc - base) % 4) 0) ≡ true = grind_qf in
+    let elem_eq : get_elem? (pre ++ (p ++ suf)) (length pre + idx) ≡ get_elem? p idx =
+      get_elem_append_right pre (p ++ suf) idx ∙ get_elem_append_left p suf idx h_lt in
+    rw (lhs_cond, rhs_cond, big_idx) elem_eq
+
+pub step_embed : (big_base : ℕ) (pre p suf : List Inst) (s : State)
+    → InSlice (big_base + 4 * length pre) p s
+    → step_prog big_base (pre ++ (p ++ suf)) s ≡ step_prog (big_base + 4 * length pre) p s
+step_embed big_base pre p suf s h =
+    let fe = fetch_embed big_base pre p suf s.pc h.1 h.2 h.3 in
+    rw (h.0, fe) refl
+
+pub run_embed : (fuel big_base : ℕ) (pre p suf : List Inst) (s : State)
+    → ((i : ℕ) → i < fuel → InSlice (big_base + 4 * length pre) p (run_prog i (big_base + 4 * length pre) p s))
+    → run_prog fuel big_base (pre ++ (p ++ suf)) s ≡ run_prog fuel (big_base + 4 * length pre) p s
+run_embed zero big_base pre p suf s _ = refl
+run_embed (suc k) big_base pre p suf s h =
+    let base = big_base + 4 * length pre in
+    let s0_in = h 0 omega in
+    let step0 = step_embed big_base pre p suf s s0_in in
+    ap (run_prog k big_base (pre ++ (p ++ suf))) step0
+    ∙ run_embed k big_base pre p suf (step_prog base p s) (λ i lt. h (suc i) omega)
+
+pub runs_nil : (base : ℕ) (s : State) → s.pc ≡ base → s.halted ≡ false → RunsClean 0 base [] s
+runs_nil base s hpc hlive = record {
+  in_bounds = λ i lt. absurd omega;
+  exit_pc = hpc ∙ omega;
+  exit_live = hlive;
+}
+
+pub runs_single : (base : ℕ) (inst : Inst) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → (exec_inst inst s).pc ≡ base + 4
+    → (exec_inst inst s).halted ≡ false
+    → RunsClean 1 base [ inst ] s
+runs_single base inst s hpc hlive hex_pc hex_live =
+    let step_eq : step_prog base [ inst ] s ≡ exec_inst inst s =
+      let c : (leb base s.pc && eqb ((s.pc - base) % 4) 0) ≡ true = grind_qf in
+      let idx : (s.pc - base) / 4 ≡ 0 = omega in
+      rw (hlive, c, idx) refl in
+    record {
+      in_bounds = λ i lt.
+        let i0 : i ≡ 0 = omega in
+        rw i0 (hlive, omega, omega, omega);
+      exit_pc = ap (λ st. st.pc) step_eq ∙ hex_pc ∙ omega;
+      exit_live = ap (λ st. st.halted) step_eq ∙ hex_live;
+    }
+
+pub runs_seq : (k1 k2 base : ℕ) (p1 p2 : List Inst) (s : State)
+    → (r1 : RunsClean k1 base p1 s)
+    → (r2 : RunsClean k2 (base + 4 * length p1) p2 (run_prog k1 base p1 s))
+    → (RunsClean (k1 + k2) base (p1 ++ p2) s)
+      × (run_prog (k1 + k2) base (p1 ++ p2) s
+          ≡ run_prog k2 (base + 4 * length p1) p2 (run_prog k1 base p1 s))
+runs_seq k1 k2 base p1 p2 s r1 r2 =
+    let p1_eq : (i : ℕ) → i ≤ k1 → run_prog i base (p1 ++ p2) s ≡ run_prog i base p1 s =
+      λ i hle.
+        let nil : List Inst = [] in
+        let hpre : base + 4 * length nil ≡ base = omega in
+        let e = run_embed i base nil p1 p2 s
+          (λ j lt. rw hpre (r1.in_bounds j omega)) in
+        rw hpre at e in
+    let s1 = run_prog k1 base p1 s in
+    let base2 = base + 4 * length p1 in
+    let p2_eq : (j : ℕ) → j ≤ k2 → run_prog j base (p1 ++ p2) s1 ≡ run_prog j base2 p2 s1 =
+      λ j hle.
+        let e = run_embed j base p1 p2 [] s1
+          (λ m lt. r2.in_bounds m omega) in
+        let app_nil : p1 ++ (p2 ++ []) ≡ p1 ++ p2 =
+          ap (λ l. p1 ++ l) (append_nil p2) in
+        rw (← app_nil) e in
+    let total_eq : run_prog (k1 + k2) base (p1 ++ p2) s ≡ run_prog k2 base2 p2 s1 =
+      run_prog_add k1 k2 base (p1 ++ p2) s
+      ∙ ap (run_prog k2 base (p1 ++ p2)) (p1_eq k1 (le_refl k1))
+      ∙ p2_eq k2 (le_refl k2) in
+    let len_eq : base + 4 * length (p1 ++ p2) ≡ base2 + 4 * length p2 =
+      ap (λ n. base + 4 * n) (length-append p1 p2) ∙ omega in
+    let in_b : (i : ℕ) → i < k1 + k2 → InSlice base (p1 ++ p2) (run_prog i base (p1 ++ p2) s) =
+      λ i lt.
+        elim (nat_lt_or_ge i k1) [
+          | inl hlt ↦
+              let eq_i = p1_eq i omega in
+              let ins = r1.in_bounds i hlt in
+              rw eq_i (ins.0, ins.1, ins.2, omega (ins.3, length-append p1 p2))
+          | inr hge ↦
+              let j = i - k1 in
+              let i_eq : i ≡ k1 + j = omega in
+              let eq_i : run_prog i base (p1 ++ p2) s ≡ run_prog j base2 p2 s1 =
+                ap (λ n. run_prog n base (p1 ++ p2) s) i_eq
+                ∙ run_prog_add k1 j base (p1 ++ p2) s
+                ∙ ap (run_prog j base (p1 ++ p2)) (p1_eq k1 (le_refl k1))
+                ∙ p2_eq j omega in
+              let ins = r2.in_bounds j omega in
+              rw eq_i (ins.0, omega ins.1, omega (ins.1, ins.2),
+                omega (ins.1, ins.2, ins.3, length-append p1 p2))
+        ] in
+    (record {
+      in_bounds = in_b;
+      exit_pc = ap (λ st. st.pc) total_eq ∙ r2.exit_pc ∙ sym len_eq;
+      exit_live = ap (λ st. st.halted) total_eq ∙ r2.exit_live;
+    }, total_eq)
+  where
+    append_nil : (xs : List Inst) → xs ++ [] ≡ xs
+    append_nil [] = refl
+    append_nil (x ∷ xs) = ap (λ r. x ∷ r) (append_nil xs)
+
+    nat_lt_or_ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    nat_lt_or_ge a b = go (ltb a b) refl
+      where
+        go : (t : Bool) → ltb a b ≡ t → (a < b) ⊎ (b ≤ a)
+        go true e = inl grind_qf
+        go false e = inr grind_qf

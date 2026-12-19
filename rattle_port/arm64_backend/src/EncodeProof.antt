@@ -1,0 +1,293 @@
+-- Machine-checked proofs of ARMv8-A 32-bit binary encoding bounds,
+-- exact decode(encode(i)) = some i round-trip for all 29 instructions,
+-- little-endian 4-byte serialization round-trip, and equivalence of
+-- machine-code byte-stream execution with instruction-list execution.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from arm64_backend.Encode use
+    AllWF, WellFormed, cond_code, decode, decode_cond, decode_inv_cond, encode, encode_list,
+    fetch_word_bytes, from_le32, from_le32_list, inv_cond_code, run_bytes, step_bytes, to_le32
+from arm64_backend.Isa use
+    ADD_IMM, ADD_REG, AND_REG, B, BL, BRK, B_COND, CBNZ, CBZ, CMP_IMM, CMP_REG, CSET, Cond,
+    EOR_REG, EQ, GE, HS, Inst, LDR64, LDR8, LO, LSL_REG, LSR_REG, LT, MOV, MOVK, MOVZ, MUL, NE,
+    ORR_REG, RET, STR64, STR8, SUB_IMM, SUB_REG, SVC, State, UDIV, exec_inst, fetch_inst,
+    run_prog, step_prog
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- Condition code lemmas
+
+pub cond_code_lt : (cc : Cond) → cond_code cc < 16
+cond_code_lt EQ = omega
+cond_code_lt NE = omega
+cond_code_lt HS = omega
+cond_code_lt LO = omega
+cond_code_lt GE = omega
+cond_code_lt LT = omega
+
+pub inv_cond_code_lt : (cc : Cond) → inv_cond_code cc < 16
+inv_cond_code_lt EQ = omega
+inv_cond_code_lt NE = omega
+inv_cond_code_lt HS = omega
+inv_cond_code_lt LO = omega
+inv_cond_code_lt GE = omega
+inv_cond_code_lt LT = omega
+
+pub decode_cond_roundtrip : (cc : Cond) → decode_cond (cond_code cc) ≡ some cc
+decode_cond_roundtrip EQ = refl
+decode_cond_roundtrip NE = refl
+decode_cond_roundtrip HS = refl
+decode_cond_roundtrip LO = refl
+decode_cond_roundtrip GE = refl
+decode_cond_roundtrip LT = refl
+
+pub decode_inv_cond_roundtrip : (cc : Cond) → decode_inv_cond (inv_cond_code cc) ≡ some cc
+decode_inv_cond_roundtrip EQ = refl
+decode_inv_cond_roundtrip NE = refl
+decode_inv_cond_roundtrip HS = refl
+decode_inv_cond_roundtrip LO = refl
+decode_inv_cond_roundtrip GE = refl
+decode_inv_cond_roundtrip LT = refl
+
+-- ---- Theorem 1: Unconditional 32-bit encoding bound for every instruction
+
+pub encode_bound : (i : Inst) → encode i < 2 ^ 32
+encode_bound (MOVZ rd imm16 hw) = omega
+encode_bound (MOVK rd imm16 hw) = omega
+encode_bound (MOV rd rm) = omega
+encode_bound (ADD_REG rd rn rm) = omega
+encode_bound (SUB_REG rd rn rm) = omega
+encode_bound (ADD_IMM rd rn imm12) = omega
+encode_bound (SUB_IMM rd rn imm12) = omega
+encode_bound (MUL rd rn rm) = omega
+encode_bound (UDIV rd rn rm) = omega
+encode_bound (AND_REG rd rn rm) = omega
+encode_bound (ORR_REG rd rn rm) = omega
+encode_bound (EOR_REG rd rn rm) = omega
+encode_bound (LSL_REG rd rn rm) = omega
+encode_bound (LSR_REG rd rn rm) = omega
+encode_bound (CMP_REG rn rm) = omega
+encode_bound (CMP_IMM rn imm12) = omega
+encode_bound (CSET rd cc) = omega (inv_cond_code_lt cc)
+encode_bound (LDR64 rt rn imm12) = omega
+encode_bound (STR64 rt rn imm12) = omega
+encode_bound (LDR8 rt rn imm12) = omega
+encode_bound (STR8 rt rn imm12) = omega
+encode_bound (B imm26) = omega
+encode_bound (B_COND cc imm19) = omega (cond_code_lt cc)
+encode_bound (CBZ rt imm19) = omega
+encode_bound (CBNZ rt imm19) = omega
+encode_bound (BL imm26) = omega
+encode_bound RET = omega
+encode_bound (SVC imm16) = omega
+encode_bound (BRK imm16) = omega
+
+-- ---- Theorem 2: Exact decode (encode i) ≡ some i for all 29 instructions
+
+decode_encode_b_cond : (cc : Cond) (imm19 : ℕ) → imm19 < 2 ^ 19
+    → decode (encode (B_COND cc imm19)) ≡ some (B_COND cc imm19)
+decode_encode_b_cond EQ imm19 h = grind_qf
+decode_encode_b_cond NE imm19 h = grind_qf
+decode_encode_b_cond HS imm19 h = grind_qf
+decode_encode_b_cond LO imm19 h = grind_qf
+decode_encode_b_cond GE imm19 h = grind_qf
+decode_encode_b_cond LT imm19 h = grind_qf
+
+decode_encode_cset : (rd : ℕ) (cc : Cond) → rd < 32
+    → decode (encode (CSET rd cc)) ≡ some (CSET rd cc)
+decode_encode_cset rd EQ h = grind_qf
+decode_encode_cset rd NE h = grind_qf
+decode_encode_cset rd HS h = grind_qf
+decode_encode_cset rd LO h = grind_qf
+decode_encode_cset rd GE h = grind_qf
+decode_encode_cset rd LT h = grind_qf
+
+pub decode_encode : (i : Inst) → WellFormed i → decode (encode i) ≡ some i
+decode_encode (MOVZ rd imm16 hw) h = grind_qf
+decode_encode (MOVK rd imm16 hw) h = grind_qf
+decode_encode (MOV rd rm) h = grind_qf
+decode_encode (ADD_REG rd rn rm) h = grind_qf
+decode_encode (SUB_REG rd rn rm) h = grind_qf
+decode_encode (ADD_IMM rd rn imm12) h = grind_qf
+decode_encode (SUB_IMM rd rn imm12) h = grind_qf
+decode_encode (MUL rd rn rm) h = grind_qf
+decode_encode (UDIV rd rn rm) h = grind_qf
+decode_encode (AND_REG rd rn rm) h = grind_qf
+decode_encode (ORR_REG rd rn rm) h = grind_qf
+decode_encode (EOR_REG rd rn rm) h = grind_qf
+decode_encode (LSL_REG rd rn rm) h = grind_qf
+decode_encode (LSR_REG rd rn rm) h = grind_qf
+decode_encode (CMP_REG rn rm) h = grind_qf
+decode_encode (CMP_IMM rn imm12) h = grind_qf
+decode_encode (CSET rd cc) h = decode_encode_cset rd cc h
+decode_encode (LDR64 rt rn imm12) h = grind_qf
+decode_encode (STR64 rt rn imm12) h = grind_qf
+decode_encode (LDR8 rt rn imm12) h = grind_qf
+decode_encode (STR8 rt rn imm12) h = grind_qf
+decode_encode (B imm26) h = grind_qf
+decode_encode (B_COND cc imm19) h = decode_encode_b_cond cc imm19 h
+decode_encode (CBZ rt imm19) h = grind_qf
+decode_encode (CBNZ rt imm19) h = grind_qf
+decode_encode (BL imm26) h = grind_qf
+decode_encode RET h = refl
+decode_encode (SVC imm16) h = grind_qf
+decode_encode (BRK imm16) h = grind_qf
+
+-- ---- Theorem 3: Little-endian 32-bit byte round-trip
+
+pub le32_roundtrip_word : (w : ℕ) → w < 2 ^ 32 → from_le32_list (to_le32 w) ≡ some w
+le32_roundtrip_word w h = ap some omega
+
+pub le32_roundtrip : (i : Inst) → from_le32_list (to_le32 (encode i)) ≡ some (encode i)
+le32_roundtrip i = le32_roundtrip_word (encode i) (encode_bound i)
+
+pub from_to_le32 : (w : ℕ) → w < 2 ^ 32
+    → from_le32 (w % 256) ((w / 256) % 256) ((w / 65536) % 256) ((w / 16777216) % 256) ≡ w
+from_to_le32 w h = omega
+
+-- ---- AllWF utilities & Machine-code byte-stream equivalence
+
+pub all_wf_append : (xs ys : List Inst) → AllWF xs → AllWF ys → AllWF (xs ++ ys)
+all_wf_append [] ys _ hy = hy
+all_wf_append (x ∷ xs) ys hx hy = (hx.0, all_wf_append xs ys hx.1 hy)
+
+pub all_wf_get : (prog : List Inst) (idx : ℕ) (i : Inst)
+    → AllWF prog → get_elem? prog idx ≡ some i → WellFormed i
+all_wf_get [] idx i _ h = absurd (cc only h)
+all_wf_get (x ∷ xs) zero i hwf h =
+    let eq : x ≡ i = cc only h in
+    rw (← eq) hwf.0
+all_wf_get (x ∷ xs) (suc k) i hwf h = all_wf_get xs k i hwf.1 h
+
+pub encode_list_length : (prog : List Inst) → length (encode_list prog) ≡ 4 * length prog
+encode_list_length [] = refl
+encode_list_length (i ∷ is) = omega (encode_list_length is)
+
+abbrev fetch4_at : List ℕ → ℕ → Option ℕ
+fetch4_at bytes off =
+    elim (get_elem? bytes off) [
+      | some b0 ↦
+          elim (get_elem? bytes (off + 1)) [
+            | some b1 ↦
+                elim (get_elem? bytes (off + 2)) [
+                  | some b2 ↦
+                      elim (get_elem? bytes (off + 3)) [
+                        | some b3 ↦ some (from_le32 b0 b1 b2 b3)
+                        | none ↦ none
+                      ]
+                  | none ↦ none
+                ]
+            | none ↦ none
+          ]
+      | none ↦ none
+    ]
+
+fetch4_encode_list : (prog : List Inst) (idx : ℕ)
+    → fetch4_at (encode_list prog) (4 * idx)
+      ≡ elim (get_elem? prog idx) [ some i ↦ some (encode i) | none ↦ none ]
+fetch4_encode_list [] idx =
+    let e0 : get_elem? {A = ℕ} [] (4 * idx) ≡ none = go (4 * idx) in
+    rw e0 refl
+  where
+    go : (k : ℕ) → get_elem? {A = ℕ} [] k ≡ none
+    go zero = refl
+    go (suc _) = refl
+fetch4_encode_list (i ∷ is) zero = ap some (from_to_le32 (encode i) (encode_bound i))
+fetch4_encode_list (i ∷ is) (suc k) =
+    let bs = encode_list is in
+    let w = encode i in
+    let eq0 : 4 * suc k ≡ suc (suc (suc (suc (4 * k)))) = omega in
+    let eq1 : 4 * suc k + 1 ≡ suc (suc (suc (suc (4 * k + 1)))) = omega in
+    let eq2 : 4 * suc k + 2 ≡ suc (suc (suc (suc (4 * k + 2)))) = omega in
+    let eq3 : 4 * suc k + 3 ≡ suc (suc (suc (suc (4 * k + 3)))) = omega in
+    let g0 : get_elem? (to_le32 w ++ bs) (4 * suc k) ≡ get_elem? bs (4 * k) =
+      ap (get_elem? (to_le32 w ++ bs)) eq0 in
+    let g1 : get_elem? (to_le32 w ++ bs) (4 * suc k + 1) ≡ get_elem? bs (4 * k + 1) =
+      ap (get_elem? (to_le32 w ++ bs)) eq1 in
+    let g2 : get_elem? (to_le32 w ++ bs) (4 * suc k + 2) ≡ get_elem? bs (4 * k + 2) =
+      ap (get_elem? (to_le32 w ++ bs)) eq2 in
+    let g3 : get_elem? (to_le32 w ++ bs) (4 * suc k + 3) ≡ get_elem? bs (4 * k + 3) =
+      ap (get_elem? (to_le32 w ++ bs)) eq3 in
+    rw (g0, g1, g2, g3) (fetch4_encode_list is k)
+
+pub fetch_decode_bytes_eq : (base : ℕ) (prog : List Inst) (pc : ℕ)
+    → AllWF prog
+    → (elim (fetch_word_bytes base (encode_list prog) pc) [
+        | some w ↦ decode w
+        | none ↦ none
+      ])
+      ≡ fetch_inst base prog pc
+fetch_decode_bytes_eq base prog pc hwf = go (leb base pc && eqb ((pc - base) % 4) 0) refl
+  where
+    go : (ok : Bool)
+        → (leb base pc && eqb ((pc - base) % 4) 0) ≡ ok
+        → (elim (fetch_word_bytes base (encode_list prog) pc) [
+            | some w ↦ decode w
+            | none ↦ none
+          ])
+          ≡ fetch_inst base prog pc
+    go false e = rw e refl
+    go true e =
+        let idx = (pc - base) / 4 in
+        let mul4 : pc - base ≡ 4 * idx = grind_qf in
+        let f_eq : fetch_word_bytes base (encode_list prog) pc
+            ≡ fetch4_at (encode_list prog) (4 * idx) =
+          rw e (ap (fetch4_at (encode_list prog)) mul4) in
+        let fw_eq : fetch_word_bytes base (encode_list prog) pc
+            ≡ elim (get_elem? prog idx) [ some i ↦ some (encode i) | none ↦ none ] =
+          f_eq ∙ fetch4_encode_list prog idx in
+        let match_inst : (oi : Option Inst)
+            → get_elem? prog ((pc - base) / 4) ≡ oi
+            → (elim (elim oi as (λ _. Option ℕ) [ some i ↦ some (encode i) | none ↦ none ])
+                as (λ _. Option Inst) [
+                | some w ↦ decode w
+                | none ↦ none
+              ])
+              ≡ oi =
+          λ oi. elim oi as (λ x.
+            get_elem? prog ((pc - base) / 4) ≡ x
+            → (elim (elim x as (λ _. Option ℕ) [ some i ↦ some (encode i) | none ↦ none ])
+                as (λ _. Option Inst) [ some w ↦ decode w | none ↦ none ]) ≡ x)
+            [ none ↦ λ _. refl
+            | some i ↦ λ hi. decode_encode i (all_wf_get prog ((pc - base) / 4) i hwf hi)
+            ] in
+        rw (fw_eq, e) (match_inst (get_elem? prog idx) refl)
+
+pub step_bytes_eq_step_prog : (base : ℕ) (prog : List Inst) (s : State)
+    → AllWF prog
+    → step_bytes base (encode_list prog) s ≡ step_prog base prog s
+step_bytes_eq_step_prog base prog s hwf = go s.halted refl
+  where
+    go : (h : Bool) → s.halted ≡ h
+        → step_bytes base (encode_list prog) s ≡ step_prog base prog s
+    go true e = rw e refl
+    go false e =
+        let fd = fetch_decode_bytes_eq base prog s.pc hwf in
+        let collapse : (ow : Option ℕ)
+            → (elim ow as (λ _. State) [
+                | some w ↦ elim (decode w) as (λ _. State) [ some i ↦ exec_inst i s | none ↦ s ]
+                | none ↦ s
+              ])
+              ≡ elim (elim ow as (λ _. Option Inst) [ some w ↦ decode w | none ↦ none ])
+                  as (λ _. State) [
+                  | some i ↦ exec_inst i s
+                  | none ↦ s
+                ] =
+          λ ow. elim ow as (λ x.
+            (elim x as (λ _. State) [ some w ↦ elim (decode w) as (λ _. State) [ some i ↦ exec_inst i s | none ↦ s ] | none ↦ s ])
+            ≡ elim (elim x as (λ _. Option Inst) [ some w ↦ decode w | none ↦ none ]) as (λ _. State) [ some i ↦ exec_inst i s | none ↦ s ])
+            [ none ↦ refl | some _ ↦ refl ] in
+        simp e (collapse (fetch_word_bytes base (encode_list prog) s.pc)
+          ∙ ap (λ oi. elim oi as (λ _. State) [ some i ↦ exec_inst i s | none ↦ s ]) fd)
+
+pub run_bytes_eq_run_prog : (fuel base : ℕ) (prog : List Inst) (s : State)
+    → AllWF prog
+    → run_bytes fuel base (encode_list prog) s ≡ run_prog fuel base prog s
+run_bytes_eq_run_prog zero base prog s _ = refl
+run_bytes_eq_run_prog (suc k) base prog s hwf =
+    ap (run_bytes k base (encode_list prog)) (step_bytes_eq_step_prog base prog s hwf)
+    ∙ run_bytes_eq_run_prog k base prog (step_prog base prog s) hwf

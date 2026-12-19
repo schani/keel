@@ -1,0 +1,23 @@
+-- Rattle crate-level AnTT proofs (`proofs/Lib.antt`) for the TigerBeetle 0.18.1 Replica crate.
+-- Supplies the default tactic ruleset and structural induction lemmas over `specs/Lib.antt`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.tb.specs use AllAbove, SortedEntrySpec, StrictlySorted, merge_runs, tb_quorum_replication, tb_quorum_view_change
+from RattleGenerated.Prelude use Bool, List, [], eqb, false, ltb, refl, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.List use append-nil, append_assoc
+from std.Path use sym
+
+pub tb_quorum_intersects : (n : ℕ) → 1 ≤ n → n ≤ 6
+    → n < tb_quorum_replication n + tb_quorum_view_change n
+tb_quorum_intersects n h1 h6 = grind
+
+pub all_above_weaken : (k1 k2 : ℕ) (r : List SortedEntrySpec)
+    → k1 < k2 → AllAbove k2 r → AllAbove k1 r
+all_above_weaken k1 k2 [] hlt hab = tt
+all_above_weaken k1 k2 (e ∷ rest) hlt hab =
+    (omega (hlt, hab.0), all_above_weaken k1 k2 rest hlt hab.1)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, tb_quorum_intersects, all_above_weaken)

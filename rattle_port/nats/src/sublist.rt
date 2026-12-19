@@ -1,0 +1,391 @@
+//! Dual-path NATS 2.x Sublist (exact hash buckets + pruned wildcard trie)
+//! ported from `apps/keel_nats/sublist.keel`.
+//!
+//! Pure token-level wildcard matching (`matches_subject_tokens`) carries a Rattle
+//! `#[total]` contract aligned with `specs/Lib.antt` and `verify/src/{Subject,Sublist}.antt`.
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::protocol;
+use crate::types::Sub;
+
+/// Exact-match bucket storing non-queue (`normal`) and queue-grouped (`qvecs`) subscriptions.
+pub struct ExactBucket {
+    pub subject: String,
+    pub normal: Vec<Arc<Sub>>,
+    pub qmap: HashMap<String, usize>,
+    pub qvecs: Vec<Vec<Arc<Sub>>>,
+}
+
+/// Arena-indexed wildcard trie node supporting literal edges, `*` (`star`),
+/// trailing `>` (`pwc_subs`), and terminal matches (`subs`).
+pub struct TrieNode {
+    pub children: Option<HashMap<String, usize>>,
+    pub star: Option<usize>,
+    pub pwc_subs: Option<Vec<Arc<Sub>>>,
+    pub subs: Option<Vec<Arc<Sub>>>,
+}
+
+/// Dual-path subscription routing index:
+/// - Fast path: `exact_map` -> `buckets` for literal subjects (O(1) lookup, zero wildcard cost).
+/// - Wildcard path: arena-allocated `nodes` trie with `vacant` free-list and empty-branch pruning.
+pub struct Sublist {
+    pub exact_map: HashMap<String, usize>,
+    pub buckets: Vec<Box<ExactBucket>>,
+    pub wild_count: usize,
+    pub nodes: Vec<Option<Box<TrieNode>>>,
+    pub vacant: Vec<usize>,
+}
+
+fn new_trie_node() -> Box<TrieNode> {
+    Box::new(TrieNode {
+        children: None,
+        star: None,
+        pwc_subs: None,
+        subs: None,
+    })
+}
+
+fn remove_sub_ptr(vec: &mut Vec<Arc<Sub>>, target: &Arc<Sub>) -> bool {
+    let mut i = 0;
+    while i < vec.len() {
+        if Arc::ptr_eq(&vec[i], target) {
+            vec.swap_remove(i);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Pure declarative token-level wildcard matcher (`*` single token, `>` tail wildcard).
+/// Mirrors `specs.matches_subject_tokens` and `verify/src/Subject.antt`.
+#[total]
+pub fn matches_subject_tokens(pattern: &[&[u8]], subject: &[&[u8]]) -> bool {
+    let plen = pattern.len();
+    let slen = subject.len();
+    let mut i = 0usize;
+    while i < plen {
+        let ptok = pattern[i];
+        if ptok.len() == 1 && ptok[0] == b'>' {
+            return i + 1 == plen && i < slen;
+        }
+        if i >= slen {
+            return false;
+        }
+        if !(ptok.len() == 1 && ptok[0] == b'*') {
+            if ptok != subject[i] {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    plen == slen
+}
+
+pub fn new_sublist() -> Sublist {
+    let mut nodes: Vec<Option<Box<TrieNode>>> = Vec::new();
+    nodes.push(Some(new_trie_node()));
+    Sublist {
+        exact_map: HashMap::new(),
+        buckets: Vec::new(),
+        wild_count: 0,
+        nodes,
+        vacant: Vec::new(),
+    }
+}
+
+impl Sublist {
+    #[total]
+    pub fn has_wildcards(&self) -> bool {
+        self.wild_count > 0
+    }
+
+    pub fn bucket_index(&self, subject: &str) -> Option<usize> {
+        self.exact_map.get(subject).copied()
+    }
+
+    pub fn insert(&mut self, sub: Arc<Sub>) {
+        let subject = sub.subject.clone();
+        if protocol::has_wildcard(subject.as_bytes()) {
+            let tokens: Vec<String> = subject.split('.').map(|s| s.to_string()).collect();
+            self.insert_trie(&tokens, sub);
+            self.wild_count += 1;
+            return;
+        }
+
+        let idx = match self.bucket_index(&subject) {
+            Some(i) => i,
+            None => {
+                let i = self.buckets.len();
+                self.buckets.push(Box::new(ExactBucket {
+                    subject: subject.clone(),
+                    normal: Vec::new(),
+                    qmap: HashMap::new(),
+                    qvecs: Vec::new(),
+                }));
+                self.exact_map.insert(subject, i);
+                i
+            }
+        };
+
+        let bkt = &mut self.buckets[idx];
+        if sub.queue.is_empty() {
+            bkt.normal.push(sub);
+        } else {
+            let q = match bkt.qmap.get(&sub.queue).copied() {
+                Some(qi) => qi,
+                None => {
+                    let qi = bkt.qvecs.len();
+                    bkt.qmap.insert(sub.queue.clone(), qi);
+                    bkt.qvecs.push(Vec::new());
+                    qi
+                }
+            };
+            bkt.qvecs[q].push(sub);
+        }
+    }
+
+    pub fn remove(&mut self, sub: &Arc<Sub>) {
+        let subject = sub.subject.clone();
+        if protocol::has_wildcard(subject.as_bytes()) {
+            let tokens: Vec<String> = subject.split('.').map(|s| s.to_string()).collect();
+            if self.remove_trie(&tokens, sub) {
+                self.wild_count -= 1;
+            }
+            return;
+        }
+
+        let idx = match self.bucket_index(&subject) {
+            Some(i) => i,
+            None => return,
+        };
+
+        let bucket_empty = {
+            let bkt = &mut self.buckets[idx];
+            if sub.queue.is_empty() {
+                let _ = remove_sub_ptr(&mut bkt.normal, sub);
+            } else if let Some(q) = bkt.qmap.get(&sub.queue).copied() {
+                let _ = remove_sub_ptr(&mut bkt.qvecs[q], sub);
+                if bkt.qvecs[q].is_empty() {
+                    let last = bkt.qvecs.len() - 1;
+                    if last != q {
+                        let moved_queue = bkt.qvecs[last][0].queue.clone();
+                        bkt.qmap.insert(moved_queue, q);
+                    }
+                    bkt.qmap.remove(&sub.queue);
+                    bkt.qvecs.swap_remove(q);
+                }
+            }
+            bkt.normal.is_empty() && bkt.qvecs.is_empty()
+        };
+
+        if bucket_empty {
+            let last = self.buckets.len() - 1;
+            if last != idx {
+                let moved_subj = self.buckets[last].subject.clone();
+                self.exact_map.insert(moved_subj, idx);
+            }
+            self.exact_map.remove(&subject);
+            self.buckets.swap_remove(idx);
+        }
+    }
+
+    fn alloc_node(&mut self) -> usize {
+        if let Some(slot) = self.vacant.pop() {
+            self.nodes[slot] = Some(new_trie_node());
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(new_trie_node()));
+            slot
+        }
+    }
+
+    fn insert_trie(&mut self, tokens: &[String], sub: Arc<Sub>) {
+        let mut slot = 0usize;
+        for tok in tokens {
+            if tok == ">" {
+                let node = self.nodes[slot].as_mut().unwrap();
+                if node.pwc_subs.is_none() {
+                    node.pwc_subs = Some(Vec::new());
+                }
+                node.pwc_subs.as_mut().unwrap().push(sub);
+                return;
+            }
+
+            let existing_child = {
+                let node = self.nodes[slot].as_mut().unwrap();
+                if tok == "*" {
+                    node.star
+                } else {
+                    if node.children.is_none() {
+                        node.children = Some(HashMap::new());
+                    }
+                    node.children.as_ref().unwrap().get(tok).copied()
+                }
+            };
+
+            let child = match existing_child {
+                Some(c) => c,
+                None => {
+                    let c = self.alloc_node();
+                    let parent = self.nodes[slot].as_mut().unwrap();
+                    if tok == "*" {
+                        parent.star = Some(c);
+                    } else {
+                        parent.children.as_mut().unwrap().insert(tok.clone(), c);
+                    }
+                    c
+                }
+            };
+            slot = child;
+        }
+        let leaf = self.nodes[slot].as_mut().unwrap();
+        if leaf.subs.is_none() {
+            leaf.subs = Some(Vec::new());
+        }
+        leaf.subs.as_mut().unwrap().push(sub);
+    }
+
+    fn remove_trie(&mut self, tokens: &[String], sub: &Arc<Sub>) -> bool {
+        let mut path: Vec<usize> = Vec::new();
+        path.push(0);
+        let mut slot = 0usize;
+        let mut wildcard = false;
+
+        for tok in tokens {
+            if tok == ">" {
+                wildcard = true;
+                break;
+            }
+            let next = {
+                let node = self.nodes[slot].as_ref().unwrap();
+                if tok == "*" {
+                    node.star
+                } else if let Some(ref children) = node.children {
+                    children.get(tok).copied()
+                } else {
+                    None
+                }
+            };
+            match next {
+                Some(c) => {
+                    slot = c;
+                    path.push(slot);
+                }
+                None => return false,
+            }
+        }
+
+        {
+            let leaf = self.nodes[slot].as_mut().unwrap();
+            if wildcard {
+                if let Some(ref mut subs) = leaf.pwc_subs {
+                    if !remove_sub_ptr(subs, sub) {
+                        return false;
+                    }
+                    if subs.is_empty() {
+                        leaf.pwc_subs = None;
+                    }
+                } else {
+                    return false;
+                }
+            } else if let Some(ref mut subs) = leaf.subs {
+                if !remove_sub_ptr(subs, sub) {
+                    return false;
+                }
+                if subs.is_empty() {
+                    leaf.subs = None;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        // Prune empty trie nodes bottom-up and recycle slots into `vacant`.
+        let mut i = path.len() - 1;
+        while i > 0 {
+            let child_slot = path[i];
+            let child_nonempty = {
+                let child = self.nodes[child_slot].as_ref().unwrap();
+                child.star.is_some()
+                    || child.children.is_some()
+                    || child.subs.is_some()
+                    || child.pwc_subs.is_some()
+            };
+            if child_nonempty {
+                break;
+            }
+            let parent_slot = path[i - 1];
+            let tok = &tokens[i - 1];
+            {
+                let parent = self.nodes[parent_slot].as_mut().unwrap();
+                if tok == "*" {
+                    parent.star = None;
+                } else if let Some(ref mut children) = parent.children {
+                    children.remove(tok);
+                    if children.is_empty() {
+                        parent.children = None;
+                    }
+                }
+            }
+            self.nodes[child_slot] = None;
+            self.vacant.push(child_slot);
+            i -= 1;
+        }
+        true
+    }
+
+    pub fn match_trie(&self, tokens: &[&str], out: &mut Vec<Arc<Sub>>) {
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        stack.push((0, 0));
+        while let Some((slot, i)) = stack.pop() {
+            let node = self.nodes[slot].as_ref().unwrap();
+            if i == tokens.len() {
+                if let Some(ref subs) = node.subs {
+                    for sub in subs {
+                        out.push(Arc::clone(sub));
+                    }
+                }
+                continue;
+            }
+            if let Some(ref subs) = node.pwc_subs {
+                for sub in subs {
+                    out.push(Arc::clone(sub));
+                }
+            }
+            if let Some(ref children) = node.children {
+                if let Some(&child) = children.get(tokens[i]) {
+                    stack.push((child, i + 1));
+                }
+            }
+            if let Some(star_child) = node.star {
+                stack.push((star_child, i + 1));
+            }
+        }
+    }
+
+    pub fn match_all(&self, subject: &str) -> Vec<Arc<Sub>> {
+        let mut out: Vec<Arc<Sub>> = Vec::new();
+        if let Some(i) = self.bucket_index(subject) {
+            let bkt = &self.buckets[i];
+            for sub in &bkt.normal {
+                out.push(Arc::clone(sub));
+            }
+            for qv in &bkt.qvecs {
+                for sub in qv {
+                    out.push(Arc::clone(sub));
+                }
+            }
+        }
+        if self.has_wildcards() {
+            let tokens: Vec<&str> = subject.split('.').collect();
+            self.match_trie(&tokens, &mut out);
+        }
+        out
+    }
+}

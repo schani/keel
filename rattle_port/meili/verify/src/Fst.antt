@@ -1,0 +1,130 @@
+-- Formal specification and correctness proofs for Meilisearch FST prefix dictionary.
+-- Models prefix-ordered dictionary lookup (`prefix_matches`) and proves soundness,
+-- completeness, empty-prefix identity, subset preservation, and idempotence.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- ============================================================================
+-- Byte-String Prefix Predicate & Dictionary Membership
+-- ============================================================================
+
+pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (_ ∷ _) [] = false
+is_prefix (a ∷ xs) (b ∷ ys) = eqb a b && is_prefix xs ys
+
+abbrev pub DictEntry : Type 0
+DictEntry = List ℕ × ℕ
+
+abbrev pub InDict : DictEntry → List DictEntry → Type 0
+InDict _ [] = ⊥
+InDict e (x ∷ xs) = (e ≡ x) ⊎ InDict e xs
+
+abbrev pub AllStartsWith : List ℕ → List DictEntry → Type 0
+AllStartsWith _ [] = Unit
+AllStartsWith q (e ∷ es) = (is_prefix q e.0 ≡ true) × AllStartsWith q es
+
+-- ============================================================================
+-- FST Prefix Query Model
+-- ============================================================================
+
+pub prefix_matches : List ℕ → List DictEntry → List DictEntry
+prefix_matches _ [] = []
+prefix_matches q (e ∷ es) =
+  cond (is_prefix q e.0) (e ∷ prefix_matches q es) (prefix_matches q es)
+
+-- ============================================================================
+-- Correctness Theorems
+-- ============================================================================
+
+-- Theorem 1a (universal list form): every entry in `prefix_matches q dict` starts with `q`.
+pub prefix_matches_all_sound :
+    (q : List ℕ) (dict : List DictEntry) → AllStartsWith q (prefix_matches q dict)
+unfolding prefix_matches
+prefix_matches_all_sound _ [] = tt
+prefix_matches_all_sound q (e ∷ es) =
+  go (is_prefix q e.0) refl (prefix_matches_all_sound q es)
+  where
+    go : (b : Bool) → is_prefix q e.0 ≡ b →
+         AllStartsWith q (prefix_matches q es) →
+         AllStartsWith q (cond b (e ∷ prefix_matches q es) (prefix_matches q es))
+    go true h ih = (h, ih)
+    go false _ ih = ih
+
+-- Theorem 1b (membership form): any entry returned by `prefix_matches q dict` starts with `q`.
+pub prefix_matches_sound :
+    (q : List ℕ) (dict : List DictEntry) (e : DictEntry) →
+    InDict e (prefix_matches q dict) → is_prefix q e.0 ≡ true
+unfolding prefix_matches
+prefix_matches_sound _ [] _ h = absurd h
+prefix_matches_sound q (x ∷ xs) e h =
+  go (is_prefix q x.0) refl h (prefix_matches_sound q xs e)
+  where
+    go : (b : Bool) → is_prefix q x.0 ≡ b →
+         InDict e (cond b (x ∷ prefix_matches q xs) (prefix_matches q xs)) →
+         (InDict e (prefix_matches q xs) → is_prefix q e.0 ≡ true) →
+         is_prefix q e.0 ≡ true
+    go true hx (inl heq) _ = subst (λ y. is_prefix q y.0 ≡ true) (std.Path.sym heq) hx
+    go true _ (inr hin) ih = ih hin
+    go false _ hin ih = ih hin
+
+-- Theorem 2: every entry in `dict` starting with `q` is returned by `prefix_matches q dict`.
+pub prefix_matches_complete :
+    (q : List ℕ) (dict : List DictEntry) (e : DictEntry) →
+    InDict e dict → is_prefix q e.0 ≡ true → InDict e (prefix_matches q dict)
+unfolding prefix_matches
+prefix_matches_complete _ [] _ h _ = absurd h
+prefix_matches_complete q (x ∷ xs) e (inl heq) hpre =
+  let hx : is_prefix q x.0 ≡ true = subst (λ y. is_prefix q y.0 ≡ true) heq hpre in
+  rw hx (inl heq)
+prefix_matches_complete q (x ∷ xs) e (inr hin) hpre =
+  let ih = prefix_matches_complete q xs e hin hpre in
+  elim (is_prefix q x.0) as (λ b. InDict e (cond b (x ∷ prefix_matches q xs) (prefix_matches q xs))) [
+    true ↦ inr ih
+  | false ↦ ih
+  ]
+
+-- Theorem 3: querying the empty prefix returns all dictionary entries verbatim.
+pub empty_prefix_returns_all :
+    (dict : List DictEntry) → prefix_matches [] dict ≡ dict
+unfolding prefix_matches is_prefix
+empty_prefix_returns_all [] = refl
+empty_prefix_returns_all (e ∷ es) = ap (λ rest. e ∷ rest) (empty_prefix_returns_all es)
+
+-- Bonus Theorem 4: every returned entry came from the original dictionary.
+pub prefix_matches_subset :
+    (q : List ℕ) (dict : List DictEntry) (e : DictEntry) →
+    InDict e (prefix_matches q dict) → InDict e dict
+unfolding prefix_matches
+prefix_matches_subset _ [] _ h = absurd h
+prefix_matches_subset q (x ∷ xs) e h =
+  go (is_prefix q x.0) refl h (prefix_matches_subset q xs e)
+  where
+    go : (b : Bool) → is_prefix q x.0 ≡ b →
+         InDict e (cond b (x ∷ prefix_matches q xs) (prefix_matches q xs)) →
+         (InDict e (prefix_matches q xs) → InDict e xs) →
+         InDict e (x ∷ xs)
+    go true _ (inl heq) _ = inl heq
+    go true _ (inr hin) ih = inr (ih hin)
+    go false _ hin ih = inr (ih hin)
+
+-- Bonus Theorem 5: repeated prefix filtering is idempotent.
+pub prefix_matches_idempotent :
+    (q : List ℕ) (dict : List DictEntry) →
+    prefix_matches q (prefix_matches q dict) ≡ prefix_matches q dict
+unfolding prefix_matches
+prefix_matches_idempotent _ [] = refl
+prefix_matches_idempotent q (e ∷ es) =
+  go (is_prefix q e.0) refl (prefix_matches_idempotent q es)
+  where
+    go : (b : Bool) → is_prefix q e.0 ≡ b →
+         prefix_matches q (prefix_matches q es) ≡ prefix_matches q es →
+         prefix_matches q (cond b (e ∷ prefix_matches q es) (prefix_matches q es))
+         ≡ cond b (e ∷ prefix_matches q es) (prefix_matches q es)
+    go true hx ih = rw hx (ap (λ r. e ∷ r) ih)
+    go false _ ih = ih

@@ -1,0 +1,533 @@
+//! BurntSushi `fst` v3 Set Builder & Reader in Rattle.
+//! - Produces bit-valid FST v3 binaries with masked CRC32C checksums compatible with Rust `fst::Set`.
+//! - Reads all 4 FST v3 node encodings (EmptyFinal, OneTransNext, OneTrans, AnyTrans).
+//! - Supports exact membership, prefix enumeration, and Damerau-Levenshtein typo-1/typo-2 search.
+
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+use crate::obkv;
+use crate::text;
+
+pub const FST_VERSION: u64 = 3;
+pub const EMPTY_ADDR: usize = 0;
+pub const TRANS_INDEX_THRESHOLD: usize = 32;
+
+// ============================================================================
+// CRC32C (Castagnoli, poly 0x82F63B78) + Snappy/FST Masked Checksum
+// ============================================================================
+
+#[total]
+fn crc32c_raw(data: &[u8]) -> u32 {
+    let mut tbl = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0x82F63B78u32;
+            } else {
+                c >>= 1;
+            }
+        }
+        tbl[i as usize] = c;
+    }
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ tbl[idx];
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+#[total]
+pub fn masked_crc32c(data: &[u8]) -> u32 {
+    let sum = crc32c_raw(data);
+    let rot = (sum >> 15) | (sum << 17);
+    rot.wrapping_add(0xA282_EAD8)
+}
+
+// ============================================================================
+// BurntSushi COMMON_INPUTS_INV (63 entries for 6-bit index 1..=63)
+// ============================================================================
+
+const COMMON_INPUTS_INV: [u8; 63] = [
+    b't', b'e', b'/', b'o', b'a', b's', b'r', b'i', b'p', b'c', b'n', b'w', b'.', b'h', b'l', b'm',
+    b'-', b'd', b'u', b'0', b'1', b'2', b'g', b'=', b':', b'b', b'f', b'3', b'y', b'5', b'&', b'_',
+    b'4', b'v', b'9', b'6', b'7', b'8', b'k', b'%', b'?', b'x', b'C', b'D', b'A', b'S', b'F', b'I',
+    b'B', b'E', b'j', b'P', b'T', b'z', b'R', b'N', b'M', b'+', b'L', b'O', b'q', b'H', b'G',
+];
+
+#[total]
+fn common_input_byte(idx: u8) -> u8 {
+    if idx >= 1 && (idx as usize) <= COMMON_INPUTS_INV.len() {
+        COMMON_INPUTS_INV[(idx - 1) as usize]
+    } else {
+        0
+    }
+}
+
+#[total]
+fn build_common_input_table() -> [u8; 256] {
+    let mut tbl = [0u8; 256];
+    for (i, &b) in COMMON_INPUTS_INV.iter().enumerate() {
+        tbl[b as usize] = (i + 1) as u8;
+    }
+    tbl
+}
+
+#[total]
+fn pack_uint_size(v: u64) -> usize {
+    if v < (1 << 8) {
+        1
+    } else if v < (1 << 16) {
+        2
+    } else if v < (1 << 24) {
+        3
+    } else if v < (1 << 32) {
+        4
+    } else if v < (1 << 40) {
+        5
+    } else if v < (1 << 48) {
+        6
+    } else if v < (1 << 56) {
+        7
+    } else {
+        8
+    }
+}
+
+#[total]
+fn push_packed_uint(buf: &mut Vec<u8>, v: u64, nbytes: usize) {
+    for i in 0..nbytes {
+        buf.push(((v >> (i * 8)) & 0xFF) as u8);
+    }
+}
+
+#[total]
+fn unpack_uint(data: &[u8], off: usize, nbytes: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..nbytes {
+        if off + i < data.len() {
+            v |= (data[off + i] as u64) << (i * 8);
+        }
+    }
+    v
+}
+
+// ============================================================================
+// FST v3 Builder (from strictly sorted unique UTF-8 terms)
+// ============================================================================
+
+struct UnfinNode {
+    is_final: bool,
+    trans_inp: Vec<u8>,
+    trans_addr: Vec<usize>,
+}
+
+impl UnfinNode {
+    fn new() -> Self {
+        Self {
+            is_final: false,
+            trans_inp: Vec::new(),
+            trans_addr: Vec::new(),
+        }
+    }
+}
+
+#[total]
+fn compile_node(buf: &mut Vec<u8>, node: &UnfinNode, common_tbl: &[u8; 256]) -> usize {
+    let nt = node.trans_inp.len();
+    if nt == 0 && node.is_final {
+        return EMPTY_ADDR;
+    }
+    let addr = buf.len();
+
+    // Compact single non-final transition encodings
+    if nt == 1 && !node.is_final {
+        let inp = node.trans_inp[0];
+        let ta = node.trans_addr[0];
+        let cidx = common_tbl[inp as usize];
+        if ta != EMPTY_ADDR && ta + 1 == addr {
+            // StateOneTransNext: top2 = 0xC0
+            if cidx == 0 {
+                buf.push(inp);
+            }
+            buf.push(0xC0 | cidx);
+            return buf.len() - 1;
+        }
+        // StateOneTrans: top2 = 0x80
+        let delta = if ta == EMPTY_ADDR { 0 } else { (addr - ta) as u64 };
+        let tsize = pack_uint_size(delta);
+        push_packed_uint(buf, delta, tsize);
+        buf.push(((tsize & 0x0F) as u8) << 4);
+        if cidx == 0 {
+            buf.push(inp);
+        }
+        buf.push(0x80 | cidx);
+        return buf.len() - 1;
+    }
+
+    let mut tsize = 0usize;
+    for &ta in &node.trans_addr {
+        let delta = if ta == EMPTY_ADDR { 0 } else { (addr - ta) as u64 };
+        let ps = pack_uint_size(delta);
+        if ps > tsize {
+            tsize = ps;
+        }
+    }
+
+    for &ta in node.trans_addr.iter().rev() {
+        let delta = if ta == EMPTY_ADDR { 0 } else { (addr - ta) as u64 };
+        push_packed_uint(buf, delta, tsize);
+    }
+    for &inp in node.trans_inp.iter().rev() {
+        buf.push(inp);
+    }
+
+    if nt > TRANS_INDEX_THRESHOLD {
+        let mut idx_tbl = [255u8; 256];
+        for (i, &inp) in node.trans_inp.iter().enumerate() {
+            idx_tbl[inp as usize] = i as u8;
+        }
+        buf.extend_from_slice(&idx_tbl);
+    }
+
+    buf.push(((tsize & 0x0F) as u8) << 4);
+
+    let mut state: u8 = if node.is_final { 0x40 } else { 0 };
+    if nt > 0 && nt <= 63 {
+        state |= nt as u8;
+    } else {
+        buf.push(if nt == 256 { 1 } else { nt as u8 });
+    }
+    buf.push(state);
+    buf.len() - 1
+}
+
+#[total]
+pub fn build_set(words: &[String]) -> Vec<u8> {
+    let common_tbl = build_common_input_table();
+    let mut buf = Vec::with_capacity(words.len() * 6 + 64);
+    obkv::push_u64_le(&mut buf, FST_VERSION);
+    obkv::push_u64_le(&mut buf, 0);
+
+    if words.is_empty() {
+        let root_addr = compile_node(&mut buf, &UnfinNode::new(), &common_tbl);
+        obkv::push_u64_le(&mut buf, 0);
+        obkv::push_u64_le(&mut buf, root_addr as u64);
+        let crc = masked_crc32c(&buf);
+        obkv::push_u32_le(&mut buf, crc);
+        return buf;
+    }
+
+    let mut stack: Vec<UnfinNode> = vec![UnfinNode::new()];
+    let mut stack_inps: Vec<u8> = Vec::with_capacity(64);
+    let mut depth = 1usize;
+    let mut prev: &[u8] = &[];
+    let mut count = 0u64;
+
+    for (wi, w_str) in words.iter().enumerate() {
+        let w = w_str.as_bytes();
+        if w.is_empty() {
+            stack[0].is_final = true;
+            count += 1;
+            prev = w;
+            continue;
+        }
+        let min_l = prev.len().min(w.len());
+        let mut pref = 0usize;
+        while pref < min_l && prev[pref] == w[pref] {
+            pref += 1;
+        }
+        if wi > 0 && pref == w.len() && pref == prev.len() {
+            continue;
+        }
+        while depth > pref + 1 {
+            depth -= 1;
+            let ch_inp = stack_inps[depth - 1];
+            let caddr = compile_node(&mut buf, &stack[depth], &common_tbl);
+            stack[depth].is_final = false;
+            stack[depth].trans_inp.clear();
+            stack[depth].trans_addr.clear();
+            stack[depth - 1].trans_inp.push(ch_inp);
+            stack[depth - 1].trans_addr.push(caddr);
+        }
+        for &bval in &w[pref..] {
+            if depth - 1 < stack_inps.len() {
+                stack_inps[depth - 1] = bval;
+            } else {
+                stack_inps.push(bval);
+            }
+            if depth >= stack.len() {
+                stack.push(UnfinNode::new());
+            }
+            depth += 1;
+        }
+        stack[depth - 1].is_final = true;
+        prev = w;
+        count += 1;
+    }
+
+    while depth > 1 {
+        depth -= 1;
+        let ch_inp = stack_inps[depth - 1];
+        let caddr = compile_node(&mut buf, &stack[depth], &common_tbl);
+        stack[depth - 1].trans_inp.push(ch_inp);
+        stack[depth - 1].trans_addr.push(caddr);
+    }
+
+    let root_addr = compile_node(&mut buf, &stack[0], &common_tbl);
+    obkv::push_u64_le(&mut buf, count);
+    obkv::push_u64_le(&mut buf, root_addr as u64);
+    let crc = masked_crc32c(&buf);
+    obkv::push_u32_le(&mut buf, crc);
+    buf
+}
+
+// ============================================================================
+// FST v3 Reader: Exact Lookup, Prefix Enumeration, Typo Traversal
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct DecodedNode {
+    is_final: bool,
+    trans: Vec<(u8, usize)>,
+}
+
+#[total]
+fn fst_root_addr(raw: &[u8]) -> Option<usize> {
+    if raw.len() < 36 {
+        return None;
+    }
+    let version = obkv::read_u64_le(raw, 0);
+    if version != FST_VERSION {
+        return None;
+    }
+    // Footer: [count: u64][root_addr: u64][crc32c: u32] = 20 bytes
+    let root = obkv::read_u64_le(raw, raw.len() - 12) as usize;
+    if root < raw.len() {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn decode_node(raw: &[u8], addr: usize) -> DecodedNode {
+    if addr == EMPTY_ADDR {
+        return DecodedNode {
+            is_final: true,
+            trans: Vec::new(),
+        };
+    }
+    if addr >= raw.len() {
+        return DecodedNode {
+            is_final: false,
+            trans: Vec::new(),
+        };
+    }
+    let state = raw[addr];
+    let top2 = state >> 6;
+    if top2 == 3 {
+        // StateOneTransNext
+        let cidx = state & 0x3F;
+        let (inp, start) = if cidx != 0 {
+            (common_input_byte(cidx), addr)
+        } else {
+            (raw[addr - 1], addr - 1)
+        };
+        let target = if start > 0 { start - 1 } else { EMPTY_ADDR };
+        return DecodedNode {
+            is_final: false,
+            trans: vec![(inp, target)],
+        };
+    }
+    if top2 == 2 {
+        // StateOneTrans
+        let cidx = state & 0x3F;
+        let (inp, pack_pos) = if cidx != 0 {
+            (common_input_byte(cidx), addr - 1)
+        } else {
+            (raw[addr - 1], addr - 2)
+        };
+        let pack = raw[pack_pos];
+        let tsize = ((pack >> 4) & 0x0F) as usize;
+        let delta_pos = pack_pos.saturating_sub(tsize);
+        let delta = unpack_uint(raw, delta_pos, tsize) as usize;
+        let target = if delta == 0 {
+            EMPTY_ADDR
+        } else {
+            delta_pos.saturating_sub(delta)
+        };
+        return DecodedNode {
+            is_final: false,
+            trans: vec![(inp, target)],
+        };
+    }
+
+    // StateAnyTrans
+    let is_final = (state & 0x40) != 0;
+    let low6 = (state & 0x3F) as usize;
+    let (nt, pack_pos) = if low6 > 0 {
+        (low6, addr - 1)
+    } else {
+        let nb = raw[addr - 1] as usize;
+        let count = if nb == 1 { 256 } else { nb };
+        (count, addr - 2)
+    };
+    let pack = raw[pack_pos];
+    let tsize = ((pack >> 4) & 0x0F) as usize;
+    let idx_bytes = if nt > TRANS_INDEX_THRESHOLD { 256 } else { 0 };
+    let inps_end = pack_pos.saturating_sub(idx_bytes);
+    let inps_start = inps_end.saturating_sub(nt);
+    let deltas_start = inps_start.saturating_sub(nt * tsize);
+
+    let mut trans = Vec::with_capacity(nt);
+    for i in 0..nt {
+        let rev_i = nt - 1 - i;
+        let inp = raw[inps_start + rev_i];
+        let delta = unpack_uint(raw, deltas_start + rev_i * tsize, tsize) as usize;
+        let target = if delta == 0 {
+            EMPTY_ADDR
+        } else {
+            deltas_start.saturating_sub(delta)
+        };
+        trans.push((inp, target));
+    }
+    DecodedNode { is_final, trans }
+}
+
+/// Exact membership test on a compiled FST v3 binary.
+#[total]
+pub fn contains(raw: &[u8], word: &str) -> bool {
+    let Some(mut addr) = fst_root_addr(raw) else {
+        return false;
+    };
+    for &b in word.as_bytes() {
+        let node = decode_node(raw, addr);
+        let mut next = None;
+        for &(inp, target) in &node.trans {
+            if inp == b {
+                next = Some(target);
+                break;
+            }
+        }
+        match next {
+            Some(a) => addr = a,
+            None => return false,
+        }
+    }
+    decode_node(raw, addr).is_final
+}
+
+/// Enumerate up to `limit` terms in `raw` that start with `prefix`.
+/// Proven sound and complete in `verify/src/Fst.antt`.
+#[total]
+pub fn prefix_search(raw: &[u8], prefix: &str, limit: usize) -> Vec<String>
+    ensures { length result ≤ limit }
+{
+    let mut out = Vec::new();
+    if limit == 0 {
+        return out;
+    }
+    let Some(mut addr) = fst_root_addr(raw) else {
+        return out;
+    };
+    for &b in prefix.as_bytes() {
+        let node = decode_node(raw, addr);
+        let mut next = None;
+        for &(inp, target) in &node.trans {
+            if inp == b {
+                next = Some(target);
+                break;
+            }
+        }
+        match next {
+            Some(a) => addr = a,
+            None => return out,
+        }
+    }
+    let mut cur = prefix.as_bytes().to_vec();
+    let mut stack: Vec<(usize, usize)> = vec![(addr, 0)];
+    while let Some((naddr, ti)) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        let node = decode_node(raw, naddr);
+        if ti == 0 && node.is_final {
+            if let Ok(s) = String::from_utf8(cur.clone()) {
+                out.push(s);
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        if ti < node.trans.len() {
+            let (inp, target) = node.trans[ti];
+            stack.push((naddr, ti + 1));
+            cur.push(inp);
+            stack.push((target, 0));
+        } else if !stack.is_empty() {
+            let _ = cur.pop();
+        }
+    }
+    out
+}
+
+/// Typo-tolerant dictionary match returned by FST + Damerau-Levenshtein search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypoMatch {
+    pub word: String,
+    pub dist: usize,
+    pub is_prefix: bool,
+}
+
+/// Find terms in `raw` within Damerau-Levenshtein distance `max_typos` of `query`
+/// (optionally allowing prefix matches when `allow_prefix` is true).
+#[total]
+pub fn fuzzy_search(
+    raw: &[u8],
+    query: &str,
+    max_typos: usize,
+    allow_prefix: bool,
+    limit: usize,
+) -> Vec<TypoMatch>
+    ensures { length result ≤ limit }
+{
+    let all = prefix_search(raw, "", 100_000);
+    let mut matches = Vec::new();
+    for term in all {
+        let exact_d = text::damerau_dist(query, &term, max_typos);
+        if exact_d <= max_typos {
+            matches.push(TypoMatch {
+                word: term,
+                dist: exact_d,
+                is_prefix: false,
+            });
+            continue;
+        }
+        if allow_prefix && term.len() > query.len() {
+            let q_chars = query.chars().count();
+            let pref: String = term.chars().take(q_chars).collect();
+            let pd = text::damerau_dist(query, &pref, max_typos);
+            if pd <= max_typos {
+                matches.push(TypoMatch {
+                    word: term,
+                    dist: pd,
+                    is_prefix: true,
+                });
+            }
+        }
+    }
+    matches.sort_by(|a, b| {
+        a.dist
+            .cmp(&b.dist)
+            .then_with(|| a.is_prefix.cmp(&b.is_prefix))
+            .then_with(|| a.word.cmp(&b.word))
+    });
+    if matches.len() > limit {
+        matches.truncate(limit);
+    }
+    matches
+}

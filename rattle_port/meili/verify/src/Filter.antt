@@ -1,0 +1,148 @@
+-- Formal specification and correctness proofs for Meilisearch boolean filter AST
+-- and sorted posting-list filter evaluation.
+
+from Prim.Native.Nat use ℕ
+from meili_verify.Roaring use
+    AllGt, Sorted, intersect, intersect_cons_eq, intersect_cons_gt, intersect_cons_lt,
+    intersect_nil_right
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Filter AST & Document Model
+-- ============================================================================
+
+pub data FilterExpr : Type 0 where
+  Eq : ℕ → ℕ → FilterExpr
+  Neq : ℕ → ℕ → FilterExpr
+  Lt : ℕ → ℕ → FilterExpr
+  Le : ℕ → ℕ → FilterExpr
+  Gt : ℕ → ℕ → FilterExpr
+  Ge : ℕ → ℕ → FilterExpr
+  And : FilterExpr → FilterExpr → FilterExpr
+  Or : FilterExpr → FilterExpr → FilterExpr
+  Not : FilterExpr → FilterExpr
+  Exists : ℕ → FilterExpr
+
+abbrev pub Doc : Type 0
+Doc = ℕ → Option ℕ
+
+pub eval_filter : Doc → FilterExpr → Bool
+eval_filter doc (Eq fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ eqb x v ]
+eval_filter doc (Neq fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ not (eqb x v) ]
+eval_filter doc (Lt fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ ltb x v ]
+eval_filter doc (Le fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ leb x v ]
+eval_filter doc (Gt fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ ltb v x ]
+eval_filter doc (Ge fid v) =
+  elim (doc fid) [ none ↦ false | some x ↦ leb v x ]
+eval_filter doc (And f1 f2) = eval_filter doc f1 && eval_filter doc f2
+eval_filter doc (Or f1 f2) = eval_filter doc f1 || eval_filter doc f2
+eval_filter doc (Not f) = not (eval_filter doc f)
+eval_filter doc (Exists fid) =
+  elim (doc fid) [ none ↦ false | some _ ↦ true ]
+
+-- ============================================================================
+-- Boolean Algebra Theorems on Filter AST Evaluation
+-- ============================================================================
+
+-- Theorem 1: Double negation is involutive.
+pub not_involutive :
+    (doc : Doc) (f : FilterExpr) →
+    eval_filter doc (Not (Not f)) ≡ eval_filter doc f
+unfolding eval_filter
+not_involutive doc f = grind
+
+-- Theorem 2: De Morgan's law for conjunction.
+pub demorgan_and :
+    (doc : Doc) (f1 f2 : FilterExpr) →
+    eval_filter doc (Not (And f1 f2)) ≡ eval_filter doc (Or (Not f1) (Not f2))
+unfolding eval_filter
+demorgan_and doc f1 f2 = grind
+
+-- Theorem 3: De Morgan's law for disjunction.
+pub demorgan_or :
+    (doc : Doc) (f1 f2 : FilterExpr) →
+    eval_filter doc (Not (Or f1 f2)) ≡ eval_filter doc (And (Not f1) (Not f2))
+unfolding eval_filter
+demorgan_or doc f1 f2 = grind
+
+-- ============================================================================
+-- Posting-List Filtering & Soundness of Conjunction Intersection
+-- ============================================================================
+
+pub filter_postings : (ℕ → Doc) → FilterExpr → List ℕ → List ℕ
+filter_postings _ _ [] = []
+filter_postings store f (d ∷ ds) =
+  cond (eval_filter (store d) f)
+    (d ∷ filter_postings store f ds)
+    (filter_postings store f ds)
+
+pub all_gt_filter_postings :
+    (m : ℕ) (store : ℕ → Doc) (f : FilterExpr) (docs : List ℕ) →
+    AllGt m docs → AllGt m (filter_postings store f docs)
+unfolding filter_postings
+all_gt_filter_postings _ _ _ [] _ = tt
+all_gt_filter_postings m store f (d ∷ ds) (hmd, hmds) =
+  let ih = all_gt_filter_postings m store f ds hmds in
+  elim (eval_filter (store d) f) as (λ b. AllGt m (cond b (d ∷ filter_postings store f ds) (filter_postings store f ds))) [
+    true ↦ (hmd, ih)
+  | false ↦ ih
+  ]
+
+pub filter_postings_sorted :
+    (store : ℕ → Doc) (f : FilterExpr) (docs : List ℕ) →
+    Sorted docs → Sorted (filter_postings store f docs)
+unfolding filter_postings
+filter_postings_sorted _ _ [] _ = tt
+filter_postings_sorted store f (d ∷ ds) (hdds, hsds) =
+  let ih = filter_postings_sorted store f ds hsds in
+  let hgt = all_gt_filter_postings d store f ds hdds in
+  elim (eval_filter (store d) f) as (λ b. Sorted (cond b (d ∷ filter_postings store f ds) (filter_postings store f ds))) [
+    true ↦ (hgt, ih)
+  | false ↦ ih
+  ]
+
+-- Theorem 4: Filtering a sorted posting list by `And f1 f2` equals intersecting
+-- the postings filtered independently by `f1` and `f2`.
+pub filter_intersection_sound :
+    (store : ℕ → Doc) (f1 f2 : FilterExpr) (docs : List ℕ) →
+    Sorted docs →
+    filter_postings store (And f1 f2) docs
+    ≡ intersect (filter_postings store f1 docs) (filter_postings store f2 docs)
+unfolding filter_postings eval_filter
+filter_intersection_sound _ _ _ [] _ = std.Path.sym (intersect_nil_right [])
+filter_intersection_sound store f1 f2 (d ∷ ds) (hdds, hsds) =
+  go (eval_filter (store d) f1) (eval_filter (store d) f2)
+     (filter_intersection_sound store f1 f2 ds hsds)
+  where
+    l1 : List ℕ
+    l1 = filter_postings store f1 ds
+
+    l2 : List ℕ
+    l2 = filter_postings store f2 ds
+
+    hgt1 : AllGt d l1
+    hgt1 = all_gt_filter_postings d store f1 ds hdds
+
+    hgt2 : AllGt d l2
+    hgt2 = all_gt_filter_postings d store f2 ds hdds
+
+    go : (b1 b2 : Bool) →
+         filter_postings store (And f1 f2) ds ≡ intersect l1 l2 →
+         cond (b1 && b2) (d ∷ filter_postings store (And f1 f2) ds) (filter_postings store (And f1 f2) ds)
+         ≡ intersect (cond b1 (d ∷ l1) l1) (cond b2 (d ∷ l2) l2)
+    go true true ih =
+      ap (λ r. d ∷ r) ih ∙ std.Path.sym (intersect_cons_eq d l1 l2)
+    go true false ih =
+      ih ∙ std.Path.sym (intersect_cons_lt d l1 l2 hgt2)
+    go false true ih =
+      ih ∙ std.Path.sym (intersect_cons_gt d l1 l2 hgt1)
+    go false false ih = ih

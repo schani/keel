@@ -1,0 +1,524 @@
+//! Recursive-descent parser, arena-allocated AST, and evaluator for Meilisearch filters:
+//!   AND, OR, NOT, (...), =, !=, >, >=, <, <=, TO, IN, NOT IN,
+//!   EXISTS, NOT EXISTS, IS NULL, IS NOT NULL, IS EMPTY, IS NOT EMPTY.
+//! Boolean algebra & sorted posting-list intersection soundness are proved in `verify/src/Filter.antt`.
+
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+use crate::docjson;
+use crate::text;
+
+pub const NODE_AND: u8 = 1;
+pub const NODE_OR: u8 = 2;
+pub const NODE_NOT: u8 = 3;
+pub const NODE_EQ: u8 = 4;
+pub const NODE_NE: u8 = 5;
+pub const NODE_GT: u8 = 6;
+pub const NODE_GE: u8 = 7;
+pub const NODE_LT: u8 = 8;
+pub const NODE_LE: u8 = 9;
+pub const NODE_TO: u8 = 10;
+pub const NODE_IN: u8 = 11;
+pub const NODE_NOT_IN: u8 = 12;
+pub const NODE_EXISTS: u8 = 13;
+pub const NODE_NOT_EXISTS: u8 = 14;
+pub const NODE_IS_NULL: u8 = 15;
+pub const NODE_IS_NOT_NULL: u8 = 16;
+pub const NODE_IS_EMPTY: u8 = 17;
+pub const NODE_IS_NOT_EMPTY: u8 = 18;
+
+#[derive(Clone, Debug)]
+pub struct FilterNode {
+    pub kind: u8,
+    pub left: usize,
+    pub right: usize,
+    pub field: String,
+    pub str_val: String,
+    pub num_val: i64,
+    pub num_hi: i64,
+    pub has_num: bool,
+    pub str_list: Vec<String>,
+    pub num_list: Vec<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FilterPlan {
+    pub nodes: Vec<FilterNode>,
+    pub root: usize,
+    pub used_fields: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TokKind {
+    Eof,
+    Ident,
+    Str,
+    LParen,
+    RParen,
+    LBrack,
+    RBrack,
+    Comma,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Clone, Debug)]
+struct FTok {
+    kind: TokKind,
+    val: String,
+}
+
+fn lex_filter(src: &str) -> Result<Vec<FTok>, String> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        let ch = b[i];
+        if matches!(ch, b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'(' => { out.push(FTok { kind: TokKind::LParen, val: String::from("(") }); i += 1; continue; }
+            b')' => { out.push(FTok { kind: TokKind::RParen, val: String::from(")") }); i += 1; continue; }
+            b'[' => { out.push(FTok { kind: TokKind::LBrack, val: String::from("[") }); i += 1; continue; }
+            b']' => { out.push(FTok { kind: TokKind::RBrack, val: String::from("]") }); i += 1; continue; }
+            b',' => { out.push(FTok { kind: TokKind::Comma, val: String::from(",") }); i += 1; continue; }
+            b'=' => { out.push(FTok { kind: TokKind::Eq, val: String::from("=") }); i += 1; continue; }
+            b'!' if i + 1 < n && b[i + 1] == b'=' => {
+                out.push(FTok { kind: TokKind::Ne, val: String::from("!=") });
+                i += 2;
+                continue;
+            }
+            b'>' => {
+                if i + 1 < n && b[i + 1] == b'=' {
+                    out.push(FTok { kind: TokKind::Ge, val: String::from(">=") });
+                    i += 2;
+                } else {
+                    out.push(FTok { kind: TokKind::Gt, val: String::from(">") });
+                    i += 1;
+                }
+                continue;
+            }
+            b'<' => {
+                if i + 1 < n && b[i + 1] == b'=' {
+                    out.push(FTok { kind: TokKind::Le, val: String::from("<=") });
+                    i += 2;
+                } else {
+                    out.push(FTok { kind: TokKind::Lt, val: String::from("<") });
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' | b'\'' => {
+                let quote = ch;
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < n {
+                    let c = b[i];
+                    if c == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if c == b'\\' && i + 1 < n {
+                        i += 1;
+                        s.push(b[i] as char);
+                        i += 1;
+                    } else {
+                        let rest = &src[i..];
+                        if let Some(ch_u) = rest.chars().next() {
+                            s.push(ch_u);
+                            i += ch_u.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    return Err(String::from("unterminated string in filter"));
+                }
+                out.push(FTok { kind: TokKind::Str, val: s });
+                continue;
+            }
+            _ => {}
+        }
+        let start = i;
+        while i < n {
+            if matches!(
+                b[i],
+                b' ' | b'\t' | b'\n' | b'\r' | b'(' | b')' | b'[' | b']' | b',' | b'=' | b'!' | b'>' | b'<' | b'"' | b'\''
+            ) {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            return Err(String::from("unexpected character in filter"));
+        }
+        out.push(FTok {
+            kind: TokKind::Ident,
+            val: String::from(&src[start..i]),
+        });
+    }
+    out.push(FTok {
+        kind: TokKind::Eof,
+        val: String::new(),
+    });
+    Ok(out)
+}
+
+struct FParser {
+    toks: Vec<FTok>,
+    pos: usize,
+    nodes: Vec<FilterNode>,
+    used_fields: Vec<String>,
+}
+
+impl FParser {
+    fn empty_node(kind: u8) -> FilterNode {
+        FilterNode {
+            kind,
+            left: 0,
+            right: 0,
+            field: String::new(),
+            str_val: String::new(),
+            num_val: 0,
+            num_hi: 0,
+            has_num: false,
+            str_list: Vec::new(),
+            num_list: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> &FTok {
+        &self.toks[self.pos]
+    }
+
+    fn peek_upper(&self) -> String {
+        let t = self.peek();
+        if t.kind != TokKind::Ident {
+            return String::new();
+        }
+        t.val.to_uppercase()
+    }
+
+    fn add_node(&mut self, n: FilterNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(n);
+        idx
+    }
+
+    fn record_field(&mut self, f: &str) {
+        if !self.used_fields.iter().any(|x| x == f) {
+            self.used_fields.push(String::from(f));
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<usize, String> {
+        let mut left = self.parse_and()?;
+        while self.peek_upper() == "OR" {
+            self.pos += 1;
+            let right = self.parse_and()?;
+            let mut nd = Self::empty_node(NODE_OR);
+            nd.left = left;
+            nd.right = right;
+            left = self.add_node(nd);
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<usize, String> {
+        let mut left = self.parse_not()?;
+        while self.peek_upper() == "AND" {
+            self.pos += 1;
+            let right = self.parse_not()?;
+            let mut nd = Self::empty_node(NODE_AND);
+            nd.left = left;
+            nd.right = right;
+            left = self.add_node(nd);
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<usize, String> {
+        if self.peek_upper() == "NOT" {
+            self.pos += 1;
+            let inner = self.parse_not()?;
+            let mut nd = Self::empty_node(NODE_NOT);
+            nd.left = inner;
+            return Ok(self.add_node(nd));
+        }
+        self.parse_atom()
+    }
+
+    fn parse_in_list(&mut self, field: String, kind: u8) -> Result<usize, String> {
+        if self.peek().kind != TokKind::LBrack {
+            return Err(String::from("expected '[' after IN"));
+        }
+        self.pos += 1;
+        let mut nd = Self::empty_node(kind);
+        nd.field = field;
+        if self.peek().kind == TokKind::RBrack {
+            self.pos += 1;
+            return Ok(self.add_node(nd));
+        }
+        loop {
+            let vt = self.peek().clone();
+            if vt.kind != TokKind::Ident && vt.kind != TokKind::Str {
+                return Err(String::from("expected value in IN list"));
+            }
+            self.pos += 1;
+            nd.str_list.push(text::normalize_str(&vt.val));
+            if vt.kind == TokKind::Ident {
+                let sn = docjson::parse_scaled_num(&vt.val);
+                if sn.ok {
+                    nd.num_list.push(sn.val);
+                }
+            }
+            match self.peek().kind {
+                TokKind::Comma => self.pos += 1,
+                TokKind::RBrack => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(String::from("expected ',' or ']' in IN list")),
+            }
+        }
+        Ok(self.add_node(nd))
+    }
+
+    fn parse_atom(&mut self) -> Result<usize, String> {
+        let t = self.peek().clone();
+        if t.kind == TokKind::LParen {
+            self.pos += 1;
+            let inner = self.parse_or()?;
+            if self.peek().kind != TokKind::RParen {
+                return Err(String::from("expected ')' in filter"));
+            }
+            self.pos += 1;
+            return Ok(inner);
+        }
+        if t.kind != TokKind::Ident && t.kind != TokKind::Str {
+            return Err(String::from("expected attribute name in filter"));
+        }
+        let field = t.val;
+        self.record_field(&field);
+        self.pos += 1;
+
+        let op = self.peek().clone();
+        if op.kind == TokKind::Ident {
+            let up = op.val.to_uppercase();
+            if up == "EXISTS" {
+                self.pos += 1;
+                let mut nd = Self::empty_node(NODE_EXISTS);
+                nd.field = field;
+                return Ok(self.add_node(nd));
+            }
+            if up == "NOT" {
+                self.pos += 1;
+                let kw = self.peek_upper();
+                if kw == "EXISTS" {
+                    self.pos += 1;
+                    let mut nd = Self::empty_node(NODE_NOT_EXISTS);
+                    nd.field = field;
+                    return Ok(self.add_node(nd));
+                }
+                if kw == "IN" {
+                    self.pos += 1;
+                    return self.parse_in_list(field, NODE_NOT_IN);
+                }
+                return Err(String::from("expected EXISTS or IN after NOT"));
+            }
+            if up == "IN" {
+                self.pos += 1;
+                return self.parse_in_list(field, NODE_IN);
+            }
+            if up == "IS" {
+                self.pos += 1;
+                let neg = if self.peek_upper() == "NOT" {
+                    self.pos += 1;
+                    true
+                } else {
+                    false
+                };
+                let kw = self.peek_upper();
+                if kw == "NULL" {
+                    self.pos += 1;
+                    let mut nd = Self::empty_node(if neg { NODE_IS_NOT_NULL } else { NODE_IS_NULL });
+                    nd.field = field;
+                    return Ok(self.add_node(nd));
+                }
+                if kw == "EMPTY" {
+                    self.pos += 1;
+                    let mut nd = Self::empty_node(if neg { NODE_IS_NOT_EMPTY } else { NODE_IS_EMPTY });
+                    nd.field = field;
+                    return Ok(self.add_node(nd));
+                }
+                return Err(String::from("expected NULL or EMPTY after IS"));
+            }
+            let lo_sn = docjson::parse_scaled_num(&op.val);
+            if lo_sn.ok {
+                self.pos += 1;
+                if self.peek_upper() != "TO" {
+                    return Err(String::from("expected TO in range filter"));
+                }
+                self.pos += 1;
+                let hi_tok = self.peek().clone();
+                let hi_sn = docjson::parse_scaled_num(&hi_tok.val);
+                if !hi_sn.ok {
+                    return Err(String::from("expected number after TO"));
+                }
+                self.pos += 1;
+                let mut nd = Self::empty_node(NODE_TO);
+                nd.field = field;
+                nd.num_val = lo_sn.val;
+                nd.num_hi = hi_sn.val;
+                nd.has_num = true;
+                return Ok(self.add_node(nd));
+            }
+            return Err(String::from("unexpected operator in filter"));
+        }
+
+        let nkind = match op.kind {
+            TokKind::Eq => NODE_EQ,
+            TokKind::Ne => NODE_NE,
+            TokKind::Gt => NODE_GT,
+            TokKind::Ge => NODE_GE,
+            TokKind::Lt => NODE_LT,
+            TokKind::Le => NODE_LE,
+            _ => return Err(String::from("expected comparison operator in filter")),
+        };
+        self.pos += 1;
+        let vt = self.peek().clone();
+        if vt.kind != TokKind::Ident && vt.kind != TokKind::Str {
+            return Err(String::from("expected value after comparison operator"));
+        }
+        self.pos += 1;
+        let mut nd = Self::empty_node(nkind);
+        nd.field = field;
+        nd.str_val = text::normalize_str(&vt.val);
+        if vt.kind == TokKind::Ident {
+            let sn = docjson::parse_scaled_num(&vt.val);
+            if sn.ok {
+                nd.num_val = sn.val;
+                nd.has_num = true;
+            }
+        }
+        Ok(self.add_node(nd))
+    }
+}
+
+pub fn parse(expr: &str) -> Result<FilterPlan, String> {
+    let toks = lex_filter(expr)?;
+    let mut p = FParser {
+        toks,
+        pos: 0,
+        nodes: Vec::new(),
+        used_fields: Vec::new(),
+    };
+    let root = p.parse_or()?;
+    if p.peek().kind != TokKind::Eof {
+        return Err(String::from("unexpected trailing tokens in filter"));
+    }
+    Ok(FilterPlan {
+        nodes: p.nodes,
+        root,
+        used_fields: p.used_fields,
+    })
+}
+
+/// Evaluate a parsed `FilterPlan` against a single parsed document's fields.
+#[total]
+pub fn eval_plan_on_fields(plan: &FilterPlan, fields: &[docjson::ParsedField]) -> bool {
+    fn eval_node(nodes: &[FilterNode], idx: usize, fields: &[docjson::ParsedField]) -> bool {
+        let nd = &nodes[idx];
+        match nd.kind {
+            NODE_AND => eval_node(nodes, nd.left, fields) && eval_node(nodes, nd.right, fields),
+            NODE_OR => eval_node(nodes, nd.left, fields) || eval_node(nodes, nd.right, fields),
+            NODE_NOT => !eval_node(nodes, nd.left, fields),
+            NODE_EXISTS => fields.iter().any(|f| f.name == nd.field),
+            NODE_NOT_EXISTS => !fields.iter().any(|f| f.name == nd.field),
+            NODE_IS_NULL => fields.iter().any(|f| f.name == nd.field && f.kind == docjson::KIND_NULL),
+            NODE_IS_NOT_NULL => !fields.iter().any(|f| f.name == nd.field && f.kind == docjson::KIND_NULL),
+            NODE_IS_EMPTY => fields.iter().any(|f| f.name == nd.field && f.is_empty),
+            NODE_IS_NOT_EMPTY => !fields.iter().any(|f| f.name == nd.field && f.is_empty),
+            NODE_EQ | NODE_NE => {
+                let mut eq_hit = false;
+                for f in fields {
+                    if f.name != nd.field {
+                        continue;
+                    }
+                    if nd.has_num && f.has_num && f.num_val == nd.num_val {
+                        eq_hit = true;
+                        break;
+                    }
+                    if f.kind == docjson::KIND_ARR {
+                        for it in &f.arr_items {
+                            if text::normalize_str(it) == nd.str_val {
+                                eq_hit = true;
+                                break;
+                            }
+                        }
+                    } else if text::normalize_str(&f.text) == nd.str_val {
+                        eq_hit = true;
+                        break;
+                    }
+                }
+                if nd.kind == NODE_EQ { eq_hit } else { !eq_hit }
+            }
+            NODE_GT | NODE_GE | NODE_LT | NODE_LE | NODE_TO => {
+                for f in fields {
+                    if f.name != nd.field || !f.has_num {
+                        continue;
+                    }
+                    let v = f.num_val;
+                    let ok = match nd.kind {
+                        NODE_GT => v > nd.num_val,
+                        NODE_GE => v >= nd.num_val,
+                        NODE_LT => v < nd.num_val,
+                        NODE_LE => v <= nd.num_val,
+                        NODE_TO => v >= nd.num_val && v <= nd.num_hi,
+                        _ => false,
+                    };
+                    if ok {
+                        return true;
+                    }
+                }
+                false
+            }
+            NODE_IN | NODE_NOT_IN => {
+                let mut in_hit = false;
+                for f in fields {
+                    if f.name != nd.field {
+                        continue;
+                    }
+                    if f.has_num && nd.num_list.contains(&f.num_val) {
+                        in_hit = true;
+                        break;
+                    }
+                    if f.kind == docjson::KIND_ARR {
+                        if f.arr_items.iter().any(|it| nd.str_list.contains(&text::normalize_str(it))) {
+                            in_hit = true;
+                            break;
+                        }
+                    } else if nd.str_list.contains(&text::normalize_str(&f.text)) {
+                        in_hit = true;
+                        break;
+                    }
+                }
+                if nd.kind == NODE_IN { in_hit } else { !in_hit }
+            }
+            _ => false,
+        }
+    }
+    eval_node(&plan.nodes, plan.root, fields)
+}

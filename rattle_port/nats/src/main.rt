@@ -1,0 +1,1198 @@
+//! Rattle NATS 2.x Core Server — clean, memory-safe, multi-threaded port of `apps/keel_nats/main.keel`.
+
+#![dialect(Rust)]
+
+mod broker;
+mod protocol;
+mod sublist;
+mod types;
+
+use std::env;
+use std::io::{ErrorKind, Read};
+use std::net::{TcpListener, TcpStream};
+use std::process;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use broker::{Broker, PubStage};
+use types::{Client, OutBuf, Sub};
+
+const DEFAULT_PORT: u16 = 4222;
+const DEFAULT_MAX_PAYLOAD: usize = 1_048_576;
+const DEFAULT_MAX_PENDING: usize = 67_108_864;
+const MAX_CONTROL_LINE: usize = 4096;
+const READ_CHUNK_BYTES: usize = 262_144;
+
+const AUTH_TIMEOUT_MS: u64 = 2000;
+const PING_INTERVAL_MS: u64 = 120_000;
+const MAX_PINGS_OUT: usize = 2;
+
+enum CmdStatus {
+    Continue,
+    NeedMore,
+    Close,
+}
+
+struct ChunkState {
+    stage: PubStage,
+    in_msgs: usize,
+    out_msgs: usize,
+    in_bytes: usize,
+    out_bytes: usize,
+}
+
+impl ChunkState {
+    fn new(chunk_bytes: usize) -> Self {
+        ChunkState {
+            stage: broker::new_stage_hint(chunk_bytes),
+            in_msgs: 0,
+            out_msgs: 0,
+            in_bytes: 0,
+            out_bytes: 0,
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring client removal from broker state on every exit path.
+struct ConnGuard {
+    broker: Arc<Broker>,
+    cli: Arc<Client>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        broker::remove_client(&self.broker, &self.cli);
+    }
+}
+
+fn flush_batch(
+    b: &Arc<Broker>,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) {
+    if !touched.is_empty() {
+        for ob in touched.iter() {
+            let _ = ob.flush();
+        }
+        touched.clear();
+    }
+    if !exhausted.is_empty() {
+        broker::cleanup_exhausted(b, exhausted);
+    }
+}
+
+fn fatal_err(
+    b: &Arc<Broker>,
+    ob: &Arc<OutBuf>,
+    msg: &str,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    flush_batch(b, touched, exhausted);
+    let _ = ob.write_now(protocol::err_line(msg).as_bytes());
+    CmdStatus::Close
+}
+
+fn bytes_to_str(buf: &[u8], start: usize, end: usize) -> Option<&str> {
+    std::str::from_utf8(&buf[start..end]).ok()
+}
+
+fn handle_pub(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    flags: u64,
+    buf: &[u8],
+    cmd_end: usize,
+    eol: usize,
+    pos: &mut usize,
+    need_bytes: &mut usize,
+    cs: &mut ChunkState,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+        return fatal_err(b, &cli.out, "Authorization Violation", touched, exhausted);
+    }
+
+    let s1 = protocol::skip_spaces(buf, cmd_end, eol);
+    let e1 = protocol::find_space(buf, s1, eol);
+    let s2 = protocol::skip_spaces(buf, e1, eol);
+    let e2 = protocol::find_space(buf, s2, eol);
+    if s1 >= e1 || s2 >= e2 {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let s3 = protocol::skip_spaces(buf, e2, eol);
+    let e3 = protocol::find_space(buf, s3, eol);
+    let reply: &str;
+    let nbytes_opt: Option<usize>;
+    let trailing_ok: bool;
+    let can_fast_tail: bool;
+
+    if s3 < e3 {
+        match bytes_to_str(buf, s2, e2) {
+            Some(r) => reply = r,
+            None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+        }
+        nbytes_opt = protocol::parse_uint(buf, s3, e3);
+        trailing_ok = protocol::skip_spaces(buf, e3, eol) == eol;
+        can_fast_tail = (e3 == eol) && (s3 == e2 + 1) && (buf[e2] == b' ');
+    } else {
+        reply = "";
+        nbytes_opt = protocol::parse_uint(buf, s2, e2);
+        trailing_ok = protocol::skip_spaces(buf, e2, eol) == eol;
+        can_fast_tail = e2 == eol;
+    }
+
+    let nbytes = match nbytes_opt {
+        Some(n) if trailing_ok => n,
+        _ => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+    };
+    if !protocol::check_payload(nbytes, b.max_payload) {
+        return fatal_err(b, &cli.out, "Maximum Payload Violation", touched, exhausted);
+    }
+
+    let body_start = eol + 2;
+    let frame_end = body_start + nbytes + 2;
+    if frame_end > buf.len() {
+        *need_bytes = frame_end - *pos;
+        return CmdStatus::NeedMore;
+    }
+    if buf[body_start + nbytes] != b'\r' || buf[body_start + nbytes + 1] != b'\n' {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let subject = match bytes_to_str(buf, s1, e1) {
+        Some(s) => s,
+        None => return fatal_err(b, &cli.out, "Invalid Publish Subject", touched, exhausted),
+    };
+    *pos = frame_end;
+
+    if protocol::has_flag(flags, protocol::FLAG_PEDANTIC) {
+        if !protocol::is_valid_pub_subject(subject.as_bytes())
+            || (!reply.is_empty() && !protocol::is_valid_pub_subject(reply.as_bytes()))
+        {
+            if !cli.out.append(protocol::err_line("Invalid Publish Subject").as_bytes()) {
+                return CmdStatus::Close;
+            }
+            broker::push_touched_unique(touched, &cli.out);
+            return CmdStatus::Continue;
+        }
+    }
+
+    let deliv = {
+        let state = b.state.read().unwrap();
+        let fast_tail = if can_fast_tail { &buf[s2..frame_end] } else { b"" };
+        let payload_and_crlf = &buf[body_start..frame_end];
+        let d = broker::publish_rlocked(
+            b,
+            &state,
+            cli,
+            flags,
+            subject,
+            reply,
+            0,
+            fast_tail,
+            payload_and_crlf,
+            nbytes,
+            touched,
+            exhausted,
+            &mut cs.stage,
+        );
+        broker::flush_stage(&mut cs.stage, touched);
+        d
+    };
+
+    cs.in_msgs += 1;
+    cs.in_bytes += nbytes;
+    cs.out_msgs += deliv;
+    cs.out_bytes += deliv * nbytes;
+
+    if protocol::has_flag(flags, protocol::FLAG_VERBOSE) {
+        if !cli.out.append(protocol::OK_LINE.as_bytes()) {
+            return CmdStatus::Close;
+        }
+        broker::push_touched_unique(touched, &cli.out);
+    }
+    CmdStatus::Continue
+}
+
+fn handle_hpub(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    flags: u64,
+    buf: &[u8],
+    cmd_end: usize,
+    eol: usize,
+    pos: &mut usize,
+    need_bytes: &mut usize,
+    cs: &mut ChunkState,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+        return fatal_err(b, &cli.out, "Authorization Violation", touched, exhausted);
+    }
+    if !protocol::has_flag(flags, protocol::FLAG_HEADERS) {
+        return fatal_err(b, &cli.out, "Headers Not Supported", touched, exhausted);
+    }
+
+    let s1 = protocol::skip_spaces(buf, cmd_end, eol);
+    let e1 = protocol::find_space(buf, s1, eol);
+    let s2 = protocol::skip_spaces(buf, e1, eol);
+    let e2 = protocol::find_space(buf, s2, eol);
+    let s3 = protocol::skip_spaces(buf, e2, eol);
+    let e3 = protocol::find_space(buf, s3, eol);
+    if s1 >= e1 || s2 >= e2 || s3 >= e3 {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let s4 = protocol::skip_spaces(buf, e3, eol);
+    let e4 = protocol::find_space(buf, s4, eol);
+    let reply: &str;
+    let hdr_opt: Option<usize>;
+    let tot_opt: Option<usize>;
+    let trailing_ok: bool;
+
+    if s4 < e4 {
+        match bytes_to_str(buf, s2, e2) {
+            Some(r) => reply = r,
+            None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+        }
+        hdr_opt = protocol::parse_uint(buf, s3, e3);
+        tot_opt = protocol::parse_uint(buf, s4, e4);
+        trailing_ok = protocol::skip_spaces(buf, e4, eol) == eol;
+    } else {
+        reply = "";
+        hdr_opt = protocol::parse_uint(buf, s2, e2);
+        tot_opt = protocol::parse_uint(buf, s3, e3);
+        trailing_ok = protocol::skip_spaces(buf, e3, eol) == eol;
+    }
+
+    let (hdr_bytes, total_bytes) = match (hdr_opt, tot_opt) {
+        (Some(h), Some(t)) if trailing_ok && h <= t => (h, t),
+        _ => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+    };
+    if !protocol::valid_hmsg_lens(hdr_bytes, total_bytes, b.max_payload) {
+        return fatal_err(b, &cli.out, "Maximum Payload Violation", touched, exhausted);
+    }
+
+    let body_start = eol + 2;
+    let frame_end = body_start + total_bytes + 2;
+    if frame_end > buf.len() {
+        *need_bytes = frame_end - *pos;
+        return CmdStatus::NeedMore;
+    }
+    if buf[body_start + total_bytes] != b'\r' || buf[body_start + total_bytes + 1] != b'\n' {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let subject = match bytes_to_str(buf, s1, e1) {
+        Some(s) => s,
+        None => return fatal_err(b, &cli.out, "Invalid Publish Subject", touched, exhausted),
+    };
+    *pos = frame_end;
+
+    if protocol::has_flag(flags, protocol::FLAG_PEDANTIC) {
+        if !protocol::is_valid_pub_subject(subject.as_bytes())
+            || (!reply.is_empty() && !protocol::is_valid_pub_subject(reply.as_bytes()))
+        {
+            if !cli.out.append(protocol::err_line("Invalid Publish Subject").as_bytes()) {
+                return CmdStatus::Close;
+            }
+            broker::push_touched_unique(touched, &cli.out);
+            return CmdStatus::Continue;
+        }
+    }
+
+    let deliv = {
+        let state = b.state.read().unwrap();
+        let payload_and_crlf = &buf[body_start..frame_end];
+        let d = broker::publish_rlocked(
+            b,
+            &state,
+            cli,
+            flags,
+            subject,
+            reply,
+            hdr_bytes,
+            b"",
+            payload_and_crlf,
+            total_bytes,
+            touched,
+            exhausted,
+            &mut cs.stage,
+        );
+        broker::flush_stage(&mut cs.stage, touched);
+        d
+    };
+
+    cs.in_msgs += 1;
+    cs.in_bytes += total_bytes;
+    cs.out_msgs += deliv;
+    cs.out_bytes += deliv * total_bytes;
+
+    if protocol::has_flag(flags, protocol::FLAG_VERBOSE) {
+        if !cli.out.append(protocol::OK_LINE.as_bytes()) {
+            return CmdStatus::Close;
+        }
+        broker::push_touched_unique(touched, &cli.out);
+    }
+    CmdStatus::Continue
+}
+
+fn handle_sub(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    flags: u64,
+    buf: &[u8],
+    cmd_end: usize,
+    eol: usize,
+    pos: &mut usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    flush_batch(b, touched, exhausted);
+    if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+        return fatal_err(b, &cli.out, "Authorization Violation", touched, exhausted);
+    }
+
+    let s1 = protocol::skip_spaces(buf, cmd_end, eol);
+    let e1 = protocol::find_space(buf, s1, eol);
+    let s2 = protocol::skip_spaces(buf, e1, eol);
+    let e2 = protocol::find_space(buf, s2, eol);
+    if s1 >= e1 || s2 >= e2 {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let s3 = protocol::skip_spaces(buf, e2, eol);
+    let e3 = protocol::find_space(buf, s3, eol);
+    let trailing_ok = if s3 < e3 {
+        protocol::skip_spaces(buf, e3, eol) == eol
+    } else {
+        protocol::skip_spaces(buf, e2, eol) == eol
+    };
+    if !trailing_ok {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+
+    let subject = match bytes_to_str(buf, s1, e1) {
+        Some(s) => s,
+        None => return fatal_err(b, &cli.out, "Invalid Subject", touched, exhausted),
+    };
+    let (queue, sid) = if s3 < e3 {
+        match (bytes_to_str(buf, s2, e2), bytes_to_str(buf, s3, e3)) {
+            (Some(q), Some(id)) => (q, id),
+            _ => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+        }
+    } else {
+        match bytes_to_str(buf, s2, e2) {
+            Some(id) => ("", id),
+            None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+        }
+    };
+
+    *pos = eol + 2;
+    if !protocol::is_valid_sub_subject(subject.as_bytes()) {
+        if !cli.out.append(protocol::err_line("Invalid Subject").as_bytes()) || !cli.out.flush() {
+            return CmdStatus::Close;
+        }
+        return CmdStatus::Continue;
+    }
+
+    broker::subscribe(b, cli, subject, queue, sid);
+    if protocol::has_flag(flags, protocol::FLAG_VERBOSE) {
+        if !cli.out.append(protocol::OK_LINE.as_bytes()) || !cli.out.flush() {
+            return CmdStatus::Close;
+        }
+    }
+    CmdStatus::Continue
+}
+
+fn handle_unsub(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    flags: u64,
+    buf: &[u8],
+    cmd_end: usize,
+    eol: usize,
+    pos: &mut usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    flush_batch(b, touched, exhausted);
+    if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+        return fatal_err(b, &cli.out, "Authorization Violation", touched, exhausted);
+    }
+
+    let s1 = protocol::skip_spaces(buf, cmd_end, eol);
+    let e1 = protocol::find_space(buf, s1, eol);
+    if s1 >= e1 {
+        return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+    }
+    let sid = match bytes_to_str(buf, s1, e1) {
+        Some(s) => s,
+        None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+    };
+    let s2 = protocol::skip_spaces(buf, e1, eol);
+    let e2 = protocol::find_space(buf, s2, eol);
+    let mut max_msgs = 0usize;
+    if s2 < e2 {
+        if protocol::skip_spaces(buf, e2, eol) != eol {
+            return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted);
+        }
+        match protocol::parse_uint(buf, s2, e2) {
+            Some(n) => max_msgs = n,
+            None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+        }
+    }
+
+    *pos = eol + 2;
+    broker::unsubscribe(b, cli, sid, max_msgs);
+    if protocol::has_flag(flags, protocol::FLAG_VERBOSE) {
+        if !cli.out.append(protocol::OK_LINE.as_bytes()) || !cli.out.flush() {
+            return CmdStatus::Close;
+        }
+    }
+    CmdStatus::Continue
+}
+
+fn handle_connect(
+    b: &Arc<Broker>,
+    cli: &Arc<Client>,
+    flags: &mut u64,
+    pending_connect_info: &mut bool,
+    buf: &[u8],
+    cmd_end: usize,
+    eol: usize,
+    pos: &mut usize,
+    touched: &mut Vec<Arc<OutBuf>>,
+    exhausted: &mut Vec<Arc<Sub>>,
+) -> CmdStatus {
+    flush_batch(b, touched, exhausted);
+    let js = protocol::skip_spaces(buf, cmd_end, eol);
+    let raw_json = match bytes_to_str(buf, js, eol) {
+        Some(s) => s,
+        None => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+    };
+    let opts = match protocol::parse_connect(raw_json) {
+        Ok(o) => o,
+        Err(_) => return fatal_err(b, &cli.out, "Unknown Protocol Operation", touched, exhausted),
+    };
+    if opts.protocol < 0 || opts.protocol > 1 {
+        return fatal_err(b, &cli.out, "Unsupported Protocol Version", touched, exhausted);
+    }
+    if !protocol::valid_connect_opts(opts.protocol as u64, opts.headers, opts.no_responders) {
+        return fatal_err(
+            b,
+            &cli.out,
+            "no responders requires headers support",
+            touched,
+            exhausted,
+        );
+    }
+    if !broker::check_auth(b, &opts) {
+        return fatal_err(b, &cli.out, "Authorization Violation", touched, exhausted);
+    }
+
+    let nf = protocol::pack_flags(
+        opts.echo,
+        opts.headers,
+        opts.no_responders,
+        opts.verbose,
+        opts.pedantic,
+        true,
+    );
+    *flags = nf;
+    broker::set_client_flags(cli, *flags);
+
+    *pos = eol + 2;
+    if protocol::has_flag(*flags, protocol::FLAG_VERBOSE) {
+        if !cli.out.write_now(protocol::OK_LINE.as_bytes()) {
+            return CmdStatus::Close;
+        }
+    }
+    if opts.protocol >= 1 {
+        *pending_connect_info = true;
+    }
+    CmdStatus::Continue
+}
+
+fn handle_conn(b: Arc<Broker>, mut reader: TcpStream) {
+    let _ = reader.set_nodelay(true);
+    let writer = match reader.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    let cli = broker::register_client(&b, writer, DEFAULT_MAX_PENDING);
+    let _guard = ConnGuard {
+        broker: Arc::clone(&b),
+        cli: Arc::clone(&cli),
+    };
+
+    let ob = Arc::clone(&cli.out);
+    if !ob.is_valid() {
+        return;
+    }
+    let mut flags = cli.delivery.flags.load(Ordering::Acquire) as u64;
+    let mut pending_connect_info = false;
+    let mut pings_out = 0usize;
+
+    // Send NATS server greeting INFO immediately on connect.
+    if !ob.write_now(broker::info_for_client(&b, cli.cid, false).as_bytes()) {
+        return;
+    }
+
+    let mut pending: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
+    let mut read_tmp = vec![0u8; READ_CHUNK_BYTES];
+    let mut touched: Vec<Arc<OutBuf>> = Vec::new();
+    let mut exhausted: Vec<Arc<Sub>> = Vec::new();
+    let mut need_bytes = 0usize;
+
+    while !ob.is_closed() {
+        let authed = protocol::has_flag(flags, protocol::FLAG_AUTHED);
+        let timeout_ms = if authed { PING_INTERVAL_MS } else { AUTH_TIMEOUT_MS };
+        let _ = reader.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+
+        let target = if need_bytes > pending.len() {
+            need_bytes
+        } else {
+            pending.len() + 1
+        };
+        let mut timed_out = false;
+        let mut eof = false;
+
+        while pending.len() < target {
+            match reader.read(&mut read_tmp) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&read_tmp[..n]);
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    if kind == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if kind == ErrorKind::WouldBlock || kind == ErrorKind::TimedOut {
+                        timed_out = true;
+                        break;
+                    }
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+
+        if timed_out {
+            if !authed {
+                let _ = ob.write_now(protocol::err_line("Authentication Timeout").as_bytes());
+                break;
+            }
+            if pings_out >= MAX_PINGS_OUT {
+                let _ = ob.write_now(protocol::err_line("Stale Connection").as_bytes());
+                break;
+            }
+            pings_out += 1;
+            if !ob.write_now(protocol::PING_LINE.as_bytes()) {
+                break;
+            }
+            continue;
+        }
+
+        pings_out = 0;
+        let blen = pending.len();
+        let mut pos = 0usize;
+        let mut next_need = 0usize;
+        let mut close_conn = false;
+        let mut cs = ChunkState::new(blen);
+
+        while pos < blen {
+            // Fast path for canonical "PING\r\n" keepalive / RTT probe.
+            if blen - pos >= 6
+                && pending[pos] == b'P'
+                && pending[pos + 1] == b'I'
+                && pending[pos + 2] == b'N'
+                && pending[pos + 3] == b'G'
+                && pending[pos + 4] == b'\r'
+                && pending[pos + 5] == b'\n'
+            {
+                if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+                    let _ = fatal_err(
+                        &b,
+                        &ob,
+                        "Authorization Violation",
+                        &mut touched,
+                        &mut exhausted,
+                    );
+                    close_conn = true;
+                    break;
+                }
+                if !touched.is_empty() || !exhausted.is_empty() {
+                    flush_batch(&b, &mut touched, &mut exhausted);
+                }
+                pos += 6;
+                let ok_p = if !pending_connect_info {
+                    ob.write_now(protocol::PONG_LINE.as_bytes())
+                } else {
+                    pending_connect_info = false;
+                    let mut resp = String::from(protocol::PONG_LINE);
+                    resp.push_str(&broker::info_for_client(&b, cli.cid, true));
+                    ob.write_now(resp.as_bytes())
+                };
+                if !ok_p {
+                    close_conn = true;
+                    break;
+                }
+                continue;
+            }
+
+            // Batch consecutive canonical PUB frames under a single RwLock read guard.
+            let fast_mask = protocol::FLAG_AUTHED | protocol::FLAG_PEDANTIC | protocol::FLAG_VERBOSE;
+            if (flags & fast_mask) == protocol::FLAG_AUTHED {
+                let pf = protocol::parse_pub_fast(&pending, pos);
+                if pf.ok
+                    && protocol::check_payload(pf.nbytes, b.max_payload)
+                    && (pf.body_start - 2 - pos) <= MAX_CONTROL_LINE
+                {
+                    let batch_start = pos;
+                    {
+                        let state = b.state.read().unwrap();
+                        let mut frame = pf;
+                        while frame.ok
+                            && protocol::check_payload(frame.nbytes, b.max_payload)
+                            && (frame.body_start - 2 - pos) <= MAX_CONTROL_LINE
+                        {
+                            let frame_end = frame.body_start + frame.nbytes + 2;
+                            if frame_end > blen {
+                                next_need = frame_end - pos;
+                                break;
+                            }
+                            if pending[frame.body_start + frame.nbytes] != b'\r'
+                                || pending[frame.body_start + frame.nbytes + 1] != b'\n'
+                            {
+                                break;
+                            }
+                            let subject = match bytes_to_str(&pending, frame.subj_start, frame.subj_end) {
+                                Some(s) => s,
+                                None => break,
+                            };
+                            let fast_tail = &pending[frame.size_start..frame_end];
+                            let payload_and_crlf = &pending[frame.body_start..frame_end];
+                            pos = frame_end;
+                            let deliv = broker::publish_rlocked(
+                                &b,
+                                &state,
+                                &cli,
+                                flags,
+                                subject,
+                                "",
+                                0,
+                                fast_tail,
+                                payload_and_crlf,
+                                frame.nbytes,
+                                &mut touched,
+                                &mut exhausted,
+                                &mut cs.stage,
+                            );
+                            cs.in_msgs += 1;
+                            cs.in_bytes += frame.nbytes;
+                            cs.out_msgs += deliv;
+                            cs.out_bytes += deliv * frame.nbytes;
+                            if pos >= blen {
+                                break;
+                            }
+                            frame = protocol::parse_pub_fast(&pending, pos);
+                        }
+                        broker::flush_stage(&mut cs.stage, &mut touched);
+                    }
+                    if next_need > 0 || pos >= blen {
+                        break;
+                    }
+                    if pos != batch_start {
+                        continue;
+                    }
+                }
+            }
+
+            let eol = match protocol::find_crlf(&pending, pos) {
+                Some(idx) => idx,
+                None => {
+                    if blen - pos > MAX_CONTROL_LINE {
+                        let _ = fatal_err(
+                            &b,
+                            &ob,
+                            "Maximum Control Line Exceeded",
+                            &mut touched,
+                            &mut exhausted,
+                        );
+                        close_conn = true;
+                    }
+                    break;
+                }
+            };
+            if eol - pos > MAX_CONTROL_LINE {
+                let _ = fatal_err(
+                    &b,
+                    &ob,
+                    "Maximum Control Line Exceeded",
+                    &mut touched,
+                    &mut exhausted,
+                );
+                close_conn = true;
+                break;
+            }
+
+            let line_start = protocol::skip_spaces(&pending, pos, eol);
+            if line_start >= eol {
+                pos = eol + 2;
+                continue;
+            }
+
+            let cmd_end = protocol::find_space(&pending, line_start, eol);
+            let c0 = protocol::upper_byte(pending[line_start]);
+            let st: CmdStatus;
+
+            if c0 == b'P' {
+                if protocol::cmd_eq(&pending, line_start, cmd_end, b"PUB") {
+                    st = handle_pub(
+                        &b,
+                        &cli,
+                        flags,
+                        &pending,
+                        cmd_end,
+                        eol,
+                        &mut pos,
+                        &mut next_need,
+                        &mut cs,
+                        &mut touched,
+                        &mut exhausted,
+                    );
+                } else if protocol::cmd_eq(&pending, line_start, cmd_end, b"PING") {
+                    if !protocol::has_flag(flags, protocol::FLAG_AUTHED) {
+                        st = fatal_err(
+                            &b,
+                            &ob,
+                            "Authorization Violation",
+                            &mut touched,
+                            &mut exhausted,
+                        );
+                    } else {
+                        flush_batch(&b, &mut touched, &mut exhausted);
+                        pos = eol + 2;
+                        let ok_p = if !pending_connect_info {
+                            ob.write_now(protocol::PONG_LINE.as_bytes())
+                        } else {
+                            pending_connect_info = false;
+                            let mut resp = String::from(protocol::PONG_LINE);
+                            resp.push_str(&broker::info_for_client(&b, cli.cid, true));
+                            ob.write_now(resp.as_bytes())
+                        };
+                        st = if ok_p { CmdStatus::Continue } else { CmdStatus::Close };
+                    }
+                } else if protocol::cmd_eq(&pending, line_start, cmd_end, b"PONG") {
+                    pings_out = 0;
+                    pos = eol + 2;
+                    st = CmdStatus::Continue;
+                } else {
+                    st = fatal_err(
+                        &b,
+                        &ob,
+                        "Unknown Protocol Operation",
+                        &mut touched,
+                        &mut exhausted,
+                    );
+                }
+            } else if c0 == b'H' && protocol::cmd_eq(&pending, line_start, cmd_end, b"HPUB") {
+                st = handle_hpub(
+                    &b,
+                    &cli,
+                    flags,
+                    &pending,
+                    cmd_end,
+                    eol,
+                    &mut pos,
+                    &mut next_need,
+                    &mut cs,
+                    &mut touched,
+                    &mut exhausted,
+                );
+            } else if c0 == b'S' && protocol::cmd_eq(&pending, line_start, cmd_end, b"SUB") {
+                st = handle_sub(
+                    &b,
+                    &cli,
+                    flags,
+                    &pending,
+                    cmd_end,
+                    eol,
+                    &mut pos,
+                    &mut touched,
+                    &mut exhausted,
+                );
+            } else if c0 == b'U' && protocol::cmd_eq(&pending, line_start, cmd_end, b"UNSUB") {
+                st = handle_unsub(
+                    &b,
+                    &cli,
+                    flags,
+                    &pending,
+                    cmd_end,
+                    eol,
+                    &mut pos,
+                    &mut touched,
+                    &mut exhausted,
+                );
+            } else if c0 == b'C' && protocol::cmd_eq(&pending, line_start, cmd_end, b"CONNECT") {
+                st = handle_connect(
+                    &b,
+                    &cli,
+                    &mut flags,
+                    &mut pending_connect_info,
+                    &pending,
+                    cmd_end,
+                    eol,
+                    &mut pos,
+                    &mut touched,
+                    &mut exhausted,
+                );
+            } else {
+                st = fatal_err(
+                    &b,
+                    &ob,
+                    "Unknown Protocol Operation",
+                    &mut touched,
+                    &mut exhausted,
+                );
+            }
+
+            match st {
+                CmdStatus::Continue => {}
+                CmdStatus::NeedMore => break,
+                CmdStatus::Close => {
+                    close_conn = true;
+                    break;
+                }
+            }
+        }
+
+        flush_batch(&b, &mut touched, &mut exhausted);
+        if cs.in_msgs > 0 {
+            broker::add_stats(&b, &cli, cs.in_msgs, cs.out_msgs, cs.in_bytes, cs.out_bytes);
+        }
+        if close_conn {
+            break;
+        }
+
+        if pos > 0 {
+            if pos >= pending.len() {
+                pending.clear();
+            } else {
+                let rem = pending.len() - pos;
+                pending.copy_within(pos.., 0);
+                pending.truncate(rem);
+            }
+        }
+        need_bytes = next_need;
+    }
+}
+
+fn parse_bytes_size(s: &str, fallback: usize) -> usize {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return fallback;
+    }
+    let last = b[b.len() - 1];
+    let (digits, mult): (&[u8], usize) = match last {
+        b'k' | b'K' => (&b[..b.len() - 1], 1024),
+        b'm' | b'M' => (&b[..b.len() - 1], 1024 * 1024),
+        b'g' | b'G' => (&b[..b.len() - 1], 1024 * 1024 * 1024),
+        _ => (b, 1),
+    };
+    match protocol::parse_uint(digits, 0, digits.len()) {
+        Some(n) => n.saturating_mul(mult),
+        None => fallback,
+    }
+}
+
+fn parse_host_port(addr: &str, default_host: &str, default_port: u16) -> (String, u16) {
+    if let Some(colon) = addr.rfind(':') {
+        let host = if colon == 0 { default_host } else { &addr[..colon] };
+        let port_str = &addr[colon + 1..];
+        let port = match protocol::parse_uint(port_str.as_bytes(), 0, port_str.len()) {
+            Some(p) if p <= 65535 => p as u16,
+            _ => default_port,
+        };
+        (host.to_string(), port)
+    } else if !addr.is_empty() {
+        (addr.to_string(), default_port)
+    } else {
+        (default_host.to_string(), default_port)
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut addr = String::from("0.0.0.0");
+    let mut port_override: Option<u16> = None;
+    let mut max_payload = DEFAULT_MAX_PAYLOAD;
+    let mut auth_token = String::new();
+    let mut auth_user = String::new();
+    let mut auth_pass = String::new();
+    let mut quiet = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-q" | "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            "-a" | "--addr" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                addr = args[i + 1].clone();
+                i += 2;
+            }
+            "-p" | "--port" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                let ps = args[i + 1].as_bytes();
+                match protocol::parse_uint(ps, 0, ps.len()) {
+                    Some(p) if p <= 65535 => port_override = Some(p as u16),
+                    _ => {
+                        eprintln!("fatal: rattle-nats invalid port: {}", args[i + 1]);
+                        process::exit(1);
+                    }
+                }
+                i += 2;
+            }
+            "-w" | "--workers" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                i += 2;
+            }
+            "--max_payload" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                max_payload = parse_bytes_size(&args[i + 1], DEFAULT_MAX_PAYLOAD);
+                i += 2;
+            }
+            "--auth" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                auth_token = args[i + 1].clone();
+                i += 2;
+            }
+            "--user" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                auth_user = args[i + 1].clone();
+                i += 2;
+            }
+            "--pass" => {
+                if i + 1 >= args.len() {
+                    eprintln!("fatal: rattle-nats missing value for {}", arg);
+                    process::exit(1);
+                }
+                auth_pass = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                eprintln!("fatal: rattle-nats unrecognized option: {}", other);
+                process::exit(1);
+            }
+        }
+    }
+
+    let (host, addr_port) = parse_host_port(&addr, "0.0.0.0", DEFAULT_PORT);
+    let port = port_override.unwrap_or(addr_port);
+    let b = broker::new_broker(&host, port, max_payload, auth_token, auth_user, auth_pass);
+
+    let bind_addr = format!("{}:{}", host, port);
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("fatal: rattle-nats failed to bind {}: {}", bind_addr, e);
+            process::exit(1);
+        }
+    };
+
+    if !quiet {
+        println!(
+            "rattle-nats v2.10.0 listening on nats://{}:{} (max_payload={})",
+            host, port, max_payload
+        );
+    }
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let broker_ref = Arc::clone(&b);
+                thread::spawn_detached(move || {
+                    handle_conn(broker_ref, stream);
+                });
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests (mirroring `apps/keel_nats/main.keel`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Mutex;
+    use types::{ClientSubs, Delivery};
+
+    fn test_sub(cli: &Arc<Client>, subject: &str, queue: &str, sid: &str) -> Arc<Sub> {
+        Arc::new(Sub {
+            client: Arc::downgrade(cli),
+            client_id: cli.cid,
+            delivery: Arc::clone(&cli.delivery),
+            out: Arc::clone(&cli.out),
+            sid: sid.to_string(),
+            subject: subject.to_string(),
+            queue: queue.to_string(),
+            prefix: String::new(),
+            delivered: AtomicI64::new(0),
+            max_msgs: AtomicI64::new(-1),
+            active: AtomicI64::new(1),
+        })
+    }
+
+    #[test]
+    fn test_protocol_validation_and_connect() {
+        assert!(protocol::is_valid_pub_subject(b"foo"));
+        assert!(protocol::is_valid_pub_subject(b"orders.us.east.created"));
+        assert!(protocol::is_valid_pub_subject(b"foo.a*b"));
+        assert!(protocol::is_valid_pub_subject(b"foo.a>b"));
+        assert!(!protocol::is_valid_pub_subject(b""));
+        assert!(!protocol::is_valid_pub_subject(b".foo"));
+        assert!(!protocol::is_valid_pub_subject(b"foo."));
+        assert!(!protocol::is_valid_pub_subject(b"foo..bar"));
+        assert!(!protocol::is_valid_pub_subject(b"foo.*"));
+        assert!(!protocol::is_valid_pub_subject(b"foo.>"));
+
+        assert!(protocol::is_valid_sub_subject(b"foo.*"));
+        assert!(protocol::is_valid_sub_subject(b"foo.*.baz"));
+        assert!(protocol::is_valid_sub_subject(b"foo.>"));
+        assert!(protocol::is_valid_sub_subject(b">"));
+        assert!(protocol::is_valid_sub_subject(b"foo.a*b"));
+        assert!(!protocol::is_valid_sub_subject(b"foo.>.bar"));
+
+        assert!(protocol::has_wildcard(b"foo.*"));
+        assert!(protocol::has_wildcard(b"foo.>"));
+        assert!(!protocol::has_wildcard(b"foo.a*b"));
+        assert!(!protocol::has_wildcard(b"foo.a>b"));
+
+        let def_opts = protocol::parse_connect("{}").unwrap();
+        assert!(def_opts.verbose);
+        assert!(def_opts.pedantic);
+        assert!(def_opts.echo);
+        assert!(!def_opts.headers);
+        assert_eq!(def_opts.protocol, 0);
+
+        let opts = protocol::parse_connect(
+            "{\"verbose\":false,\"pedantic\":false,\"echo\":false,\"headers\":true,\"no_responders\":true,\"protocol\":1,\"auth_token\":\"s3cr3t\"}",
+        )
+        .unwrap();
+        assert!(!opts.verbose);
+        assert!(!opts.pedantic);
+        assert!(!opts.echo);
+        assert!(opts.headers);
+        assert!(opts.no_responders);
+        assert_eq!(opts.protocol, 1);
+        assert_eq!(opts.auth_token, "s3cr3t");
+
+        assert!(protocol::parse_connect("{\"pedantic\":\"yes\"}").is_err());
+        assert!(protocol::parse_connect("{\"protocol\":\"one\"}").is_err());
+
+        let nr = protocol::no_responders_frame("_INBOX.1", "1", "no.such.sub");
+        assert_eq!(
+            nr,
+            "HMSG _INBOX.1 1 43 43\r\nNATS/1.0 503\r\nNats-Subject: no.such.sub\r\n\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn test_sublist_routing_and_pruning() {
+        let mut sl = sublist::new_sublist();
+        let cli = Arc::new(Client {
+            cid: 1,
+            out: OutBuf::closed_stub(),
+            in_msgs: AtomicI64::new(0),
+            in_bytes: AtomicI64::new(0),
+            delivery: Arc::new(Delivery {
+                max_pending: 0,
+                flags: AtomicI64::new(0),
+                out_msgs: AtomicI64::new(0),
+                out_bytes: AtomicI64::new(0),
+            }),
+            subs: Mutex::new(ClientSubs {
+                subs: Vec::new(),
+                by_sid: HashMap::new(),
+            }),
+        });
+
+        let s1 = test_sub(&cli, "orders.created", "", "1");
+        let q1 = test_sub(&cli, "orders.created", "workers", "10");
+        let q2 = test_sub(&cli, "orders.created", "workers", "11");
+        let w1 = test_sub(&cli, "orders.*", "", "2");
+        let w2 = test_sub(&cli, "orders.>", "", "3");
+        let w3 = test_sub(&cli, "*.created", "", "4");
+        let w4 = test_sub(&cli, ">", "", "5");
+
+        sl.insert(s1);
+        sl.insert(q1);
+        sl.insert(q2);
+        sl.insert(Arc::clone(&w1));
+        sl.insert(Arc::clone(&w2));
+        sl.insert(Arc::clone(&w3));
+        sl.insert(Arc::clone(&w4));
+
+        assert_eq!(sl.match_all("orders.created").len(), 7);
+        assert_eq!(sl.match_all("orders.us.created").len(), 2);
+        let m3 = sl.match_all("orders");
+        assert_eq!(m3.len(), 1);
+        assert_eq!(m3[0].sid, "5");
+
+        sl.remove(&w1);
+        sl.remove(&w2);
+        sl.remove(&w3);
+        sl.remove(&w4);
+        assert!(!sl.has_wildcards());
+        let root = sl.nodes[0].as_ref().unwrap();
+        assert!(root.star.is_none());
+        assert!(root.children.is_none());
+        assert!(root.pwc_subs.is_none());
+        assert!(root.subs.is_none());
+        let idx = sl.bucket_index("orders.created").unwrap();
+        assert_eq!(sl.buckets[idx].normal.len(), 1);
+        assert_eq!(sl.buckets[idx].qvecs.len(), 1);
+    }
+}

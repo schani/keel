@@ -1,0 +1,248 @@
+-- NATS 2.x Subject Validity & Wildcard Matching Specification and Proofs.
+-- Formalizes token-level subject validation (`is_valid_pub_subject`, `is_valid_sub_subject`),
+-- wildcard detection (`has_wildcard`), and declarative wildcard matching (`matches_subject`).
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌≡◌
+from std.Logic use ◌↔◌
+
+-- A NATS subject token is either:
+-- - `LIT bs`: a literal token represented by its byte sequence `bs`
+-- - `STAR`: the single-token wildcard `*`
+-- - `GT`: the multi-token tail wildcard `>`
+pub data Token : Type 0 where
+  LIT : List ℕ → Token
+  STAR : Token
+  GT : Token
+
+abbrev pub Pattern : Type 0
+Pattern = List Token
+
+abbrev pub Subject : Type 0
+Subject = List Token
+
+-- Decidable byte-slice equality on literal token contents.
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes [] [] = true
+eq_bytes [] (_ ∷ _) = false
+eq_bytes (_ ∷ _) [] = false
+eq_bytes (x ∷ xs) (y ∷ ys) = eqb x y && eq_bytes xs ys
+
+pub eq_bytes_refl : (xs : List ℕ) → eq_bytes xs xs ≡ true
+eq_bytes_refl [] = refl
+eq_bytes_refl (x ∷ xs) = grind_qf (eq_bytes_refl xs)
+
+pub eq_bytes_sound : (xs ys : List ℕ) → eq_bytes xs ys ≡ true → xs ≡ ys
+eq_bytes_sound [] [] _ = refl
+eq_bytes_sound [] (_ ∷ _) h = absurd (false≢true h)
+eq_bytes_sound (_ ∷ _) [] h = absurd (false≢true h)
+eq_bytes_sound (x ∷ xs) (y ∷ ys) h =
+    let hx : x ≡ y = grind_qf h in
+    let hxs : xs ≡ ys = eq_bytes_sound xs ys (grind_qf h) in
+    ap₂ (λ a b. a ∷ b) hx hxs
+
+pub eq_bytes_iff_eq : (xs ys : List ℕ) → (eq_bytes xs ys ≡ true) ↔ (xs ≡ ys)
+eq_bytes_iff_eq xs ys = (eq_bytes_sound xs ys, λ e. rw e (eq_bytes_refl ys))
+
+-- Decidable token equality.
+abbrev pub eq_token : Token → Token → Bool
+eq_token (LIT a) (LIT b) = eq_bytes a b
+eq_token STAR STAR = true
+eq_token GT GT = true
+eq_token (LIT _) STAR = false
+eq_token (LIT _) GT = false
+eq_token STAR (LIT _) = false
+eq_token STAR GT = false
+eq_token GT (LIT _) = false
+eq_token GT STAR = false
+
+pub eq_token_refl : (t : Token) → eq_token t t ≡ true
+eq_token_refl (LIT a) = eq_bytes_refl a
+eq_token_refl STAR = refl
+eq_token_refl GT = refl
+
+pub eq_token_sound : (t u : Token) → eq_token t u ≡ true → t ≡ u
+eq_token_sound (LIT a) (LIT b) h = ap LIT (eq_bytes_sound a b h)
+eq_token_sound STAR STAR _ = refl
+eq_token_sound GT GT _ = refl
+eq_token_sound (LIT _) STAR h = absurd (false≢true h)
+eq_token_sound (LIT _) GT h = absurd (false≢true h)
+eq_token_sound STAR (LIT _) h = absurd (false≢true h)
+eq_token_sound STAR GT h = absurd (false≢true h)
+eq_token_sound GT (LIT _) h = absurd (false≢true h)
+eq_token_sound GT STAR h = absurd (false≢true h)
+
+-- Decidable token-list equality (used by the exact bucket lookup in Sublist).
+abbrev pub eq_tokens : List Token → List Token → Bool
+eq_tokens [] [] = true
+eq_tokens [] (_ ∷ _) = false
+eq_tokens (_ ∷ _) [] = false
+eq_tokens (t ∷ ts) (u ∷ us) = eq_token t u && eq_tokens ts us
+
+pub eq_tokens_refl : (ts : List Token) → eq_tokens ts ts ≡ true
+eq_tokens_refl [] = refl
+eq_tokens_refl (t ∷ ts) = grind_qf (eq_token_refl t, eq_tokens_refl ts)
+
+pub eq_tokens_sound : (ts us : List Token) → eq_tokens ts us ≡ true → ts ≡ us
+eq_tokens_sound [] [] _ = refl
+eq_tokens_sound [] (_ ∷ _) h = absurd (false≢true h)
+eq_tokens_sound (_ ∷ _) [] h = absurd (false≢true h)
+eq_tokens_sound (t ∷ ts) (u ∷ us) h =
+    let ht : t ≡ u = eq_token_sound t u (grind_qf h) in
+    let hts : ts ≡ us = eq_tokens_sound ts us (grind_qf h) in
+    ap₂ (λ a b. a ∷ b) ht hts
+
+pub eq_tokens_iff_eq : (ts us : List Token) → (eq_tokens ts us ≡ true) ↔ (ts ≡ us)
+eq_tokens_iff_eq ts us = (eq_tokens_sound ts us, λ e. rw e (eq_tokens_refl us))
+
+-- ============================================================================
+-- Subject Validity Rules (matching Go nats-server / Keel protocol.keel)
+-- ============================================================================
+
+-- A token is non-empty iff literal tokens carry at least one byte (and wildcards are non-empty).
+abbrev pub is_nonempty_token : Token → Bool
+is_nonempty_token (LIT []) = false
+is_nonempty_token (LIT (_ ∷ _)) = true
+is_nonempty_token STAR = true
+is_nonempty_token GT = true
+
+-- A valid publish token is a non-empty literal token (no standalone `*` or `>`).
+abbrev pub is_valid_pub_token : Token → Bool
+is_valid_pub_token (LIT (_ ∷ _)) = true
+is_valid_pub_token (LIT []) = false
+is_valid_pub_token STAR = false
+is_valid_pub_token GT = false
+
+-- Valid publish subject: non-empty token list, every token is a non-empty literal.
+abbrev pub is_valid_pub_subject : Subject → Bool
+is_valid_pub_subject [] = false
+is_valid_pub_subject (t ∷ []) = is_valid_pub_token t
+is_valid_pub_subject (t ∷ (u ∷ rest)) = is_valid_pub_token t && is_valid_pub_subject (u ∷ rest)
+
+-- Valid subscribe subject: non-empty token list, no empty tokens, `>` allowed ONLY at final token.
+abbrev pub is_valid_sub_subject : Pattern → Bool
+is_valid_sub_subject [] = false
+is_valid_sub_subject (t ∷ []) = is_nonempty_token t
+is_valid_sub_subject (GT ∷ (_ ∷ _)) = false
+is_valid_sub_subject (STAR ∷ (u ∷ rest)) = is_valid_sub_subject (u ∷ rest)
+is_valid_sub_subject (LIT bs ∷ (u ∷ rest)) =
+    is_nonempty_token (LIT bs) && is_valid_sub_subject (u ∷ rest)
+
+-- Wildcard detection: true iff any token is standalone `*` or `>`.
+abbrev pub has_wildcard : Pattern → Bool
+has_wildcard [] = false
+has_wildcard (STAR ∷ _) = true
+has_wildcard (GT ∷ _) = true
+has_wildcard (LIT _ ∷ rest) = has_wildcard rest
+
+-- ============================================================================
+-- Declarative Token-Level Wildcard Matching
+-- ============================================================================
+
+abbrev pub matches_subject : Pattern → Subject → Bool
+matches_subject [] [] = true
+matches_subject [] (_ ∷ _) = false
+matches_subject (GT ∷ []) [] = false
+matches_subject (GT ∷ []) (_ ∷ _) = true
+matches_subject (GT ∷ (_ ∷ _)) _ = false
+matches_subject (STAR ∷ ps) [] = false
+matches_subject (STAR ∷ ps) (_ ∷ ss) = matches_subject ps ss
+matches_subject (LIT _ ∷ _) [] = false
+matches_subject (LIT a ∷ ps) (LIT b ∷ ss) = eq_bytes a b && matches_subject ps ss
+matches_subject (LIT _ ∷ _) (STAR ∷ _) = false
+matches_subject (LIT _ ∷ _) (GT ∷ _) = false
+
+-- ============================================================================
+-- Machine-Checked Proofs
+-- ============================================================================
+
+-- Every valid publish subject has no wildcard tokens.
+pub valid_pub_no_wildcard : (s : Subject) → is_valid_pub_subject s ≡ true → has_wildcard s ≡ false
+valid_pub_no_wildcard [] h = absurd (false≢true h)
+valid_pub_no_wildcard (LIT [] ∷ []) h = absurd (false≢true h)
+valid_pub_no_wildcard (LIT (_ ∷ _) ∷ []) _ = refl
+valid_pub_no_wildcard (STAR ∷ []) h = absurd (false≢true h)
+valid_pub_no_wildcard (GT ∷ []) h = absurd (false≢true h)
+valid_pub_no_wildcard (LIT [] ∷ (_ ∷ _)) h = absurd (false≢true h)
+valid_pub_no_wildcard (LIT (_ ∷ _) ∷ (u ∷ rest)) h = valid_pub_no_wildcard (u ∷ rest) (grind_qf h)
+valid_pub_no_wildcard (STAR ∷ (_ ∷ _)) h = absurd (false≢true h)
+valid_pub_no_wildcard (GT ∷ (_ ∷ _)) h = absurd (false≢true h)
+
+-- Every valid publish subject is also a valid subscribe subject.
+pub valid_pub_implies_valid_sub :
+    (s : Subject) → is_valid_pub_subject s ≡ true → is_valid_sub_subject s ≡ true
+valid_pub_implies_valid_sub [] h = absurd (false≢true h)
+valid_pub_implies_valid_sub (LIT [] ∷ []) h = absurd (false≢true h)
+valid_pub_implies_valid_sub (LIT (_ ∷ _) ∷ []) _ = refl
+valid_pub_implies_valid_sub (STAR ∷ []) h = absurd (false≢true h)
+valid_pub_implies_valid_sub (GT ∷ []) h = absurd (false≢true h)
+valid_pub_implies_valid_sub (LIT [] ∷ (_ ∷ _)) h = absurd (false≢true h)
+valid_pub_implies_valid_sub (LIT (_ ∷ _) ∷ (u ∷ rest)) h =
+    valid_pub_implies_valid_sub (u ∷ rest) (grind_qf h)
+valid_pub_implies_valid_sub (STAR ∷ (_ ∷ _)) h = absurd (false≢true h)
+valid_pub_implies_valid_sub (GT ∷ (_ ∷ _)) h = absurd (false≢true h)
+
+-- `>` before the final token always fails `is_valid_sub_subject`.
+pub gt_nonfinal_invalid :
+    (pre : List Token) (u : Token) (suf : List Token)
+    → is_valid_sub_subject (pre ++ (GT ∷ (u ∷ suf))) ≡ false
+gt_nonfinal_invalid [] u suf = refl
+gt_nonfinal_invalid (GT ∷ []) u suf = refl
+gt_nonfinal_invalid (GT ∷ (_ ∷ _)) u suf = refl
+gt_nonfinal_invalid (STAR ∷ []) u suf = refl
+gt_nonfinal_invalid (STAR ∷ (v ∷ pre)) u suf = gt_nonfinal_invalid (v ∷ pre) u suf
+gt_nonfinal_invalid (LIT [] ∷ []) u suf = refl
+gt_nonfinal_invalid (LIT (_ ∷ _) ∷ []) u suf = refl
+gt_nonfinal_invalid (LIT [] ∷ (_ ∷ _)) u suf = refl
+gt_nonfinal_invalid (LIT (_ ∷ _) ∷ (v ∷ pre)) u suf = gt_nonfinal_invalid (v ∷ pre) u suf
+
+-- Theorem 1: Every literal (non-wildcard) subject matches itself.
+pub exact_matches_refl : (s : Subject) → has_wildcard s ≡ false → matches_subject s s ≡ true
+exact_matches_refl [] _ = refl
+exact_matches_refl (LIT a ∷ rest) h = grind_qf (eq_bytes_refl a, exact_matches_refl rest h)
+exact_matches_refl (STAR ∷ _) h = absurd (true≢false h)
+exact_matches_refl (GT ∷ _) h = absurd (true≢false h)
+
+-- Corollary: Every valid publish subject matches itself.
+pub valid_pub_matches_refl : (s : Subject) → is_valid_pub_subject s ≡ true → matches_subject s s ≡ true
+valid_pub_matches_refl s h = exact_matches_refl s (valid_pub_no_wildcard s h)
+
+-- Helper: For non-wildcard patterns, matching implies equality.
+pub exact_matches_to_eq :
+    (p : Pattern) (s : Subject) → has_wildcard p ≡ false → matches_subject p s ≡ true → p ≡ s
+exact_matches_to_eq [] [] _ _ = refl
+exact_matches_to_eq [] (_ ∷ _) _ h = absurd (false≢true h)
+exact_matches_to_eq (STAR ∷ _) _ nw _ = absurd (true≢false nw)
+exact_matches_to_eq (GT ∷ _) _ nw _ = absurd (true≢false nw)
+exact_matches_to_eq (LIT _ ∷ _) [] _ h = absurd (false≢true h)
+exact_matches_to_eq (LIT _ ∷ _) (STAR ∷ _) _ h = absurd (false≢true h)
+exact_matches_to_eq (LIT _ ∷ _) (GT ∷ _) _ h = absurd (false≢true h)
+exact_matches_to_eq (LIT a ∷ ps) (LIT b ∷ ss) nw h =
+    let hab : a ≡ b = eq_bytes_sound a b (grind_qf h) in
+    let hps : ps ≡ ss = exact_matches_to_eq ps ss nw (grind_qf h) in
+    ap₂ (λ x y. LIT x ∷ y) hab hps
+
+-- Theorem 2: For non-wildcard patterns, `matches_subject p s ≡ true ↔ p ≡ s`.
+pub exact_matches_iff_eq :
+    (p : Pattern) (s : Subject) → has_wildcard p ≡ false → (matches_subject p s ≡ true) ↔ (p ≡ s)
+exact_matches_iff_eq p s nw =
+    (exact_matches_to_eq p s nw, λ e. rw (sym e) (exact_matches_refl p nw))
+
+-- Theorem 3: `[ GT ]` matches every non-empty subject (and conversely, only non-empty subjects).
+pub gt_matches_any_nonempty : (s : Subject) → 0 < length s → matches_subject [ GT ] s ≡ true
+gt_matches_any_nonempty [] h = absurd omega
+gt_matches_any_nonempty (_ ∷ _) _ = refl
+
+pub gt_matches_iff_nonempty : (s : Subject) → (matches_subject [ GT ] s ≡ true) ↔ (0 < length s)
+gt_matches_iff_nonempty [] = (λ e. absurd (false≢true e), λ h. absurd omega)
+gt_matches_iff_nonempty (_ ∷ _) = (λ _. omega, λ _. refl)
+
+-- Theorem 4: `[ STAR ]` matches iff subject has length 1.
+pub star_matches_single : (s : Subject) → (matches_subject [ STAR ] s ≡ true) ↔ (length s ≡ 1)
+star_matches_single [] = (λ e. absurd (false≢true e), λ h. absurd omega)
+star_matches_single (_ ∷ []) = (λ _. refl, λ _. refl)
+star_matches_single (_ ∷ (_ ∷ _)) = (λ e. absurd (false≢true e), λ h. absurd omega)

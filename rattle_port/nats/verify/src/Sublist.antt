@@ -1,0 +1,395 @@
+-- NATS 2.x Dual-Path Sublist Specification & Machine-Checked Correctness Proofs.
+-- Formalizes the exact bucket table + wildcard routing list from `sublist.keel` / `sublist.rt`
+-- and proves soundness, completeness, insert-then-match, remove-eliminates, and bucket pruning.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from nats_verify.Subject use
+    Pattern, Subject, eq_tokens, eq_tokens_iff_eq, exact_matches_iff_eq, has_wildcard,
+    matches_subject
+
+-- Constructive list membership predicate.
+abbrev pub In : {A : Type 0} → A → List A → Type 0
+In _ [] = ⊥
+In a (x ∷ xs) = (a ≡ x) ⊎ In a xs
+
+pub in_append : {A : Type 0} (a : A) (xs ys : List A) → In a (xs ++ ys) ↔ (In a xs ⊎ In a ys)
+in_append a [] ys = (λ h. inr h, elim [ inl e ↦ absurd e | inr h ↦ h ])
+in_append a (x ∷ xs) ys =
+    let ih = in_append a xs ys in
+    (elim [ inl e ↦ inl (inl e)
+          | inr m ↦ elim (ih.0 m) [ inl m1 ↦ inl (inr m1) | inr m2 ↦ inr m2 ] ],
+     elim [ inl m1 ↦ elim m1 [ inl e ↦ inl e | inr m ↦ inr (ih.1 (inl m)) ]
+          | inr m2 ↦ inr (ih.1 (inr m2)) ])
+
+abbrev pub filter_b : {A : Type 0} → (A → Bool) → List A → List A
+filter_b _ [] = []
+filter_b p (x ∷ xs) = cond (p x) (x ∷ filter_b p xs) (filter_b p xs)
+
+pub in_filter_b :
+    {A : Type 0} (p : A → Bool) (a : A) (xs : List A)
+    → In a (filter_b p xs) ↔ (In a xs × (p a ≡ true))
+in_filter_b p a [] = (λ h. absurd h, λ h. absurd h.0)
+in_filter_b p a (x ∷ xs) = go (p x) refl (in_filter_b p a xs)
+  where
+    go : (b : Bool) → p x ≡ b
+         → (In a (filter_b p xs) ↔ (In a xs × (p a ≡ true)))
+         → In a (cond b (x ∷ filter_b p xs) (filter_b p xs)) ↔ (In a (x ∷ xs) × (p a ≡ true))
+    go true hx ih =
+        (elim [ inl e ↦ (inl e, rw e hx)
+              | inr m ↦ let r = ih.0 m in (inr r.0, r.1) ],
+         λ h. elim h.0 [ inl e ↦ inl e | inr m ↦ inr (ih.1 (m, h.1)) ])
+    go false hx ih =
+        (λ m. let r = ih.0 m in (inr r.0, r.1),
+         λ h. elim h.0
+           [ inl e ↦ absurd (false≢true (sym hx ∙ rw (sym e) h.1))
+           | inr m ↦ ih.1 (m, h.1) ])
+
+-- ============================================================================
+-- Dual-Path Sublist Model
+-- ============================================================================
+
+pub record SubEntry : Type 0 where
+  pub cid : ℕ
+  pub sid : ℕ
+  pub pattern : Pattern
+  pub queue : ℕ
+  pub active : Bool
+
+pub record ExactBucket : Type 0 where
+  pub subject : Subject
+  pub subs : List SubEntry
+
+pub record Sublist : Type 0 where
+  pub exact_buckets : List ExactBucket
+  pub wild_subs : List SubEntry
+
+abbrev pub empty_sublist : Sublist
+empty_sublist = record { exact_buckets = []; wild_subs = []; }
+
+-- Predicate: subscription entry does NOT match `(cid, sid)`.
+abbrev pub not_cid_sid : ℕ → ℕ → SubEntry → Bool
+not_cid_sid cid sid e = not (eqb e.cid cid && eqb e.sid sid)
+
+-- Exact bucket operations (keyed strictly by literal subject equality).
+abbrev pub insert_exact_bucket : List ExactBucket → SubEntry → List ExactBucket
+insert_exact_bucket [] sub = [ record { subject = sub.pattern; subs = [ sub ]; } ]
+insert_exact_bucket (b ∷ bs) sub =
+    cond (eq_tokens b.subject sub.pattern)
+      (record b { subs = sub ∷ b.subs } ∷ bs)
+      (b ∷ insert_exact_bucket bs sub)
+
+abbrev pub remove_exact_buckets : List ExactBucket → ℕ → ℕ → List ExactBucket
+remove_exact_buckets [] _ _ = []
+remove_exact_buckets (b ∷ bs) cid sid =
+    let kept = filter_b (not_cid_sid cid sid) b.subs in
+    elim kept
+      [ [] ↦ remove_exact_buckets bs cid sid
+      | k ∷ ks ↦ record b { subs = k ∷ ks } ∷ remove_exact_buckets bs cid sid ]
+
+-- Exact fast path: checks ONLY `eq_tokens b.subject subj` (no wildcard matching).
+abbrev pub lookup_exact : List ExactBucket → Subject → List SubEntry
+lookup_exact [] _ = []
+lookup_exact (b ∷ bs) subj =
+    cond (eq_tokens b.subject subj)
+      (filter_b (λ e. e.active) b.subs ++ lookup_exact bs subj)
+      (lookup_exact bs subj)
+
+-- Wildcard path: matches each wildcard subscription against `subj`.
+abbrev pub match_wild : List SubEntry → Subject → List SubEntry
+match_wild ws subj = filter_b (λ e. e.active && matches_subject e.pattern subj) ws
+
+-- Dual-path Sublist API: `insert`, `remove`, `match_subs`.
+abbrev pub insert : Sublist → SubEntry → Sublist
+insert sl sub =
+    cond (has_wildcard sub.pattern)
+      (record sl { wild_subs = sub ∷ sl.wild_subs })
+      (record sl { exact_buckets = insert_exact_bucket sl.exact_buckets sub })
+
+abbrev pub remove : Sublist → ℕ → ℕ → Sublist
+remove sl cid sid = record {
+  exact_buckets = remove_exact_buckets sl.exact_buckets cid sid;
+  wild_subs = filter_b (not_cid_sid cid sid) sl.wild_subs;
+}
+
+abbrev pub match_subs : Sublist → Subject → List SubEntry
+match_subs sl subj = lookup_exact sl.exact_buckets subj ++ match_wild sl.wild_subs subj
+
+-- Flat view of all subscriptions stored across both paths (exact buckets + wildcard list).
+abbrev pub all_exact_subs : List ExactBucket → List SubEntry
+all_exact_subs [] = []
+all_exact_subs (b ∷ bs) = b.subs ++ all_exact_subs bs
+
+abbrev pub all_subs : Sublist → List SubEntry
+all_subs sl = all_exact_subs sl.exact_buckets ++ sl.wild_subs
+
+-- ============================================================================
+-- Structural Invariants of the Dual-Path Sublist
+-- ============================================================================
+
+-- Every bucket in `exact_buckets` holds a literal (non-wildcard) subject, and
+-- every subscription in that bucket has `e.pattern ≡ b.subject`.
+abbrev pub BucketWF : ExactBucket → Type 0
+BucketWF b =
+    (has_wildcard b.subject ≡ false)
+    × ((e : SubEntry) → In e b.subs → e.pattern ≡ b.subject)
+
+abbrev pub ExactBucketsWF : List ExactBucket → Type 0
+ExactBucketsWF [] = Unit
+ExactBucketsWF (b ∷ bs) = BucketWF b × ExactBucketsWF bs
+
+-- Every entry in `wild_subs` has a wildcard pattern.
+abbrev pub WildSubsWF : List SubEntry → Type 0
+WildSubsWF ws = (e : SubEntry) → In e ws → has_wildcard e.pattern ≡ true
+
+abbrev pub SublistWF : Sublist → Type 0
+SublistWF sl = ExactBucketsWF sl.exact_buckets × WildSubsWF sl.wild_subs
+
+pub empty_sublist_wf : SublistWF empty_sublist
+empty_sublist_wf = (tt, λ _ h. absurd h)
+
+-- ============================================================================
+-- Exact Bucket Soundness, Completeness, and Preservation Lemmas
+-- ============================================================================
+
+pub lookup_exact_iff :
+    (bs : List ExactBucket) (wf : ExactBucketsWF bs) (subj : Subject) (e : SubEntry)
+    → In e (lookup_exact bs subj)
+      ↔ (In e (all_exact_subs bs) × (e.active ≡ true) × (matches_subject e.pattern subj ≡ true))
+lookup_exact_iff [] _ _ _ = (λ h. absurd h, λ h. absurd h.0)
+lookup_exact_iff (b ∷ bs) wf subj e = go (eq_tokens b.subject subj) refl (lookup_exact_iff bs wf.1 subj e)
+  where
+    go : (eq_res : Bool) → eq_tokens b.subject subj ≡ eq_res
+         → (In e (lookup_exact bs subj)
+             ↔ (In e (all_exact_subs bs) × (e.active ≡ true) × (matches_subject e.pattern subj ≡ true)))
+         → In e (cond eq_res (filter_b (λ x. x.active) b.subs ++ lookup_exact bs subj) (lookup_exact bs subj))
+           ↔ (In e (b.subs ++ all_exact_subs bs) × (e.active ≡ true) × (matches_subject e.pattern subj ≡ true))
+    go true heq ih =
+        let subj_eq : b.subject ≡ subj = (eq_tokens_iff_eq b.subject subj).0 heq in
+        (λ m.
+           elim ((in_append e (filter_b (λ x. x.active) b.subs) (lookup_exact bs subj)).0 m)
+             [ inl m1 ↦
+                 let f1 = (in_filter_b (λ x. x.active) e b.subs).0 m1 in
+                 let pat_eq : e.pattern ≡ b.subject = wf.0.1 e f1.0 in
+                 let pat_nw : has_wildcard e.pattern ≡ false = rw pat_eq wf.0.0 in
+                 let m_subj : matches_subject e.pattern subj ≡ true =
+                     (exact_matches_iff_eq e.pattern subj pat_nw).1 (pat_eq ∙ subj_eq) in
+                 ((in_append e b.subs (all_exact_subs bs)).1 (inl f1.0), f1.1, m_subj)
+             | inr m2 ↦
+                 let r = ih.0 m2 in
+                 ((in_append e b.subs (all_exact_subs bs)).1 (inr r.0), r.1, r.2) ],
+         λ h.
+           elim ((in_append e b.subs (all_exact_subs bs)).0 h.0)
+             [ inl m1 ↦
+                 (in_append e (filter_b (λ x. x.active) b.subs) (lookup_exact bs subj)).1
+                   (inl ((in_filter_b (λ x. x.active) e b.subs).1 (m1, h.1)))
+             | inr m2 ↦
+                 (in_append e (filter_b (λ x. x.active) b.subs) (lookup_exact bs subj)).1
+                   (inr (ih.1 (m2, h.1, h.2))) ])
+    go false hne ih =
+        (λ m.
+           let r = ih.0 m in
+           ((in_append e b.subs (all_exact_subs bs)).1 (inr r.0), r.1, r.2),
+         λ h.
+           elim ((in_append e b.subs (all_exact_subs bs)).0 h.0)
+             [ inl m1 ↦
+                 let pat_eq : e.pattern ≡ b.subject = wf.0.1 e m1 in
+                 let pat_nw : has_wildcard e.pattern ≡ false = rw pat_eq wf.0.0 in
+                 let eq_ps : e.pattern ≡ subj = (exact_matches_iff_eq e.pattern subj pat_nw).0 h.2 in
+                 let eq_bs : b.subject ≡ subj = rw (sym pat_eq) eq_ps in
+                 let eq_true : eq_tokens b.subject subj ≡ true = (eq_tokens_iff_eq b.subject subj).1 eq_bs in
+                 absurd (false≢true (sym hne ∙ eq_true))
+             | inr m2 ↦ ih.1 (m2, h.1, h.2) ])
+
+-- Wildcard path soundness and completeness.
+pub match_wild_iff :
+    (ws : List SubEntry) (subj : Subject) (e : SubEntry)
+    → In e (match_wild ws subj)
+      ↔ (In e ws × (e.active ≡ true) × (matches_subject e.pattern subj ≡ true))
+match_wild_iff ws subj e =
+    let f = in_filter_b (λ x. x.active && matches_subject x.pattern subj) e ws in
+    (λ m. let r = f.0 m in (r.0, grind_qf r.1, grind_qf r.1),
+     λ h. f.1 (h.0, grind_qf (h.1, h.2)))
+
+-- ============================================================================
+-- Theorem 1: `sublist_match_sound_and_complete`
+-- Every subscription returned by `Sublist.match_subs` matches the published subject
+-- under `matches_subject`, and every matching active subscription is returned.
+-- ============================================================================
+
+pub sublist_match_sound_and_complete :
+    (sl : Sublist) (wf : SublistWF sl) (subj : Subject) (e : SubEntry)
+    → In e (match_subs sl subj)
+      ↔ (In e (all_subs sl) × (e.active ≡ true) × (matches_subject e.pattern subj ≡ true))
+sublist_match_sound_and_complete sl wf subj e =
+    let ex = lookup_exact_iff sl.exact_buckets wf.0 subj e in
+    let wi = match_wild_iff sl.wild_subs subj e in
+    let app_m = in_append e (lookup_exact sl.exact_buckets subj) (match_wild sl.wild_subs subj) in
+    let app_a = in_append e (all_exact_subs sl.exact_buckets) sl.wild_subs in
+    (λ m.
+       elim (app_m.0 m)
+         [ inl m1 ↦ let r = ex.0 m1 in (app_a.1 (inl r.0), r.1, r.2)
+         | inr m2 ↦ let r = wi.0 m2 in (app_a.1 (inr r.0), r.1, r.2) ],
+     λ h.
+       elim (app_a.0 h.0)
+         [ inl m1 ↦ app_m.1 (inl (ex.1 (m1, h.1, h.2)))
+         | inr m2 ↦ app_m.1 (inr (wi.1 (m2, h.1, h.2))) ])
+
+-- ============================================================================
+-- Preservation of `SublistWF` and Membership Under `insert`
+-- ============================================================================
+
+pub insert_exact_wf :
+    (bs : List ExactBucket) (wf : ExactBucketsWF bs) (sub : SubEntry)
+    → has_wildcard sub.pattern ≡ false
+    → ExactBucketsWF (insert_exact_bucket bs sub)
+insert_exact_wf [] _ sub nw =
+    ((nw, λ e m. elim m [ inl eq ↦ rw eq refl | inr f ↦ absurd f ]), tt)
+insert_exact_wf (b ∷ bs) wf sub nw = go (eq_tokens b.subject sub.pattern) refl (insert_exact_wf bs wf.1 sub nw)
+  where
+    go : (eq_res : Bool) → eq_tokens b.subject sub.pattern ≡ eq_res
+         → ExactBucketsWF (insert_exact_bucket bs sub)
+         → ExactBucketsWF (cond eq_res (record b { subs = sub ∷ b.subs } ∷ bs) (b ∷ insert_exact_bucket bs sub))
+    go true heq _ =
+        let eq_pat : b.subject ≡ sub.pattern = (eq_tokens_iff_eq b.subject sub.pattern).0 heq in
+        ((wf.0.0, λ e m. elim m [ inl eq ↦ rw eq (sym eq_pat) | inr m' ↦ wf.0.1 e m' ]), wf.1)
+    go false _ ih = (wf.0, ih)
+
+pub insert_preserves_wf : (sl : Sublist) (wf : SublistWF sl) (sub : SubEntry) → SublistWF (insert sl sub)
+insert_preserves_wf sl wf sub = go (has_wildcard sub.pattern) refl
+  where
+    go : (w : Bool) → has_wildcard sub.pattern ≡ w
+         → SublistWF (cond w (record sl { wild_subs = sub ∷ sl.wild_subs })
+                             (record sl { exact_buckets = insert_exact_bucket sl.exact_buckets sub }))
+    go true hw =
+        (wf.0, λ e m. elim m [ inl eq ↦ rw eq hw | inr m' ↦ wf.1 e m' ])
+    go false hnw =
+        (insert_exact_wf sl.exact_buckets wf.0 sub hnw, wf.1)
+
+pub in_insert_exact_self :
+    (bs : List ExactBucket) (sub : SubEntry)
+    → In sub (all_exact_subs (insert_exact_bucket bs sub))
+in_insert_exact_self [] sub = inl refl
+in_insert_exact_self (b ∷ bs) sub = go (eq_tokens b.subject sub.pattern) refl (in_insert_exact_self bs sub)
+  where
+    go : (eq_res : Bool) → eq_tokens b.subject sub.pattern ≡ eq_res
+         → In sub (all_exact_subs (insert_exact_bucket bs sub))
+         → In sub (all_exact_subs (cond eq_res (record b { subs = sub ∷ b.subs } ∷ bs) (b ∷ insert_exact_bucket bs sub)))
+    go true _ _ = inl refl
+    go false _ ih = (in_append sub b.subs (all_exact_subs (insert_exact_bucket bs sub))).1 (inr ih)
+
+pub in_insert_self : (sl : Sublist) (sub : SubEntry) → In sub (all_subs (insert sl sub))
+in_insert_self sl sub = go (has_wildcard sub.pattern) refl
+  where
+    go : (w : Bool) → has_wildcard sub.pattern ≡ w
+         → In sub (all_subs (cond w (record sl { wild_subs = sub ∷ sl.wild_subs })
+                                    (record sl { exact_buckets = insert_exact_bucket sl.exact_buckets sub })))
+    go true _ = (in_append sub (all_exact_subs sl.exact_buckets) (sub ∷ sl.wild_subs)).1 (inr (inl refl))
+    go false _ =
+        (in_append sub (all_exact_subs (insert_exact_bucket sl.exact_buckets sub)) sl.wild_subs).1
+          (inl (in_insert_exact_self sl.exact_buckets sub))
+
+-- ============================================================================
+-- Theorem 2: `insert_then_match`
+-- Inserting an active subscription whose pattern matches `subj` guarantees it
+-- appears in `match_subs (insert sl sub) subj`.
+-- ============================================================================
+
+pub insert_then_match :
+    (sl : Sublist) (wf : SublistWF sl) (sub : SubEntry) (subj : Subject)
+    → sub.active ≡ true
+    → matches_subject sub.pattern subj ≡ true
+    → In sub (match_subs (insert sl sub) subj)
+insert_then_match sl wf sub subj hact hmatch =
+    let wf' = insert_preserves_wf sl wf sub in
+    let eqv = sublist_match_sound_and_complete (insert sl sub) wf' subj sub in
+    eqv.1 (in_insert_self sl sub, hact, hmatch)
+
+-- ============================================================================
+-- Theorem 3: `remove_eliminates` + Well-Formedness & Empty-Bucket Pruning
+-- Removing by `(client_id, sid)` preserves `SublistWF`, prunes empty buckets,
+-- and guarantees no matching subscription with `(client_id, sid)` appears in `match_subs`.
+-- ============================================================================
+
+pub remove_exact_wf :
+    (bs : List ExactBucket) (wf : ExactBucketsWF bs) (cid sid : ℕ)
+    → ExactBucketsWF (remove_exact_buckets bs cid sid)
+remove_exact_wf [] _ _ _ = tt
+remove_exact_wf (b ∷ bs) wf cid sid = go (filter_b (not_cid_sid cid sid) b.subs) refl (remove_exact_wf bs wf.1 cid sid)
+  where
+    go : (kept : List SubEntry) → filter_b (not_cid_sid cid sid) b.subs ≡ kept
+         → ExactBucketsWF (remove_exact_buckets bs cid sid)
+         → ExactBucketsWF (elim kept
+             [ [] ↦ remove_exact_buckets bs cid sid
+             | k ∷ ks ↦ record b { subs = k ∷ ks } ∷ remove_exact_buckets bs cid sid ])
+    go [] _ ih = ih
+    go (k ∷ ks) hkept ih =
+        ((wf.0.0, λ e m.
+            let m' : In e (filter_b (not_cid_sid cid sid) b.subs) = rw hkept m in
+            wf.0.1 e ((in_filter_b (not_cid_sid cid sid) e b.subs).0 m').0),
+         ih)
+
+pub remove_preserves_wf : (sl : Sublist) (wf : SublistWF sl) (cid sid : ℕ) → SublistWF (remove sl cid sid)
+remove_preserves_wf sl wf cid sid =
+    (remove_exact_wf sl.exact_buckets wf.0 cid sid,
+     λ e m. wf.1 e ((in_filter_b (not_cid_sid cid sid) e sl.wild_subs).0 m).0)
+
+pub remove_exact_eliminates :
+    (bs : List ExactBucket) (cid sid : ℕ) (e : SubEntry)
+    → In e (all_exact_subs (remove_exact_buckets bs cid sid))
+    → not_cid_sid cid sid e ≡ true
+remove_exact_eliminates [] _ _ _ h = absurd h
+remove_exact_eliminates (b ∷ bs) cid sid e h =
+    go (filter_b (not_cid_sid cid sid) b.subs) refl (remove_exact_eliminates bs cid sid e) h
+  where
+    go : (kept : List SubEntry) → filter_b (not_cid_sid cid sid) b.subs ≡ kept
+         → (In e (all_exact_subs (remove_exact_buckets bs cid sid)) → not_cid_sid cid sid e ≡ true)
+         → In e (all_exact_subs (elim kept
+             [ [] ↦ remove_exact_buckets bs cid sid
+             | k ∷ ks ↦ record b { subs = k ∷ ks } ∷ remove_exact_buckets bs cid sid ]))
+         → not_cid_sid cid sid e ≡ true
+    go [] _ ih m = ih m
+    go (k ∷ ks) hkept ih m =
+        elim ((in_append e (k ∷ ks) (all_exact_subs (remove_exact_buckets bs cid sid))).0 m)
+          [ inl m1 ↦
+              let m' : In e (filter_b (not_cid_sid cid sid) b.subs) = rw hkept m1 in
+              ((in_filter_b (not_cid_sid cid sid) e b.subs).0 m').1
+          | inr m2 ↦ ih m2 ]
+
+pub remove_eliminates :
+    (sl : Sublist) (wf : SublistWF sl) (cid sid : ℕ) (subj : Subject) (e : SubEntry)
+    → In e (match_subs (remove sl cid sid) subj)
+    → (e.cid ≡ cid → e.sid ≢ sid)
+remove_eliminates sl wf cid sid subj e m hcid hsid =
+    let wf' = remove_preserves_wf sl wf cid sid in
+    let in_all = ((sublist_match_sound_and_complete (remove sl cid sid) wf' subj e).0 m).0 in
+    let not_eq : not_cid_sid cid sid e ≡ true =
+        elim ((in_append e (all_exact_subs (remove_exact_buckets sl.exact_buckets cid sid))
+                         (filter_b (not_cid_sid cid sid) sl.wild_subs)).0 in_all)
+          [ inl m1 ↦ remove_exact_eliminates sl.exact_buckets cid sid e m1
+          | inr m2 ↦ ((in_filter_b (not_cid_sid cid sid) e sl.wild_subs).0 m2).1 ] in
+    absurd (grind_qf (not_eq, hcid, hsid))
+
+-- Bonus: Empty buckets are always pruned after `remove`.
+abbrev pub BucketsNonEmpty : List ExactBucket → Type 0
+BucketsNonEmpty [] = Unit
+BucketsNonEmpty (b ∷ bs) = (b.subs ≢ []) × BucketsNonEmpty bs
+
+pub remove_prunes_empty_buckets :
+    (bs : List ExactBucket) (cid sid : ℕ)
+    → BucketsNonEmpty (remove_exact_buckets bs cid sid)
+remove_prunes_empty_buckets [] _ _ = tt
+remove_prunes_empty_buckets (b ∷ bs) cid sid =
+    go (filter_b (not_cid_sid cid sid) b.subs) (remove_prunes_empty_buckets bs cid sid)
+  where
+    go : (kept : List SubEntry)
+         → BucketsNonEmpty (remove_exact_buckets bs cid sid)
+         → BucketsNonEmpty (elim kept
+             [ [] ↦ remove_exact_buckets bs cid sid
+             | k ∷ ks ↦ record b { subs = k ∷ ks } ∷ remove_exact_buckets bs cid sid ])
+    go [] ih = ih
+    go (k ∷ ks) ih = (λ eq. absurd (grind_qf eq), ih)

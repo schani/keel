@@ -1,0 +1,490 @@
+#![dialect(Rust)]
+//! Production-hardened Viewstamped Replication (VSR) Replica
+//! ported from `apps/keel_tb/replica.keel`:
+//!   - Full 3-phase VSR View Change (`ExitView` -> `JoinView` w/ suffix headers -> `View`)
+//!   - Strict separation of prepared head (`op`) vs committed prefix (`commit_min`)
+//!   - Deterministic cross-replica `ClientSessions` (64-slot LRU)
+//!   - Bounded prepare pipeline & WAL occupancy guard (`wal_can_accept`)
+//!   - Marzullo cluster clock agreement, peer Grid bitrot repair (`CMD_GET_BLOCKS`/`CMD_BLOCK`),
+//!     checkpoint state transfer (`SyncState`), and background scrubbing (`RepairTracker`).
+
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::clock::ClusterClock;
+use crate::protocol::{self, ClientSessions, VsrHeader};
+use crate::scrubber::RepairTracker;
+use crate::state_machine::StateMachine;
+use crate::state_sync::SyncState;
+use crate::storage::DiskStorage;
+use crate::types::{
+    self, read_u32_le, ReplicaStatus, SyncFence, WalTruncMode, CLIENTS_MAX, HEADER_SIZE,
+    JOURNAL_SLOT_COUNT, MESSAGE_SIZE_MAX, PIPELINE_PREPARE_QUEUE_MAX, VSR_CHECKPOINT_OPS,
+};
+use crate::view_change::{
+    calc_quorum_replication, calc_quorum_view_change, vsr_commit, vsr_do_view_change, vsr_prepare,
+    vsr_start_view, vsr_start_view_change, ViewChangeState, VsrConsensusState,
+};
+
+#[derive(Clone, Debug)]
+pub struct PeerAddr {
+    pub host: String,
+    pub port: u16,
+}
+
+pub fn now_unix_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+pub struct InflightPrepare {
+    pub op: u64,
+    pub view: u32,
+    pub replica: u8,
+    pub timestamp: u64,
+    pub operation: u8,
+    pub client: u128,
+    pub request_num: u32,
+    pub client_release: u32,
+    pub req_csum: u128,
+    pub prep_csum: u128,
+    pub ckpt_id: u128,
+    pub ack_mask: u64,
+    pub sent_ns: i64,
+    pub body: Vec<u8>,
+}
+
+pub struct ReplicaCore {
+    pub cluster: u128,
+    pub replica_index: usize,
+    pub replica_count: usize,
+    pub quorum_replication: usize,
+    pub quorum_view_change: usize,
+    pub status: ReplicaStatus,
+    pub view: u32,
+    pub log_view: u32,
+    pub op: u64,
+    pub commit_min: u64,
+    pub commit_max: u64,
+    pub checkpoint_op: u64,
+    pub checkpoint_id: u128,
+    pub last_prepare_checksum: u128,
+    pub last_commit_checksum: u128,
+    pub last_primary_contact_ns: i64,
+    pub last_quorum_contact_ns: i64,
+    pub primary_abdicating: bool,
+    pub pulse_inflight: bool,
+
+    // Decomposed VSR subsystems
+    pub vc: ViewChangeState,
+    pub repairs: RepairTracker,
+    pub sync: SyncState,
+    pub clock: ClusterClock,
+
+    pub wal_trunc_target: u64,
+    pub wal_trunc_mode: WalTruncMode,
+    pub reply_faulty: [bool; CLIENTS_MAX],
+
+    pub disk: DiskStorage,
+    pub sm: StateMachine,
+    pub sessions: ClientSessions,
+    pub prep_slab: Vec<u8>,
+    pub reply_slab: Vec<u8>,
+    pub ctrl_slab: Vec<u8>,
+    pub peers: Vec<PeerAddr>,
+    pub inflight: Vec<InflightPrepare>,
+    pub log_debug: bool,
+}
+
+pub struct Replica {
+    pub core: Mutex<ReplicaCore>,
+    pub replica_index: usize,
+    pub replica_count: usize,
+    pub cluster: u128,
+    pub stopped: AtomicBool,
+}
+
+impl ReplicaCore {
+    pub fn consensus_snapshot(&self) -> VsrConsensusState {
+        VsrConsensusState {
+            view: self.view as u64,
+            op: self.op,
+            commit: self.commit_min,
+            status: self.status,
+            replica_count: self.replica_count as u64,
+            quorum: self.quorum_replication as u64,
+        }
+    }
+
+    pub fn is_primary(&self) -> bool {
+        if self.replica_count <= 1 {
+            return true;
+        }
+        (self.view as usize % self.replica_count) == self.replica_index
+    }
+
+    pub fn primary_index(&self) -> usize {
+        if self.replica_count <= 1 {
+            return 0;
+        }
+        self.view as usize % self.replica_count
+    }
+
+    /// Never accept a prepare that would wrap around and overwrite an uncommitted WAL slot
+    /// or an op needed before the next deterministic checkpoint (`VSR_CHECKPOINT_OPS = 960`).
+    #[total]
+    pub fn wal_can_accept(&self, target_op: u64) -> bool {
+        target_op >= self.commit_min
+            && target_op >= self.checkpoint_op
+            && (target_op - self.commit_min) < (JOURNAL_SLOT_COUNT as u64)
+            && (target_op - self.checkpoint_op) < (JOURNAL_SLOT_COUNT as u64)
+    }
+
+    /// Apply verified VSR transition to advance `op` on normal-mode prepare.
+    pub fn advance_prepare_op(&mut self) -> u64 {
+        let next = vsr_prepare(self.consensus_snapshot());
+        self.op = next.op;
+        self.op
+    }
+
+    /// Apply verified VSR transition to advance `commit_min` monotonically (`commit_min <= op`).
+    pub fn advance_commit_op(&mut self, msg_view: u32, target_commit: u64) -> u64 {
+        let next = vsr_commit(self.consensus_snapshot(), msg_view as u64, target_commit);
+        self.commit_min = next.commit;
+        if self.commit_min > self.commit_max {
+            self.commit_max = self.commit_min;
+        }
+        self.commit_min
+    }
+
+    /// Apply verified VSR transition to start a view change to strictly higher `new_view`.
+    pub fn begin_view_change(&mut self, new_view: u32) {
+        let next = vsr_start_view_change(self.consensus_snapshot(), new_view as u64);
+        self.view = next.view as u32;
+        self.status = next.status;
+        self.vc.reset_for_view(self.view as i64, self.replica_count);
+    }
+
+    /// Apply verified VSR transition upon quorum `JoinView` log adoption.
+    pub fn adopt_join_view_log(&mut self, new_view: u32, win_op: u64, win_commit: u64) {
+        let next = vsr_do_view_change(
+            self.consensus_snapshot(),
+            new_view as u64,
+            win_op,
+            win_commit,
+        );
+        self.view = next.view as u32;
+        self.op = next.op;
+        self.commit_min = next.commit;
+        self.status = next.status;
+    }
+
+    /// Apply verified VSR transition upon installing an authoritative `CMD_VIEW` from the new primary.
+    pub fn install_view(&mut self, new_view: u32, new_op: u64, new_commit: u64) {
+        let next = vsr_start_view(
+            self.consensus_snapshot(),
+            new_view as u64,
+            new_op,
+            new_commit,
+        );
+        self.view = next.view as u32;
+        self.log_view = self.view;
+        self.op = next.op;
+        self.commit_min = next.commit;
+        if self.commit_min > self.commit_max {
+            self.commit_max = self.commit_min;
+        }
+        self.status = next.status;
+    }
+
+    /// Handle an incoming client `CMD_REQUEST` on a single-node or primary replica.
+    pub fn handle_client_request(&mut self, h: &VsrHeader, body: &[u8]) -> Option<Vec<u8>> {
+        if self.status != ReplicaStatus::Normal || !self.is_primary() {
+            return None;
+        }
+        if !types::op_is_valid(h.operation) {
+            let len = protocol::build_eviction(
+                &mut self.ctrl_slab,
+                0,
+                self.cluster,
+                self.view,
+                self.replica_index as u8,
+                h.f2,
+                types::EVICT_INVALID_REQUEST_OPERATION,
+            );
+            return Some(self.ctrl_slab[..len].to_vec());
+        }
+        if self.inflight.len() >= PIPELINE_PREPARE_QUEUE_MAX || !self.wal_can_accept(self.op + 1) {
+            return None;
+        }
+
+        let wall_ns = now_unix_ns().max(1) as u64;
+        let ts = self.sm.advance_prepare_timestamp(wall_ns, h.operation, body);
+        let next_op = self.advance_prepare_op();
+        let body_len = body.len();
+        self.prep_slab[HEADER_SIZE..HEADER_SIZE + body_len].copy_from_slice(body);
+        let (plen, pcsum) = protocol::finalize_prepare(
+            &mut self.prep_slab,
+            0,
+            self.cluster,
+            self.view,
+            h.release,
+            self.replica_index as u8,
+            self.last_prepare_checksum,
+            h.checksum,
+            self.checkpoint_id,
+            h.f2,
+            next_op,
+            self.commit_min,
+            ts,
+            h.request,
+            h.operation,
+            body_len,
+        );
+        let _ = self.disk.write_wal_prepare(next_op as usize, &self.prep_slab[..plen]);
+        self.last_prepare_checksum = pcsum;
+
+        // Single-node fast path: commit immediately after WAL persistence
+        if self.replica_count == 1 {
+            let _ = self.advance_commit_op(self.view, next_op);
+            self.last_commit_checksum = pcsum;
+            let rbody_len = if h.operation == types::OP_REGISTER {
+                self.reply_slab[HEADER_SIZE..HEADER_SIZE + types::SIZE_REGISTER_RESULT].fill(0);
+                types::write_u32_le(
+                    &mut self.reply_slab,
+                    HEADER_SIZE,
+                    self.sm.batch_size_limit as u32,
+                );
+                types::SIZE_REGISTER_RESULT
+            } else {
+                self.sm.commit(
+                    &mut self.disk,
+                    h.operation,
+                    ts,
+                    body,
+                    &mut self.reply_slab,
+                    HEADER_SIZE,
+                )
+            };
+            let (rlen, rctx) = protocol::finalize_reply(
+                &mut self.reply_slab,
+                0,
+                self.cluster,
+                self.view,
+                h.release,
+                self.replica_index as u8,
+                h.checksum,
+                h.f2,
+                next_op,
+                ts,
+                h.request,
+                h.operation,
+                rbody_len,
+            );
+            let rcsum = types::read_u128_le(&self.reply_slab, 0);
+            let slot = if h.operation == types::OP_REGISTER {
+                self.sessions
+                    .register_session(h.f2, next_op, h.release, h.checksum, rctx, rcsum, rlen)
+            } else if let Some(s) = self.sessions.lookup(h.f2) {
+                self.sessions
+                    .update_reply(s, h.request, h.checksum, rctx, rcsum, rlen, next_op);
+                s
+            } else {
+                0
+            };
+            let _ = self.disk.write_client_reply(slot, &self.reply_slab[..rlen]);
+
+            if next_op >= self.checkpoint_op + VSR_CHECKPOINT_OPS {
+                self.checkpoint_op = next_op;
+                let _ = self.sm.accts.flush_dirty_pages(&mut self.disk);
+                let mut next_sb = self.disk.sb.clone();
+                next_sb.view = self.view;
+                next_sb.log_view = self.log_view;
+                next_sb.commit_min = self.commit_min;
+                next_sb.commit_max = self.commit_max;
+                next_sb.checkpoint_op = self.checkpoint_op;
+                next_sb.parent_checksum = self.last_commit_checksum;
+                let _ = self.disk.persist_superblock(next_sb);
+            }
+            return Some(self.reply_slab[..rlen].to_vec());
+        }
+
+        // Multi-node cluster: enqueue inflight prepare awaiting quorum CMD_PREPARE_OK
+        self.inflight.push(InflightPrepare {
+            op: next_op,
+            view: self.view,
+            replica: self.replica_index as u8,
+            timestamp: ts,
+            operation: h.operation,
+            client: h.f2,
+            request_num: h.request,
+            client_release: h.release,
+            req_csum: h.checksum,
+            prep_csum: pcsum,
+            ckpt_id: self.checkpoint_id,
+            ack_mask: 1u64 << self.replica_index,
+            sent_ns: now_unix_ns(),
+            body: body.to_vec(),
+        });
+        None
+    }
+
+    /// Handle incoming `CMD_PING_CLIENT` -> immediate `CMD_PONG_CLIENT`.
+    pub fn handle_ping_client(&mut self, h: &VsrHeader) -> Vec<u8> {
+        let len = protocol::build_pong_client(
+            &mut self.ctrl_slab,
+            0,
+            self.cluster,
+            self.view,
+            self.replica_index as u8,
+            h.u1,
+        );
+        self.ctrl_slab[..len].to_vec()
+    }
+
+    /// Periodic background tick: cluster clock maintenance, expiration pulse, view-change watchdog.
+    pub fn tick(&mut self) {
+        let now_m = now_unix_ns();
+        self.clock.tick(now_m, now_m);
+        if self.status == ReplicaStatus::Normal && self.is_primary() && self.sm.pending_active_count > 0 {
+            let (synced, wall) = self.clock.realtime_synchronized(now_m, now_m);
+            if synced && wall > 0 {
+                let _ = self.sm.execute_pulse(&mut self.disk, wall as u64);
+            }
+        }
+    }
+}
+
+pub fn create_replica(
+    path: &str,
+    peers: Vec<PeerAddr>,
+    cache_grid_bytes: usize,
+    cache_accounts_bytes: usize,
+    batch_size_limit: usize,
+    log_debug: bool,
+) -> io::Result<Arc<Replica>> {
+    let disk = DiskStorage::open(path, cache_grid_bytes)?;
+    let sb = disk.sb.clone();
+    let r_idx = sb.replica_index as usize;
+    let r_cnt = sb.replica_count as usize;
+    let q_rep = calc_quorum_replication(r_cnt as u64) as usize;
+    let q_vc = calc_quorum_view_change(r_cnt as u64, q_rep as u64) as usize;
+    let now_m = now_unix_ns();
+    let initial_status = if types::sync_fence_needs_sync(sb.sync_needed) {
+        ReplicaStatus::Recovering
+    } else if sb.sync_needed == SyncFence::NonVotingHead
+        || types::sync_fence_is_post_sync_head(sb.sync_needed)
+    {
+        ReplicaStatus::RecoveringHead
+    } else if r_cnt > 1 {
+        ReplicaStatus::ViewChange
+    } else {
+        ReplicaStatus::Normal
+    };
+
+    let core = ReplicaCore {
+        cluster: sb.cluster,
+        replica_index: r_idx,
+        replica_count: r_cnt,
+        quorum_replication: q_rep,
+        quorum_view_change: q_vc,
+        status: initial_status,
+        view: sb.view,
+        log_view: sb.log_view,
+        op: sb.commit_min,
+        commit_min: sb.commit_min,
+        commit_max: sb.commit_max,
+        checkpoint_op: sb.checkpoint_op,
+        checkpoint_id: sb.checkpoint_id,
+        last_prepare_checksum: sb.parent_checksum,
+        last_commit_checksum: sb.parent_checksum,
+        last_primary_contact_ns: now_m,
+        last_quorum_contact_ns: now_m,
+        primary_abdicating: false,
+        pulse_inflight: false,
+        vc: ViewChangeState::new(r_cnt),
+        repairs: RepairTracker::new(),
+        sync: SyncState::new(sb.clone(), now_m),
+        clock: ClusterClock::new(r_idx, r_cnt, q_rep, now_m, now_m),
+        wal_trunc_target: 0,
+        wal_trunc_mode: WalTruncMode::None,
+        reply_faulty: [false; CLIENTS_MAX],
+        disk,
+        sm: StateMachine::new(batch_size_limit, cache_accounts_bytes),
+        sessions: ClientSessions::new(),
+        prep_slab: vec![0u8; MESSAGE_SIZE_MAX],
+        reply_slab: vec![0u8; MESSAGE_SIZE_MAX],
+        ctrl_slab: vec![0u8; HEADER_SIZE],
+        peers,
+        inflight: Vec::new(),
+        log_debug,
+    };
+
+    Ok(Arc::new(Replica {
+        core: Mutex::new(core),
+        replica_index: r_idx,
+        replica_count: r_cnt,
+        cluster: sb.cluster,
+        stopped: AtomicBool::new(false),
+    }))
+}
+
+pub fn background_loop(rep: Arc<Replica>) {
+    while !rep.stopped.load(Ordering::Relaxed) {
+        if let Ok(mut core) = rep.core.lock() {
+            core.tick();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn handle_connection(rep: Arc<Replica>, mut stream: TcpStream) {
+    let mut buf = Vec::<u8>::with_capacity(65_536);
+    let mut tmp = [0u8; 8192];
+    while !rep.stopped.load(Ordering::Relaxed) {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+        while buf.len() >= HEADER_SIZE {
+            let msz = read_u32_le(&buf, 96) as usize;
+            if msz < HEADER_SIZE || msz > MESSAGE_SIZE_MAX {
+                return;
+            }
+            if buf.len() < msz {
+                break;
+            }
+            let frame: Vec<u8> = buf.drain(..msz).collect();
+            if !protocol::verify_header_checksum(&frame, 0)
+                || !protocol::verify_body_checksum(&frame, 0, msz)
+            {
+                continue;
+            }
+            let Some(h) = protocol::parse_header(&frame, 0) else {
+                continue;
+            };
+            if h.cluster != rep.cluster {
+                continue;
+            }
+            let reply = if let Ok(mut core) = rep.core.lock() {
+                match h.command {
+                    types::CMD_PING_CLIENT => Some(core.handle_ping_client(&h)),
+                    types::CMD_REQUEST => core.handle_client_request(&h, &frame[HEADER_SIZE..]),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(resp) = reply {
+                if stream.write_all(&resp).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}

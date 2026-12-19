@@ -1,0 +1,1582 @@
+-- End-to-end machine-checked refinement proofs for the AArch64 backend:
+--   1. `load_imm64_correct`: 4-instruction MOVZ/MOVK sequence loads any 64-bit immediate.
+--   2. `lower_word_correct`: lowered Word code computes `eval_word` into X0,
+--      preserves user memory (< SP) and active spill slots, and preserves FP/SP/X19..X30.
+--   3. `lower_cmd_correct`: lowered Command code transforms user memory identically
+--      to `eval_cmd`, preserving FP/SP/X19..X30.
+--   4. `encoded_bytes_refine`: executing the decoded AArch64 little-endian machine-code
+--      byte stream (`emit_program c`) agrees with `eval_cmd` and preserves FP/SP/X19..X30.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64_backend.Encode use run_bytes
+from arm64_backend.EncodeProof use encode_list_length, run_bytes_eq_run_prog
+from arm64_backend.Isa use
+    ADD_IMM, ADD_REG, AND_REG, B, CBZ, CMP_REG, CSET, EOR_REG, EQ, FP, InSlice, Inst, LDR64, LDR8,
+    LO, LR, LSL_REG, LSR_REG, LT, MOVK, MOVZ, MUL, MemAgreeBelow, ORR_REG, RunsClean, SP,
+    STR64, STR8, SUB_REG, State, UDIV, W64_MOD, X0, X10, X9, XZR, exec_inst, load_bytes,
+    load_bytes_agree, load_bytes_lt, load_bytes_store_bytes_same, mask64, movk_val, read_x,
+    run_embed, run_prog, run_prog_add, runs_nil, runs_seq, runs_single, step_prog, store_bytes,
+    store_bytes_agree_outside
+from arm64_backend.Lower use
+    emit_program, load_imm64, lower_binary, lower_cmd, lower_cmd_wf, lower_copy_bytes, lower_load,
+    lower_store, lower_unary, lower_word
+from arm64_backend.Words use
+    Binary, Command, Frame, SafeCmd, SafeWord, Unary, W64, W8, Width, Word, above, add, and, below,
+    binary, bit_not_64, branch, choose, copy, copy_bytes, copy_bytes_agree_above,
+    copy_bytes_mem_agree, divide, eval_binary, eval_binary_lt, eval_cmd, eval_cmd_mem_agree,
+    eval_unary, eval_word, eval_word_lt, eval_word_mem_agree, is_below, is_equal, is_less, load,
+    max_depth_cmd, max_depth_word, multiply, neg_64, number, or, remainder, safe_cmd_mem_agree,
+    safe_word_mem_agree, shift_left, shift_right, skip, store, store_bytes_mem_agree, subtract,
+    then, unary, width_bytes, xor, zero_extend_8
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_not, bit_xor-two-pow-sub-one, digit_laws, eq_of_test_bit-eq
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-append
+from native.Nat use div-add-mod, le_refl, mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- List append helpers
+
+append_nil : (xs : List Inst) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ r. x ∷ r) (append_nil xs)
+
+append_assoc : (xs ys zs : List Inst) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc [] ys zs = refl
+append_assoc (x ∷ xs) ys zs = ap (λ r. x ∷ r) (append_assoc xs ys zs)
+
+get_elem_append_right_inst : (xs ys : List Inst) (i : ℕ)
+    → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+get_elem_append_right_inst [] ys i = ap (get_elem? ys) omega
+get_elem_append_right_inst (x ∷ xs) ys i =
+    let eq : suc (length xs) + i ≡ suc (length xs + i) = omega in
+    ap (get_elem? (x ∷ (xs ++ ys))) eq ∙ get_elem_append_right_inst xs ys i
+
+nat_lt_or_ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+nat_lt_or_ge a b = go (ltb a b) refl
+  where
+    go : (t : Bool) → ltb a b ≡ t → (a < b) ⊎ (b ≤ a)
+    go true e = inl grind_qf
+    go false e = inr grind_qf
+
+-- ---- Register & frame preservation invariants
+
+abbrev pub PreservesCallee : State → State → Type 0
+PreservesCallee s s' =
+    (s'.sp ≡ s.sp)
+    × ((r : ℕ) → 19 ≤ r → r ≤ 30 → s'.regs r ≡ s.regs r)
+
+pub preserves_callee_refl : (s : State) → PreservesCallee s s
+preserves_callee_refl _ = (refl, λ _ _ _. refl)
+
+pub preserves_callee_trans : {sp1 sp2 sp3 : ℕ} {r1 r2 r3 : ℕ → ℕ}
+    → ((sp2 ≡ sp1) × ((r : ℕ) → 19 ≤ r → r ≤ 30 → r2 r ≡ r1 r))
+    → ((sp3 ≡ sp2) × ((r : ℕ) → 19 ≤ r → r ≤ 30 → r3 r ≡ r2 r))
+    → ((sp3 ≡ sp1) × ((r : ℕ) → 19 ≤ r → r ≤ 30 → r3 r ≡ r1 r))
+preserves_callee_trans h12 h23 =
+    (h23.0 ∙ h12.0, λ r p q. h23.1 r p q ∙ h12.1 r p q)
+
+pub preserves_fp : {sp1 sp2 : ℕ} {r1 r2 : ℕ → ℕ}
+    → ((sp2 ≡ sp1) × ((r : ℕ) → 19 ≤ r → r ≤ 30 → r2 r ≡ r1 r))
+    → r2 FP ≡ r1 FP
+preserves_fp h = h.1 FP omega omega
+
+pub preserves_lr : {sp1 sp2 : ℕ} {r1 r2 : ℕ → ℕ}
+    → ((sp2 ≡ sp1) × ((r : ℕ) → 19 ≤ r → r ≤ 30 → r2 r ≡ r1 r))
+    → r2 LR ≡ r1 LR
+preserves_lr h = h.1 LR omega omega
+
+abbrev pub ValidFrameState : Frame → State → (base depth max_d : ℕ) → Type 0
+ValidFrameState frame s base depth max_d =
+    (s.pc ≡ base)
+    × (s.halted ≡ false)
+    × (s.regs FP ≡ frame.fp)
+    × (depth + max_d ≤ 4096)
+    × (s.sp + 8 * (depth + max_d) < W64_MOD)
+
+-- ---- Single-instruction step evaluation lemma
+
+step_single : (base : ℕ) (inst : Inst) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → run_prog 1 base [ inst ] s ≡ exec_inst inst s
+step_single base inst s hpc hlive =
+    let c : (leb base s.pc && eqb ((s.pc - base) % 4) 0) ≡ true = grind_qf in
+    let idx : (s.pc - base) / 4 ≡ 0 = omega in
+    simp (hlive, c, idx) refl
+
+-- Helper to compose 4 single instructions cleanly
+seq4_run : (base : ℕ) (i0 i1 i2 i3 : Inst) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → let s1 = exec_inst i0 s in
+      let s2 = exec_inst i1 s1 in
+      let s3 = exec_inst i2 s2 in
+      let s4 = exec_inst i3 s3 in
+      (s1.pc ≡ base + 4) → (s1.halted ≡ false)
+      → (s2.pc ≡ base + 8) → (s2.halted ≡ false)
+      → (s3.pc ≡ base + 12) → (s3.halted ≡ false)
+      → (s4.pc ≡ base + 16) → (s4.halted ≡ false)
+      → (RunsClean 4 base [ i0, i1, i2, i3 ] s)
+        × (run_prog 4 base [ i0, i1, i2, i3 ] s ≡ s4)
+seq4_run base i0 i1 i2 i3 s hpc hlive p1 l1 p2 l2 p3 l3 p4 l4 =
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let s3 = exec_inst i2 s2 in
+    let s4 = exec_inst i3 s3 in
+    let c0 = runs_single base i0 s hpc hlive p1 l1 in
+    let e0 = step_single base i0 s hpc hlive in
+    let p2' : s2.pc ≡ (base + 4) + 4 = p2 ∙ omega in
+    let c1 = runs_single (base + 4) i1 s1 p1 l1 p2' l2 in
+    let e1 = step_single (base + 4) i1 s1 p1 l1 in
+    let seq01 = runs_seq 1 1 base [ i0 ] [ i1 ] s c0 (rw e0 c1) in
+    let eq01 : run_prog 2 base [ i0, i1 ] s ≡ s2 =
+      seq01.1 ∙ ap (run_prog 1 (base + 4) [ i1 ]) e0 ∙ e1 in
+    let p3' : s3.pc ≡ (base + 8) + 4 = p3 ∙ omega in
+    let c2 = runs_single (base + 8) i2 s2 p2 l2 p3' l3 in
+    let e2 = step_single (base + 8) i2 s2 p2 l2 in
+    let seq02 = runs_seq 2 1 base [ i0, i1 ] [ i2 ] s seq01.0 (rw eq01 c2) in
+    let eq02 : run_prog 3 base [ i0, i1, i2 ] s ≡ s3 =
+      seq02.1 ∙ ap (run_prog 1 (base + 8) [ i2 ]) eq01 ∙ e2 in
+    let p4' : s4.pc ≡ (base + 12) + 4 = p4 ∙ omega in
+    let c3 = runs_single (base + 12) i3 s3 p3 l3 p4' l4 in
+    let e3 = step_single (base + 12) i3 s3 p3 l3 in
+    let seq03 = runs_seq 3 1 base [ i0, i1, i2 ] [ i3 ] s seq02.0 (rw eq02 c3) in
+    let eq03 : run_prog 4 base [ i0, i1, i2, i3 ] s ≡ s4 =
+      seq03.1 ∙ ap (run_prog 1 (base + 12) [ i3 ]) eq02 ∙ e3 in
+    (seq03.0, eq03)
+
+-- ---- 1. 64-bit immediate loading correctness (MOVZ + 3 MOVKs)
+
+pub movk_4lanes : (n : ℕ)
+    → movk_val
+        (movk_val
+          (movk_val (n % 2 ^ 16) ((n / 2 ^ 16) % 2 ^ 16) 1)
+          ((n / 2 ^ 32) % 2 ^ 16) 2)
+        ((n / 2 ^ 48) % 2 ^ 16) 3
+      ≡ mask64 n
+movk_4lanes n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub record LoadImm64Outcome (rd n base : ℕ) (s : State) : Type 0 where
+  pub clean : RunsClean 4 base (load_imm64 rd n) s
+  pub reg_set : (run_prog 4 base (load_imm64 rd n) s).regs rd ≡ mask64 n
+  pub reg_other : (k : ℕ) → k ≢ rd → (run_prog 4 base (load_imm64 rd n) s).regs k ≡ s.regs k
+  pub sp_kept : (run_prog 4 base (load_imm64 rd n) s).sp ≡ s.sp
+  pub mem_kept : (run_prog 4 base (load_imm64 rd n) s).mem ≡ s.mem
+
+pub load_imm64_correct : (rd n base : ℕ) (s : State)
+    → rd < 31 → s.pc ≡ base → s.halted ≡ false
+    → LoadImm64Outcome rd n base s
+load_imm64_correct rd n base s hrd hpc hlive =
+    let i0 = MOVZ rd (n % 2 ^ 16) 0 in
+    let i1 = MOVK rd ((n / 2 ^ 16) % 2 ^ 16) 1 in
+    let i2 = MOVK rd ((n / 2 ^ 32) % 2 ^ 16) 2 in
+    let i3 = MOVK rd ((n / 2 ^ 48) % 2 ^ 16) 3 in
+    let r_neq : eqb rd 31 ≡ false = grind_qf in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let s3 = exec_inst i2 s2 in
+    let s4 = exec_inst i3 s3 in
+    let p1 : s1.pc ≡ base + 4 = simp r_neq omega in
+    let l1 : s1.halted ≡ false = simp r_neq hlive in
+    let p2 : s2.pc ≡ base + 8 = simp r_neq omega in
+    let l2 : s2.halted ≡ false = simp r_neq hlive in
+    let p3 : s3.pc ≡ base + 12 = simp r_neq omega in
+    let l3 : s3.halted ≡ false = simp r_neq hlive in
+    let p4 : s4.pc ≡ base + 16 = simp r_neq omega in
+    let l4 : s4.halted ≡ false = simp r_neq hlive in
+    let res4 = seq4_run base i0 i1 i2 i3 s hpc hlive p1 l1 p2 l2 p3 l3 p4 l4 in
+    let eq03 = res4.1 in
+    let r4 : s4.regs rd ≡ mask64 n =
+      simp r_neq (grind_qf ∙ movk_4lanes n) in
+    record {
+      clean = res4.0;
+      reg_set = ap (λ st. st.regs rd) eq03 ∙ r4;
+      reg_other = λ k hneq.
+        let k_neq : eqb k rd ≡ false = grind_qf in
+        ap (λ st. st.regs k) eq03 ∙ simp (r_neq, k_neq) refl;
+      sp_kept = ap (λ st. st.sp) eq03 ∙ simp r_neq refl;
+      mem_kept = ap (λ st. st.mem) eq03 ∙ simp r_neq refl;
+    }
+
+-- ---- 2. Generic conditional branch-over combinator (`CBZ X0 (len ca + 2) ++ ca ++ B (len cb + 1) ++ cb`)
+
+pub runs_ite_zero : (kb base : ℕ) (ca cb : List Inst) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → read_x s X0 ≡ 0
+    → length ca + 2 < 2 ^ 18
+    → RunsClean kb (base + 4 * (length ca + 2)) cb (record s { pc = base + 4 * (length ca + 2); })
+    → (RunsClean (1 + kb) base ([ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb) s)
+      × (run_prog (1 + kb) base ([ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb) s
+          ≡ run_prog kb (base + 4 * (length ca + 2)) cb (record s { pc = base + 4 * (length ca + 2); }))
+runs_ite_zero kb base ca cb s hpc hlive hzero hca rcb =
+    let pre = [ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] in
+    let prog = pre ++ cb in
+    let s_jmp : State = record s { pc = base + 4 * (length ca + 2); } in
+    let len_pre : length pre ≡ length ca + 2 =
+      omega (length-append ([ CBZ X0 (length ca + 2) ] ++ ca) [ B (length cb + 1) ],
+        length-append [ CBZ X0 (length ca + 2) ] ca) in
+    let len_prog : length prog ≡ (length ca + 2) + length cb =
+      omega (length-append pre cb, len_pre) in
+    let step0 : step_prog base prog s ≡ s_jmp =
+      let c_in : (leb base s.pc && eqb ((s.pc - base) % 4) 0) ≡ true = grind_qf in
+      let idx0 : (s.pc - base) / 4 ≡ 0 = omega in
+      let z_eq : eqb (read_x s X0) 0 ≡ true = grind_qf in
+      let pos_br : ltb ((length ca + 2) % 2 ^ 19) (2 ^ 18) ≡ true = grind_qf in
+      let pc_eq : s.pc + 4 * ((length ca + 2) % 2 ^ 19) ≡ base + 4 * (length ca + 2) = omega in
+      simp (hlive, c_in, idx0, z_eq, pos_br, pc_eq) refl in
+    let cb_eq : (j : ℕ) → j ≤ kb
+        → run_prog j base prog s_jmp ≡ run_prog j (base + 4 * (length ca + 2)) cb s_jmp =
+      λ j hle.
+        let base_eq : base + 4 * length pre ≡ base + 4 * (length ca + 2) =
+          ap (λ n. base + 4 * n) len_pre in
+        let e = run_embed j base pre cb [] s_jmp
+          (λ m lt. rw base_eq (rcb.in_bounds m omega)) in
+        let app_nil : pre ++ (cb ++ []) ≡ prog = ap (λ l. pre ++ l) (append_nil cb) in
+        rw (← app_nil) (rw base_eq at e) in
+    let fuel_eq : 1 + kb ≡ suc kb = omega in
+    let total_eq : run_prog (1 + kb) base prog s ≡ run_prog kb (base + 4 * (length ca + 2)) cb s_jmp =
+      ap (λ n. run_prog n base prog s) fuel_eq
+      ∙ ap (run_prog kb base prog) step0
+      ∙ cb_eq kb (le_refl kb) in
+    let in_b : (i : ℕ) → i < 1 + kb → InSlice base prog (run_prog i base prog s) =
+      λ i. elim i as (λ k. k < 1 + kb → InSlice base prog (run_prog k base prog s)) [
+        | zero ↦ λ _. (hlive, omega, omega, omega len_prog)
+        | suc j ↦ λ hlt.
+            let eq_j : run_prog (suc j) base prog s
+                ≡ run_prog j (base + 4 * (length ca + 2)) cb s_jmp =
+              ap (run_prog j base prog) step0 ∙ cb_eq j omega in
+            let ins = rcb.in_bounds j omega in
+            rw eq_j (ins.0, omega ins.1, omega (ins.1, ins.2), omega (ins.1, ins.2, ins.3, len_prog))
+      ] in
+    (record {
+      in_bounds = in_b;
+      exit_pc = ap (λ st. st.pc) total_eq ∙ rcb.exit_pc ∙ omega len_prog;
+      exit_live = ap (λ st. st.halted) total_eq ∙ rcb.exit_live;
+    }, total_eq)
+
+pub runs_ite_nonzero : (ka base : ℕ) (ca cb : List Inst) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → read_x s X0 ≢ 0
+    → length cb + 1 < 2 ^ 25
+    → RunsClean ka (base + 4) ca (record s { pc = base + 4; })
+    → (RunsClean (1 + ka + 1) base ([ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb) s)
+      × (run_prog (1 + ka + 1) base ([ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb) s
+          ≡ record (run_prog ka (base + 4) ca (record s { pc = base + 4; }))
+              { pc = base + 4 * length ([ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb); })
+runs_ite_nonzero ka base ca cb s hpc hlive hnz hcb rca =
+    let p_cbz : List Inst = [ CBZ X0 (length ca + 2) ] in
+    let p_b : List Inst = [ B (length cb + 1) ] in
+    let prog = p_cbz ++ ca ++ p_b ++ cb in
+    let s1 : State = record s { pc = base + 4; } in
+    let s_after_ca = run_prog ka (base + 4) ca s1 in
+    let len_prog : length prog ≡ (length ca + 2) + length cb =
+      omega (length-append (p_cbz ++ ca ++ p_b) cb,
+        length-append (p_cbz ++ ca) p_b, length-append p_cbz ca) in
+    let step0 : step_prog base prog s ≡ s1 =
+      let c_in : (leb base s.pc && eqb ((s.pc - base) % 4) 0) ≡ true = grind_qf in
+      let idx0 : (s.pc - base) / 4 ≡ 0 = omega in
+      let nz_eq : eqb (read_x s X0) 0 ≡ false = grind_qf in
+      let pc_eq : s.pc + 4 ≡ base + 4 = omega in
+      simp (hlive, c_in, idx0, nz_eq, pc_eq) refl in
+    let ca_eq : (j : ℕ) → j ≤ ka → run_prog j base prog s1 ≡ run_prog j (base + 4) ca s1 =
+      λ j hle.
+        let assoc_eq : prog ≡ p_cbz ++ (ca ++ (p_b ++ cb)) =
+          append_assoc (p_cbz ++ ca) p_b cb
+          ∙ append_assoc p_cbz ca (p_b ++ cb) in
+        let e = run_embed j base p_cbz ca (p_b ++ cb) s1
+          (λ m lt. rca.in_bounds m omega) in
+        rw assoc_eq e in
+    let b_pc : s_after_ca.pc ≡ base + 4 * (1 + length ca) =
+      rca.exit_pc ∙ omega in
+    let b_step : step_prog base prog s_after_ca
+        ≡ record s_after_ca { pc = base + 4 * length prog; } =
+      let c_in : (leb base s_after_ca.pc && eqb ((s_after_ca.pc - base) % 4) 0) ≡ true =
+        grind_qf b_pc in
+      let idx_b : (s_after_ca.pc - base) / 4 ≡ length (p_cbz ++ ca) =
+        omega (b_pc, length-append p_cbz ca) in
+      let assoc_b : prog ≡ (p_cbz ++ ca) ++ (p_b ++ cb) =
+        append_assoc (p_cbz ++ ca) p_b cb in
+      let z_add : length (p_cbz ++ ca) + 0 ≡ length (p_cbz ++ ca) = omega in
+      let gb : get_elem? prog (length (p_cbz ++ ca)) ≡ some (B (length cb + 1)) =
+        ap (λ l. get_elem? l (length (p_cbz ++ ca))) assoc_b
+        ∙ ap (get_elem? ((p_cbz ++ ca) ++ (p_b ++ cb))) (sym z_add)
+        ∙ get_elem_append_right_inst (p_cbz ++ ca) (p_b ++ cb) 0 in
+      let pos_br : ltb ((length cb + 1) % 2 ^ 26) (2 ^ 25) ≡ true = grind_qf in
+      let end_pc : s_after_ca.pc + 4 * ((length cb + 1) % 2 ^ 26) ≡ base + 4 * length prog =
+        omega (b_pc, len_prog) in
+      simp (rca.exit_live, c_in, idx_b, gb, pos_br, end_pc) refl in
+    let fuel_eq : 1 + ka + 1 ≡ suc (ka + 1) = omega in
+    let total_eq : run_prog (1 + ka + 1) base prog s
+        ≡ record s_after_ca { pc = base + 4 * length prog; } =
+      ap (λ n. run_prog n base prog s) fuel_eq
+      ∙ ap (run_prog (ka + 1) base prog) step0
+      ∙ run_prog_add ka 1 base prog s1
+      ∙ ap (run_prog 1 base prog) (ca_eq ka (le_refl ka))
+      ∙ b_step in
+    let in_b : (i : ℕ) → i < 1 + ka + 1 → InSlice base prog (run_prog i base prog s) =
+      λ i. elim i as (λ k. k < 1 + ka + 1 → InSlice base prog (run_prog k base prog s)) [
+        | zero ↦ λ _. (hlive, omega, omega, omega len_prog)
+        | suc j ↦ λ hlt.
+            elim (nat_lt_or_ge j ka) [
+              | inl hj ↦
+                  let eq_j : run_prog (suc j) base prog s ≡ run_prog j (base + 4) ca s1 =
+                    ap (run_prog j base prog) step0 ∙ ca_eq j omega in
+                  let ins = rca.in_bounds j hj in
+                  rw eq_j (ins.0, omega ins.1, omega (ins.1, ins.2),
+                    omega (ins.1, ins.2, ins.3, len_prog))
+              | inr hge ↦
+                  let j_eq : j ≡ ka = omega in
+                  let eq_j : run_prog (suc j) base prog s ≡ s_after_ca =
+                    ap (λ n. run_prog (suc n) base prog s) j_eq
+                    ∙ ap (run_prog ka base prog) step0
+                    ∙ ca_eq ka (le_refl ka) in
+                  rw eq_j (rca.exit_live, omega b_pc, omega b_pc, omega (b_pc, len_prog))
+            ]
+      ] in
+    (record {
+      in_bounds = in_b;
+      exit_pc = ap (λ st. st.pc) total_eq;
+      exit_live = ap (λ st. st.halted) total_eq ∙ rca.exit_live;
+    }, total_eq)
+
+-- ---- 3. Unary and Binary operator lowering correctness
+
+pub record OpOutcome (base : ℕ) (code : List Inst) (s : State) (expected : ℕ) : Type 0 where
+  pub fuel : ℕ
+  pub clean : RunsClean fuel base code s
+  pub res : (run_prog fuel base code s).regs X0 ≡ expected
+  pub mem_eq : (run_prog fuel base code s).mem ≡ s.mem
+  pub callee : PreservesCallee s (run_prog fuel base code s)
+
+pub lower_unary_correct : (op : Unary) (base : ℕ) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → OpOutcome base (lower_unary op) s (eval_unary op (s.regs X0))
+lower_unary_correct zero_extend_8 base s hpc hlive =
+    let li = load_imm64_correct X9 255 base s omega hpc hlive in
+    let s1 = run_prog 4 base (load_imm64 X9 255) s in
+    let p1 : s1.pc ≡ base + 16 = li.clean.exit_pc in
+    let l1 : s1.halted ≡ false = li.clean.exit_live in
+    let inst = AND_REG X0 X0 X9 in
+    let s2 = exec_inst inst s1 in
+    let c2 = runs_single (base + 16) inst s1 p1 l1 (ap (λ x. x + 4) p1) l1 in
+    let e2 = step_single (base + 16) inst s1 p1 l1 in
+    let seq = runs_seq 4 1 base (load_imm64 X9 255) [ inst ] s li.clean c2 in
+    let eq : run_prog 5 base (lower_unary zero_extend_8) s ≡ s2 = seq.1 ∙ e2 in
+    let r_x0 : s1.regs X0 ≡ s.regs X0 = li.reg_other X0 omega in
+    let r_x9 : s1.regs X9 ≡ 255 = li.reg_set in
+    let val_eq : mask64 (bit_and (mask64 (s1.regs X0)) (mask64 (s1.regs X9)))
+        ≡ mask64 (s.regs X0) % 256 =
+      ap (λ x. mask64 (bit_and (mask64 x) (mask64 (s1.regs X9)))) r_x0
+      ∙ ap (λ y. mask64 (bit_and (mask64 (s.regs X0)) (mask64 y))) r_x9
+      ∙ ap mask64 (bit_and-two-pow-sub-one 8 (mask64 (s.regs X0)))
+      ∙ omega in
+    record {
+      fuel = 5;
+      clean = seq.0;
+      res = ap (λ st. st.regs X0) eq ∙ val_eq;
+      mem_eq = ap (λ st. st.mem) eq ∙ li.mem_kept;
+      callee = (ap (λ st. st.sp) eq ∙ li.sp_kept,
+        λ r p q.
+          let kr : s2.regs r ≡ s1.regs r = grind_qf in
+          ap (λ st. st.regs r) eq ∙ kr ∙ li.reg_other r omega);
+    }
+lower_unary_correct bit_not_64 base s hpc hlive =
+    let li = load_imm64_correct X9 (W64_MOD - 1) base s omega hpc hlive in
+    let s1 = run_prog 4 base (load_imm64 X9 (W64_MOD - 1)) s in
+    let p1 : s1.pc ≡ base + 16 = li.clean.exit_pc in
+    let l1 : s1.halted ≡ false = li.clean.exit_live in
+    let inst = EOR_REG X0 X0 X9 in
+    let s2 = exec_inst inst s1 in
+    let c2 = runs_single (base + 16) inst s1 p1 l1 (ap (λ x. x + 4) p1) l1 in
+    let e2 = step_single (base + 16) inst s1 p1 l1 in
+    let seq = runs_seq 4 1 base (load_imm64 X9 (W64_MOD - 1)) [ inst ] s li.clean c2 in
+    let eq : run_prog 5 base (lower_unary bit_not_64) s ≡ s2 = seq.1 ∙ e2 in
+    let r_x0 : s1.regs X0 ≡ s.regs X0 = li.reg_other X0 omega in
+    let r_x9 : s1.regs X9 ≡ W64_MOD - 1 = li.reg_set in
+    let bn_eq : bit_not 64 (s.regs X0) ≡ bit_not 64 (mask64 (s.regs X0)) = omega in
+    let xor_eq : bit_xor (mask64 (s.regs X0)) (W64_MOD - 1) ≡ bit_not 64 (mask64 (s.regs X0)) =
+      bit_xor-two-pow-sub-one 64 (s.regs X0) ∙ bn_eq in
+    let bn_lt : bit_not 64 (mask64 (s.regs X0)) < W64_MOD = omega in
+    let val_eq : mask64 (bit_xor (mask64 (s1.regs X0)) (mask64 (s1.regs X9)))
+        ≡ bit_not 64 (mask64 (s.regs X0)) =
+      ap (λ x. mask64 (bit_xor (mask64 x) (mask64 (s1.regs X9)))) r_x0
+      ∙ ap (λ y. mask64 (bit_xor (mask64 (s.regs X0)) (mask64 y))) r_x9
+      ∙ ap mask64 xor_eq
+      ∙ mod-eq_of_lt bn_lt in
+    record {
+      fuel = 5;
+      clean = seq.0;
+      res = ap (λ st. st.regs X0) eq ∙ val_eq;
+      mem_eq = ap (λ st. st.mem) eq ∙ li.mem_kept;
+      callee = (ap (λ st. st.sp) eq ∙ li.sp_kept,
+        λ r p q.
+          let kr : s2.regs r ≡ s1.regs r = grind_qf in
+          ap (λ st. st.regs r) eq ∙ kr ∙ li.reg_other r omega);
+    }
+lower_unary_correct neg_64 base s hpc hlive =
+    let inst = SUB_REG X0 XZR X0 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1;
+      clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ omega;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+
+rem_arith : (a b : ℕ) → a < W64_MOD → b < W64_MOD
+    → mask64 (a + W64_MOD - mask64 ((a / b) * b)) ≡ a % b
+rem_arith a zero ha _ = omega
+rem_arith a (suc k) ha hb = omega (div-add-mod a (suc k))
+
+pub lower_binary_correct : (op : Binary) (base : ℕ) (s : State)
+    → s.pc ≡ base → s.halted ≡ false
+    → OpOutcome base (lower_binary op) s (eval_binary op (s.regs X0) (s.regs X9))
+lower_binary_correct add base s hpc hlive =
+    let inst = ADD_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct subtract base s hpc hlive =
+    let inst = SUB_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct multiply base s hpc hlive =
+    let inst = MUL X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct divide base s hpc hlive =
+    let inst = UDIV X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ omega;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct remainder base s hpc hlive =
+    let i0 = UDIV X10 X0 X9 in
+    let i1 = MUL X10 X10 X9 in
+    let i2 = SUB_REG X0 X0 X10 in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let s3 = exec_inst i2 s2 in
+    let p1 : s1.pc ≡ base + 4 = ap (λ x. x + 4) hpc in
+    let p2 : s2.pc ≡ (base + 4) + 4 = ap (λ x. x + 4) p1 in
+    let p3 : s3.pc ≡ ((base + 4) + 4) + 4 = ap (λ x. x + 4) p2 in
+    let c0 = runs_single base i0 s hpc hlive p1 hlive in
+    let e0 = step_single base i0 s hpc hlive in
+    let c1 = runs_single (base + 4) i1 s1 p1 hlive p2 hlive in
+    let e1 = step_single (base + 4) i1 s1 p1 hlive in
+    let c2 = runs_single ((base + 4) + 4) i2 s2 p2 hlive p3 hlive in
+    let e2 = step_single ((base + 4) + 4) i2 s2 p2 hlive in
+    let seq01 = runs_seq 1 1 base [ i0 ] [ i1 ] s c0 (rw e0 c1) in
+    let eq01 : run_prog 2 base [ i0, i1 ] s ≡ s2 =
+      seq01.1 ∙ ap (run_prog 1 (base + 4) [ i1 ]) e0 ∙ e1 in
+    let b8 : (base + 4) + 4 ≡ base + 8 = omega in
+    let seq2 = runs_seq 2 1 base [ i0, i1 ] [ i2 ] s seq01.0 (rw eq01 (rw b8 at c2)) in
+    let eq02 : run_prog 3 base (lower_binary remainder) s ≡ s3 =
+      seq2.1 ∙ ap (run_prog 1 (base + 8) [ i2 ]) eq01 ∙ (rw b8 at e2) in
+    let a = mask64 (s.regs X0) in
+    let b = mask64 (s.regs X9) in
+    let q_mod : mask64 (mask64 (a / b)) ≡ a / b = omega in
+    let p_mod : mask64 (mask64 (a / b * b)) ≡ mask64 (a / b * b) = omega in
+    let r_eq : s3.regs X0 ≡ a % b =
+      ap (λ x. mask64 (a + W64_MOD - mask64 (mask64 (x * b)))) q_mod
+      ∙ ap (λ y. mask64 (a + W64_MOD - y)) p_mod
+      ∙ rem_arith a b omega omega in
+    record {
+      fuel = 3; clean = seq2.0;
+      res = ap (λ st. st.regs X0) eq02 ∙ r_eq;
+      mem_eq = ap (λ st. st.mem) eq02;
+      callee = (ap (λ st. st.sp) eq02, λ r p q. ap (λ st. st.regs r) eq02 ∙ grind_qf);
+    }
+lower_binary_correct and base s hpc hlive =
+    let inst = AND_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    let bound : bit_and (mask64 (s.regs X0)) (mask64 (s.regs X9)) < W64_MOD =
+      eval_binary_lt and (s.regs X0) (s.regs X9) in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ mod-eq_of_lt bound;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct or base s hpc hlive =
+    let inst = ORR_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    let bound : bit_or (mask64 (s.regs X0)) (mask64 (s.regs X9)) < W64_MOD =
+      eval_binary_lt or (s.regs X0) (s.regs X9) in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ mod-eq_of_lt bound;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct xor base s hpc hlive =
+    let inst = EOR_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    let bound : bit_xor (mask64 (s.regs X0)) (mask64 (s.regs X9)) < W64_MOD =
+      eval_binary_lt xor (s.regs X0) (s.regs X9) in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ mod-eq_of_lt bound;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct shift_left base s hpc hlive =
+    let inst = LSL_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct shift_right base s hpc hlive =
+    let inst = LSR_REG X0 X0 X9 in
+    let c = runs_single base inst s hpc hlive (ap (λ x. x + 4) hpc) hlive in
+    let eq = step_single base inst s hpc hlive in
+    record {
+      fuel = 1; clean = c;
+      res = ap (λ st. st.regs X0) eq ∙ omega;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct is_equal base s hpc hlive =
+    let i0 = CMP_REG X0 X9 in
+    let i1 = CSET X0 EQ in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let p1 : s1.pc ≡ base + 4 = ap (λ x. x + 4) hpc in
+    let p2 : s2.pc ≡ (base + 4) + 4 = ap (λ x. x + 4) p1 in
+    let c0 = runs_single base i0 s hpc hlive p1 hlive in
+    let e0 = step_single base i0 s hpc hlive in
+    let c1 = runs_single (base + 4) i1 s1 p1 hlive p2 hlive in
+    let e1 = step_single (base + 4) i1 s1 p1 hlive in
+    let seq = runs_seq 1 1 base [ i0 ] [ i1 ] s c0 (rw e0 c1) in
+    let eq : run_prog 2 base (lower_binary is_equal) s ≡ s2 =
+      seq.1 ∙ ap (run_prog 1 (base + 4) [ i1 ]) e0 ∙ e1 in
+    record {
+      fuel = 2; clean = seq.0;
+      res = ap (λ st. st.regs X0) eq ∙ grind_qf;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct is_below base s hpc hlive =
+    let i0 = CMP_REG X0 X9 in
+    let i1 = CSET X0 LO in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let p1 : s1.pc ≡ base + 4 = ap (λ x. x + 4) hpc in
+    let p2 : s2.pc ≡ (base + 4) + 4 = ap (λ x. x + 4) p1 in
+    let c0 = runs_single base i0 s hpc hlive p1 hlive in
+    let e0 = step_single base i0 s hpc hlive in
+    let c1 = runs_single (base + 4) i1 s1 p1 hlive p2 hlive in
+    let e1 = step_single (base + 4) i1 s1 p1 hlive in
+    let seq = runs_seq 1 1 base [ i0 ] [ i1 ] s c0 (rw e0 c1) in
+    let eq : run_prog 2 base (lower_binary is_below) s ≡ s2 =
+      seq.1 ∙ ap (run_prog 1 (base + 4) [ i1 ]) e0 ∙ e1 in
+    record {
+      fuel = 2; clean = seq.0;
+      res = ap (λ st. st.regs X0) eq ∙ grind_qf;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+lower_binary_correct is_less base s hpc hlive =
+    let i0 = CMP_REG X0 X9 in
+    let i1 = CSET X0 LT in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let p1 : s1.pc ≡ base + 4 = ap (λ x. x + 4) hpc in
+    let p2 : s2.pc ≡ (base + 4) + 4 = ap (λ x. x + 4) p1 in
+    let c0 = runs_single base i0 s hpc hlive p1 hlive in
+    let e0 = step_single base i0 s hpc hlive in
+    let c1 = runs_single (base + 4) i1 s1 p1 hlive p2 hlive in
+    let e1 = step_single (base + 4) i1 s1 p1 hlive in
+    let seq = runs_seq 1 1 base [ i0 ] [ i1 ] s c0 (rw e0 c1) in
+    let eq : run_prog 2 base (lower_binary is_less) s ≡ s2 =
+      seq.1 ∙ ap (run_prog 1 (base + 4) [ i1 ]) e0 ∙ e1 in
+    record {
+      fuel = 2; clean = seq.0;
+      res = ap (λ st. st.regs X0) eq ∙ grind_qf;
+      mem_eq = ap (λ st. st.mem) eq;
+      callee = (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+    }
+
+-- ---- 4. Word lowering correctness (`lower_word_correct`)
+
+pub record WordOutcome (frame : Frame) (base depth : ℕ) (w : Word) (s : State) : Type 0 where
+  pub fuel : ℕ
+  pub clean : RunsClean fuel base (lower_word w depth) s
+  pub result : (run_prog fuel base (lower_word w depth) s).regs X0 ≡ eval_word frame s.mem w
+  pub mem_kept : MemAgreeBelow (s.sp + 8 * depth) (run_prog fuel base (lower_word w depth) s).mem s.mem
+  pub callee_kept : PreservesCallee s (run_prog fuel base (lower_word w depth) s)
+
+pub lower_word_correct : (frame : Frame) (base depth : ℕ) (w : Word) (s : State)
+    → ValidFrameState frame s base depth (max_depth_word w)
+    → SafeWord frame s.sp s.mem w
+    → length (lower_word w depth) + 2 < 2 ^ 18
+    → WordOutcome frame base depth w s
+lower_word_correct frame base depth (number n) s hv _ _ =
+    let li = load_imm64_correct X0 n base s omega hv.0 hv.1 in
+    record {
+      fuel = 4;
+      clean = li.clean;
+      result = li.reg_set;
+      mem_kept = λ a _. ap (λ m. m a) li.mem_kept;
+      callee_kept = (li.sp_kept, λ r p q. li.reg_other r omega);
+    }
+lower_word_correct frame base depth (below offset) s hv _ _ =
+    let li = load_imm64_correct X9 offset base s omega hv.0 hv.1 in
+    let s1 = run_prog 4 base (load_imm64 X9 offset) s in
+    let inst = SUB_REG X0 FP X9 in
+    let s2 = exec_inst inst s1 in
+    let c2 = runs_single (base + 16) inst s1 li.clean.exit_pc li.clean.exit_live
+      (ap (λ x. x + 4) li.clean.exit_pc) li.clean.exit_live in
+    let e2 = step_single (base + 16) inst s1 li.clean.exit_pc li.clean.exit_live in
+    let seq = runs_seq 4 1 base (load_imm64 X9 offset) [ inst ] s li.clean c2 in
+    let eq : run_prog 5 base (lower_word (below offset) depth) s ≡ s2 = seq.1 ∙ e2 in
+    let fp_eq : s1.regs FP ≡ frame.fp = li.reg_other FP omega ∙ hv.2 in
+    let x9_eq : s1.regs X9 ≡ mask64 offset = li.reg_set in
+    let fp_lt : frame.fp < W64_MOD = frame.fp_bound in
+    let res_eq : s2.regs X0 ≡ eval_word frame s.mem (below offset) =
+      ap (λ x. mask64 (mask64 x + W64_MOD - mask64 (s1.regs X9))) fp_eq
+      ∙ ap (λ y. mask64 (mask64 frame.fp + W64_MOD - mask64 y)) x9_eq
+      ∙ omega in
+    record {
+      fuel = 5;
+      clean = seq.0;
+      result = ap (λ st. st.regs X0) eq ∙ res_eq;
+      mem_kept = λ a _. ap (λ st. st.mem a) eq ∙ ap (λ m. m a) li.mem_kept;
+      callee_kept = (ap (λ st. st.sp) eq ∙ li.sp_kept,
+        λ r p q.
+          let kr : s2.regs r ≡ s1.regs r = grind_qf in
+          ap (λ st. st.regs r) eq ∙ kr ∙ li.reg_other r omega);
+    }
+lower_word_correct frame base depth (above offset) s hv _ _ =
+    let li = load_imm64_correct X9 offset base s omega hv.0 hv.1 in
+    let s1 = run_prog 4 base (load_imm64 X9 offset) s in
+    let inst = ADD_REG X0 FP X9 in
+    let s2 = exec_inst inst s1 in
+    let c2 = runs_single (base + 16) inst s1 li.clean.exit_pc li.clean.exit_live
+      (ap (λ x. x + 4) li.clean.exit_pc) li.clean.exit_live in
+    let e2 = step_single (base + 16) inst s1 li.clean.exit_pc li.clean.exit_live in
+    let seq = runs_seq 4 1 base (load_imm64 X9 offset) [ inst ] s li.clean c2 in
+    let eq : run_prog 5 base (lower_word (above offset) depth) s ≡ s2 = seq.1 ∙ e2 in
+    let fp_eq : s1.regs FP ≡ frame.fp = li.reg_other FP omega ∙ hv.2 in
+    let x9_eq : s1.regs X9 ≡ mask64 offset = li.reg_set in
+    let fp_lt : frame.fp < W64_MOD = frame.fp_bound in
+    let res_eq : s2.regs X0 ≡ eval_word frame s.mem (above offset) =
+      ap (λ x. mask64 (mask64 x + mask64 (s1.regs X9))) fp_eq
+      ∙ ap (λ y. mask64 (mask64 frame.fp + mask64 y)) x9_eq
+      ∙ omega in
+    record {
+      fuel = 5;
+      clean = seq.0;
+      result = ap (λ st. st.regs X0) eq ∙ res_eq;
+      mem_kept = λ a _. ap (λ st. st.mem a) eq ∙ ap (λ m. m a) li.mem_kept;
+      callee_kept = (ap (λ st. st.sp) eq ∙ li.sp_kept,
+        λ r p q.
+          let kr : s2.regs r ≡ s1.regs r = grind_qf in
+          ap (λ st. st.regs r) eq ∙ kr ∙ li.reg_other r omega);
+    }
+lower_word_correct frame base depth (load w addr) s hv hsafe hlen =
+    let l_app = length-append (lower_word addr depth) (lower_load w) in
+    let oa = lower_word_correct frame base depth addr s hv hsafe.0 omega in
+    let addr_lt : eval_word frame s.mem addr < W64_MOD = eval_word_lt frame s.mem addr in
+    go w oa addr_lt hsafe.1
+  where
+    go : (w : Width)
+        → (oa : WordOutcome frame base depth addr s)
+        → (eval_word frame s.mem addr < W64_MOD)
+        → (eval_word frame s.mem addr + width_bytes w ≤ s.sp)
+        → WordOutcome frame base depth (load w addr) s
+    go W8 oa addr_lt hbound =
+        let s1 = run_prog oa.fuel base (lower_word addr depth) s in
+        let b1 = base + 4 * length (lower_word addr depth) in
+        let inst = LDR8 X0 X0 0 in
+        let s2 = exec_inst inst s1 in
+        let c2 = runs_single b1 inst s1 oa.clean.exit_pc oa.clean.exit_live
+          (ap (λ x. x + 4) oa.clean.exit_pc) oa.clean.exit_live in
+        let e2 = step_single b1 inst s1 oa.clean.exit_pc oa.clean.exit_live in
+        let seq = runs_seq oa.fuel 1 base (lower_word addr depth) [ inst ] s oa.clean c2 in
+        let eq : run_prog (oa.fuel + 1) base (lower_word (load W8 addr) depth) s ≡ s2 = seq.1 ∙ e2 in
+        let addr_eq : mask64 (mask64 (s1.regs X0) + 0) ≡ eval_word frame s.mem addr =
+          ap (λ x. mask64 (mask64 x + 0)) oa.result ∙ omega in
+        let ld_lt : load_bytes 1 s1.mem (eval_word frame s.mem addr) < W64_MOD =
+          omega (load_bytes_lt 1 s1.mem (eval_word frame s.mem addr)) in
+        let m_eq : load_bytes 1 s1.mem (eval_word frame s.mem addr)
+            ≡ load_bytes 1 s.mem (eval_word frame s.mem addr) =
+          load_bytes_agree 1 s1.mem s.mem (eval_word frame s.mem addr) (λ a p q. oa.mem_kept a omega) in
+        let res_eq : s2.regs X0 ≡ load_bytes 1 s.mem (eval_word frame s.mem addr) =
+          ap (λ x. mask64 (load_bytes 1 s1.mem x)) addr_eq ∙ mod-eq_of_lt ld_lt ∙ m_eq in
+        record {
+          fuel = oa.fuel + 1;
+          clean = seq.0;
+          result = ap (λ st. st.regs X0) eq ∙ res_eq;
+          mem_kept = λ a hlt. ap (λ st. st.mem a) eq ∙ oa.mem_kept a hlt;
+          callee_kept = preserves_callee_trans oa.callee_kept
+            (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+        }
+    go W64 oa addr_lt hbound =
+        let s1 = run_prog oa.fuel base (lower_word addr depth) s in
+        let b1 = base + 4 * length (lower_word addr depth) in
+        let inst = LDR64 X0 X0 0 in
+        let s2 = exec_inst inst s1 in
+        let c2 = runs_single b1 inst s1 oa.clean.exit_pc oa.clean.exit_live
+          (ap (λ x. x + 4) oa.clean.exit_pc) oa.clean.exit_live in
+        let e2 = step_single b1 inst s1 oa.clean.exit_pc oa.clean.exit_live in
+        let seq = runs_seq oa.fuel 1 base (lower_word addr depth) [ inst ] s oa.clean c2 in
+        let eq : run_prog (oa.fuel + 1) base (lower_word (load W64 addr) depth) s ≡ s2 = seq.1 ∙ e2 in
+        let addr_eq : mask64 (mask64 (s1.regs X0) + 8 * 0) ≡ eval_word frame s.mem addr =
+          ap (λ x. mask64 (mask64 x + 8 * 0)) oa.result ∙ omega in
+        let ld_lt : load_bytes 8 s1.mem (eval_word frame s.mem addr) < W64_MOD =
+          load_bytes_lt 8 s1.mem (eval_word frame s.mem addr) in
+        let m_eq : load_bytes 8 s1.mem (eval_word frame s.mem addr)
+            ≡ load_bytes 8 s.mem (eval_word frame s.mem addr) =
+          load_bytes_agree 8 s1.mem s.mem (eval_word frame s.mem addr) (λ a p q. oa.mem_kept a omega) in
+        let res_eq : s2.regs X0 ≡ load_bytes 8 s.mem (eval_word frame s.mem addr) =
+          ap (λ x. mask64 (load_bytes 8 s1.mem x)) addr_eq ∙ mod-eq_of_lt ld_lt ∙ m_eq in
+        record {
+          fuel = oa.fuel + 1;
+          clean = seq.0;
+          result = ap (λ st. st.regs X0) eq ∙ res_eq;
+          mem_kept = λ a hlt. ap (λ st. st.mem a) eq ∙ oa.mem_kept a hlt;
+          callee_kept = preserves_callee_trans oa.callee_kept
+            (ap (λ st. st.sp) eq, λ r p q. ap (λ st. st.regs r) eq ∙ grind_qf);
+        }
+lower_word_correct frame base depth (unary op a) s hv hsafe hlen =
+    let l_app = length-append (lower_word a depth) (lower_unary op) in
+    let oa = lower_word_correct frame base depth a s hv hsafe omega in
+    let s1 = run_prog oa.fuel base (lower_word a depth) s in
+    let b1 = base + 4 * length (lower_word a depth) in
+    let ou = lower_unary_correct op b1 s1 oa.clean.exit_pc oa.clean.exit_live in
+    let seq = runs_seq oa.fuel ou.fuel base (lower_word a depth) (lower_unary op) s oa.clean ou.clean in
+    record {
+      fuel = oa.fuel + ou.fuel;
+      clean = seq.0;
+      result = ap (λ st. st.regs X0) seq.1 ∙ ou.res ∙ ap (eval_unary op) oa.result;
+      mem_kept = λ x hlt. ap (λ st. st.mem x) seq.1 ∙ ap (λ m. m x) ou.mem_eq ∙ oa.mem_kept x hlt;
+      callee_kept = preserves_callee_trans oa.callee_kept
+        (ap (λ st. st.sp) seq.1 ∙ ou.callee.0, λ r p q. ap (λ st. st.regs r) seq.1 ∙ ou.callee.1 r p q);
+    }
+lower_word_correct frame base depth (binary op a b) s hv hsafe hlen =
+    let p1 = lower_word b depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word a (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_binary op in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let ob = lower_word_correct frame base depth b s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.1 omega in
+    let s1 = run_prog ob.fuel base p1 s in
+    let b1 = base + 4 * length p1 in
+    let spill_i = STR64 X0 SP depth in
+    let s2 = exec_inst spill_i s1 in
+    let c2 = runs_single b1 spill_i s1 ob.clean.exit_pc ob.clean.exit_live
+      (ap (λ x. x + 4) ob.clean.exit_pc) ob.clean.exit_live in
+    let e2 = step_single b1 spill_i s1 ob.clean.exit_pc ob.clean.exit_live in
+    let seq12 = runs_seq ob.fuel 1 base p1 p2 s ob.clean c2 in
+    let eq12 : run_prog (ob.fuel + 1) base (p1 ++ p2) s ≡ s2 = seq12.1 ∙ e2 in
+    let sp1 : s1.sp ≡ s.sp = ob.callee_kept.0 in
+    let sp2 : s2.sp ≡ s.sp = sp1 in
+    let spill_addr : mask64 (mask64 s1.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp1 ∙ omega (hv.3, hv.4) in
+    let s2_mem_below : MemAgreeBelow (s.sp + 8 * depth) s2.mem s.mem =
+      λ x hlt.
+        ap (λ addr. store_bytes 8 s1.mem addr (mask64 (s1.regs X0)) x) spill_addr
+        ∙ store_bytes_agree_outside 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0)) x (inl hlt)
+        ∙ ob.mem_kept x hlt in
+    let s2_mem_sp : MemAgreeBelow s.sp s2.mem s.mem = λ x hlt. s2_mem_below x omega in
+    let s2_spill_val : load_bytes 8 s2.mem (s.sp + 8 * depth) ≡ eval_word frame s.mem b =
+      let blt : eval_word frame s.mem b < W64_MOD = eval_word_lt frame s.mem b in
+      ap (λ addr. load_bytes 8 (store_bytes 8 s1.mem addr (mask64 (s1.regs X0))) (s.sp + 8 * depth)) spill_addr
+      ∙ load_bytes_store_bytes_same 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0))
+      ∙ ap (λ v. mask64 v % 2 ^ (8 * 8)) ob.result
+      ∙ omega in
+    let hv_a : ValidFrameState frame s2 (base + 4 * length (p1 ++ p2)) (depth + 1) (max_depth_word a) =
+      (ap (λ st. st.pc) (sym eq12) ∙ seq12.0.exit_pc,
+       ap (λ st. st.halted) (sym eq12) ∙ seq12.0.exit_live,
+       preserves_fp ob.callee_kept ∙ hv.2,
+       omega hv.3,
+       subst (λ x. x + 8 * ((depth + 1) + max_depth_word a) < W64_MOD) (sym sp2) (omega hv.4)) in
+    let hsafe_a : SafeWord frame s2.sp s2.mem a =
+      subst (λ x. SafeWord frame x s2.mem a) (sym sp2)
+        (safe_word_mem_agree frame s.sp s.mem s2.mem a hsafe.0 (λ x hlt. sym (s2_mem_sp x hlt))) in
+    let oa = lower_word_correct frame (base + 4 * length (p1 ++ p2)) (depth + 1) a s2 hv_a hsafe_a omega in
+    let s3 = run_prog oa.fuel (base + 4 * length (p1 ++ p2)) p3 s2 in
+    let seq13 = runs_seq (ob.fuel + 1) oa.fuel base (p1 ++ p2) p3 s seq12.0 (rw eq12 oa.clean) in
+    let eq13 : run_prog ((ob.fuel + 1) + oa.fuel) base (p1 ++ p2 ++ p3) s ≡ s3 =
+      seq13.1 ∙ ap (run_prog oa.fuel (base + 4 * length (p1 ++ p2)) p3) eq12 in
+    let a_val_eq : s3.regs X0 ≡ eval_word frame s.mem a =
+      oa.result ∙ eval_word_mem_agree frame s.sp s2.mem s.mem a
+        (subst (λ x. SafeWord frame x s2.mem a) sp2 hsafe_a) s2_mem_sp in
+    let reload_i = LDR64 X9 SP depth in
+    let b3 = base + 4 * length (p1 ++ p2 ++ p3) in
+    let p3_pc : s3.pc ≡ b3 = ap (λ st. st.pc) (sym eq13) ∙ seq13.0.exit_pc in
+    let p3_live : s3.halted ≡ false = ap (λ st. st.halted) (sym eq13) ∙ seq13.0.exit_live in
+    let s4 = exec_inst reload_i s3 in
+    let c4 = runs_single b3 reload_i s3 p3_pc p3_live (ap (λ x. x + 4) p3_pc) p3_live in
+    let e4 = step_single b3 reload_i s3 p3_pc p3_live in
+    let seq14 = runs_seq ((ob.fuel + 1) + oa.fuel) 1 base (p1 ++ p2 ++ p3) p4 s seq13.0 (rw eq13 c4) in
+    let eq14 : run_prog (((ob.fuel + 1) + oa.fuel) + 1) base (p1 ++ p2 ++ p3 ++ p4) s ≡ s4 =
+      seq14.1 ∙ ap (run_prog 1 b3 p4) eq13 ∙ e4 in
+    let sp3 : s3.sp ≡ s.sp = oa.callee_kept.0 ∙ sp2 in
+    let reload_addr : mask64 (mask64 s3.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp3 ∙ omega (hv.3, hv.4) in
+    let spill_preserved : load_bytes 8 s3.mem (s.sp + 8 * depth) ≡ load_bytes 8 s2.mem (s.sp + 8 * depth) =
+      load_bytes_agree 8 s3.mem s2.mem (s.sp + 8 * depth) (λ x p q. oa.mem_kept x (omega sp2)) in
+    let x9_eq : s4.regs X9 ≡ eval_word frame s.mem b =
+      let blt : eval_word frame s.mem b < W64_MOD = eval_word_lt frame s.mem b in
+      ap (λ addr. mask64 (load_bytes 8 s3.mem addr)) reload_addr
+      ∙ ap mask64 (spill_preserved ∙ s2_spill_val)
+      ∙ mod-eq_of_lt blt in
+    let x0_eq : s4.regs X0 ≡ eval_word frame s.mem a = a_val_eq in
+    let b4 = base + 4 * length (p1 ++ p2 ++ p3 ++ p4) in
+    let p4_pc : s4.pc ≡ b4 = ap (λ st. st.pc) (sym eq14) ∙ seq14.0.exit_pc in
+    let p4_live : s4.halted ≡ false = ap (λ st. st.halted) (sym eq14) ∙ seq14.0.exit_live in
+    let uop = lower_binary_correct op b4 s4 p4_pc p4_live in
+    let seq15 = runs_seq (((ob.fuel + 1) + oa.fuel) + 1) uop.fuel base (p1 ++ p2 ++ p3 ++ p4) p5 s
+      seq14.0 (subst (λ st. RunsClean uop.fuel b4 p5 st) (sym eq14) uop.clean) in
+    let eq15 : run_prog ((((ob.fuel + 1) + oa.fuel) + 1) + uop.fuel) base (lower_word (binary op a b) depth) s
+        ≡ run_prog uop.fuel b4 p5 s4 =
+      seq15.1 ∙ ap (run_prog uop.fuel b4 p5) eq14 in
+    let c13 : PreservesCallee s s3 = preserves_callee_trans ob.callee_kept oa.callee_kept in
+    let c34 : PreservesCallee s3 s4 = (refl, λ r p q. grind_qf) in
+    let c_all : PreservesCallee s (run_prog uop.fuel b4 p5 s4) =
+      preserves_callee_trans (preserves_callee_trans c13 c34) uop.callee in
+    record {
+      fuel = (((ob.fuel + 1) + oa.fuel) + 1) + uop.fuel;
+      clean = seq15.0;
+      result =
+        ap (λ st. st.regs X0) eq15
+        ∙ uop.res
+        ∙ ap (λ x. eval_binary op x (s4.regs X9)) x0_eq
+        ∙ ap (eval_binary op (eval_word frame s.mem a)) x9_eq;
+      mem_kept = λ x hlt.
+        ap (λ st. st.mem x) eq15
+        ∙ ap (λ m. m x) uop.mem_eq
+        ∙ oa.mem_kept x (omega sp2)
+        ∙ s2_mem_below x hlt;
+      callee_kept = (ap (λ st. st.sp) eq15 ∙ c_all.0,
+        λ r p q. ap (λ st. st.regs r) eq15 ∙ c_all.1 r p q);
+    }
+lower_word_correct frame base depth (choose test a b) s hv hsafe hlen =
+    let ct = lower_word test depth in
+    let ca = lower_word a depth in
+    let cb = lower_word b depth in
+    let c_cbz : List Inst = [ CBZ X0 (length ca + 2) ] in
+    let c_b : List Inst = [ B (length cb + 1) ] in
+    let l1 = length-append (ct ++ c_cbz ++ ca ++ c_b) cb in
+    let l2 = length-append (ct ++ c_cbz ++ ca) c_b in
+    let l3 = length-append (ct ++ c_cbz) ca in
+    let l4 = length-append ct c_cbz in
+    let ot = lower_word_correct frame base depth test s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.0 omega in
+    let s1 = run_prog ot.fuel base ct s in
+    let b1 = base + 4 * length ct in
+    let tail = c_cbz ++ ca ++ c_b ++ cb in
+    let assoc_prog : lower_word (choose test a b) depth ≡ ct ++ tail =
+      append_assoc (ct ++ c_cbz ++ ca) c_b cb
+      ∙ append_assoc (ct ++ c_cbz) ca (c_b ++ cb)
+      ∙ append_assoc ct c_cbz (ca ++ (c_b ++ cb))
+      ∙ ap (λ l. ct ++ l) (sym (append_assoc (c_cbz ++ ca) c_b cb ∙ append_assoc c_cbz ca (c_b ++ cb))) in
+    let sp1 : s1.sp ≡ s.sp = ot.callee_kept.0 in
+    let s1_mem_sp : MemAgreeBelow s.sp s1.mem s.mem = λ x hlt. ot.mem_kept x omega in
+    let x0_lt : eval_word frame s.mem test < W64_MOD = eval_word_lt frame s.mem test in
+    let rx_eq : read_x s1 X0 ≡ eval_word frame s.mem test =
+      ap mask64 ot.result ∙ mod-eq_of_lt x0_lt in
+    let hca : length ca + 2 < 2 ^ 18 = omega in
+    let hcb : length cb + 1 < 2 ^ 25 = omega in
+    go (eqb (eval_word frame s.mem test) 0) refl hsafe.1 ot assoc_prog sp1 s1_mem_sp rx_eq hca hcb
+      (λ s_in hpc hlive hfp hsp hsf.
+        lower_word_correct frame (b1 + 4 * (length ca + 2)) depth b s_in
+          (hpc, hlive, hfp ∙ preserves_fp ot.callee_kept ∙ hv.2, omega hv.3, rw (hsp ∙ sp1) (omega hv.4)) hsf omega)
+      (λ s_in hpc hlive hfp hsp hsf.
+        lower_word_correct frame (b1 + 4) depth a s_in
+          (hpc, hlive, hfp ∙ preserves_fp ot.callee_kept ∙ hv.2, omega hv.3, rw (hsp ∙ sp1) (omega hv.4)) hsf omega)
+  where
+    go : (is_z : Bool)
+        → eqb (eval_word frame s.mem test) 0 ≡ is_z
+        → cond is_z (SafeWord frame s.sp s.mem b) (SafeWord frame s.sp s.mem a)
+        → (ot : WordOutcome frame base depth test s)
+        → lower_word (choose test a b) depth
+          ≡ lower_word test depth
+            ++ ([ CBZ X0 (length (lower_word a depth) + 2) ]
+                ++ lower_word a depth
+                ++ [ B (length (lower_word b depth) + 1) ]
+                ++ lower_word b depth)
+        → (run_prog ot.fuel base (lower_word test depth) s).sp ≡ s.sp
+        → MemAgreeBelow s.sp (run_prog ot.fuel base (lower_word test depth) s).mem s.mem
+        → read_x (run_prog ot.fuel base (lower_word test depth) s) X0 ≡ eval_word frame s.mem test
+        → length (lower_word a depth) + 2 < 2 ^ 18
+        → length (lower_word b depth) + 1 < 2 ^ 25
+        → ((s_in : State) → s_in.pc ≡ (base + 4 * length (lower_word test depth)) + 4 * (length (lower_word a depth) + 2)
+            → s_in.halted ≡ false
+            → s_in.regs FP ≡ (run_prog ot.fuel base (lower_word test depth) s).regs FP
+            → s_in.sp ≡ (run_prog ot.fuel base (lower_word test depth) s).sp
+            → SafeWord frame s_in.sp s_in.mem b
+            → WordOutcome frame ((base + 4 * length (lower_word test depth)) + 4 * (length (lower_word a depth) + 2)) depth b s_in)
+        → ((s_in : State) → s_in.pc ≡ (base + 4 * length (lower_word test depth)) + 4
+            → s_in.halted ≡ false
+            → s_in.regs FP ≡ (run_prog ot.fuel base (lower_word test depth) s).regs FP
+            → s_in.sp ≡ (run_prog ot.fuel base (lower_word test depth) s).sp
+            → SafeWord frame s_in.sp s_in.mem a
+            → WordOutcome frame ((base + 4 * length (lower_word test depth)) + 4) depth a s_in)
+        → WordOutcome frame base depth (choose test a b) s
+    go true et hb ot assoc_prog sp1 s1_mem_sp rx_eq hca _ run_b _ =
+        let ct = lower_word test depth in
+        let ca = lower_word a depth in
+        let cb = lower_word b depth in
+        let tail = [ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb in
+        let s1 = run_prog ot.fuel base ct s in
+        let b1 = base + 4 * length ct in
+        let s_jmp : State = record s1 { pc = b1 + 4 * (length ca + 2); } in
+        let hsafe_b : SafeWord frame s_jmp.sp s_jmp.mem b =
+          subst (λ x. SafeWord frame x s1.mem b) (sym sp1)
+            (safe_word_mem_agree frame s.sp s.mem s1.mem b hb (λ x hlt. sym (s1_mem_sp x hlt))) in
+        let ob = run_b s_jmp refl ot.clean.exit_live refl refl hsafe_b in
+        let hz : read_x s1 X0 ≡ 0 = rx_eq ∙ grind_qf in
+        let ite = runs_ite_zero ob.fuel b1 ca cb s1 ot.clean.exit_pc ot.clean.exit_live hz hca ob.clean in
+        let seq = runs_seq ot.fuel (1 + ob.fuel) base ct tail s ot.clean ite.0 in
+        let eq_all : run_prog (ot.fuel + (1 + ob.fuel)) base (lower_word (choose test a b) depth) s
+            ≡ run_prog ob.fuel (b1 + 4 * (length ca + 2)) cb s_jmp =
+          ap (λ p. run_prog (ot.fuel + (1 + ob.fuel)) base p s) assoc_prog ∙ seq.1 ∙ ite.1 in
+        let res_b : (run_prog ob.fuel (b1 + 4 * (length ca + 2)) cb s_jmp).regs X0 ≡ eval_word frame s.mem b =
+          ob.result ∙ eval_word_mem_agree frame s.sp s1.mem s.mem b (subst (λ x. SafeWord frame x s1.mem b) sp1 hsafe_b) s1_mem_sp in
+        let c_all : PreservesCallee s (run_prog ob.fuel (b1 + 4 * (length ca + 2)) cb s_jmp) =
+          preserves_callee_trans ot.callee_kept ob.callee_kept in
+        record {
+          fuel = ot.fuel + (1 + ob.fuel);
+          clean = subst (λ p. RunsClean (ot.fuel + (1 + ob.fuel)) base p s) (sym assoc_prog) seq.0;
+          result = ap (λ st. st.regs X0) eq_all ∙ res_b ∙ simp et refl;
+          mem_kept = λ x hlt.
+            ap (λ st. st.mem x) eq_all ∙ ob.mem_kept x (omega sp1) ∙ ot.mem_kept x hlt;
+          callee_kept = (ap (λ st. st.sp) eq_all ∙ c_all.0,
+            λ r p q. ap (λ st. st.regs r) eq_all ∙ c_all.1 r p q);
+        }
+    go false et ha ot assoc_prog sp1 s1_mem_sp rx_eq _ hcb _ run_a =
+        let ct = lower_word test depth in
+        let ca = lower_word a depth in
+        let cb = lower_word b depth in
+        let tail = [ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb in
+        let s1 = run_prog ot.fuel base ct s in
+        let b1 = base + 4 * length ct in
+        let s_fall : State = record s1 { pc = b1 + 4; } in
+        let hsafe_a : SafeWord frame s_fall.sp s_fall.mem a =
+          subst (λ x. SafeWord frame x s1.mem a) (sym sp1)
+            (safe_word_mem_agree frame s.sp s.mem s1.mem a ha (λ x hlt. sym (s1_mem_sp x hlt))) in
+        let oa = run_a s_fall refl ot.clean.exit_live refl refl hsafe_a in
+        let hnz : read_x s1 X0 ≢ 0 = λ e. grind_qf (sym rx_eq ∙ e) in
+        let ite = runs_ite_nonzero oa.fuel b1 ca cb s1 ot.clean.exit_pc ot.clean.exit_live hnz hcb oa.clean in
+        let seq = runs_seq ot.fuel (1 + oa.fuel + 1) base ct tail s ot.clean ite.0 in
+        let s_end_a = run_prog oa.fuel (b1 + 4) ca s_fall in
+        let eq_all : run_prog (ot.fuel + (1 + oa.fuel + 1)) base (lower_word (choose test a b) depth) s
+            ≡ record s_end_a { pc = b1 + 4 * length tail; } =
+          ap (λ p. run_prog (ot.fuel + (1 + oa.fuel + 1)) base p s) assoc_prog ∙ seq.1 ∙ ite.1 in
+        let res_a : s_end_a.regs X0 ≡ eval_word frame s.mem a =
+          oa.result ∙ eval_word_mem_agree frame s.sp s1.mem s.mem a (subst (λ x. SafeWord frame x s1.mem a) sp1 hsafe_a) s1_mem_sp in
+        let c_all : PreservesCallee s s_end_a =
+          preserves_callee_trans ot.callee_kept oa.callee_kept in
+        record {
+          fuel = ot.fuel + (1 + oa.fuel + 1);
+          clean = subst (λ p. RunsClean (ot.fuel + (1 + oa.fuel + 1)) base p s) (sym assoc_prog) seq.0;
+          result = ap (λ st. st.regs X0) eq_all ∙ res_a ∙ simp et refl;
+          mem_kept = λ x hlt.
+            ap (λ st. st.mem x) eq_all ∙ oa.mem_kept x (omega sp1) ∙ ot.mem_kept x hlt;
+          callee_kept = (ap (λ st. st.sp) eq_all ∙ c_all.0,
+            λ r p q. ap (λ st. st.regs r) eq_all ∙ c_all.1 r p q);
+        }
+
+-- ---- 5. Copy-bytes loop correctness
+
+pub record CopyOutcome (size base : ℕ) (s : State) (dst src : ℕ) : Type 0 where
+  pub fuel : ℕ
+  pub clean : RunsClean fuel base (lower_copy_bytes size) s
+  pub mem_eq : (run_prog fuel base (lower_copy_bytes size) s).mem ≡ copy_bytes size s.mem dst src
+  pub callee_kept : PreservesCallee s (run_prog fuel base (lower_copy_bytes size) s)
+
+pub lower_copy_bytes_correct : (size base : ℕ) (s : State) (dst src : ℕ)
+    → s.pc ≡ base → s.halted ≡ false
+    → s.regs X0 ≡ dst → dst < W64_MOD
+    → s.regs X9 ≡ src → src < W64_MOD
+    → CopyOutcome size base s dst src
+lower_copy_bytes_correct zero base s dst src hpc hlive _ _ _ _ =
+    record {
+      fuel = 0;
+      clean = runs_nil base s hpc hlive;
+      mem_eq = refl;
+      callee_kept = preserves_callee_refl s;
+    }
+lower_copy_bytes_correct (suc n) base s dst src hpc hlive hx0 hdst hx9 hsrc =
+    let i0 = LDR8 X10 X9 0 in
+    let i1 = STR8 X10 X0 0 in
+    let i2 = ADD_IMM X0 X0 1 in
+    let i3 = ADD_IMM X9 X9 1 in
+    let blk : List Inst = [ i0, i1, i2, i3 ] in
+    let s1 = exec_inst i0 s in
+    let s2 = exec_inst i1 s1 in
+    let s3 = exec_inst i2 s2 in
+    let s4 = exec_inst i3 s3 in
+    let p1 : s1.pc ≡ base + 4 = ap (λ x. x + 4) hpc in
+    let p2 : s2.pc ≡ base + 8 = ap (λ x. x + 4) p1 ∙ omega in
+    let p3 : s3.pc ≡ base + 12 = ap (λ x. x + 4) p2 ∙ omega in
+    let p4 : s4.pc ≡ base + 16 = ap (λ x. x + 4) p3 ∙ omega in
+    let res4 = seq4_run base i0 i1 i2 i3 s hpc hlive p1 hlive p2 hlive p3 hlive p4 hlive in
+    let src_addr : mask64 (mask64 (s.regs X9) + 0) ≡ src =
+      ap (λ x. mask64 (mask64 x + 0)) hx9 ∙ omega in
+    let dst_addr : mask64 (mask64 (s.regs X0) + 0) ≡ dst =
+      ap (λ x. mask64 (mask64 x + 0)) hx0 ∙ omega in
+    let byte_lt : load_bytes 1 s.mem src < W64_MOD = omega (load_bytes_lt 1 s.mem src) in
+    let x10_eq : s1.regs X10 ≡ load_bytes 1 s.mem src =
+      ap (λ a. mask64 (load_bytes 1 s.mem a)) src_addr ∙ mod-eq_of_lt byte_lt in
+    let m2_eq : s2.mem ≡ store_bytes 1 s.mem dst (load_bytes 1 s.mem src) =
+      ap (λ a. store_bytes 1 s.mem a (mask64 (s1.regs X10))) dst_addr
+      ∙ ap (λ v. store_bytes 1 s.mem dst (mask64 v)) x10_eq
+      ∙ ap (store_bytes 1 s.mem dst) (mod-eq_of_lt byte_lt) in
+    let x0_next : s4.regs X0 ≡ mask64 (dst + 1) =
+      ap (λ x. mask64 (mask64 x + 1)) hx0 ∙ omega in
+    let x9_next : s4.regs X9 ≡ mask64 (src + 1) =
+      ap (λ x. mask64 (mask64 x + 1)) hx9 ∙ omega in
+    let ih = lower_copy_bytes_correct n (base + 16) s4 (mask64 (dst + 1)) (mask64 (src + 1))
+      p4 hlive x0_next omega x9_next omega in
+    let seq = runs_seq 4 ih.fuel base blk (lower_copy_bytes n) s res4.0 (rw res4.1 ih.clean) in
+    let eq_all : run_prog (4 + ih.fuel) base (lower_copy_bytes (suc n)) s
+        ≡ run_prog ih.fuel (base + 16) (lower_copy_bytes n) s4 =
+      seq.1 ∙ ap (run_prog ih.fuel (base + 16) (lower_copy_bytes n)) res4.1 in
+    let c04 : PreservesCallee s s4 = (refl, λ r p q. grind_qf) in
+    let c_all : PreservesCallee s (run_prog ih.fuel (base + 16) (lower_copy_bytes n) s4) =
+      preserves_callee_trans c04 ih.callee_kept in
+    record {
+      fuel = 4 + ih.fuel;
+      clean = seq.0;
+      mem_eq =
+        ap (λ st. st.mem) eq_all
+        ∙ ih.mem_eq
+        ∙ ap (λ m. copy_bytes n m (mask64 (dst + 1)) (mask64 (src + 1))) m2_eq;
+      callee_kept = (ap (λ st. st.sp) eq_all ∙ c_all.0,
+        λ r p q. ap (λ st. st.regs r) eq_all ∙ c_all.1 r p q);
+    }
+
+-- ---- 6. Command lowering correctness (`lower_cmd_correct`)
+
+pub record CmdOutcome (frame : Frame) (base depth : ℕ) (c : Command) (s : State) : Type 0 where
+  pub fuel : ℕ
+  pub clean : RunsClean fuel base (lower_cmd c depth) s
+  pub mem_eq : MemAgreeBelow s.sp (run_prog fuel base (lower_cmd c depth) s).mem (eval_cmd frame s.mem c)
+  pub spill_kept : (a : ℕ) → s.sp ≤ a → a < s.sp + 8 * depth
+      → (run_prog fuel base (lower_cmd c depth) s).mem a ≡ s.mem a
+  pub callee_kept : PreservesCallee s (run_prog fuel base (lower_cmd c depth) s)
+
+pub lower_cmd_correct : (frame : Frame) (base depth : ℕ) (c : Command) (s : State)
+    → ValidFrameState frame s base depth (max_depth_cmd c)
+    → SafeCmd frame s.sp s.mem c
+    → length (lower_cmd c depth) + 2 < 2 ^ 18
+    → CmdOutcome frame base depth c s
+lower_cmd_correct frame base depth skip s hv _ _ =
+    record {
+      fuel = 0;
+      clean = runs_nil base s hv.0 hv.1;
+      mem_eq = λ _ _. refl;
+      spill_kept = λ _ _ _. refl;
+      callee_kept = preserves_callee_refl s;
+    }
+lower_cmd_correct frame base depth (then c1 c2) s hv hsafe hlen =
+    let p1 = lower_cmd c1 depth in
+    let p2 = lower_cmd c2 depth in
+    let l_app = length-append p1 p2 in
+    let o1 = lower_cmd_correct frame base depth c1 s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.0 omega in
+    let s1 = run_prog o1.fuel base p1 s in
+    let b1 = base + 4 * length p1 in
+    let sp1 : s1.sp ≡ s.sp = o1.callee_kept.0 in
+    let hsp_lt : s.sp < W64_MOD = omega hv.4 in
+    let hsafe2 : SafeCmd frame s1.sp s1.mem c2 =
+      subst (λ x. SafeCmd frame x s1.mem c2) (sym sp1)
+        (safe_cmd_mem_agree frame s.sp (eval_cmd frame s.mem c1) s1.mem c2
+          hsp_lt hsafe.1 (λ x hlt. sym (o1.mem_eq x hlt))) in
+    let hv2 : ValidFrameState frame s1 b1 depth (max_depth_cmd c2) =
+      (o1.clean.exit_pc, o1.clean.exit_live, preserves_fp o1.callee_kept ∙ hv.2,
+       omega hv.3, subst (λ x. x + 8 * (depth + max_depth_cmd c2) < W64_MOD) (sym sp1) (omega hv.4)) in
+    let o2 = lower_cmd_correct frame b1 depth c2 s1 hv2 hsafe2 omega in
+    let seq = runs_seq o1.fuel o2.fuel base p1 p2 s o1.clean o2.clean in
+    let s2 = run_prog o2.fuel b1 p2 s1 in
+    let m2_eq : MemAgreeBelow s.sp s2.mem (eval_cmd frame (eval_cmd frame s.mem c1) c2) =
+      λ x hlt.
+        o2.mem_eq x (omega sp1)
+        ∙ eval_cmd_mem_agree frame s.sp s1.mem (eval_cmd frame s.mem c1) c2
+            hsp_lt (subst (λ z. SafeCmd frame z s1.mem c2) sp1 hsafe2) o1.mem_eq x hlt in
+    let c_all = preserves_callee_trans o1.callee_kept o2.callee_kept in
+    record {
+      fuel = o1.fuel + o2.fuel;
+      clean = seq.0;
+      mem_eq = λ x hlt. ap (λ st. st.mem x) seq.1 ∙ m2_eq x hlt;
+      spill_kept = λ x hlo hhi.
+        ap (λ st. st.mem x) seq.1 ∙ o2.spill_kept x (omega sp1) (omega sp1) ∙ o1.spill_kept x hlo hhi;
+      callee_kept = (ap (λ st. st.sp) seq.1 ∙ c_all.0,
+        λ r p q. ap (λ st. st.regs r) seq.1 ∙ c_all.1 r p q);
+    }
+lower_cmd_correct frame base depth (branch test c1 c2) s hv hsafe hlen =
+    let ct = lower_word test depth in
+    let ca = lower_cmd c1 depth in
+    let cb = lower_cmd c2 depth in
+    let c_cbz : List Inst = [ CBZ X0 (length ca + 2) ] in
+    let c_b : List Inst = [ B (length cb + 1) ] in
+    let l1 = length-append (ct ++ c_cbz ++ ca ++ c_b) cb in
+    let l2 = length-append (ct ++ c_cbz ++ ca) c_b in
+    let l3 = length-append (ct ++ c_cbz) ca in
+    let l4 = length-append ct c_cbz in
+    let ot = lower_word_correct frame base depth test s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.0 omega in
+    let s1 = run_prog ot.fuel base ct s in
+    let b1 = base + 4 * length ct in
+    let tail = c_cbz ++ ca ++ c_b ++ cb in
+    let assoc_prog : lower_cmd (branch test c1 c2) depth ≡ ct ++ tail =
+      append_assoc (ct ++ c_cbz ++ ca) c_b cb
+      ∙ append_assoc (ct ++ c_cbz) ca (c_b ++ cb)
+      ∙ append_assoc ct c_cbz (ca ++ (c_b ++ cb))
+      ∙ ap (λ l. ct ++ l) (sym (append_assoc (c_cbz ++ ca) c_b cb ∙ append_assoc c_cbz ca (c_b ++ cb))) in
+    let sp1 : s1.sp ≡ s.sp = ot.callee_kept.0 in
+    let s1_mem_sp : MemAgreeBelow s.sp s1.mem s.mem = λ x hlt. ot.mem_kept x omega in
+    let x0_lt : eval_word frame s.mem test < W64_MOD = eval_word_lt frame s.mem test in
+    let rx_eq : read_x s1 X0 ≡ eval_word frame s.mem test =
+      ap mask64 ot.result ∙ mod-eq_of_lt x0_lt in
+    let hca : length ca + 2 < 2 ^ 18 = omega in
+    let hcb : length cb + 1 < 2 ^ 25 = omega in
+    let hsp_lt : s.sp < W64_MOD = omega hv.4 in
+    go (eqb (eval_word frame s.mem test) 0) refl hsafe.1 ot assoc_prog sp1 s1_mem_sp rx_eq hca hcb hsp_lt
+      (λ s_in hpc hlive hfp hsp hsf.
+        lower_cmd_correct frame (b1 + 4 * (length ca + 2)) depth c2 s_in
+          (hpc, hlive, hfp ∙ preserves_fp ot.callee_kept ∙ hv.2, omega hv.3, rw (hsp ∙ sp1) (omega hv.4)) hsf omega)
+      (λ s_in hpc hlive hfp hsp hsf.
+        lower_cmd_correct frame (b1 + 4) depth c1 s_in
+          (hpc, hlive, hfp ∙ preserves_fp ot.callee_kept ∙ hv.2, omega hv.3, rw (hsp ∙ sp1) (omega hv.4)) hsf omega)
+  where
+    go : (is_z : Bool)
+        → eqb (eval_word frame s.mem test) 0 ≡ is_z
+        → cond is_z (SafeCmd frame s.sp s.mem c2) (SafeCmd frame s.sp s.mem c1)
+        → (ot : WordOutcome frame base depth test s)
+        → lower_cmd (branch test c1 c2) depth
+          ≡ lower_word test depth
+            ++ ([ CBZ X0 (length (lower_cmd c1 depth) + 2) ]
+                ++ lower_cmd c1 depth
+                ++ [ B (length (lower_cmd c2 depth) + 1) ]
+                ++ lower_cmd c2 depth)
+        → (run_prog ot.fuel base (lower_word test depth) s).sp ≡ s.sp
+        → MemAgreeBelow s.sp (run_prog ot.fuel base (lower_word test depth) s).mem s.mem
+        → read_x (run_prog ot.fuel base (lower_word test depth) s) X0 ≡ eval_word frame s.mem test
+        → length (lower_cmd c1 depth) + 2 < 2 ^ 18
+        → length (lower_cmd c2 depth) + 1 < 2 ^ 25
+        → s.sp < W64_MOD
+        → ((s_in : State) → s_in.pc ≡ (base + 4 * length (lower_word test depth)) + 4 * (length (lower_cmd c1 depth) + 2)
+            → s_in.halted ≡ false
+            → s_in.regs FP ≡ (run_prog ot.fuel base (lower_word test depth) s).regs FP
+            → s_in.sp ≡ (run_prog ot.fuel base (lower_word test depth) s).sp
+            → SafeCmd frame s_in.sp s_in.mem c2
+            → CmdOutcome frame ((base + 4 * length (lower_word test depth)) + 4 * (length (lower_cmd c1 depth) + 2)) depth c2 s_in)
+        → ((s_in : State) → s_in.pc ≡ (base + 4 * length (lower_word test depth)) + 4
+            → s_in.halted ≡ false
+            → s_in.regs FP ≡ (run_prog ot.fuel base (lower_word test depth) s).regs FP
+            → s_in.sp ≡ (run_prog ot.fuel base (lower_word test depth) s).sp
+            → SafeCmd frame s_in.sp s_in.mem c1
+            → CmdOutcome frame ((base + 4 * length (lower_word test depth)) + 4) depth c1 s_in)
+        → CmdOutcome frame base depth (branch test c1 c2) s
+    go true et hc2 ot assoc_prog sp1 s1_mem_sp rx_eq hca _ hsp_lt run_c2 _ =
+        let ct = lower_word test depth in
+        let ca = lower_cmd c1 depth in
+        let cb = lower_cmd c2 depth in
+        let tail = [ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb in
+        let s1 = run_prog ot.fuel base ct s in
+        let b1 = base + 4 * length ct in
+        let s_jmp : State = record s1 { pc = b1 + 4 * (length ca + 2); } in
+        let hsafe_2 : SafeCmd frame s_jmp.sp s_jmp.mem c2 =
+          subst (λ x. SafeCmd frame x s1.mem c2) (sym sp1)
+            (safe_cmd_mem_agree frame s.sp s.mem s1.mem c2 hsp_lt hc2 (λ x hlt. sym (s1_mem_sp x hlt))) in
+        let o2 = run_c2 s_jmp refl ot.clean.exit_live refl refl hsafe_2 in
+        let hz : read_x s1 X0 ≡ 0 = rx_eq ∙ grind_qf in
+        let ite = runs_ite_zero o2.fuel b1 ca cb s1 ot.clean.exit_pc ot.clean.exit_live hz hca o2.clean in
+        let seq = runs_seq ot.fuel (1 + o2.fuel) base ct tail s ot.clean ite.0 in
+        let eq_all : run_prog (ot.fuel + (1 + o2.fuel)) base (lower_cmd (branch test c1 c2) depth) s
+            ≡ run_prog o2.fuel (b1 + 4 * (length ca + 2)) cb s_jmp =
+          ap (λ p. run_prog (ot.fuel + (1 + o2.fuel)) base p s) assoc_prog ∙ seq.1 ∙ ite.1 in
+        let c_all = preserves_callee_trans ot.callee_kept o2.callee_kept in
+        record {
+          fuel = ot.fuel + (1 + o2.fuel);
+          clean = subst (λ p. RunsClean (ot.fuel + (1 + o2.fuel)) base p s) (sym assoc_prog) seq.0;
+          mem_eq = λ x hlt.
+            ap (λ st. st.mem x) eq_all
+            ∙ o2.mem_eq x (omega sp1)
+            ∙ eval_cmd_mem_agree frame s.sp s1.mem s.mem c2 hsp_lt (subst (λ z. SafeCmd frame z s1.mem c2) sp1 hsafe_2) s1_mem_sp x hlt
+            ∙ simp et refl;
+          spill_kept = λ x hlo hhi.
+            ap (λ st. st.mem x) eq_all
+            ∙ o2.spill_kept x (omega sp1) (omega sp1)
+            ∙ ot.mem_kept x hhi;
+          callee_kept = (ap (λ st. st.sp) eq_all ∙ c_all.0,
+            λ r p q. ap (λ st. st.regs r) eq_all ∙ c_all.1 r p q);
+        }
+    go false et hc1 ot assoc_prog sp1 s1_mem_sp rx_eq _ hcb hsp_lt _ run_c1 =
+        let ct = lower_word test depth in
+        let ca = lower_cmd c1 depth in
+        let cb = lower_cmd c2 depth in
+        let tail = [ CBZ X0 (length ca + 2) ] ++ ca ++ [ B (length cb + 1) ] ++ cb in
+        let s1 = run_prog ot.fuel base ct s in
+        let b1 = base + 4 * length ct in
+        let s_fall : State = record s1 { pc = b1 + 4; } in
+        let hsafe_1 : SafeCmd frame s_fall.sp s_fall.mem c1 =
+          subst (λ x. SafeCmd frame x s1.mem c1) (sym sp1)
+            (safe_cmd_mem_agree frame s.sp s.mem s1.mem c1 hsp_lt hc1 (λ x hlt. sym (s1_mem_sp x hlt))) in
+        let o1 = run_c1 s_fall refl ot.clean.exit_live refl refl hsafe_1 in
+        let hnz : read_x s1 X0 ≢ 0 = λ e. grind_qf (sym rx_eq ∙ e) in
+        let ite = runs_ite_nonzero o1.fuel b1 ca cb s1 ot.clean.exit_pc ot.clean.exit_live hnz hcb o1.clean in
+        let seq = runs_seq ot.fuel (1 + o1.fuel + 1) base ct tail s ot.clean ite.0 in
+        let s_end_1 = run_prog o1.fuel (b1 + 4) ca s_fall in
+        let eq_all : run_prog (ot.fuel + (1 + o1.fuel + 1)) base (lower_cmd (branch test c1 c2) depth) s
+            ≡ record s_end_1 { pc = b1 + 4 * length tail; } =
+          ap (λ p. run_prog (ot.fuel + (1 + o1.fuel + 1)) base p s) assoc_prog ∙ seq.1 ∙ ite.1 in
+        let c_all = preserves_callee_trans ot.callee_kept o1.callee_kept in
+        record {
+          fuel = ot.fuel + (1 + o1.fuel + 1);
+          clean = subst (λ p. RunsClean (ot.fuel + (1 + o1.fuel + 1)) base p s) (sym assoc_prog) seq.0;
+          mem_eq = λ x hlt.
+            ap (λ st. st.mem x) eq_all
+            ∙ o1.mem_eq x (omega sp1)
+            ∙ eval_cmd_mem_agree frame s.sp s1.mem s.mem c1 hsp_lt (subst (λ z. SafeCmd frame z s1.mem c1) sp1 hsafe_1) s1_mem_sp x hlt
+            ∙ simp et refl;
+          spill_kept = λ x hlo hhi.
+            ap (λ st. st.mem x) eq_all
+            ∙ o1.spill_kept x (omega sp1) (omega sp1)
+            ∙ ot.mem_kept x hhi;
+          callee_kept = (ap (λ st. st.sp) eq_all ∙ c_all.0,
+            λ r p q. ap (λ st. st.regs r) eq_all ∙ c_all.1 r p q);
+        }
+lower_cmd_correct frame base depth (store w to val) s hv hsafe hlen =
+    let p1 = lower_word val depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word to (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_store w in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let ov = lower_word_correct frame base depth val s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.0 omega in
+    let s1 = run_prog ov.fuel base p1 s in
+    let b1 = base + 4 * length p1 in
+    let spill_i = STR64 X0 SP depth in
+    let s2 = exec_inst spill_i s1 in
+    let c2 = runs_single b1 spill_i s1 ov.clean.exit_pc ov.clean.exit_live
+      (ap (λ x. x + 4) ov.clean.exit_pc) ov.clean.exit_live in
+    let e2 = step_single b1 spill_i s1 ov.clean.exit_pc ov.clean.exit_live in
+    let seq12 = runs_seq ov.fuel 1 base p1 p2 s ov.clean c2 in
+    let eq12 : run_prog (ov.fuel + 1) base (p1 ++ p2) s ≡ s2 = seq12.1 ∙ e2 in
+    let sp1 : s1.sp ≡ s.sp = ov.callee_kept.0 in
+    let sp2 : s2.sp ≡ s.sp = sp1 in
+    let spill_addr : mask64 (mask64 s1.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp1 ∙ omega (hv.3, hv.4) in
+    let s2_mem_below : MemAgreeBelow (s.sp + 8 * depth) s2.mem s.mem =
+      λ x hlt.
+        ap (λ addr. store_bytes 8 s1.mem addr (mask64 (s1.regs X0)) x) spill_addr
+        ∙ store_bytes_agree_outside 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0)) x (inl hlt)
+        ∙ ov.mem_kept x hlt in
+    let s2_mem_sp : MemAgreeBelow s.sp s2.mem s.mem = λ x hlt. s2_mem_below x omega in
+    let s2_spill_val : load_bytes 8 s2.mem (s.sp + 8 * depth) ≡ eval_word frame s.mem val =
+      let vlt : eval_word frame s.mem val < W64_MOD = eval_word_lt frame s.mem val in
+      ap (λ addr. load_bytes 8 (store_bytes 8 s1.mem addr (mask64 (s1.regs X0))) (s.sp + 8 * depth)) spill_addr
+      ∙ load_bytes_store_bytes_same 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0))
+      ∙ ap (λ v. mask64 v % 2 ^ (8 * 8)) ov.result
+      ∙ omega in
+    let hv_to : ValidFrameState frame s2 (base + 4 * length (p1 ++ p2)) (depth + 1) (max_depth_word to) =
+      (ap (λ st. st.pc) (sym eq12) ∙ seq12.0.exit_pc,
+       ap (λ st. st.halted) (sym eq12) ∙ seq12.0.exit_live,
+       preserves_fp ov.callee_kept ∙ hv.2,
+       omega hv.3,
+       subst (λ x. x + 8 * ((depth + 1) + max_depth_word to) < W64_MOD) (sym sp2) (omega hv.4)) in
+    let hsafe_to : SafeWord frame s2.sp s2.mem to =
+      subst (λ x. SafeWord frame x s2.mem to) (sym sp2)
+        (safe_word_mem_agree frame s.sp s.mem s2.mem to hsafe.1 (λ x hlt. sym (s2_mem_sp x hlt))) in
+    let oto = lower_word_correct frame (base + 4 * length (p1 ++ p2)) (depth + 1) to s2 hv_to hsafe_to omega in
+    let s3 = run_prog oto.fuel (base + 4 * length (p1 ++ p2)) p3 s2 in
+    let seq13 = runs_seq (ov.fuel + 1) oto.fuel base (p1 ++ p2) p3 s seq12.0 (rw eq12 oto.clean) in
+    let eq13 : run_prog ((ov.fuel + 1) + oto.fuel) base (p1 ++ p2 ++ p3) s ≡ s3 =
+      seq13.1 ∙ ap (run_prog oto.fuel (base + 4 * length (p1 ++ p2)) p3) eq12 in
+    let to_eq : s3.regs X0 ≡ eval_word frame s.mem to =
+      oto.result ∙ eval_word_mem_agree frame s.sp s2.mem s.mem to (subst (λ x. SafeWord frame x s2.mem to) sp2 hsafe_to) s2_mem_sp in
+    let reload_i = LDR64 X9 SP depth in
+    let b3 = base + 4 * length (p1 ++ p2 ++ p3) in
+    let p3_pc : s3.pc ≡ b3 = ap (λ st. st.pc) (sym eq13) ∙ seq13.0.exit_pc in
+    let p3_live : s3.halted ≡ false = ap (λ st. st.halted) (sym eq13) ∙ seq13.0.exit_live in
+    let s4 = exec_inst reload_i s3 in
+    let c4 = runs_single b3 reload_i s3 p3_pc p3_live (ap (λ x. x + 4) p3_pc) p3_live in
+    let e4 = step_single b3 reload_i s3 p3_pc p3_live in
+    let seq14 = runs_seq ((ov.fuel + 1) + oto.fuel) 1 base (p1 ++ p2 ++ p3) p4 s seq13.0 (rw eq13 c4) in
+    let eq14 : run_prog (((ov.fuel + 1) + oto.fuel) + 1) base (p1 ++ p2 ++ p3 ++ p4) s ≡ s4 =
+      seq14.1 ∙ ap (run_prog 1 b3 p4) eq13 ∙ e4 in
+    let sp3 : s3.sp ≡ s.sp = oto.callee_kept.0 ∙ sp2 in
+    let reload_addr : mask64 (mask64 s3.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp3 ∙ omega (hv.3, hv.4) in
+    let spill_preserved : load_bytes 8 s3.mem (s.sp + 8 * depth) ≡ load_bytes 8 s2.mem (s.sp + 8 * depth) =
+      load_bytes_agree 8 s3.mem s2.mem (s.sp + 8 * depth) (λ x p q. oto.mem_kept x (omega sp2)) in
+    let vlt : eval_word frame s.mem val < W64_MOD = eval_word_lt frame s.mem val in
+    let to_lt : eval_word frame s.mem to < W64_MOD = eval_word_lt frame s.mem to in
+    let x9_eq : s4.regs X9 ≡ eval_word frame s.mem val =
+      ap (λ addr. mask64 (load_bytes 8 s3.mem addr)) reload_addr
+      ∙ ap mask64 (spill_preserved ∙ s2_spill_val)
+      ∙ mod-eq_of_lt vlt in
+    let s4_mem_below : MemAgreeBelow (s.sp + 8 * depth) s4.mem s.mem =
+      λ x hlt. oto.mem_kept x (omega sp2) ∙ s2_mem_below x hlt in
+    let s4_mem_sp : MemAgreeBelow s.sp s4.mem s.mem = λ x hlt. s4_mem_below x omega in
+    let c14 : PreservesCallee s s4 =
+      preserves_callee_trans (preserves_callee_trans ov.callee_kept oto.callee_kept)
+        (refl, λ r p q. grind_qf) in
+    let b4 = base + 4 * length (p1 ++ p2 ++ p3 ++ p4) in
+    let p4_pc : s4.pc ≡ b4 = ap (λ st. st.pc) (sym eq14) ∙ seq14.0.exit_pc in
+    let p4_live : s4.halted ≡ false = ap (λ st. st.halted) (sym eq14) ∙ seq14.0.exit_live in
+    finish_store w (((ov.fuel + 1) + oto.fuel) + 1) s4 seq14.0 eq14 p4_pc p4_live to_eq x9_eq
+      s4_mem_below s4_mem_sp c14 vlt to_lt hsafe.2
+  where
+    finish_store : (w : Width) (k4 : ℕ) (s4 : State)
+        → RunsClean k4 base (lower_word val depth ++ [ STR64 X0 SP depth ] ++ lower_word to (depth + 1) ++ [ LDR64 X9 SP depth ]) s
+        → run_prog k4 base (lower_word val depth ++ [ STR64 X0 SP depth ] ++ lower_word to (depth + 1) ++ [ LDR64 X9 SP depth ]) s ≡ s4
+        → s4.pc ≡ base + 4 * length (lower_word val depth ++ [ STR64 X0 SP depth ] ++ lower_word to (depth + 1) ++ [ LDR64 X9 SP depth ])
+        → s4.halted ≡ false
+        → s4.regs X0 ≡ eval_word frame s.mem to
+        → s4.regs X9 ≡ eval_word frame s.mem val
+        → MemAgreeBelow (s.sp + 8 * depth) s4.mem s.mem
+        → MemAgreeBelow s.sp s4.mem s.mem
+        → PreservesCallee s s4
+        → eval_word frame s.mem val < W64_MOD
+        → eval_word frame s.mem to < W64_MOD
+        → eval_word frame s.mem to + width_bytes w ≤ s.sp
+        → CmdOutcome frame base depth (store w to val) s
+    finish_store W8 k4 s4 clean4 eq4 p4_pc p4_live to_eq x9_eq s4_mb s4_msp c14 vlt to_lt hbound =
+        let pre = lower_word val depth ++ [ STR64 X0 SP depth ] ++ lower_word to (depth + 1) ++ [ LDR64 X9 SP depth ] in
+        let b4 = base + 4 * length pre in
+        let inst = STR8 X9 X0 0 in
+        let s5 = exec_inst inst s4 in
+        let c5 = runs_single b4 inst s4 p4_pc p4_live (ap (λ x. x + 4) p4_pc) p4_live in
+        let e5 = step_single b4 inst s4 p4_pc p4_live in
+        let seq = runs_seq k4 1 base pre [ inst ] s clean4 (rw eq4 c5) in
+        let eq5 : run_prog (k4 + 1) base (lower_cmd (store W8 to val) depth) s ≡ s5 =
+          seq.1 ∙ ap (run_prog 1 b4 [ inst ]) eq4 ∙ e5 in
+        let addr_eq : mask64 (mask64 (s4.regs X0) + 0) ≡ eval_word frame s.mem to =
+          ap (λ x. mask64 (mask64 x + 0)) to_eq ∙ omega in
+        let val_eq : mask64 (s4.regs X9) ≡ eval_word frame s.mem val =
+          ap mask64 x9_eq ∙ mod-eq_of_lt vlt in
+        record {
+          fuel = k4 + 1;
+          clean = seq.0;
+          mem_eq = λ x hlt.
+            ap (λ st. st.mem x) eq5
+            ∙ ap (λ a. store_bytes 1 s4.mem a (mask64 (s4.regs X9)) x) addr_eq
+            ∙ ap (λ v. store_bytes 1 s4.mem (eval_word frame s.mem to) v x) val_eq
+            ∙ store_bytes_mem_agree 1 s.sp s4.mem s.mem (eval_word frame s.mem to) (eval_word frame s.mem val) s4_msp x hlt;
+          spill_kept = λ x hlo hhi.
+            ap (λ st. st.mem x) eq5
+            ∙ ap (λ a. store_bytes 1 s4.mem a (mask64 (s4.regs X9)) x) addr_eq
+            ∙ store_bytes_agree_outside 1 s4.mem (eval_word frame s.mem to) (mask64 (s4.regs X9)) x (inr omega)
+            ∙ s4_mb x hhi;
+          callee_kept = (ap (λ st. st.sp) eq5 ∙ c14.0,
+            λ r p q. ap (λ st. st.regs r) eq5 ∙ c14.1 r p q);
+        }
+    finish_store W64 k4 s4 clean4 eq4 p4_pc p4_live to_eq x9_eq s4_mb s4_msp c14 vlt to_lt hbound =
+        let pre = lower_word val depth ++ [ STR64 X0 SP depth ] ++ lower_word to (depth + 1) ++ [ LDR64 X9 SP depth ] in
+        let b4 = base + 4 * length pre in
+        let inst = STR64 X9 X0 0 in
+        let s5 = exec_inst inst s4 in
+        let c5 = runs_single b4 inst s4 p4_pc p4_live (ap (λ x. x + 4) p4_pc) p4_live in
+        let e5 = step_single b4 inst s4 p4_pc p4_live in
+        let seq = runs_seq k4 1 base pre [ inst ] s clean4 (rw eq4 c5) in
+        let eq5 : run_prog (k4 + 1) base (lower_cmd (store W64 to val) depth) s ≡ s5 =
+          seq.1 ∙ ap (run_prog 1 b4 [ inst ]) eq4 ∙ e5 in
+        let addr_eq : mask64 (mask64 (s4.regs X0) + 8 * 0) ≡ eval_word frame s.mem to =
+          ap (λ x. mask64 (mask64 x + 8 * 0)) to_eq ∙ omega in
+        let val_eq : mask64 (s4.regs X9) ≡ eval_word frame s.mem val =
+          ap mask64 x9_eq ∙ mod-eq_of_lt vlt in
+        record {
+          fuel = k4 + 1;
+          clean = seq.0;
+          mem_eq = λ x hlt.
+            ap (λ st. st.mem x) eq5
+            ∙ ap (λ a. store_bytes 8 s4.mem a (mask64 (s4.regs X9)) x) addr_eq
+            ∙ ap (λ v. store_bytes 8 s4.mem (eval_word frame s.mem to) v x) val_eq
+            ∙ store_bytes_mem_agree 8 s.sp s4.mem s.mem (eval_word frame s.mem to) (eval_word frame s.mem val) s4_msp x hlt;
+          spill_kept = λ x hlo hhi.
+            ap (λ st. st.mem x) eq5
+            ∙ ap (λ a. store_bytes 8 s4.mem a (mask64 (s4.regs X9)) x) addr_eq
+            ∙ store_bytes_agree_outside 8 s4.mem (eval_word frame s.mem to) (mask64 (s4.regs X9)) x (inr omega)
+            ∙ s4_mb x hhi;
+          callee_kept = (ap (λ st. st.sp) eq5 ∙ c14.0,
+            λ r p q. ap (λ st. st.regs r) eq5 ∙ c14.1 r p q);
+        }
+lower_cmd_correct frame base depth (copy size to from) s hv hsafe hlen =
+    let p1 = lower_word from depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word to (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_copy_bytes size in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let ofr = lower_word_correct frame base depth from s
+      (hv.0, hv.1, hv.2, omega hv.3, omega hv.4) hsafe.0 omega in
+    let s1 = run_prog ofr.fuel base p1 s in
+    let b1 = base + 4 * length p1 in
+    let spill_i = STR64 X0 SP depth in
+    let s2 = exec_inst spill_i s1 in
+    let c2 = runs_single b1 spill_i s1 ofr.clean.exit_pc ofr.clean.exit_live
+      (ap (λ x. x + 4) ofr.clean.exit_pc) ofr.clean.exit_live in
+    let e2 = step_single b1 spill_i s1 ofr.clean.exit_pc ofr.clean.exit_live in
+    let seq12 = runs_seq ofr.fuel 1 base p1 p2 s ofr.clean c2 in
+    let eq12 : run_prog (ofr.fuel + 1) base (p1 ++ p2) s ≡ s2 = seq12.1 ∙ e2 in
+    let sp1 : s1.sp ≡ s.sp = ofr.callee_kept.0 in
+    let sp2 : s2.sp ≡ s.sp = sp1 in
+    let spill_addr : mask64 (mask64 s1.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp1 ∙ omega (hv.3, hv.4) in
+    let s2_mem_below : MemAgreeBelow (s.sp + 8 * depth) s2.mem s.mem =
+      λ x hlt.
+        ap (λ addr. store_bytes 8 s1.mem addr (mask64 (s1.regs X0)) x) spill_addr
+        ∙ store_bytes_agree_outside 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0)) x (inl hlt)
+        ∙ ofr.mem_kept x hlt in
+    let s2_mem_sp : MemAgreeBelow s.sp s2.mem s.mem = λ x hlt. s2_mem_below x omega in
+    let s2_spill_val : load_bytes 8 s2.mem (s.sp + 8 * depth) ≡ eval_word frame s.mem from =
+      let flt : eval_word frame s.mem from < W64_MOD = eval_word_lt frame s.mem from in
+      ap (λ addr. load_bytes 8 (store_bytes 8 s1.mem addr (mask64 (s1.regs X0))) (s.sp + 8 * depth)) spill_addr
+      ∙ load_bytes_store_bytes_same 8 s1.mem (s.sp + 8 * depth) (mask64 (s1.regs X0))
+      ∙ ap (λ v. mask64 v % 2 ^ (8 * 8)) ofr.result
+      ∙ omega in
+    let hv_to : ValidFrameState frame s2 (base + 4 * length (p1 ++ p2)) (depth + 1) (max_depth_word to) =
+      (ap (λ st. st.pc) (sym eq12) ∙ seq12.0.exit_pc,
+       ap (λ st. st.halted) (sym eq12) ∙ seq12.0.exit_live,
+       preserves_fp ofr.callee_kept ∙ hv.2,
+       omega hv.3,
+       subst (λ x. x + 8 * ((depth + 1) + max_depth_word to) < W64_MOD) (sym sp2) (omega hv.4)) in
+    let hsafe_to : SafeWord frame s2.sp s2.mem to =
+      subst (λ x. SafeWord frame x s2.mem to) (sym sp2)
+        (safe_word_mem_agree frame s.sp s.mem s2.mem to hsafe.1 (λ x hlt. sym (s2_mem_sp x hlt))) in
+    let oto = lower_word_correct frame (base + 4 * length (p1 ++ p2)) (depth + 1) to s2 hv_to hsafe_to omega in
+    let s3 = run_prog oto.fuel (base + 4 * length (p1 ++ p2)) p3 s2 in
+    let seq13 = runs_seq (ofr.fuel + 1) oto.fuel base (p1 ++ p2) p3 s seq12.0 (rw eq12 oto.clean) in
+    let eq13 : run_prog ((ofr.fuel + 1) + oto.fuel) base (p1 ++ p2 ++ p3) s ≡ s3 =
+      seq13.1 ∙ ap (run_prog oto.fuel (base + 4 * length (p1 ++ p2)) p3) eq12 in
+    let to_eq : s3.regs X0 ≡ eval_word frame s.mem to =
+      oto.result ∙ eval_word_mem_agree frame s.sp s2.mem s.mem to (subst (λ x. SafeWord frame x s2.mem to) sp2 hsafe_to) s2_mem_sp in
+    let reload_i = LDR64 X9 SP depth in
+    let b3 = base + 4 * length (p1 ++ p2 ++ p3) in
+    let p3_pc : s3.pc ≡ b3 = ap (λ st. st.pc) (sym eq13) ∙ seq13.0.exit_pc in
+    let p3_live : s3.halted ≡ false = ap (λ st. st.halted) (sym eq13) ∙ seq13.0.exit_live in
+    let s4 = exec_inst reload_i s3 in
+    let c4 = runs_single b3 reload_i s3 p3_pc p3_live (ap (λ x. x + 4) p3_pc) p3_live in
+    let e4 = step_single b3 reload_i s3 p3_pc p3_live in
+    let seq14 = runs_seq ((ofr.fuel + 1) + oto.fuel) 1 base (p1 ++ p2 ++ p3) p4 s seq13.0 (rw eq13 c4) in
+    let eq14 : run_prog (((ofr.fuel + 1) + oto.fuel) + 1) base (p1 ++ p2 ++ p3 ++ p4) s ≡ s4 =
+      seq14.1 ∙ ap (run_prog 1 b3 p4) eq13 ∙ e4 in
+    let sp3 : s3.sp ≡ s.sp = oto.callee_kept.0 ∙ sp2 in
+    let reload_addr : mask64 (mask64 s3.sp + 8 * (depth % 2 ^ 12)) ≡ s.sp + 8 * depth =
+      ap (λ x. mask64 (mask64 x + 8 * (depth % 2 ^ 12))) sp3 ∙ omega (hv.3, hv.4) in
+    let spill_preserved : load_bytes 8 s3.mem (s.sp + 8 * depth) ≡ load_bytes 8 s2.mem (s.sp + 8 * depth) =
+      load_bytes_agree 8 s3.mem s2.mem (s.sp + 8 * depth) (λ x p q. oto.mem_kept x (omega sp2)) in
+    let flt : eval_word frame s.mem from < W64_MOD = eval_word_lt frame s.mem from in
+    let to_lt : eval_word frame s.mem to < W64_MOD = eval_word_lt frame s.mem to in
+    let x9_eq : s4.regs X9 ≡ eval_word frame s.mem from =
+      ap (λ addr. mask64 (load_bytes 8 s3.mem addr)) reload_addr
+      ∙ ap mask64 (spill_preserved ∙ s2_spill_val)
+      ∙ mod-eq_of_lt flt in
+    let b4 = base + 4 * length (p1 ++ p2 ++ p3 ++ p4) in
+    let p4_pc : s4.pc ≡ b4 = ap (λ st. st.pc) (sym eq14) ∙ seq14.0.exit_pc in
+    let p4_live : s4.halted ≡ false = ap (λ st. st.halted) (sym eq14) ∙ seq14.0.exit_live in
+    let ocp = lower_copy_bytes_correct size b4 s4 (eval_word frame s.mem to) (eval_word frame s.mem from)
+      p4_pc p4_live to_eq to_lt x9_eq flt in
+    let seq15 = runs_seq (((ofr.fuel + 1) + oto.fuel) + 1) ocp.fuel base (p1 ++ p2 ++ p3 ++ p4) p5 s
+      seq14.0 (subst (λ st. RunsClean ocp.fuel b4 p5 st) (sym eq14) ocp.clean) in
+    let eq15 : run_prog ((((ofr.fuel + 1) + oto.fuel) + 1) + ocp.fuel) base (lower_cmd (copy size to from) depth) s
+        ≡ run_prog ocp.fuel b4 p5 s4 =
+      seq15.1 ∙ ap (run_prog ocp.fuel b4 p5) eq14 in
+    let s4_mem_below : MemAgreeBelow (s.sp + 8 * depth) s4.mem s.mem =
+      λ x hlt. oto.mem_kept x (omega sp2) ∙ s2_mem_below x hlt in
+    let s4_mem_sp : MemAgreeBelow s.sp s4.mem s.mem = λ x hlt. s4_mem_below x omega in
+    let c14 : PreservesCallee s s4 =
+      preserves_callee_trans (preserves_callee_trans ofr.callee_kept oto.callee_kept)
+        (refl, λ r p q. grind_qf) in
+    let c_all = preserves_callee_trans c14 ocp.callee_kept in
+    let hsp_lt : s.sp < W64_MOD = omega hv.4 in
+    record {
+      fuel = (((ofr.fuel + 1) + oto.fuel) + 1) + ocp.fuel;
+      clean = seq15.0;
+      mem_eq = λ x hlt.
+        ap (λ st. st.mem x) eq15
+        ∙ ap (λ m. m x) ocp.mem_eq
+        ∙ copy_bytes_mem_agree size s.sp s4.mem s.mem (eval_word frame s.mem to) (eval_word frame s.mem from)
+            hsp_lt hsafe.2 hsafe.3 s4_mem_sp x hlt;
+      spill_kept = λ x hlo hhi.
+        ap (λ st. st.mem x) eq15
+        ∙ ap (λ m. m x) ocp.mem_eq
+        ∙ copy_bytes_agree_above size s.sp s4.mem (eval_word frame s.mem to) (eval_word frame s.mem from)
+            x hsp_lt hsafe.2 hlo
+        ∙ s4_mem_below x hhi;
+      callee_kept = (ap (λ st. st.sp) eq15 ∙ c_all.0,
+        λ r p q. ap (λ st. st.regs r) eq15 ∙ c_all.1 r p q);
+    }
+
+-- ---- 7. End-to-end encoded machine-code byte-stream refinement theorem
+
+pub record EncodedRefinement (frame : Frame) (base : ℕ) (c : Command) (s : State) : Type 0 where
+  pub fuel : ℕ
+  pub mem_eq : MemAgreeBelow s.sp (run_bytes fuel base (emit_program c) s).mem (eval_cmd frame s.mem c)
+  pub callee_kept : PreservesCallee s (run_bytes fuel base (emit_program c) s)
+  pub exit_pc : (run_bytes fuel base (emit_program c) s).pc ≡ base + length (emit_program c)
+  pub exit_live : (run_bytes fuel base (emit_program c) s).halted ≡ false
+
+pub encoded_bytes_refine : (frame : Frame) (base : ℕ) (c : Command) (s : State)
+    → ValidFrameState frame s base 0 (max_depth_cmd c)
+    → SafeCmd frame s.sp s.mem c
+    → length (lower_cmd c 0) + 2 < 2 ^ 18
+    → EncodedRefinement frame base c s
+encoded_bytes_refine frame base c s hv hsafe hlen =
+    let oc = lower_cmd_correct frame base 0 c s hv hsafe hlen in
+    let hwf = lower_cmd_wf c 0 hv.3 hlen in
+    let eq_bytes : run_bytes oc.fuel base (emit_program c) s
+        ≡ run_prog oc.fuel base (lower_cmd c 0) s =
+      run_bytes_eq_run_prog oc.fuel base (lower_cmd c 0) s hwf in
+    let len_eq : length (emit_program c) ≡ 4 * length (lower_cmd c 0) =
+      encode_list_length (lower_cmd c 0) in
+    record {
+      fuel = oc.fuel;
+      mem_eq = λ x hlt. ap (λ st. st.mem x) eq_bytes ∙ oc.mem_eq x hlt;
+      callee_kept = (ap (λ st. st.sp) eq_bytes ∙ oc.callee_kept.0,
+        λ r p q. ap (λ st. st.regs r) eq_bytes ∙ oc.callee_kept.1 r p q);
+      exit_pc = ap (λ st. st.pc) eq_bytes ∙ oc.clean.exit_pc ∙ ap (λ n. base + n) (sym len_eq);
+      exit_live = ap (λ st. st.halted) eq_bytes ∙ oc.clean.exit_live;
+    }

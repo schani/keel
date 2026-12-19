@@ -1,0 +1,100 @@
+-- Rattle crate-level specifications for the Meilisearch 1.59 search engine port.
+-- Mirrors the machine-checked verification models in `verify/src/`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, not, refl, true,
+    ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+
+-- ============================================================================
+-- OBKV Specifications
+-- ============================================================================
+
+abbrev pub encode_varint : ℕ → List ℕ
+encode_varint n =
+  cond (ltb n 128)
+    [ n ]
+    (cond (ltb n 16384)
+      [ 128 + n % 128, n / 128 ]
+      (cond (ltb n 2097152)
+        [ 128 + n % 128, 128 + (n / 128) % 128, n / 16384 ]
+        [ 128 + n % 128, 128 + (n / 128) % 128, 128 + (n / 16384) % 128, n / 2097152 ]))
+
+abbrev pub obkv_entry_bytes : ℕ → List ℕ → List ℕ
+obkv_entry_bytes fid val = (fid / 256) ∷ (fid % 256) ∷ (encode_varint (length val) ++ val)
+
+-- ============================================================================
+-- Roaring Bitmap / Sorted Posting-List Specifications
+-- ============================================================================
+
+abbrev pub AllGt : ℕ → List ℕ → Type 0
+AllGt _ [] = Unit
+AllGt m (x ∷ xs) = (m < x) × AllGt m xs
+
+abbrev pub Sorted : List ℕ → Type 0
+Sorted [] = Unit
+Sorted (x ∷ xs) = AllGt x xs × Sorted xs
+
+abbrev pub mem : ℕ → List ℕ → Bool
+mem _ [] = false
+mem x (y ∷ ys) = eqb x y || mem x ys
+
+abbrev pub union_step : ℕ → List ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+union_step x xs _ [] = x ∷ xs
+union_step x xs rec (y ∷ ys) =
+  cond (ltb x y) (x ∷ rec (y ∷ ys))
+    (cond (eqb x y) (x ∷ rec ys) (y ∷ union_step x xs rec ys))
+
+abbrev pub union_sorted : List ℕ → List ℕ → List ℕ
+union_sorted [] ys = ys
+union_sorted (x ∷ xs) ys = union_step x xs (union_sorted xs) ys
+
+abbrev pub intersect_step : ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+intersect_step _ _ [] = []
+intersect_step x rec (y ∷ ys) =
+  cond (ltb x y) (rec (y ∷ ys))
+    (cond (eqb x y) (x ∷ rec ys) (intersect_step x rec ys))
+
+abbrev pub intersect_sorted : List ℕ → List ℕ → List ℕ
+intersect_sorted [] _ = []
+intersect_sorted (x ∷ xs) ys = intersect_step x (intersect_sorted xs) ys
+
+abbrev pub diff_step : ℕ → List ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+diff_step x xs _ [] = x ∷ xs
+diff_step x xs rec (y ∷ ys) =
+  cond (ltb x y) (x ∷ rec (y ∷ ys))
+    (cond (eqb x y) (rec ys) (diff_step x xs rec ys))
+
+abbrev pub difference_sorted : List ℕ → List ℕ → List ℕ
+difference_sorted [] _ = []
+difference_sorted (x ∷ xs) ys = diff_step x xs (difference_sorted xs) ys
+
+-- ============================================================================
+-- FST Prefix Specifications
+-- ============================================================================
+
+abbrev pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (_ ∷ _) [] = false
+is_prefix (a ∷ xs) (b ∷ ys) = eqb a b && is_prefix xs ys
+
+-- ============================================================================
+-- Edit Distance & Filter Specifications
+-- ============================================================================
+
+abbrev pub bounded_dist : ℕ → ℕ → Type 0
+bounded_dist d max_d = d ≤ suc max_d
+
+-- ============================================================================
+-- Task State Machine Specifications (0=Enqueued, 1=Processing, 2=Succeeded, 3=Failed)
+-- ============================================================================
+
+abbrev pub is_terminal_status : ℕ → Bool
+is_terminal_status code = eqb code 2 || eqb code 3
+
+abbrev pub next_task_status : ℕ → ℕ → ℕ
+next_task_status cur ev =
+  cond (is_terminal_status cur) cur
+    (cond (eqb cur 0)
+      (cond (eqb ev 0) 1 cur)
+      (cond (eqb ev 1) 2 (cond (eqb ev 2) 3 cur)))

@@ -1,0 +1,12 @@
+-- Rattle crate proof harness for the NATS 2.x server (`rattle_port/nats`).
+-- Domain theorems (Subject, Sublist, Protocol, Broker) are machine-checked
+-- standalone in `verify/src/` via `antt check src`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from native.Bits use bit_laws, digit_laws
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, with_lists, append-nil, append_assoc, digit_laws, bit_laws)

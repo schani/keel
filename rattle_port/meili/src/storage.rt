@@ -1,0 +1,368 @@
+//! Pure file-backed WAL + snapshot Key-Value storage engine compatible with Rattle's `std::fs`
+//! (no `mmap` required). Organizes Meilisearch 1.59.0 sub-databases (`main`, `documents`,
+//! `external-ids`, `word-docids`, `word-prefix-docids`, `word-pair-proximity-docids`,
+//! `facet-id-f64-docids`, `facet-id-string-docids`, `tasks/all-tasks`, `tasks/status`, etc.)
+//! with binary OBKV document encoding, atomic WAL appends, fsync durability, and crash recovery.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::string::String;
+use std::vec::Vec;
+
+use crate::docjson;
+use crate::obkv;
+
+pub const MEILI_MAJOR: u32 = 1;
+pub const MEILI_MINOR: u32 = 59;
+pub const MEILI_PATCH: u32 = 0;
+
+// Official Meilisearch 1.59.0 sub-database identifiers
+pub const DB_MAIN: u16 = 0;
+pub const DB_DOCUMENTS: u16 = 1;
+pub const DB_EXTERNAL_IDS: u16 = 2;
+pub const DB_WORD_DOCIDS: u16 = 3;
+pub const DB_EXACT_WORD_DOCIDS: u16 = 4;
+pub const DB_SYNONYMS: u16 = 5;
+pub const DB_WORD_PREFIX_DOCIDS: u16 = 6;
+pub const DB_WORD_PAIR_PROX: u16 = 7;
+pub const DB_WORD_POS: u16 = 8;
+pub const DB_WORD_FID: u16 = 9;
+pub const DB_FACET_EXISTS: u16 = 10;
+pub const DB_FACET_IS_NULL: u16 = 11;
+pub const DB_FACET_IS_EMPTY: u16 = 12;
+pub const DB_FACET_F64: u16 = 13;
+pub const DB_FACET_STR: u16 = 14;
+pub const DB_FID_DOC_F64: u16 = 15;
+pub const DB_FID_DOC_STR: u16 = 16;
+
+// WAL operation tags
+const WAL_MAGIC: &[u8; 4] = b"MWAL";
+const OP_PUT: u8 = 1;
+const OP_DEL: u8 = 2;
+const OP_CLEAR_DB: u8 = 3;
+
+/// Single WAL mutation record for atomic multi-table batch commits.
+#[derive(Clone, Debug)]
+pub enum KvOp {
+    Put { db: u16, key: Vec<u8>, val: Vec<u8> },
+    Delete { db: u16, key: Vec<u8> },
+    ClearDb { db: u16 },
+}
+
+/// Ordered multi-table KV store backed by an append-only WAL file (`wal.bin`) + snapshot (`data.bin`).
+#[derive(Clone, Debug)]
+pub struct KvStore {
+    pub dir: Option<PathBuf>,
+    pub tables: BTreeMap<u16, BTreeMap<Vec<u8>, Vec<u8>>>,
+    pub wal_ops_since_compact: usize,
+}
+
+impl KvStore {
+    pub fn in_memory() -> Self {
+        Self {
+            dir: None,
+            tables: BTreeMap::new(),
+            wal_ops_since_compact: 0,
+        }
+    }
+
+    /// Open (or create) a file-backed WAL KV store at `dir`, replaying any snapshot and WAL.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let mut store = Self {
+            dir: Some(dir.to_path_buf()),
+            tables: BTreeMap::new(),
+            wal_ops_since_compact: 0,
+        };
+        let snap_path = dir.join("data.bin");
+        if snap_path.exists() {
+            let raw = fs::read(&snap_path)?;
+            store.replay_bytes(&raw);
+        }
+        let wal_path = dir.join("wal.bin");
+        if wal_path.exists() {
+            let raw = fs::read(&wal_path)?;
+            store.replay_bytes(&raw);
+        }
+        Ok(store)
+    }
+
+    pub fn get(&self, db: u16, key: &[u8]) -> Option<&[u8]> {
+        self.tables
+            .get(&db)
+            .and_then(|t| t.get(key))
+            .map(|v| v.as_slice())
+    }
+
+    pub fn entry_count(&self, db: u16) -> usize {
+        self.tables.get(&db).map(|t| t.len()).unwrap_or(0)
+    }
+
+    pub fn iter_db(&self, db: u16) -> Vec<(Vec<u8>, Vec<u8>)> {
+        match self.tables.get(&db) {
+            None => Vec::new(),
+            Some(t) => t.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        }
+    }
+
+    pub fn scan_prefix(&self, db: u16, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(t) = self.tables.get(&db) else {
+            return out;
+        };
+        for (k, v) in t.range(prefix.to_vec()..) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push((k.clone(), v.clone()));
+        }
+        out
+    }
+
+    /// Apply a batch of KV operations atomically to memory and persist to `wal.bin` with fsync.
+    pub fn commit_batch(&mut self, ops: &[KvOp]) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref dir) = self.dir {
+            let wal_path = dir.join("wal.bin");
+            let mut f = OpenOptions::new().create(true).append(true).open(&wal_path)?;
+            let encoded = encode_wal_batch(ops);
+            f.write_all(&encoded)?;
+            f.sync_all()?;
+        }
+        for op in ops {
+            self.apply_in_mem(op);
+        }
+        self.wal_ops_since_compact += ops.len();
+        if self.wal_ops_since_compact >= 4096 {
+            let _ = self.compact();
+        }
+        Ok(())
+    }
+
+    pub fn put(&mut self, db: u16, key: Vec<u8>, val: Vec<u8>) -> io::Result<()> {
+        self.commit_batch(&[KvOp::Put { db, key, val }])
+    }
+
+    pub fn delete(&mut self, db: u16, key: Vec<u8>) -> io::Result<()> {
+        self.commit_batch(&[KvOp::Delete { db, key }])
+    }
+
+    /// Compact all tables into a fresh atomic snapshot (`data.bin.tmp` -> `data.bin`) and truncate `wal.bin`.
+    pub fn compact(&mut self) -> io::Result<()> {
+        let Some(ref dir) = self.dir else {
+            self.wal_ops_since_compact = 0;
+            return Ok(());
+        };
+        let mut ops = Vec::new();
+        for (&db, tbl) in &self.tables {
+            for (k, v) in tbl {
+                ops.push(KvOp::Put {
+                    db,
+                    key: k.clone(),
+                    val: v.clone(),
+                });
+            }
+        }
+        let tmp_path = dir.join("data.bin.tmp");
+        let snap_path = dir.join("data.bin");
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&encode_wal_batch(&ops))?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &snap_path)?;
+        let wal_path = dir.join("wal.bin");
+        if wal_path.exists() {
+            let _ = File::create(&wal_path);
+        }
+        self.wal_ops_since_compact = 0;
+        Ok(())
+    }
+
+    pub fn disk_size_bytes(&self) -> u64 {
+        let Some(ref dir) = self.dir else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for name in ["data.bin", "wal.bin"] {
+            if let Ok(md) = fs::metadata(dir.join(name)) {
+                total += md.len();
+            }
+        }
+        total
+    }
+
+    fn apply_in_mem(&mut self, op: &KvOp) {
+        match op {
+            KvOp::Put { db, key, val } => {
+                self.tables
+                    .entry(*db)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(key.clone(), val.clone());
+            }
+            KvOp::Delete { db, key } => {
+                if let Some(tbl) = self.tables.get_mut(db) {
+                    tbl.remove(key);
+                }
+            }
+            KvOp::ClearDb { db } => {
+                self.tables.remove(db);
+            }
+        }
+    }
+
+    fn replay_bytes(&mut self, raw: &[u8]) {
+        let mut pos = 0usize;
+        let n = raw.len();
+        while pos + 12 <= n {
+            if &raw[pos..pos + 4] != WAL_MAGIC {
+                break;
+            }
+            let payload_len = obkv::read_u32_le(raw, pos + 4) as usize;
+            let expected_crc = obkv::read_u32_le(raw, pos + 8);
+            pos += 12;
+            if pos + payload_len > n {
+                break;
+            }
+            let payload = &raw[pos..pos + payload_len];
+            pos += payload_len;
+            if crate::fst::masked_crc32c(payload) != expected_crc {
+                break;
+            }
+            let mut p = 0usize;
+            while p + 3 <= payload.len() {
+                let tag = payload[p];
+                let db = obkv::read_u16_le(payload, p + 1);
+                p += 3;
+                match tag {
+                    OP_PUT => {
+                        if p + 8 > payload.len() {
+                            break;
+                        }
+                        let klen = obkv::read_u32_le(payload, p) as usize;
+                        let vlen = obkv::read_u32_le(payload, p + 4) as usize;
+                        p += 8;
+                        if p + klen + vlen > payload.len() {
+                            break;
+                        }
+                        let key = payload[p..p + klen].to_vec();
+                        let val = payload[p + klen..p + klen + vlen].to_vec();
+                        p += klen + vlen;
+                        self.apply_in_mem(&KvOp::Put { db, key, val });
+                    }
+                    OP_DEL => {
+                        if p + 4 > payload.len() {
+                            break;
+                        }
+                        let klen = obkv::read_u32_le(payload, p) as usize;
+                        p += 4;
+                        if p + klen > payload.len() {
+                            break;
+                        }
+                        let key = payload[p..p + klen].to_vec();
+                        p += klen;
+                        self.apply_in_mem(&KvOp::Delete { db, key });
+                    }
+                    OP_CLEAR_DB => {
+                        self.apply_in_mem(&KvOp::ClearDb { db });
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+/// Encode a batch of `KvOp` records into a checksummed WAL frame.
+#[total]
+pub fn encode_wal_batch(ops: &[KvOp]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for op in ops {
+        match op {
+            KvOp::Put { db, key, val } => {
+                payload.push(OP_PUT);
+                obkv::push_u16_le(&mut payload, *db);
+                obkv::push_u32_le(&mut payload, key.len() as u32);
+                obkv::push_u32_le(&mut payload, val.len() as u32);
+                payload.extend_from_slice(key);
+                payload.extend_from_slice(val);
+            }
+            KvOp::Delete { db, key } => {
+                payload.push(OP_DEL);
+                obkv::push_u16_le(&mut payload, *db);
+                obkv::push_u32_le(&mut payload, key.len() as u32);
+                payload.extend_from_slice(key);
+            }
+            KvOp::ClearDb { db } => {
+                payload.push(OP_CLEAR_DB);
+                obkv::push_u16_le(&mut payload, *db);
+            }
+        }
+    }
+    let crc = crate::fst::masked_crc32c(&payload);
+    let mut frame = Vec::with_capacity(12 + payload.len());
+    frame.extend_from_slice(WAL_MAGIC);
+    obkv::push_u32_le(&mut frame, payload.len() as u32);
+    obkv::push_u32_le(&mut frame, crc);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+// ============================================================================
+// Meilisearch 1.59 OBKV Document Reconstruction Helpers
+// ============================================================================
+
+/// Encode parsed document fields into Meilisearch 1.59 OBKV format using `field_ids`.
+pub fn fields_to_obkv(fields: &[docjson::ParsedField], field_ids: &mut Vec<String>) -> Vec<u8> {
+    let mut entries = Vec::with_capacity(fields.len());
+    for f in fields {
+        let fid = match field_ids.iter().position(|n| n == &f.name) {
+            Some(i) => i as u16,
+            None => {
+                let i = field_ids.len() as u16;
+                field_ids.push(f.name.clone());
+                i
+            }
+        };
+        obkv::obkv_set_field(&mut entries, fid, f.raw_val.as_bytes().to_vec());
+    }
+    entries.sort_by_key(|e| e.fid);
+    obkv::obkv_encode(&entries)
+}
+
+/// Reconstruct a raw JSON object string from an OBKV payload and field-ID dictionary.
+#[total]
+pub fn obkv_to_raw_json(obkv_raw: &[u8], id_to_name: &[String]) -> String {
+    let entries = obkv::obkv_decode(obkv_raw);
+    let mut out = String::with_capacity(obkv_raw.len() + 32);
+    out.push('{');
+    let mut emitted = 0usize;
+    for e in entries {
+        let idx = e.fid as usize;
+        if idx >= id_to_name.len() {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str(&docjson::json_escape(&id_to_name[idx]));
+        out.push(':');
+        out.push_str(&String::from_utf8_lossy(&e.val));
+        emitted += 1;
+    }
+    out.push('}');
+    out
+}
+
+pub fn read_file_to_vec(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}

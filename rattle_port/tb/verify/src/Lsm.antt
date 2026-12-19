@@ -1,0 +1,296 @@
+-- Machine-checked AnTT specification & proofs for TigerBeetle 0.18.1 LSM Sorted-Run Compaction.
+--
+-- Proves (with zero holes and zero custom axioms):
+--   1. `merge_preserves_sorted` : merging two strictly sorted LSM runs yields a strictly sorted run
+--   2. `merge_newest_wins`      : lookup in `merge_runs newer older` returns `newer`'s value (including
+--                                 tombstones) if present, else `older`'s value
+--   3. `merge_key_membership`   : key `k` appears in `merge_runs newer older` iff it appears in `newer` or `older`
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- LSM value: either a live value or a tombstone deletion marker
+pub data LsmValue : Type 0 where
+  lsm_val : ℕ → LsmValue
+  lsm_tombstone : LsmValue
+
+pub record LsmEntry : Type 0 where
+  pub key : ℕ
+  pub val : LsmValue
+
+abbrev pub Run : Type 0
+Run = List LsmEntry
+
+-- Strictly sorted predicate via lower-bound recursion:
+-- `AllAbove k r` means every entry in `r` has key strictly greater than `k`.
+abbrev pub AllAbove : ℕ → Run → Type 0
+AllAbove _ [] = Unit
+AllAbove k (e ∷ rest) = (k < e.key) × AllAbove k rest
+
+abbrev pub StrictlySorted : Run → Type 0
+StrictlySorted [] = Unit
+StrictlySorted (e ∷ rest) = AllAbove e.key rest × StrictlySorted rest
+
+-- Key lookup & membership in a run
+abbrev pub lookup_run : ℕ → Run → Option LsmValue
+lookup_run _ [] = none
+lookup_run k (e ∷ rest) = cond (eqb e.key k) (some e.val) (lookup_run k rest)
+
+abbrev pub has_key : ℕ → Run → Bool
+has_key _ [] = false
+has_key k (e ∷ rest) = eqb e.key k || has_key k rest
+
+-- Prefer left option (newest run wins over older run, including tombstones!)
+abbrev pub first_some : Option LsmValue → Option LsmValue → Option LsmValue
+first_some (some v) _ = some v
+first_some none r = r
+
+-- Structural 2-way sorted-run merge with newest-wins deduplication.
+-- Nested recursion: outer on `newer`, inner helper takes `merge_tail : Run → Run`.
+abbrev pub merge_cons : LsmEntry → Run → (Run → Run) → Run → Run
+merge_cons x xs _ [] = x ∷ xs
+merge_cons x xs merge_tail (y ∷ ys) =
+    cond (ltb x.key y.key)
+      (x ∷ merge_tail (y ∷ ys))
+      (cond (eqb x.key y.key)
+        (x ∷ merge_tail ys)
+        (y ∷ merge_cons x xs merge_tail ys))
+
+abbrev pub merge_runs : Run → Run → Run
+merge_runs [] older = older
+merge_runs (x ∷ xs) older = merge_cons x xs (merge_runs xs) older
+
+-- ============================================================================
+-- Helper Lemmas for Strict Sorting
+-- ============================================================================
+
+pub all_above_weaken : (k1 k2 : ℕ) (r : Run) → k1 < k2 → AllAbove k2 r → AllAbove k1 r
+all_above_weaken k1 k2 [] hlt hab = tt
+all_above_weaken k1 k2 (e ∷ rest) hlt hab =
+    (omega (hlt, hab.0), all_above_weaken k1 k2 rest hlt hab.1)
+
+pub all_above_merge : (k : ℕ) (newer older : Run)
+    → AllAbove k newer → AllAbove k older → AllAbove k (merge_runs newer older)
+all_above_merge k [] older hn ho = ho
+all_above_merge k (x ∷ xs) older hn ho =
+    go (λ zs hzs. all_above_merge k xs zs hn.1 hzs) older ho
+  where
+    go : ((zs : Run) → AllAbove k zs → AllAbove k (merge_runs xs zs))
+        → (ys : Run) → AllAbove k ys → AllAbove k (merge_runs (x ∷ xs) ys)
+    go _ [] _ = hn
+    go ih_xs (y ∷ ys) hoy = go_lt (go ih_xs ys hoy.1) (ltb x.key y.key) refl
+      where
+        go_lt : AllAbove k (merge_runs (x ∷ xs) ys)
+            → (bl : Bool) → ltb x.key y.key ≡ bl → AllAbove k (merge_runs (x ∷ xs) (y ∷ ys))
+        go_lt _ true hbl = rw hbl (hn.0, ih_xs (y ∷ ys) hoy)
+        go_lt ih_ys false hbl = go_eq (eqb x.key y.key) refl
+          where
+            go_eq : (be : Bool) → eqb x.key y.key ≡ be → AllAbove k (merge_runs (x ∷ xs) (y ∷ ys))
+            go_eq true hbe = rw (hbl, hbe) (hn.0, ih_xs ys hoy.1)
+            go_eq false hbe = rw (hbl, hbe) (hoy.0, ih_ys)
+
+-- ============================================================================
+-- Theorem 1: Merge Preserves Strict Sortedness
+-- ============================================================================
+
+pub merge_preserves_sorted : (newer older : Run)
+    → StrictlySorted newer → StrictlySorted older
+    → StrictlySorted (merge_runs newer older)
+merge_preserves_sorted [] older _ so = so
+merge_preserves_sorted (x ∷ xs) older sn so =
+    go (λ zs szs. merge_preserves_sorted xs zs sn.1 szs) older so
+  where
+    go : ((zs : Run) → StrictlySorted zs → StrictlySorted (merge_runs xs zs))
+        → (ys : Run) → StrictlySorted ys → StrictlySorted (merge_runs (x ∷ xs) ys)
+    go _ [] _ = sn
+    go ih_xs (y ∷ ys) soy = go_lt (go ih_xs ys soy.1) (ltb x.key y.key) refl
+      where
+        go_lt : StrictlySorted (merge_runs (x ∷ xs) ys)
+            → (bl : Bool) → ltb x.key y.key ≡ bl → StrictlySorted (merge_runs (x ∷ xs) (y ∷ ys))
+        go_lt _ true hbl =
+            let hxy : x.key < y.key = grind (hbl) in
+            let hy_above : AllAbove x.key (y ∷ ys) = (hxy, all_above_weaken x.key y.key ys hxy soy.0) in
+            let hab = all_above_merge x.key xs (y ∷ ys) sn.0 hy_above in
+            let hsort = ih_xs (y ∷ ys) soy in
+            rw hbl (hab, hsort)
+        go_lt ih_ys false hbl = go_eq (eqb x.key y.key) refl
+          where
+            go_eq : (be : Bool) → eqb x.key y.key ≡ be → StrictlySorted (merge_runs (x ∷ xs) (y ∷ ys))
+            go_eq true hbe =
+                let hxy : x.key ≡ y.key = grind (hbe) in
+                let hys_above : AllAbove x.key ys = rw hxy soy.0 in
+                let hab = all_above_merge x.key xs ys sn.0 hys_above in
+                let hsort = ih_xs ys soy.1 in
+                rw (hbl, hbe) (hab, hsort)
+            go_eq false hbe =
+                let hyx : y.key < x.key = grind (hbl, hbe) in
+                let hx_above : AllAbove y.key (x ∷ xs) = (hyx, all_above_weaken y.key x.key xs hyx sn.0) in
+                let hab = all_above_merge y.key (x ∷ xs) ys hx_above soy.0 in
+                rw (hbl, hbe) (hab, ih_ys)
+
+-- ============================================================================
+-- Helper Lemmas for Lookup & Key Membership
+-- ============================================================================
+
+pub lookup_all_above_none : (k b : ℕ) (r : Run) → k ≤ b → AllAbove b r → lookup_run k r ≡ none
+lookup_all_above_none k b [] hle hab = refl
+lookup_all_above_none k b (e ∷ rest) hle hab =
+    let hneq : eqb e.key k ≡ false = grind (hle, hab.0) in
+    let ih = lookup_all_above_none k b rest hle hab.1 in
+    rw hneq ih
+
+pub has_key_iff_lookup_some : (k : ℕ) (r : Run)
+    → (has_key k r ≡ true) ↔ ((v : LsmValue) × (lookup_run k r ≡ some v))
+has_key_iff_lookup_some k [] = (λ h. absurd (grind (h)), λ p. absurd (grind (p.1)))
+has_key_iff_lookup_some k (e ∷ rest) = go (has_key_iff_lookup_some k rest) (eqb e.key k) refl
+  where
+    go : ((has_key k rest ≡ true) ↔ ((v : LsmValue) × (lookup_run k rest ≡ some v)))
+        → (b : Bool) → eqb e.key k ≡ b
+        → (has_key k (e ∷ rest) ≡ true) ↔ ((v : LsmValue) × (lookup_run k (e ∷ rest) ≡ some v))
+    go _ true hb = (λ _. (e.val, rw hb refl), λ _. rw hb refl)
+    go ih false hb =
+        (λ h. rw hb (ih.0 (rw hb at h)), λ p. rw hb (ih.1 (p.0, rw hb at p.1)))
+
+-- ============================================================================
+-- Theorem 2: Exact Newest-Wins Lookup Semantics (Including Tombstones!)
+-- ============================================================================
+
+pub first_some_none_right : (o : Option LsmValue) → o ≡ first_some o none
+first_some_none_right none = refl
+first_some_none_right (some _) = refl
+
+pub merge_newest_wins : (k : ℕ) (newer older : Run)
+    → StrictlySorted newer → StrictlySorted older
+    → lookup_run k (merge_runs newer older) ≡ first_some (lookup_run k newer) (lookup_run k older)
+merge_newest_wins k [] older _ _ = refl
+merge_newest_wins k (x ∷ xs) older sn so =
+    go (λ zs szs. merge_newest_wins k xs zs sn.1 szs) older so
+  where
+    go : ((zs : Run) → StrictlySorted zs → lookup_run k (merge_runs xs zs) ≡ first_some (lookup_run k xs) (lookup_run k zs))
+        → (ys : Run) → StrictlySorted ys
+        → lookup_run k (merge_runs (x ∷ xs) ys) ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k ys)
+    go _ [] _ = first_some_none_right (lookup_run k (x ∷ xs))
+    go ih_xs (y ∷ ys) soy = go_lt (go ih_xs ys soy.1) (ltb x.key y.key) refl
+      where
+        go_lt : lookup_run k (merge_runs (x ∷ xs) ys) ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k ys)
+            → (bl : Bool) → ltb x.key y.key ≡ bl
+            → lookup_run k (merge_runs (x ∷ xs) (y ∷ ys))
+              ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k (y ∷ ys))
+        go_lt _ true hbl = rw hbl (go_xk (ih_xs (y ∷ ys) soy) (eqb x.key k) refl)
+          where
+            go_xk : lookup_run k (merge_runs xs (y ∷ ys)) ≡ first_some (lookup_run k xs) (lookup_run k (y ∷ ys))
+                → (bx : Bool) → eqb x.key k ≡ bx
+                → lookup_run k (x ∷ merge_runs xs (y ∷ ys))
+                  ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k (y ∷ ys))
+            go_xk _ true hbx = rw hbx refl
+            go_xk ih false hbx = rw hbx ih
+        go_lt ih_ys false hbl = go_eq (eqb x.key y.key) refl
+          where
+            go_eq : (be : Bool) → eqb x.key y.key ≡ be
+                → lookup_run k (merge_runs (x ∷ xs) (y ∷ ys))
+                  ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k (y ∷ ys))
+            go_eq true hbe =
+                let hxy : x.key ≡ y.key = grind (hbe) in
+                rw (hbl, hbe) (go_xk hxy (ih_xs ys soy.1) (eqb x.key k) refl)
+              where
+                go_xk : x.key ≡ y.key
+                    → lookup_run k (merge_runs xs ys) ≡ first_some (lookup_run k xs) (lookup_run k ys)
+                    → (bx : Bool) → eqb x.key k ≡ bx
+                    → lookup_run k (x ∷ merge_runs xs ys)
+                      ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k (y ∷ ys))
+                go_xk _ _ true hbx = rw hbx refl
+                go_xk hxy ih false hbx =
+                    let hby : eqb y.key k ≡ false = rw (sym hxy) hbx in
+                    rw (hbx, hby) ih
+            go_eq false hbe =
+                let hyx : y.key < x.key = grind (hbl, hbe) in
+                rw (hbl, hbe) (go_yk hyx ih_ys (eqb y.key k) refl)
+              where
+                go_yk : y.key < x.key
+                    → lookup_run k (merge_runs (x ∷ xs) ys) ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k ys)
+                    → (by : Bool) → eqb y.key k ≡ by
+                    → lookup_run k (y ∷ merge_runs (x ∷ xs) ys)
+                      ≡ first_some (lookup_run k (x ∷ xs)) (lookup_run k (y ∷ ys))
+                go_yk hyx _ true hby =
+                    let hky : k ≡ y.key = grind (hby) in
+                    let hxn : eqb x.key k ≡ false = grind (hyx, hky) in
+                    let hxs : lookup_run k xs ≡ none =
+                        lookup_all_above_none k x.key xs (omega (hyx, hky)) sn.0 in
+                    rw (hby, hxn, hxs) refl
+                go_yk _ ih false hby = rw hby ih
+
+-- ============================================================================
+-- Theorem 3: Key Membership Equivalence
+-- ============================================================================
+
+pub merge_key_membership : (k : ℕ) (newer older : Run)
+    → StrictlySorted newer → StrictlySorted older
+    → (has_key k (merge_runs newer older) ≡ true)
+      ↔ ((has_key k newer || has_key k older) ≡ true)
+merge_key_membership k newer older sn so =
+    let hnw = merge_newest_wins k newer older sn so in
+    let hm = has_key_iff_lookup_some k (merge_runs newer older) in
+    let hn = has_key_iff_lookup_some k newer in
+    let ho = has_key_iff_lookup_some k older in
+    (fwd hnw hm hn ho, bwd hnw hm hn ho)
+  where
+    fwd : lookup_run k (merge_runs newer older) ≡ first_some (lookup_run k newer) (lookup_run k older)
+        → ((has_key k (merge_runs newer older) ≡ true) ↔ ((v : LsmValue) × (lookup_run k (merge_runs newer older) ≡ some v)))
+        → ((has_key k newer ≡ true) ↔ ((v : LsmValue) × (lookup_run k newer ≡ some v)))
+        → ((has_key k older ≡ true) ↔ ((v : LsmValue) × (lookup_run k older ≡ some v)))
+        → has_key k (merge_runs newer older) ≡ true
+        → (has_key k newer || has_key k older) ≡ true
+    fwd hnw hm hn ho h = go (lookup_run k newer) refl
+      where
+        go : (on : Option LsmValue) → lookup_run k newer ≡ on
+            → (has_key k newer || has_key k older) ≡ true
+        go (some v) en =
+            let h1 : has_key k newer ≡ true = hn.1 (v, en) in
+            grind (h1)
+        go none en =
+            let p = hm.0 h in
+            let eo : lookup_run k older ≡ some p.0 = rw (hnw, en) at p.1 in
+            let h2 : has_key k older ≡ true = ho.1 (p.0, eo) in
+            grind (h2)
+
+    bwd : lookup_run k (merge_runs newer older) ≡ first_some (lookup_run k newer) (lookup_run k older)
+        → ((has_key k (merge_runs newer older) ≡ true) ↔ ((v : LsmValue) × (lookup_run k (merge_runs newer older) ≡ some v)))
+        → ((has_key k newer ≡ true) ↔ ((v : LsmValue) × (lookup_run k newer ≡ some v)))
+        → ((has_key k older ≡ true) ↔ ((v : LsmValue) × (lookup_run k older ≡ some v)))
+        → (has_key k newer || has_key k older) ≡ true
+        → has_key k (merge_runs newer older) ≡ true
+    bwd hnw hm hn ho h = go (has_key k newer) refl
+      where
+        go : (bn : Bool) → has_key k newer ≡ bn → has_key k (merge_runs newer older) ≡ true
+        go true hbn =
+            let p = hn.0 hbn in
+            let em : lookup_run k (merge_runs newer older) ≡ some p.0 = hnw ∙ rw p.1 refl in
+            hm.1 (p.0, em)
+        go false hbn =
+            let hbo : has_key k older ≡ true = grind (hbn, h) in
+            let po = ho.0 hbo in
+            go_n po (lookup_run k newer) refl
+          where
+            go_n : (v : LsmValue) × (lookup_run k older ≡ some v)
+                → (on : Option LsmValue) → lookup_run k newer ≡ on
+                → has_key k (merge_runs newer older) ≡ true
+            go_n _ (some vn) en =
+                let em : lookup_run k (merge_runs newer older) ≡ some vn = hnw ∙ rw en refl in
+                hm.1 (vn, em)
+            go_n po none en =
+                let em : lookup_run k (merge_runs newer older) ≡ some po.0 = hnw ∙ rw (en, po.1) refl in
+                hm.1 (po.0, em)
+
+-- Tombstone shadowing: if `newer` carries a tombstone at `k`, merging with any older run
+-- preserves the tombstone (preventing deleted keys in older tiers from resurrecting).
+pub merge_tombstone_shadows_older : (k : ℕ) (newer older : Run)
+    → StrictlySorted newer → StrictlySorted older
+    → lookup_run k newer ≡ some lsm_tombstone
+    → lookup_run k (merge_runs newer older) ≡ some lsm_tombstone
+merge_tombstone_shadows_older k newer older sn so htomb =
+    merge_newest_wins k newer older sn so ∙ rw htomb refl

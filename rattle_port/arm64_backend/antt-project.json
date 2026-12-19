@@ -1,0 +1,8 @@
+{
+  "name": "arm64_backend",
+  "mounts": {
+    "std": "../../build/rattle-src/antt/lib",
+    "native": "../../build/rattle-src/antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

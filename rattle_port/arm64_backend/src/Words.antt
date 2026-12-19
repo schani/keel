@@ -1,0 +1,435 @@
+-- Architecture-independent 64-bit word-level IR and denotational semantics,
+-- modeled on Rattle's bootstrap `Words.antt`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64_backend.Isa use
+    LT, Mem, MemAgreeBelow, W64_MOD, cmp_flags, eval_cond, load_bytes, load_bytes_agree,
+    load_bytes_lt, mask64, store_bytes, store_bytes_agree_outside
+from native.Bits use bit_and-le_left, bit_not, bit_not-lt-two-pow, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, ltb
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true
+from std.Logic use inr
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Word IR syntax
+
+pub data Width : Type 0 where
+  W8 W64 : Width
+
+abbrev pub width_bytes : Width → ℕ
+width_bytes W8 = 1
+width_bytes W64 = 8
+
+pub data Unary : Type 0 where
+  zero_extend_8 : Unary
+  bit_not_64 : Unary
+  neg_64 : Unary
+
+pub data Binary : Type 0 where
+  add subtract multiply divide remainder : Binary
+  and or xor shift_left shift_right : Binary
+  is_equal is_below is_less : Binary
+
+pub data Word : Type 0 where
+  number : ℕ → Word
+  below above : (offset : ℕ) → Word
+  load : Width → (address : Word) → Word
+  unary : Unary → Word → Word
+  binary : Binary → Word → Word → Word
+  choose : (test if_nonzero if_zero : Word) → Word
+
+pub data Command : Type 0 where
+  skip : Command
+  then : Command → Command → Command
+  branch : (test : Word) (if_nonzero if_zero : Command) → Command
+  store : Width → (to value : Word) → Command
+  copy : (size : ℕ) (to from : Word) → Command
+
+infixr 20 ◌⨾◌
+pattern abbrev pub ◌⨾◌ : Command → Command → Command
+first ⨾ rest = then first rest
+
+-- ---- Frame & Denotational semantics
+
+pub record Frame : Type 0 where
+  pub fp : ℕ
+  pub fp_bound : fp < W64_MOD
+
+abbrev pub eval_unary : Unary → ℕ → ℕ
+eval_unary zero_extend_8 x = mask64 x % 256
+eval_unary bit_not_64 x = bit_not 64 (mask64 x)
+eval_unary neg_64 x = (W64_MOD - mask64 x) % W64_MOD
+
+abbrev pub eval_binary : Binary → ℕ → ℕ → ℕ
+eval_binary add a b = mask64 (mask64 a + mask64 b)
+eval_binary subtract a b = mask64 (mask64 a + W64_MOD - mask64 b)
+eval_binary multiply a b = mask64 (mask64 a * mask64 b)
+eval_binary divide a b = mask64 a / mask64 b
+eval_binary remainder a b = mask64 a % mask64 b
+eval_binary and a b = bit_and (mask64 a) (mask64 b)
+eval_binary or a b = bit_or (mask64 a) (mask64 b)
+eval_binary xor a b = bit_xor (mask64 a) (mask64 b)
+eval_binary shift_left a b = mask64 (mask64 a * 2 ^ (mask64 b % 64))
+eval_binary shift_right a b = mask64 a / 2 ^ (mask64 b % 64)
+eval_binary is_equal a b = cond (eqb (mask64 a) (mask64 b)) 1 0
+eval_binary is_below a b = cond (ltb (mask64 a) (mask64 b)) 1 0
+eval_binary is_less a b = cond (eval_cond LT (cmp_flags (mask64 a) (mask64 b))) 1 0
+
+abbrev pub eval_word : Frame → Mem → Word → ℕ
+eval_word _ _ (number n) = mask64 n
+eval_word frame _ (below offset) = mask64 (frame.fp + W64_MOD - mask64 offset)
+eval_word frame _ (above offset) = mask64 (frame.fp + mask64 offset)
+eval_word frame mem (load w addr) = load_bytes (width_bytes w) mem (eval_word frame mem addr)
+eval_word frame mem (unary op a) = eval_unary op (eval_word frame mem a)
+eval_word frame mem (binary op a b) =
+    eval_binary op (eval_word frame mem a) (eval_word frame mem b)
+eval_word frame mem (choose test if_nz if_z) =
+    cond (eqb (eval_word frame mem test) 0)
+      (eval_word frame mem if_z)
+      (eval_word frame mem if_nz)
+
+abbrev pub copy_bytes : (size : ℕ) → Mem → (dst src : ℕ) → Mem
+copy_bytes zero mem _ _ = mem
+copy_bytes (suc n) mem dst src =
+    let m1 = store_bytes 1 mem dst (load_bytes 1 mem src) in
+    copy_bytes n m1 (mask64 (dst + 1)) (mask64 (src + 1))
+
+abbrev pub eval_cmd : Frame → Mem → Command → Mem
+eval_cmd _ mem skip = mem
+eval_cmd frame mem (then c1 c2) = eval_cmd frame (eval_cmd frame mem c1) c2
+eval_cmd frame mem (branch test c_nz c_z) =
+    cond (eqb (eval_word frame mem test) 0)
+      (eval_cmd frame mem c_z)
+      (eval_cmd frame mem c_nz)
+eval_cmd frame mem (store w to val) =
+    store_bytes (width_bytes w) mem (eval_word frame mem to) (eval_word frame mem val)
+eval_cmd frame mem (copy size to from) =
+    copy_bytes size mem (eval_word frame mem to) (eval_word frame mem from)
+
+-- ---- 64-bit word range invariants
+
+pub eval_unary_lt : (op : Unary) (x : ℕ) → eval_unary op x < W64_MOD
+eval_unary_lt zero_extend_8 x = omega
+eval_unary_lt bit_not_64 x = bit_not-lt-two-pow 64 (mask64 x)
+eval_unary_lt neg_64 x = omega
+
+pub eval_binary_lt : (op : Binary) (a b : ℕ) → eval_binary op a b < W64_MOD
+eval_binary_lt add a b = omega
+eval_binary_lt subtract a b = omega
+eval_binary_lt multiply a b = omega
+eval_binary_lt divide a b = omega
+eval_binary_lt remainder a b = go (mask64 b)
+  where
+    go : (d : ℕ) → mask64 a % d < W64_MOD
+    go zero = omega
+    go (suc k) =
+        let pos : 0 < suc k = omega in
+        omega (mod-lt (mask64 a) pos)
+eval_binary_lt and a b = omega (bit_and-le_left (mask64 a) (mask64 b))
+eval_binary_lt or a b = bit_or-lt-two-pow 64 (mask64 a) (mask64 b) omega omega
+eval_binary_lt xor a b = bit_xor-lt-two-pow 64 (mask64 a) (mask64 b) omega omega
+eval_binary_lt shift_left a b = omega
+eval_binary_lt shift_right a b = omega
+eval_binary_lt is_equal a b = grind_qf
+eval_binary_lt is_below a b = grind_qf
+eval_binary_lt is_less a b = grind_qf
+
+pub eval_word_lt : (frame : Frame) (mem : Mem) (w : Word) → eval_word frame mem w < W64_MOD
+eval_word_lt _ _ (number n) = omega
+eval_word_lt _ _ (below offset) = omega
+eval_word_lt _ _ (above offset) = omega
+eval_word_lt frame mem (load W8 addr) = omega (load_bytes_lt 1 mem (eval_word frame mem addr))
+eval_word_lt frame mem (load W64 addr) = load_bytes_lt 8 mem (eval_word frame mem addr)
+eval_word_lt frame mem (unary op a) = eval_unary_lt op (eval_word frame mem a)
+eval_word_lt frame mem (binary op a b) =
+    eval_binary_lt op (eval_word frame mem a) (eval_word frame mem b)
+eval_word_lt frame mem (choose test a b) =
+    go (eqb (eval_word frame mem test) 0) (eval_word_lt frame mem b) (eval_word_lt frame mem a)
+  where
+    go : (t : Bool)
+        → eval_word frame mem b < W64_MOD
+        → eval_word frame mem a < W64_MOD
+        → cond t (eval_word frame mem b) (eval_word frame mem a) < W64_MOD
+    go true hb _ = hb
+    go false _ ha = ha
+
+-- ---- Spill-slot depth requirements
+
+abbrev pub max_depth_word : Word → ℕ
+max_depth_word (number _) = 0
+max_depth_word (below _) = 0
+max_depth_word (above _) = 0
+max_depth_word (load _ addr) = max_depth_word addr
+max_depth_word (unary _ a) = max_depth_word a
+max_depth_word (binary _ a b) = max (max_depth_word b) (1 + max_depth_word a)
+max_depth_word (choose test a b) =
+    max (max_depth_word test) (max (max_depth_word a) (max_depth_word b))
+
+abbrev pub max_depth_cmd : Command → ℕ
+max_depth_cmd skip = 0
+max_depth_cmd (then c1 c2) = max (max_depth_cmd c1) (max_depth_cmd c2)
+max_depth_cmd (branch test c1 c2) =
+    max (max_depth_word test) (max (max_depth_cmd c1) (max_depth_cmd c2))
+max_depth_cmd (store _ to val) = max (max_depth_word val) (1 + max_depth_word to)
+max_depth_cmd (copy _ to from) = max (max_depth_word from) (1 + max_depth_word to)
+
+-- ---- Memory safety below spill boundary `sp`
+
+abbrev pub SafeWord : Frame → (sp : ℕ) → Mem → Word → Type 0
+SafeWord _ _ _ (number _) = 0 ≤ 0
+SafeWord _ _ _ (below _) = 0 ≤ 0
+SafeWord _ _ _ (above _) = 0 ≤ 0
+SafeWord frame sp mem (load w addr) =
+    SafeWord frame sp mem addr × (eval_word frame mem addr + width_bytes w ≤ sp)
+SafeWord frame sp mem (unary _ a) = SafeWord frame sp mem a
+SafeWord frame sp mem (binary _ a b) = SafeWord frame sp mem a × SafeWord frame sp mem b
+SafeWord frame sp mem (choose test if_nz if_z) =
+    SafeWord frame sp mem test
+    × (cond (eqb (eval_word frame mem test) 0)
+        (SafeWord frame sp mem if_z)
+        (SafeWord frame sp mem if_nz))
+
+abbrev pub SafeCmd : Frame → (sp : ℕ) → Mem → Command → Type 0
+SafeCmd _ _ _ skip = 0 ≤ 0
+SafeCmd frame sp mem (then c1 c2) =
+    SafeCmd frame sp mem c1 × SafeCmd frame sp (eval_cmd frame mem c1) c2
+SafeCmd frame sp mem (branch test c_nz c_z) =
+    SafeWord frame sp mem test
+    × (cond (eqb (eval_word frame mem test) 0)
+        (SafeCmd frame sp mem c_z)
+        (SafeCmd frame sp mem c_nz))
+SafeCmd frame sp mem (store w to val) =
+    SafeWord frame sp mem val
+    × SafeWord frame sp mem to
+    × (eval_word frame mem to + width_bytes w ≤ sp)
+SafeCmd frame sp mem (copy size to from) =
+    SafeWord frame sp mem from
+    × SafeWord frame sp mem to
+    × (eval_word frame mem to + size ≤ sp)
+    × (eval_word frame mem from + size ≤ sp)
+
+-- ---- Memory agreement preservation lemmas
+
+pub eval_word_mem_agree : (frame : Frame) (sp : ℕ) (m1 m2 : Mem) (w : Word)
+    → SafeWord frame sp m1 w
+    → MemAgreeBelow sp m1 m2
+    → eval_word frame m1 w ≡ eval_word frame m2 w
+eval_word_mem_agree _ _ _ _ (number _) _ _ = refl
+eval_word_mem_agree _ _ _ _ (below _) _ _ = refl
+eval_word_mem_agree _ _ _ _ (above _) _ _ = refl
+eval_word_mem_agree frame sp m1 m2 (load w addr) hsafe hmem =
+    let addr_eq = eval_word_mem_agree frame sp m1 m2 addr hsafe.0 hmem in
+    let hbound = hsafe.1 in
+    let load_eq = load_bytes_agree (width_bytes w) m1 m2 (eval_word frame m1 addr)
+      (λ a p q. hmem a omega) in
+    load_eq ∙ ap (load_bytes (width_bytes w) m2) addr_eq
+eval_word_mem_agree frame sp m1 m2 (unary op a) hsafe hmem =
+    ap (eval_unary op) (eval_word_mem_agree frame sp m1 m2 a hsafe hmem)
+eval_word_mem_agree frame sp m1 m2 (binary op a b) hsafe hmem =
+    ap₂ (eval_binary op)
+      (eval_word_mem_agree frame sp m1 m2 a hsafe.0 hmem)
+      (eval_word_mem_agree frame sp m1 m2 b hsafe.1 hmem)
+eval_word_mem_agree frame sp m1 m2 (choose test a b) hsafe hmem =
+    let test_eq = eval_word_mem_agree frame sp m1 m2 test hsafe.0 hmem in
+    let cond_eq : eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0 =
+      ap (λ x. eqb x 0) test_eq in
+    go (eqb (eval_word frame m1 test) 0) refl cond_eq hsafe.1
+      (λ hb. eval_word_mem_agree frame sp m1 m2 b hb hmem)
+      (λ ha. eval_word_mem_agree frame sp m1 m2 a ha hmem)
+  where
+    go : (t : Bool)
+        → eqb (eval_word frame m1 test) 0 ≡ t
+        → eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0
+        → cond t (SafeWord frame sp m1 b) (SafeWord frame sp m1 a)
+        → (SafeWord frame sp m1 b → eval_word frame m1 b ≡ eval_word frame m2 b)
+        → (SafeWord frame sp m1 a → eval_word frame m1 a ≡ eval_word frame m2 a)
+        → cond (eqb (eval_word frame m1 test) 0) (eval_word frame m1 b) (eval_word frame m1 a)
+          ≡ cond (eqb (eval_word frame m2 test) 0) (eval_word frame m2 b) (eval_word frame m2 a)
+    go true e1 e2 hb ihb _ =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ true = sym e2 ∙ e1 in
+        rw (e1, e3) (ihb hb)
+    go false e1 e2 ha _ iha =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ false = sym e2 ∙ e1 in
+        rw (e1, e3) (iha ha)
+
+pub safe_word_mem_agree : (frame : Frame) (sp : ℕ) (m1 m2 : Mem) (w : Word)
+    → SafeWord frame sp m1 w
+    → MemAgreeBelow sp m1 m2
+    → SafeWord frame sp m2 w
+safe_word_mem_agree _ _ _ _ (number _) _ _ = omega
+safe_word_mem_agree _ _ _ _ (below _) _ _ = omega
+safe_word_mem_agree _ _ _ _ (above _) _ _ = omega
+safe_word_mem_agree frame sp m1 m2 (load w addr) hsafe hmem =
+    let addr_eq = eval_word_mem_agree frame sp m1 m2 addr hsafe.0 hmem in
+    (safe_word_mem_agree frame sp m1 m2 addr hsafe.0 hmem, rw (← addr_eq) hsafe.1)
+safe_word_mem_agree frame sp m1 m2 (unary _ a) hsafe hmem =
+    safe_word_mem_agree frame sp m1 m2 a hsafe hmem
+safe_word_mem_agree frame sp m1 m2 (binary _ a b) hsafe hmem =
+    (safe_word_mem_agree frame sp m1 m2 a hsafe.0 hmem,
+     safe_word_mem_agree frame sp m1 m2 b hsafe.1 hmem)
+safe_word_mem_agree frame sp m1 m2 (choose test a b) hsafe hmem =
+    let test_eq = eval_word_mem_agree frame sp m1 m2 test hsafe.0 hmem in
+    let cond_eq : eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0 =
+      ap (λ x. eqb x 0) test_eq in
+    (safe_word_mem_agree frame sp m1 m2 test hsafe.0 hmem,
+     go (eqb (eval_word frame m1 test) 0) refl cond_eq hsafe.1
+       (λ hb. safe_word_mem_agree frame sp m1 m2 b hb hmem)
+       (λ ha. safe_word_mem_agree frame sp m1 m2 a ha hmem))
+  where
+    go : (t : Bool)
+        → eqb (eval_word frame m1 test) 0 ≡ t
+        → eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0
+        → cond t (SafeWord frame sp m1 b) (SafeWord frame sp m1 a)
+        → (SafeWord frame sp m1 b → SafeWord frame sp m2 b)
+        → (SafeWord frame sp m1 a → SafeWord frame sp m2 a)
+        → cond (eqb (eval_word frame m2 test) 0) (SafeWord frame sp m2 b) (SafeWord frame sp m2 a)
+    go true e1 e2 hb ihb _ =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ true = sym e2 ∙ e1 in
+        rw e3 (ihb hb)
+    go false e1 e2 ha _ iha =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ false = sym e2 ∙ e1 in
+        rw e3 (iha ha)
+
+pub store_bytes_mem_agree : (n sp : ℕ) (m1 m2 : Mem) (addr val : ℕ)
+    → MemAgreeBelow sp m1 m2
+    → MemAgreeBelow sp (store_bytes n m1 addr val) (store_bytes n m2 addr val)
+store_bytes_mem_agree zero sp m1 m2 addr val hmem = hmem
+store_bytes_mem_agree (suc n) sp m1 m2 addr val hmem =
+    store_bytes_mem_agree n sp
+      (λ a. cond (eqb a addr) (val % 256 % 256) (m1 a))
+      (λ a. cond (eqb a addr) (val % 256 % 256) (m2 a))
+      (addr + 1) (val / 256)
+      (λ a hlt. go (eqb a addr) (hmem a hlt))
+  where
+    go : (t : Bool) → {x y z : ℕ} → x ≡ y → cond t z x ≡ cond t z y
+    go true _ = refl
+    go false e = e
+
+pub copy_bytes_mem_agree : (size sp : ℕ) (m1 m2 : Mem) (dst src : ℕ)
+    → sp < W64_MOD
+    → dst + size ≤ sp
+    → src + size ≤ sp
+    → MemAgreeBelow sp m1 m2
+    → MemAgreeBelow sp (copy_bytes size m1 dst src) (copy_bytes size m2 dst src)
+copy_bytes_mem_agree zero sp m1 m2 dst src _ _ _ hmem = hmem
+copy_bytes_mem_agree (suc n) sp m1 m2 dst src hsp hdst hsrc hmem =
+    let byte_eq : load_bytes 1 m1 src ≡ load_bytes 1 m2 src =
+      load_bytes_agree 1 m1 m2 src (λ a p q. hmem a omega) in
+    let step_agree : MemAgreeBelow sp
+        (store_bytes 1 m1 dst (load_bytes 1 m1 src))
+        (store_bytes 1 m2 dst (load_bytes 1 m2 src)) =
+      λ a hlt.
+        store_bytes_mem_agree 1 sp m1 m2 dst (load_bytes 1 m1 src) hmem a hlt
+        ∙ ap (λ v. store_bytes 1 m2 dst v a) byte_eq in
+    let d1 : mask64 (dst + 1) ≡ dst + 1 = omega in
+    let s1 : mask64 (src + 1) ≡ src + 1 = omega in
+    copy_bytes_mem_agree n sp
+      (store_bytes 1 m1 dst (load_bytes 1 m1 src))
+      (store_bytes 1 m2 dst (load_bytes 1 m2 src))
+      (mask64 (dst + 1)) (mask64 (src + 1))
+      hsp omega omega step_agree
+
+pub copy_bytes_agree_above : (size sp : ℕ) (m : Mem) (dst src a : ℕ)
+    → sp < W64_MOD
+    → dst + size ≤ sp
+    → sp ≤ a
+    → copy_bytes size m dst src a ≡ m a
+copy_bytes_agree_above zero sp m dst src a _ _ _ = refl
+copy_bytes_agree_above (suc n) sp m dst src a hsp hdst ha =
+    let m1 = store_bytes 1 m dst (load_bytes 1 m src) in
+    let d1 : mask64 (dst + 1) ≡ dst + 1 = omega in
+    let ih = copy_bytes_agree_above n sp m1 (mask64 (dst + 1)) (mask64 (src + 1)) a hsp omega ha in
+    let st = store_bytes_agree_outside 1 m dst (load_bytes 1 m src) a (inr omega) in
+    ih ∙ st
+
+pub eval_cmd_mem_agree : (frame : Frame) (sp : ℕ) (m1 m2 : Mem) (c : Command)
+    → sp < W64_MOD
+    → SafeCmd frame sp m1 c
+    → MemAgreeBelow sp m1 m2
+    → MemAgreeBelow sp (eval_cmd frame m1 c) (eval_cmd frame m2 c)
+eval_cmd_mem_agree _ _ _ _ skip _ _ hmem = hmem
+eval_cmd_mem_agree frame sp m1 m2 (then c1 c2) hsp hsafe hmem =
+    let m1_eq = eval_cmd_mem_agree frame sp m1 m2 c1 hsp hsafe.0 hmem in
+    eval_cmd_mem_agree frame sp (eval_cmd frame m1 c1) (eval_cmd frame m2 c1) c2 hsp hsafe.1 m1_eq
+eval_cmd_mem_agree frame sp m1 m2 (branch test c1 c2) hsp hsafe hmem =
+    let test_eq = eval_word_mem_agree frame sp m1 m2 test hsafe.0 hmem in
+    let cond_eq : eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0 =
+      ap (λ x. eqb x 0) test_eq in
+    go (eqb (eval_word frame m1 test) 0) refl cond_eq hsafe.1
+      (λ h2. eval_cmd_mem_agree frame sp m1 m2 c2 hsp h2 hmem)
+      (λ h1. eval_cmd_mem_agree frame sp m1 m2 c1 hsp h1 hmem)
+  where
+    go : (t : Bool)
+        → eqb (eval_word frame m1 test) 0 ≡ t
+        → eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0
+        → cond t (SafeCmd frame sp m1 c2) (SafeCmd frame sp m1 c1)
+        → (SafeCmd frame sp m1 c2 → MemAgreeBelow sp (eval_cmd frame m1 c2) (eval_cmd frame m2 c2))
+        → (SafeCmd frame sp m1 c1 → MemAgreeBelow sp (eval_cmd frame m1 c1) (eval_cmd frame m2 c1))
+        → MemAgreeBelow sp
+            (cond (eqb (eval_word frame m1 test) 0) (eval_cmd frame m1 c2) (eval_cmd frame m1 c1))
+            (cond (eqb (eval_word frame m2 test) 0) (eval_cmd frame m2 c2) (eval_cmd frame m2 c1))
+    go true e1 e2 h2 ih2 _ =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ true = sym e2 ∙ e1 in
+        rw (e1, e3) (ih2 h2)
+    go false e1 e2 h1 _ ih1 =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ false = sym e2 ∙ e1 in
+        rw (e1, e3) (ih1 h1)
+eval_cmd_mem_agree frame sp m1 m2 (store w to val) hsp hsafe hmem =
+    let to_eq = eval_word_mem_agree frame sp m1 m2 to hsafe.1 hmem in
+    let val_eq = eval_word_mem_agree frame sp m1 m2 val hsafe.0 hmem in
+    λ a hlt.
+      store_bytes_mem_agree (width_bytes w) sp m1 m2 (eval_word frame m1 to) (eval_word frame m1 val) hmem a hlt
+      ∙ ap₂ (λ t v. store_bytes (width_bytes w) m2 t v a) to_eq val_eq
+eval_cmd_mem_agree frame sp m1 m2 (copy size to from) hsp hsafe hmem =
+    let to_eq = eval_word_mem_agree frame sp m1 m2 to hsafe.1 hmem in
+    let from_eq = eval_word_mem_agree frame sp m1 m2 from hsafe.0 hmem in
+    λ a hlt.
+      copy_bytes_mem_agree size sp m1 m2 (eval_word frame m1 to) (eval_word frame m1 from)
+        hsp hsafe.2 hsafe.3 hmem a hlt
+      ∙ ap₂ (λ t f. copy_bytes size m2 t f a) to_eq from_eq
+
+pub safe_cmd_mem_agree : (frame : Frame) (sp : ℕ) (m1 m2 : Mem) (c : Command)
+    → sp < W64_MOD
+    → SafeCmd frame sp m1 c
+    → MemAgreeBelow sp m1 m2
+    → SafeCmd frame sp m2 c
+safe_cmd_mem_agree _ _ _ _ skip _ _ _ = omega
+safe_cmd_mem_agree frame sp m1 m2 (then c1 c2) hsp hsafe hmem =
+    let m1_eq = eval_cmd_mem_agree frame sp m1 m2 c1 hsp hsafe.0 hmem in
+    (safe_cmd_mem_agree frame sp m1 m2 c1 hsp hsafe.0 hmem,
+     safe_cmd_mem_agree frame sp (eval_cmd frame m1 c1) (eval_cmd frame m2 c1) c2 hsp hsafe.1 m1_eq)
+safe_cmd_mem_agree frame sp m1 m2 (branch test c1 c2) hsp hsafe hmem =
+    let test_eq = eval_word_mem_agree frame sp m1 m2 test hsafe.0 hmem in
+    let cond_eq : eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0 =
+      ap (λ x. eqb x 0) test_eq in
+    (safe_word_mem_agree frame sp m1 m2 test hsafe.0 hmem,
+     go (eqb (eval_word frame m1 test) 0) refl cond_eq hsafe.1
+       (λ h2. safe_cmd_mem_agree frame sp m1 m2 c2 hsp h2 hmem)
+       (λ h1. safe_cmd_mem_agree frame sp m1 m2 c1 hsp h1 hmem))
+  where
+    go : (t : Bool)
+        → eqb (eval_word frame m1 test) 0 ≡ t
+        → eqb (eval_word frame m1 test) 0 ≡ eqb (eval_word frame m2 test) 0
+        → cond t (SafeCmd frame sp m1 c2) (SafeCmd frame sp m1 c1)
+        → (SafeCmd frame sp m1 c2 → SafeCmd frame sp m2 c2)
+        → (SafeCmd frame sp m1 c1 → SafeCmd frame sp m2 c1)
+        → cond (eqb (eval_word frame m2 test) 0) (SafeCmd frame sp m2 c2) (SafeCmd frame sp m2 c1)
+    go true e1 e2 h2 ih2 _ =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ true = sym e2 ∙ e1 in
+        rw e3 (ih2 h2)
+    go false e1 e2 h1 _ ih1 =
+        let e3 : eqb (eval_word frame m2 test) 0 ≡ false = sym e2 ∙ e1 in
+        rw e3 (ih1 h1)
+safe_cmd_mem_agree frame sp m1 m2 (store w to val) hsp hsafe hmem =
+    let to_eq = eval_word_mem_agree frame sp m1 m2 to hsafe.1 hmem in
+    (safe_word_mem_agree frame sp m1 m2 val hsafe.0 hmem,
+     safe_word_mem_agree frame sp m1 m2 to hsafe.1 hmem,
+     rw (← to_eq) hsafe.2)
+safe_cmd_mem_agree frame sp m1 m2 (copy size to from) hsp hsafe hmem =
+    let to_eq = eval_word_mem_agree frame sp m1 m2 to hsafe.1 hmem in
+    let from_eq = eval_word_mem_agree frame sp m1 m2 from hsafe.0 hmem in
+    (safe_word_mem_agree frame sp m1 m2 from hsafe.0 hmem,
+     safe_word_mem_agree frame sp m1 m2 to hsafe.1 hmem,
+     rw (← to_eq) hsafe.2,
+     rw (← from_eq) hsafe.3)

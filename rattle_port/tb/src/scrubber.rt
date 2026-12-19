@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+//! Bounded Grid bitrot repair request tracker ported from `apps/keel_tb/scrubber.keel`.
+//! Ensures incoming `CMD_BLOCK` frames are accepted ONLY when matching an outstanding
+//! locally verified repair request.
+
+pub const MAX_OUTSTANDING_REPAIRS: usize = 256;
+
+pub struct RepairTracker {
+    pub off: Vec<u64>,
+    pub clo: Vec<u64>,
+    pub chi: Vec<u64>,
+}
+
+impl RepairTracker {
+    pub fn new() -> Self {
+        Self {
+            off: Vec::new(),
+            clo: Vec::new(),
+            chi: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.off.clear();
+        self.clo.clear();
+        self.chi.clear();
+    }
+
+    pub fn record(&mut self, disk_off: u64, clo: u64, chi: u64) {
+        for i in 0..self.off.len() {
+            if self.off[i] == disk_off && self.clo[i] == clo && self.chi[i] == chi {
+                return;
+            }
+        }
+        if self.off.len() < MAX_OUTSTANDING_REPAIRS {
+            self.off.push(disk_off);
+            self.clo.push(clo);
+            self.chi.push(chi);
+        }
+    }
+
+    pub fn consume(&mut self, disk_off: u64, clo: u64, chi: u64) -> bool {
+        let n = self.off.len();
+        for i in 0..n {
+            if self.off[i] == disk_off && self.clo[i] == clo && self.chi[i] == chi {
+                self.off.swap_remove(i);
+                self.clo.swap_remove(i);
+                self.chi.swap_remove(i);
+                return true;
+            }
+        }
+        false
+    }
+}

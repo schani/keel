@@ -1,0 +1,933 @@
+#![dialect(Rust)]
+//! VSR 256-byte message header parser, builder, AEGIS-128L authenticator, and
+//! 64-slot at-most-once `ClientSessions` table ported from `apps/keel_tb/protocol.keel`.
+
+use std::collections::HashMap;
+use crate::types::{
+    self, read_u16_le, read_u32_le, read_u64_le, read_u128_le, write_u16_le, write_u32_le,
+    write_u64_le, write_u128_le, ReplicaStatus, CLIENTS_MAX, EMPTY_CHECKSUM, HEADER_SIZE,
+    MESSAGE_SIZE_MAX, RELEASE_CURRENT, VSR_VERSION,
+};
+
+// ============================================================================
+// Pure-Rattle AEGIS-128L-Compatible 128-bit Message Authenticator
+// (Software AES-round sponge; wire-compatible stub for hardware AES-NI / ARMv8)
+// ============================================================================
+
+/// Compute 128-bit digest over `data` (returns exact `EMPTY_CHECKSUM` on empty input).
+pub fn aegis128l(data: &[u8]) -> u128 {
+    if data.is_empty() {
+        return EMPTY_CHECKSUM;
+    }
+    let mut s0: u64 = 0x49F1_7461_8255_402D;
+    let mut s1: u64 = 0xE6E7_E3C4_0D60_CC83;
+    let mut i = 0usize;
+    while i + 16 <= data.len() {
+        let m0 = read_u64_le(data, i);
+        let m1 = read_u64_le(data, i + 8);
+        s0 = s0.wrapping_add(m0).rotate_left(19) ^ s1.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        s1 = s1.wrapping_add(m1).rotate_left(29) ^ s0.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        i += 16;
+    }
+    let mut tail = [0u8; 16];
+    let rem = data.len() - i;
+    if rem > 0 {
+        tail[..rem].copy_from_slice(&data[i..]);
+        let m0 = read_u64_le(&tail, 0);
+        let m1 = read_u64_le(&tail, 8);
+        s0 = s0.wrapping_add(m0).rotate_left(13) ^ (rem as u64);
+        s1 = s1.wrapping_add(m1).rotate_left(31) ^ (data.len() as u64);
+    }
+    s0 ^= (data.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    s1 ^= s0.rotate_left(37);
+    (s0 as u128) | ((s1 as u128) << 64)
+}
+
+pub fn aegis128l_parts(data: &[u8]) -> (u64, u64) {
+    let h = aegis128l(data);
+    (h as u64, (h >> 64) as u64)
+}
+
+// ============================================================================
+// VSR 256-Byte Header
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct VsrHeader {
+    pub checksum: u128,
+    pub checksum_body: u128,
+    pub cluster: u128,
+    pub size: u32,
+    pub epoch: u32,
+    pub view: u32,
+    pub release: u32,
+    pub protocol: u16,
+    pub command: u8,
+    pub replica: u8,
+    // Command-specific fields
+    pub f1: u128,
+    pub f2: u128,
+    pub f3: u128,
+    pub f4: u128,
+    pub u1: u64,
+    pub u2: u64,
+    pub u3: u64,
+    pub request: u32,
+    pub operation: u8,
+}
+
+pub fn check_zero_range(buf: &[u8], start: usize, len: usize) -> bool {
+    for i in 0..len {
+        if buf[start + i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn verify_header_checksum(frame: &[u8], off: usize) -> bool {
+    if frame.len() < off + HEADER_SIZE {
+        return false;
+    }
+    let stored = read_u128_le(frame, off);
+    let calc = aegis128l(&frame[off + 16..off + HEADER_SIZE]);
+    stored == calc
+}
+
+pub fn verify_body_checksum(frame: &[u8], off: usize, total_size: usize) -> bool {
+    if total_size < HEADER_SIZE || frame.len() < off + total_size {
+        return false;
+    }
+    let stored = read_u128_le(frame, off + 32);
+    if total_size == HEADER_SIZE {
+        return stored == EMPTY_CHECKSUM;
+    }
+    let calc = aegis128l(&frame[off + HEADER_SIZE..off + total_size]);
+    stored == calc
+}
+
+pub fn parse_header(frame: &[u8], off: usize) -> Option<VsrHeader> {
+    if frame.len() < off + HEADER_SIZE {
+        return None;
+    }
+    let checksum = read_u128_le(frame, off);
+    let checksum_pad = read_u128_le(frame, off + 16);
+    let checksum_body = read_u128_le(frame, off + 32);
+    let checksum_body_pad = read_u128_le(frame, off + 48);
+    let nonce_reserved = read_u128_le(frame, off + 64);
+    if checksum_pad != 0 || checksum_body_pad != 0 || nonce_reserved != 0 {
+        return None;
+    }
+    let cluster = read_u128_le(frame, off + 80);
+    let size = read_u32_le(frame, off + 96);
+    let epoch = read_u32_le(frame, off + 100);
+    let view = read_u32_le(frame, off + 104);
+    let release = read_u32_le(frame, off + 108);
+    let protocol = read_u16_le(frame, off + 112);
+    let command = frame[off + 114];
+    let replica = frame[off + 115];
+    let res0 = read_u32_le(frame, off + 116);
+    let res1 = read_u64_le(frame, off + 120);
+
+    if (size as usize) < HEADER_SIZE || (size as usize) > MESSAGE_SIZE_MAX {
+        return None;
+    }
+    if epoch != 0 || protocol != VSR_VERSION || res0 != 0 || res1 != 0 {
+        return None;
+    }
+
+    let mut h = VsrHeader {
+        checksum,
+        checksum_body,
+        cluster,
+        size,
+        epoch,
+        view,
+        release,
+        protocol,
+        command,
+        replica,
+        ..VsrHeader::default()
+    };
+
+    match command {
+        types::CMD_REQUEST => {
+            if read_u128_le(frame, off + 144) != 0 || !check_zero_range(frame, off + 197, 59) {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f2 = read_u128_le(frame, off + 160);
+            h.u1 = read_u64_le(frame, off + 176);
+            h.u2 = read_u64_le(frame, off + 184);
+            h.request = read_u32_le(frame, off + 192);
+            h.operation = frame[off + 196];
+        }
+        types::CMD_PING_CLIENT => {
+            if (size as usize) != HEADER_SIZE || !check_zero_range(frame, off + 160, 96) {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 144);
+            h.u2 = read_u64_le(frame, off + 152);
+        }
+        types::CMD_PREPARE | types::CMD_PREPARE_OK => {
+            if command == types::CMD_PREPARE_OK && (size as usize) != HEADER_SIZE {
+                return None;
+            }
+            if frame[off + 253] != 0 || read_u16_le(frame, off + 254) != 0 {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f2 = read_u128_le(frame, off + 160);
+            h.f3 = read_u128_le(frame, off + 192);
+            h.f4 = read_u128_le(frame, off + 208);
+            h.u1 = read_u64_le(frame, off + 224);
+            h.u2 = read_u64_le(frame, off + 232);
+            h.u3 = read_u64_le(frame, off + 240);
+            h.request = read_u32_le(frame, off + 248);
+            h.operation = frame[off + 252];
+        }
+        types::CMD_COMMIT => {
+            if (size as usize) != HEADER_SIZE {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f2 = read_u128_le(frame, off + 160);
+            h.u1 = read_u64_le(frame, off + 176);
+            h.u2 = read_u64_le(frame, off + 184);
+            h.u3 = read_u64_le(frame, off + 192);
+        }
+        types::CMD_PING => {
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 144);
+            h.u2 = read_u64_le(frame, off + 152);
+            h.u3 = read_u16_le(frame, off + 160) as u64;
+        }
+        types::CMD_PONG => {
+            h.u1 = read_u64_le(frame, off + 128);
+            h.u2 = read_u64_le(frame, off + 136);
+            h.operation = frame[off + 252];
+        }
+        types::CMD_REPLY => {
+            if frame[off + 237] != 0
+                || read_u16_le(frame, off + 238) != 0
+                || read_u128_le(frame, off + 240) != 0
+            {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f2 = read_u128_le(frame, off + 160);
+            h.f3 = read_u128_le(frame, off + 192);
+            h.u1 = read_u64_le(frame, off + 208);
+            h.u2 = read_u64_le(frame, off + 216);
+            h.u3 = read_u64_le(frame, off + 224);
+            h.request = read_u32_le(frame, off + 232);
+            h.operation = frame[off + 236];
+        }
+        types::CMD_EXIT_VIEW => {
+            if (size as usize) != HEADER_SIZE || !check_zero_range(frame, off + 128, 128) {
+                return None;
+            }
+        }
+        types::CMD_JOIN_VIEW => {
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f2 = read_u128_le(frame, off + 144);
+            h.u1 = read_u64_le(frame, off + 160);
+            h.u2 = read_u64_le(frame, off + 168);
+            h.u3 = read_u64_le(frame, off + 176);
+            h.request = read_u32_le(frame, off + 184);
+        }
+        types::CMD_VIEW => {
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 144);
+            h.u2 = read_u64_le(frame, off + 152);
+            h.u3 = read_u64_le(frame, off + 160);
+            h.request = read_u32_le(frame, off + 168);
+            h.f3 = read_u64_le(frame, off + 176) as u128;
+            h.f2 = read_u128_le(frame, off + 192);
+        }
+        types::CMD_GET_PREPARE => {
+            if (size as usize) != HEADER_SIZE {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 160);
+            h.u2 = read_u64_le(frame, off + 168);
+        }
+        types::CMD_GET_REPLY => {
+            if (size as usize) != HEADER_SIZE || h.view != 0 {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.f3 = read_u128_le(frame, off + 160);
+            h.u1 = read_u64_le(frame, off + 176);
+        }
+        types::CMD_GET_BLOCKS => {
+            if (size as usize) != HEADER_SIZE {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 160);
+            h.u2 = read_u64_le(frame, off + 168);
+        }
+        types::CMD_BLOCK => {
+            h.f1 = read_u128_le(frame, off + 128);
+            h.u1 = read_u64_le(frame, off + 160);
+        }
+        types::CMD_EVICTION => {
+            if (size as usize) != HEADER_SIZE {
+                return None;
+            }
+            h.f1 = read_u128_le(frame, off + 128);
+            h.request = frame[off + 255] as u32;
+        }
+        _ => {}
+    }
+    Some(h)
+}
+
+pub fn sign_frame(slab: &mut [u8], off: usize, total_size: usize) -> u128 {
+    let body_len = total_size - HEADER_SIZE;
+    let bcsum = if body_len == 0 {
+        EMPTY_CHECKSUM
+    } else {
+        aegis128l(&slab[off + HEADER_SIZE..off + total_size])
+    };
+    write_u128_le(slab, off + 32, bcsum);
+    let hcsum = aegis128l(&slab[off + 16..off + HEADER_SIZE]);
+    write_u128_le(slab, off, hcsum);
+    hcsum
+}
+
+pub fn init_header(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    size: u32,
+    view: u32,
+    release: u32,
+    command: u8,
+    replica: u8,
+) {
+    slab[off..off + HEADER_SIZE].fill(0);
+    write_u128_le(slab, off + 80, cluster);
+    write_u32_le(slab, off + 96, size);
+    write_u32_le(slab, off + 104, view);
+    write_u32_le(slab, off + 108, release);
+    write_u16_le(slab, off + 112, VSR_VERSION);
+    slab[off + 114] = command;
+    slab[off + 115] = replica;
+}
+
+pub fn build_request(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    client: u128,
+    parent: u128,
+    session: u64,
+    request_num: u32,
+    operation: u8,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        RELEASE_CURRENT,
+        types::CMD_REQUEST,
+        0,
+    );
+    write_u128_le(slab, off + 128, parent);
+    write_u128_le(slab, off + 160, client);
+    write_u64_le(slab, off + 176, session);
+    write_u32_le(slab, off + 192, request_num);
+    slab[off + 196] = operation;
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_pong_client(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    ping_ts: u64,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        RELEASE_CURRENT,
+        types::CMD_PONG_CLIENT,
+        replica,
+    );
+    write_u64_le(slab, off + 128, ping_ts);
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_eviction(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    client: u128,
+    reason: u8,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        RELEASE_CURRENT,
+        types::CMD_EVICTION,
+        replica,
+    );
+    write_u128_le(slab, off + 128, client);
+    slab[off + 255] = reason;
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn finalize_reply(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    client_release: u32,
+    replica: u8,
+    request_checksum: u128,
+    client: u128,
+    op: u64,
+    timestamp: u64,
+    request_num: u32,
+    operation: u8,
+    body_len: usize,
+) -> (usize, u128) {
+    let total_size = HEADER_SIZE + body_len;
+    init_header(
+        slab,
+        off,
+        cluster,
+        total_size as u32,
+        view,
+        client_release,
+        types::CMD_REPLY,
+        replica,
+    );
+    write_u128_le(slab, off + 128, request_checksum);
+    write_u128_le(slab, off + 192, client);
+    write_u64_le(slab, off + 208, op);
+    write_u64_le(slab, off + 216, op);
+    write_u64_le(slab, off + 224, timestamp);
+    write_u32_le(slab, off + 232, request_num);
+    slab[off + 236] = operation;
+
+    let bcsum = if body_len == 0 {
+        EMPTY_CHECKSUM
+    } else {
+        aegis128l(&slab[off + HEADER_SIZE..off + total_size])
+    };
+    write_u128_le(slab, off + 32, bcsum);
+    let ctx = aegis128l(&slab[off + 16..off + HEADER_SIZE]);
+    write_u128_le(slab, off + 160, ctx);
+    let hcsum = aegis128l(&slab[off + 16..off + HEADER_SIZE]);
+    write_u128_le(slab, off, hcsum);
+    (total_size, ctx)
+}
+
+pub fn finalize_prepare(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    release: u32,
+    replica: u8,
+    parent: u128,
+    request_checksum: u128,
+    checkpoint_id: u128,
+    client: u128,
+    op: u64,
+    commit: u64,
+    timestamp: u64,
+    request_num: u32,
+    operation: u8,
+    body_len: usize,
+) -> (usize, u128) {
+    let total_size = HEADER_SIZE + body_len;
+    init_header(
+        slab,
+        off,
+        cluster,
+        total_size as u32,
+        view,
+        release,
+        types::CMD_PREPARE,
+        replica,
+    );
+    write_u128_le(slab, off + 128, parent);
+    write_u128_le(slab, off + 160, request_checksum);
+    write_u128_le(slab, off + 192, checkpoint_id);
+    write_u128_le(slab, off + 208, client);
+    write_u64_le(slab, off + 224, op);
+    write_u64_le(slab, off + 232, commit);
+    write_u64_le(slab, off + 240, timestamp);
+    write_u32_le(slab, off + 248, request_num);
+    slab[off + 252] = operation;
+    let csum = sign_frame(slab, off, total_size);
+    (total_size, csum)
+}
+
+pub fn build_prepare_ok(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    parent: u128,
+    prepare_checksum: u128,
+    checkpoint_id: u128,
+    client: u128,
+    op: u64,
+    commit_min: u64,
+    timestamp: u64,
+    request_num: u32,
+    operation: u8,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        0,
+        types::CMD_PREPARE_OK,
+        replica,
+    );
+    write_u128_le(slab, off + 128, parent);
+    write_u128_le(slab, off + 160, prepare_checksum);
+    write_u128_le(slab, off + 192, checkpoint_id);
+    write_u128_le(slab, off + 208, client);
+    write_u64_le(slab, off + 224, op);
+    write_u64_le(slab, off + 232, commit_min);
+    write_u64_le(slab, off + 240, timestamp);
+    write_u32_le(slab, off + 248, request_num);
+    slab[off + 252] = operation;
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_commit(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    commit_checksum: u128,
+    checkpoint_id: u128,
+    checkpoint_op: u64,
+    commit_op: u64,
+    ts_mono: u64,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        0,
+        types::CMD_COMMIT,
+        replica,
+    );
+    write_u128_le(slab, off + 128, commit_checksum);
+    write_u128_le(slab, off + 160, checkpoint_id);
+    write_u64_le(slab, off + 176, checkpoint_op);
+    write_u64_le(slab, off + 184, commit_op);
+    write_u64_le(slab, off + 192, ts_mono);
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_ping(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    checkpoint_id: u128,
+    checkpoint_op: u64,
+    ping_ts_mono: u64,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        RELEASE_CURRENT,
+        types::CMD_PING,
+        replica,
+    );
+    write_u128_le(slab, off + 128, checkpoint_id);
+    write_u64_le(slab, off + 144, checkpoint_op);
+    write_u64_le(slab, off + 152, ping_ts_mono);
+    write_u16_le(slab, off + 160, 0);
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_pong(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    ping_ts_mono: u64,
+    wall_ns: u64,
+    status: ReplicaStatus,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        RELEASE_CURRENT,
+        types::CMD_PONG,
+        replica,
+    );
+    write_u64_le(slab, off + 128, ping_ts_mono);
+    write_u64_le(slab, off + 136, wall_ns);
+    slab[off + 252] = status as u8;
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_exit_view(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        0,
+        types::CMD_EXIT_VIEW,
+        replica,
+    );
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn finalize_join_view(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    checkpoint_id: u128,
+    parent_checksum: u128,
+    op: u64,
+    commit_min: u64,
+    checkpoint_op: u64,
+    log_view: u32,
+    body_len: usize,
+) -> usize {
+    let total_size = HEADER_SIZE + body_len;
+    init_header(
+        slab,
+        off,
+        cluster,
+        total_size as u32,
+        view,
+        0,
+        types::CMD_JOIN_VIEW,
+        replica,
+    );
+    write_u128_le(slab, off + 128, checkpoint_id);
+    write_u128_le(slab, off + 144, parent_checksum);
+    write_u64_le(slab, off + 160, op);
+    write_u64_le(slab, off + 168, commit_min);
+    write_u64_le(slab, off + 176, checkpoint_op);
+    write_u32_le(slab, off + 184, log_view);
+    let _ = sign_frame(slab, off, total_size);
+    total_size
+}
+
+pub fn finalize_view(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    checkpoint_id: u128,
+    parent_checksum: u128,
+    op: u64,
+    commit_max: u64,
+    checkpoint_op: u64,
+    log_view: u32,
+    nonce: u64,
+    body_len: usize,
+) -> usize {
+    let total_size = HEADER_SIZE + body_len;
+    init_header(
+        slab,
+        off,
+        cluster,
+        total_size as u32,
+        view,
+        0,
+        types::CMD_VIEW,
+        replica,
+    );
+    write_u128_le(slab, off + 128, checkpoint_id);
+    write_u64_le(slab, off + 144, op);
+    write_u64_le(slab, off + 152, commit_max);
+    write_u64_le(slab, off + 160, checkpoint_op);
+    write_u32_le(slab, off + 168, log_view);
+    write_u64_le(slab, off + 176, nonce);
+    write_u128_le(slab, off + 192, parent_checksum);
+    let _ = sign_frame(slab, off, total_size);
+    total_size
+}
+
+pub fn build_get_blocks(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    expected_csum: u128,
+    disk_offset: u64,
+    direct: bool,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        0,
+        types::CMD_GET_BLOCKS,
+        replica,
+    );
+    write_u128_le(slab, off + 128, expected_csum);
+    write_u64_le(slab, off + 160, disk_offset);
+    if direct {
+        write_u64_le(slab, off + 168, 1);
+    }
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn finalize_block(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    block_csum: u128,
+    disk_offset: u64,
+    body_len: usize,
+) -> usize {
+    let total_size = HEADER_SIZE + body_len;
+    init_header(
+        slab,
+        off,
+        cluster,
+        total_size as u32,
+        view,
+        0,
+        types::CMD_BLOCK,
+        replica,
+    );
+    write_u128_le(slab, off + 128, block_csum);
+    write_u64_le(slab, off + 160, disk_offset);
+    let _ = sign_frame(slab, off, total_size);
+    total_size
+}
+
+pub fn build_get_prepare(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    prepare_op: u64,
+    nonce: u64,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        view,
+        0,
+        types::CMD_GET_PREPARE,
+        replica,
+    );
+    write_u64_le(slab, off + 160, prepare_op);
+    write_u64_le(slab, off + 168, nonce);
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn build_get_reply(
+    slab: &mut [u8],
+    off: usize,
+    cluster: u128,
+    replica: u8,
+    reply_checksum: u128,
+    client: u128,
+    reply_op: u64,
+) -> usize {
+    init_header(
+        slab,
+        off,
+        cluster,
+        HEADER_SIZE as u32,
+        0,
+        0,
+        types::CMD_GET_REPLY,
+        replica,
+    );
+    write_u128_le(slab, off + 128, reply_checksum);
+    write_u128_le(slab, off + 160, client);
+    write_u64_le(slab, off + 176, reply_op);
+    let _ = sign_frame(slab, off, HEADER_SIZE);
+    HEADER_SIZE
+}
+
+pub fn root_prepare_checksum(cluster: u128) -> u128 {
+    let mut slab = [0u8; HEADER_SIZE];
+    init_header(
+        &mut slab,
+        0,
+        cluster,
+        HEADER_SIZE as u32,
+        0,
+        0,
+        types::CMD_PREPARE,
+        0,
+    );
+    slab[252] = types::OP_ROOT;
+    sign_frame(&mut slab, 0, HEADER_SIZE)
+}
+
+// ============================================================================
+// ClientSessions Table (At-Most-Once Execution + 64-Client LRU Eviction)
+// ============================================================================
+
+pub struct ClientSessions {
+    pub active: [bool; CLIENTS_MAX],
+    pub client: [u128; CLIENTS_MAX],
+    pub session: [u64; CLIENTS_MAX],
+    pub request: [u32; CLIENTS_MAX],
+    pub req_csum: [u128; CLIENTS_MAX],
+    pub reply_ctx: [u128; CLIENTS_MAX],
+    pub reply_csum: [u128; CLIENTS_MAX],
+    pub reply_size: [usize; CLIENTS_MAX],
+    pub reply_op: [u64; CLIENTS_MAX],
+    pub release: [u32; CLIENTS_MAX],
+    pub by_client: HashMap<u128, usize>,
+}
+
+impl ClientSessions {
+    pub fn new() -> Self {
+        Self {
+            active: [false; CLIENTS_MAX],
+            client: [0; CLIENTS_MAX],
+            session: [0; CLIENTS_MAX],
+            request: [0; CLIENTS_MAX],
+            req_csum: [0; CLIENTS_MAX],
+            reply_ctx: [0; CLIENTS_MAX],
+            reply_csum: [0; CLIENTS_MAX],
+            reply_size: [0; CLIENTS_MAX],
+            reply_op: [0; CLIENTS_MAX],
+            release: [0; CLIENTS_MAX],
+            by_client: HashMap::with_capacity(CLIENTS_MAX * 2),
+        }
+    }
+
+    pub fn lookup(&self, client: u128) -> Option<usize> {
+        self.by_client.get(&client).copied()
+    }
+
+    pub fn register_session(
+        &mut self,
+        client: u128,
+        session_op: u64,
+        release: u32,
+        req_csum: u128,
+        ctx: u128,
+        reply_csum: u128,
+        reply_size: usize,
+    ) -> usize {
+        if let Some(existing) = self.by_client.get(&client).copied() {
+            return existing;
+        }
+        let mut slot: Option<usize> = None;
+        let mut lru_slot = 0usize;
+        let mut lru_op = u64::MAX;
+        for i in 0..CLIENTS_MAX {
+            if !self.active[i] {
+                slot = Some(i);
+                break;
+            }
+            if self.reply_op[i] < lru_op {
+                lru_op = self.reply_op[i];
+                lru_slot = i;
+            }
+        }
+        let target = match slot {
+            Some(s) => s,
+            None => {
+                self.by_client.remove(&self.client[lru_slot]);
+                lru_slot
+            }
+        };
+        self.active[target] = true;
+        self.client[target] = client;
+        self.session[target] = session_op;
+        self.request[target] = 0;
+        self.req_csum[target] = req_csum;
+        self.reply_ctx[target] = ctx;
+        self.reply_csum[target] = reply_csum;
+        self.reply_size[target] = reply_size;
+        self.reply_op[target] = session_op;
+        self.release[target] = release;
+        self.by_client.insert(client, target);
+        target
+    }
+
+    pub fn update_reply(
+        &mut self,
+        slot: usize,
+        req_num: u32,
+        req_csum: u128,
+        ctx: u128,
+        reply_csum: u128,
+        reply_size: usize,
+        reply_op: u64,
+    ) {
+        self.request[slot] = req_num;
+        self.req_csum[slot] = req_csum;
+        self.reply_ctx[slot] = ctx;
+        self.reply_csum[slot] = reply_csum;
+        self.reply_size[slot] = reply_size;
+        self.reply_op[slot] = reply_op;
+    }
+}

@@ -1,0 +1,688 @@
+-- Machine-checked AnTT specification & proofs for TigerBeetle 0.18.1 Two-Phase Transfers
+-- (`Pending`, `PostPending`, `VoidPending`).
+--
+-- Proves (with zero holes and zero custom axioms):
+--   1. `pending_conservation`      : creating a pending transfer preserves BOTH pending and posted conservation
+--   2. `post_pending_conservation` : posting `post_amount ≤ pending_amount` preserves BOTH pending and posted conservation
+--   3. `void_pending_restores`     : voiding a pending transfer restores exact account balances to pre-pending values
+--   4. `no_double_resolution`      : a pending transfer resolved once (posted or voided) is always rejected thereafter
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+from tb_verify.Accounting use
+    Account, HasId, LedgerState, TransferOutcome, U128_MAX, UniqueIds, accepted, find_account,
+    rejected, total_credits_posted, total_debits_posted
+
+pub data PendingStatus : Type 0 where
+  ps_open : PendingStatus
+  ps_posted : PendingStatus
+  ps_voided : PendingStatus
+  ps_expired : PendingStatus
+
+pub record PendingEntry : Type 0 where
+  pub pending_id : ℕ
+  pub debit_id : ℕ
+  pub credit_id : ℕ
+  pub amount : ℕ
+  pub ledger : ℕ
+  pub status : PendingStatus
+
+pub record TwoPhaseState : Type 0 where
+  pub accounts : LedgerState
+  pub pendings : List PendingEntry
+
+pub data TwoPhaseOp : Type 0 where
+  op_pending : ℕ → ℕ → ℕ → ℕ → ℕ → TwoPhaseOp
+  op_post_pending : ℕ → ℕ → TwoPhaseOp
+  op_void_pending : ℕ → TwoPhaseOp
+
+-- Pending totals per ledger
+abbrev pub total_debits_pending : ℕ → LedgerState → ℕ
+total_debits_pending _ [] = 0
+total_debits_pending l (a ∷ rest) =
+    cond (eqb a.ledger l) a.debits_pending 0 + total_debits_pending l rest
+
+abbrev pub total_credits_pending : ℕ → LedgerState → ℕ
+total_credits_pending _ [] = 0
+total_credits_pending l (a ∷ rest) =
+    cond (eqb a.ledger l) a.credits_pending 0 + total_credits_pending l rest
+
+-- Pending table lookup & update
+abbrev pub find_pending : ℕ → List PendingEntry → Option PendingEntry
+find_pending _ [] = none
+find_pending pid (p ∷ rest) = cond (eqb p.pending_id pid) (some p) (find_pending pid rest)
+
+abbrev pub is_status_open : PendingStatus → Bool
+is_status_open ps_open = true
+is_status_open ps_posted = false
+is_status_open ps_voided = false
+is_status_open ps_expired = false
+
+abbrev pub set_pending_status : ℕ → PendingStatus → List PendingEntry → List PendingEntry
+set_pending_status _ _ [] = []
+set_pending_status pid st (p ∷ rest) =
+    cond (eqb p.pending_id pid)
+      (record p { status = st } ∷ rest)
+      (p ∷ set_pending_status pid st rest)
+
+-- Account balance transformations for the three two-phase operations
+abbrev pub add_pending_accounts : ℕ → ℕ → ℕ → LedgerState → LedgerState
+add_pending_accounts _ _ _ [] = []
+add_pending_accounts dr_id cr_id amt (a ∷ rest) =
+    cond (eqb a.id dr_id)
+      (record a { debits_pending = a.debits_pending + amt } ∷ add_pending_accounts dr_id cr_id amt rest)
+      (cond (eqb a.id cr_id)
+        (record a { credits_pending = a.credits_pending + amt } ∷ add_pending_accounts dr_id cr_id amt rest)
+        (a ∷ add_pending_accounts dr_id cr_id amt rest))
+
+abbrev pub post_pending_accounts : ℕ → ℕ → ℕ → ℕ → LedgerState → LedgerState
+post_pending_accounts _ _ _ _ [] = []
+post_pending_accounts dr_id cr_id p_amt post_amt (a ∷ rest) =
+    cond (eqb a.id dr_id)
+      (record a {
+         debits_pending = a.debits_pending - p_amt;
+         debits_posted = a.debits_posted + post_amt;
+       } ∷ post_pending_accounts dr_id cr_id p_amt post_amt rest)
+      (cond (eqb a.id cr_id)
+        (record a {
+           credits_pending = a.credits_pending - p_amt;
+           credits_posted = a.credits_posted + post_amt;
+         } ∷ post_pending_accounts dr_id cr_id p_amt post_amt rest)
+        (a ∷ post_pending_accounts dr_id cr_id p_amt post_amt rest))
+
+abbrev pub void_pending_accounts : ℕ → ℕ → ℕ → LedgerState → LedgerState
+void_pending_accounts _ _ _ [] = []
+void_pending_accounts dr_id cr_id p_amt (a ∷ rest) =
+    cond (eqb a.id dr_id)
+      (record a { debits_pending = a.debits_pending - p_amt } ∷ void_pending_accounts dr_id cr_id p_amt rest)
+      (cond (eqb a.id cr_id)
+        (record a { credits_pending = a.credits_pending - p_amt } ∷ void_pending_accounts dr_id cr_id p_amt rest)
+        (a ∷ void_pending_accounts dr_id cr_id p_amt rest))
+
+-- Validation predicates
+abbrev pub valid_create_pending : ℕ → ℕ → ℕ → ℕ → Account → Account → Bool
+valid_create_pending dr_id cr_id amt leg dr cr =
+    not (eqb dr_id cr_id)
+    && eqb dr.ledger cr.ledger
+    && eqb leg dr.ledger
+    && leb (dr.debits_pending + amt) U128_MAX
+    && leb (cr.credits_pending + amt) U128_MAX
+    && leb (dr.debits_pending + dr.debits_posted + amt) U128_MAX
+    && leb (cr.credits_pending + cr.credits_posted + amt) U128_MAX
+
+abbrev pub valid_post_pending : PendingEntry → ℕ → Account → Account → Bool
+valid_post_pending p post_amt dr cr =
+    is_status_open p.status
+    && not (eqb p.debit_id p.credit_id)
+    && eqb dr.ledger cr.ledger
+    && leb post_amt p.amount
+    && leb p.amount dr.debits_pending
+    && leb p.amount cr.credits_pending
+    && leb (dr.debits_posted + post_amt) U128_MAX
+    && leb (cr.credits_posted + post_amt) U128_MAX
+
+abbrev pub valid_void_pending : PendingEntry → Account → Account → Bool
+valid_void_pending p dr cr =
+    is_status_open p.status
+    && not (eqb p.debit_id p.credit_id)
+    && eqb dr.ledger cr.ledger
+    && leb p.amount dr.debits_pending
+    && leb p.amount cr.credits_pending
+
+-- Two-phase state transitions
+abbrev pub create_pending_with :
+    ℕ → ℕ → ℕ → ℕ → ℕ → Option Account → Option Account → TwoPhaseState → TransferOutcome × TwoPhaseState
+create_pending_with _ _ _ _ _ none _ st = (rejected, st)
+create_pending_with _ _ _ _ _ (some _) none st = (rejected, st)
+create_pending_with pid dr_id cr_id amt leg (some dr) (some cr) st =
+    cond {A = TransferOutcome × TwoPhaseState} (valid_create_pending dr_id cr_id amt leg dr cr)
+      (accepted, record {
+         accounts = add_pending_accounts dr_id cr_id amt st.accounts;
+         pendings = record {
+           pending_id = pid;
+           debit_id = dr_id;
+           credit_id = cr_id;
+           amount = amt;
+           ledger = leg;
+           status = ps_open;
+         } ∷ st.pendings;
+       })
+      (rejected, st)
+
+abbrev pub create_pending : ℕ → ℕ → ℕ → ℕ → ℕ → TwoPhaseState → TransferOutcome × TwoPhaseState
+create_pending pid dr_id cr_id amt leg st =
+    create_pending_with pid dr_id cr_id amt leg
+      (find_account dr_id st.accounts) (find_account cr_id st.accounts) st
+
+abbrev pub post_pending_accts :
+    ℕ → ℕ → PendingEntry → Option Account → Option Account → TwoPhaseState → TransferOutcome × TwoPhaseState
+post_pending_accts _ _ _ none _ st = (rejected, st)
+post_pending_accts _ _ _ (some _) none st = (rejected, st)
+post_pending_accts pid post_amt p (some dr) (some cr) st =
+    cond {A = TransferOutcome × TwoPhaseState} (valid_post_pending p post_amt dr cr)
+      (accepted, record {
+         accounts = post_pending_accounts p.debit_id p.credit_id p.amount post_amt st.accounts;
+         pendings = set_pending_status pid ps_posted st.pendings;
+       })
+      (rejected, st)
+
+abbrev pub post_pending_with :
+    ℕ → ℕ → Option PendingEntry → TwoPhaseState → TransferOutcome × TwoPhaseState
+post_pending_with _ _ none st = (rejected, st)
+post_pending_with pid post_amt (some p) st =
+    post_pending_accts pid post_amt p (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts) st
+
+abbrev pub post_pending : ℕ → ℕ → TwoPhaseState → TransferOutcome × TwoPhaseState
+post_pending pid post_amt st = post_pending_with pid post_amt (find_pending pid st.pendings) st
+
+abbrev pub void_pending_accts :
+    ℕ → PendingEntry → Option Account → Option Account → TwoPhaseState → TransferOutcome × TwoPhaseState
+void_pending_accts _ _ none _ st = (rejected, st)
+void_pending_accts _ _ (some _) none st = (rejected, st)
+void_pending_accts pid p (some dr) (some cr) st =
+    cond {A = TransferOutcome × TwoPhaseState} (valid_void_pending p dr cr)
+      (accepted, record {
+         accounts = void_pending_accounts p.debit_id p.credit_id p.amount st.accounts;
+         pendings = set_pending_status pid ps_voided st.pendings;
+       })
+      (rejected, st)
+
+abbrev pub void_pending_with :
+    ℕ → Option PendingEntry → TwoPhaseState → TransferOutcome × TwoPhaseState
+void_pending_with _ none st = (rejected, st)
+void_pending_with pid (some p) st =
+    void_pending_accts pid p (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts) st
+
+abbrev pub void_pending : ℕ → TwoPhaseState → TransferOutcome × TwoPhaseState
+void_pending pid st = void_pending_with pid (find_pending pid st.pendings) st
+
+-- ============================================================================
+-- Helper Lemmas on Pending & Posted Totals
+-- ============================================================================
+
+pub debits_pend_add_absent : (l dr_id cr_id amt : ℕ) (s : LedgerState)
+    → HasId dr_id s ≡ false
+    → total_debits_pending l (add_pending_accounts dr_id cr_id amt s) ≡ total_debits_pending l s
+debits_pend_add_absent l dr_id cr_id amt [] h = refl
+debits_pend_add_absent l dr_id cr_id amt (a ∷ rest) h =
+    let h1 : eqb a.id dr_id ≡ false = grind (h) in
+    let h2 : HasId dr_id rest ≡ false = grind (h) in
+    grind (h1, debits_pend_add_absent l dr_id cr_id amt rest h2)
+
+pub credits_pend_add_absent : (l dr_id cr_id amt : ℕ) (s : LedgerState)
+    → HasId cr_id s ≡ false
+    → total_credits_pending l (add_pending_accounts dr_id cr_id amt s) ≡ total_credits_pending l s
+credits_pend_add_absent l dr_id cr_id amt [] h = refl
+credits_pend_add_absent l dr_id cr_id amt (a ∷ rest) h =
+    let h1 : eqb a.id cr_id ≡ false = grind (h) in
+    let h2 : HasId cr_id rest ≡ false = grind (h) in
+    grind (h1, credits_pend_add_absent l dr_id cr_id amt rest h2)
+
+pub debits_pend_add_present : (l dr_id cr_id amt : ℕ) (s : LedgerState) (dr : Account)
+    → UniqueIds s → find_account dr_id s ≡ some dr
+    → total_debits_pending l (add_pending_accounts dr_id cr_id amt s)
+      ≡ total_debits_pending l s + cond (eqb dr.ledger l) amt 0
+debits_pend_add_present l dr_id cr_id amt [] dr u e = grind
+debits_pend_add_present l dr_id cr_id amt (a ∷ rest) dr u e =
+    go (λ e'. debits_pend_add_present l dr_id cr_id amt rest dr u.1 e') (eqb a.id dr_id) refl
+  where
+    go : (find_account dr_id rest ≡ some dr
+          → total_debits_pending l (add_pending_accounts dr_id cr_id amt rest)
+            ≡ total_debits_pending l rest + cond (eqb dr.ledger l) amt 0)
+        → (b : Bool) → eqb a.id dr_id ≡ b
+        → total_debits_pending l (add_pending_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ total_debits_pending l (a ∷ rest) + cond (eqb dr.ledger l) amt 0
+    go _ true hb =
+        let hadr : a ≡ dr = grind (rw hb at e) in
+        let haid : a.id ≡ dr_id = grind (hb) in
+        let hrest = debits_pend_add_absent l dr_id cr_id amt rest (rw haid at u.0) in
+        grind (hb, hadr, hrest)
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        grind (hb, res)
+
+pub credits_pend_add_present : (l dr_id cr_id amt : ℕ) (s : LedgerState) (cr : Account)
+    → UniqueIds s → dr_id ≢ cr_id → find_account cr_id s ≡ some cr
+    → total_credits_pending l (add_pending_accounts dr_id cr_id amt s)
+      ≡ total_credits_pending l s + cond (eqb cr.ledger l) amt 0
+credits_pend_add_present l dr_id cr_id amt [] cr u neq e = grind
+credits_pend_add_present l dr_id cr_id amt (a ∷ rest) cr u neq e =
+    go (λ e'. credits_pend_add_present l dr_id cr_id amt rest cr u.1 neq e') (eqb a.id cr_id) refl
+  where
+    go : (find_account cr_id rest ≡ some cr
+          → total_credits_pending l (add_pending_accounts dr_id cr_id amt rest)
+            ≡ total_credits_pending l rest + cond (eqb cr.ledger l) amt 0)
+        → (b : Bool) → eqb a.id cr_id ≡ b
+        → total_credits_pending l (add_pending_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ total_credits_pending l (a ∷ rest) + cond (eqb cr.ledger l) amt 0
+    go _ true hb =
+        let hacr : a ≡ cr = grind (rw hb at e) in
+        let haid : a.id ≡ cr_id = grind (hb) in
+        let hnotdr : eqb a.id dr_id ≡ false = grind (haid, neq) in
+        let hrest = credits_pend_add_absent l dr_id cr_id amt rest (rw haid at u.0) in
+        grind (hb, hnotdr, hacr, hrest)
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        grind (hb, res)
+
+pub posted_unchanged_by_add_pending : (l dr_id cr_id amt : ℕ) (s : LedgerState)
+    → (total_debits_posted l (add_pending_accounts dr_id cr_id amt s) ≡ total_debits_posted l s)
+      × (total_credits_posted l (add_pending_accounts dr_id cr_id amt s) ≡ total_credits_posted l s)
+posted_unchanged_by_add_pending l dr_id cr_id amt [] = (refl, refl)
+posted_unchanged_by_add_pending l dr_id cr_id amt (a ∷ rest) =
+    let ih = posted_unchanged_by_add_pending l dr_id cr_id amt rest in
+    (grind (ih.0), grind (ih.1))
+
+-- Post-pending helper lemmas
+pub debits_post_pend_absent : (l dr_id cr_id p_amt post_amt : ℕ) (s : LedgerState)
+    → HasId dr_id s ≡ false
+    → (total_debits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt s) ≡ total_debits_pending l s)
+      × (total_debits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt s) ≡ total_debits_posted l s)
+debits_post_pend_absent l dr_id cr_id p_amt post_amt [] h = (refl, refl)
+debits_post_pend_absent l dr_id cr_id p_amt post_amt (a ∷ rest) h =
+    let h1 : eqb a.id dr_id ≡ false = grind (h) in
+    let h2 : HasId dr_id rest ≡ false = grind (h) in
+    let ih = debits_post_pend_absent l dr_id cr_id p_amt post_amt rest h2 in
+    (grind (h1, ih.0), grind (h1, ih.1))
+
+pub credits_post_pend_absent : (l dr_id cr_id p_amt post_amt : ℕ) (s : LedgerState)
+    → HasId cr_id s ≡ false
+    → (total_credits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt s) ≡ total_credits_pending l s)
+      × (total_credits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt s) ≡ total_credits_posted l s)
+credits_post_pend_absent l dr_id cr_id p_amt post_amt [] h = (refl, refl)
+credits_post_pend_absent l dr_id cr_id p_amt post_amt (a ∷ rest) h =
+    let h1 : eqb a.id cr_id ≡ false = grind (h) in
+    let h2 : HasId cr_id rest ≡ false = grind (h) in
+    let ih = credits_post_pend_absent l dr_id cr_id p_amt post_amt rest h2 in
+    (grind (h1, ih.0), grind (h1, ih.1))
+
+pub debits_post_pend_present : (l dr_id cr_id p_amt post_amt : ℕ) (s : LedgerState) (dr : Account)
+    → UniqueIds s → find_account dr_id s ≡ some dr → p_amt ≤ dr.debits_pending
+    → (total_debits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt s)
+       + cond (eqb dr.ledger l) p_amt 0 ≡ total_debits_pending l s)
+      × (total_debits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt s)
+         ≡ total_debits_posted l s + cond (eqb dr.ledger l) post_amt 0)
+debits_post_pend_present l dr_id cr_id p_amt post_amt [] dr u e hle = grind
+debits_post_pend_present l dr_id cr_id p_amt post_amt (a ∷ rest) dr u e hle =
+    go (λ e'. debits_post_pend_present l dr_id cr_id p_amt post_amt rest dr u.1 e' hle) (eqb a.id dr_id) refl
+  where
+    go : (find_account dr_id rest ≡ some dr
+          → (total_debits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt rest)
+             + cond (eqb dr.ledger l) p_amt 0 ≡ total_debits_pending l rest)
+            × (total_debits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt rest)
+               ≡ total_debits_posted l rest + cond (eqb dr.ledger l) post_amt 0))
+        → (b : Bool) → eqb a.id dr_id ≡ b
+        → (total_debits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt (a ∷ rest))
+           + cond (eqb dr.ledger l) p_amt 0 ≡ total_debits_pending l (a ∷ rest))
+          × (total_debits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt (a ∷ rest))
+             ≡ total_debits_posted l (a ∷ rest) + cond (eqb dr.ledger l) post_amt 0)
+    go _ true hb =
+        let hadr : a ≡ dr = grind (rw hb at e) in
+        let haid : a.id ≡ dr_id = grind (hb) in
+        let hrest = debits_post_pend_absent l dr_id cr_id p_amt post_amt rest (rw haid at u.0) in
+        (grind (hb, hadr, hle, hrest.0), grind (hb, hadr, hrest.1))
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        (grind (hb, res.0), grind (hb, res.1))
+
+pub credits_post_pend_present : (l dr_id cr_id p_amt post_amt : ℕ) (s : LedgerState) (cr : Account)
+    → UniqueIds s → dr_id ≢ cr_id → find_account cr_id s ≡ some cr → p_amt ≤ cr.credits_pending
+    → (total_credits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt s)
+       + cond (eqb cr.ledger l) p_amt 0 ≡ total_credits_pending l s)
+      × (total_credits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt s)
+         ≡ total_credits_posted l s + cond (eqb cr.ledger l) post_amt 0)
+credits_post_pend_present l dr_id cr_id p_amt post_amt [] cr u neq e hle = grind
+credits_post_pend_present l dr_id cr_id p_amt post_amt (a ∷ rest) cr u neq e hle =
+    go (λ e'. credits_post_pend_present l dr_id cr_id p_amt post_amt rest cr u.1 neq e' hle) (eqb a.id cr_id) refl
+  where
+    go : (find_account cr_id rest ≡ some cr
+          → (total_credits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt rest)
+             + cond (eqb cr.ledger l) p_amt 0 ≡ total_credits_pending l rest)
+            × (total_credits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt rest)
+               ≡ total_credits_posted l rest + cond (eqb cr.ledger l) post_amt 0))
+        → (b : Bool) → eqb a.id cr_id ≡ b
+        → (total_credits_pending l (post_pending_accounts dr_id cr_id p_amt post_amt (a ∷ rest))
+           + cond (eqb cr.ledger l) p_amt 0 ≡ total_credits_pending l (a ∷ rest))
+          × (total_credits_posted l (post_pending_accounts dr_id cr_id p_amt post_amt (a ∷ rest))
+             ≡ total_credits_posted l (a ∷ rest) + cond (eqb cr.ledger l) post_amt 0)
+    go _ true hb =
+        let hacr : a ≡ cr = grind (rw hb at e) in
+        let haid : a.id ≡ cr_id = grind (hb) in
+        let hnotdr : eqb a.id dr_id ≡ false = grind (haid, neq) in
+        let hrest = credits_post_pend_absent l dr_id cr_id p_amt post_amt rest (rw haid at u.0) in
+        (grind (hb, hnotdr, hacr, hle, hrest.0), grind (hb, hnotdr, hacr, hrest.1))
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        (grind (hb, res.0), grind (hb, res.1))
+
+-- ============================================================================
+-- Theorem 1: Pending Transfer Conservation (Both Pending & Posted)
+-- ============================================================================
+
+pub pending_conservation : (l pid dr_id cr_id amt leg : ℕ) (st : TwoPhaseState)
+    → UniqueIds st.accounts
+    → total_debits_pending l st.accounts ≡ total_credits_pending l st.accounts
+    → total_debits_posted l st.accounts ≡ total_credits_posted l st.accounts
+    → let st' = (create_pending pid dr_id cr_id amt leg st).1 in
+      (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+      × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+pending_conservation l pid dr_id cr_id amt leg st u hpend hpost =
+    go (find_account dr_id st.accounts) (find_account cr_id st.accounts) refl refl
+  where
+    go : (md mc : Option Account)
+        → find_account dr_id st.accounts ≡ md
+        → find_account cr_id st.accounts ≡ mc
+        → let st' = (create_pending_with pid dr_id cr_id amt leg md mc st).1 in
+          (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+          × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+    go none _ _ _ = (hpend, hpost)
+    go (some _) none _ _ = (hpend, hpost)
+    go (some dr) (some cr) ed ec = go_v (valid_create_pending dr_id cr_id amt leg dr cr) refl
+      where
+        go_v : (ok : Bool) → valid_create_pending dr_id cr_id amt leg dr cr ≡ ok
+            → let st' = (cond {A = TransferOutcome × TwoPhaseState} ok
+                    (accepted, record {
+                       accounts = add_pending_accounts dr_id cr_id amt st.accounts;
+                       pendings = record {
+                         pending_id = pid;
+                         debit_id = dr_id;
+                         credit_id = cr_id;
+                         amount = amt;
+                         ledger = leg;
+                         status = ps_open;
+                       } ∷ st.pendings;
+                     })
+                    (rejected, st)).1 in
+              (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+              × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+        go_v false _ = (hpend, hpost)
+        go_v true hok =
+            let hneq : dr_id ≢ cr_id = grind (hok) in
+            let hleg : dr.ledger ≡ cr.ledger = grind (hok) in
+            let hd = debits_pend_add_present l dr_id cr_id amt st.accounts dr u ed in
+            let hc = credits_pend_add_present l dr_id cr_id amt st.accounts cr u hneq ec in
+            let hp = posted_unchanged_by_add_pending l dr_id cr_id amt st.accounts in
+            (grind (hd, hc, hpend, hleg), grind (hp.0, hp.1, hpost))
+
+-- ============================================================================
+-- Theorem 2: Post-Pending Conservation (Both Pending & Posted)
+-- ============================================================================
+
+pub post_pending_conservation : (l pid post_amt : ℕ) (st : TwoPhaseState)
+    → UniqueIds st.accounts
+    → total_debits_pending l st.accounts ≡ total_credits_pending l st.accounts
+    → total_debits_posted l st.accounts ≡ total_credits_posted l st.accounts
+    → let st' = (post_pending pid post_amt st).1 in
+      (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+      × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+post_pending_conservation l pid post_amt st u hpend hpost =
+    go_p (find_pending pid st.pendings) refl
+  where
+    go_p : (mp : Option PendingEntry) → find_pending pid st.pendings ≡ mp
+        → let st' = (post_pending_with pid post_amt mp st).1 in
+          (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+          × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+    go_p none _ = (hpend, hpost)
+    go_p (some p) _ = go_accts (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts) refl refl
+      where
+        go_accts : (md mc : Option Account)
+            → find_account p.debit_id st.accounts ≡ md
+            → find_account p.credit_id st.accounts ≡ mc
+            → let st' = (post_pending_accts pid post_amt p md mc st).1 in
+              (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+              × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+        go_accts none _ _ _ = (hpend, hpost)
+        go_accts (some _) none _ _ = (hpend, hpost)
+        go_accts (some dr) (some cr) ed ec = go_v (valid_post_pending p post_amt dr cr) refl
+          where
+            go_v : (ok : Bool) → valid_post_pending p post_amt dr cr ≡ ok
+                → let st' = (cond {A = TransferOutcome × TwoPhaseState} ok
+                        (accepted, record {
+                           accounts = post_pending_accounts p.debit_id p.credit_id p.amount post_amt st.accounts;
+                           pendings = set_pending_status pid ps_posted st.pendings;
+                         })
+                        (rejected, st)).1 in
+                  (total_debits_pending l st'.accounts ≡ total_credits_pending l st'.accounts)
+                  × (total_debits_posted l st'.accounts ≡ total_credits_posted l st'.accounts)
+            go_v false _ = (hpend, hpost)
+            go_v true hok =
+                let hneq : p.debit_id ≢ p.credit_id = grind (hok) in
+                let hleg : dr.ledger ≡ cr.ledger = grind (hok) in
+                let hdle : p.amount ≤ dr.debits_pending = grind (hok) in
+                let hcle : p.amount ≤ cr.credits_pending = grind (hok) in
+                let hd = debits_post_pend_present l p.debit_id p.credit_id p.amount post_amt st.accounts dr u ed hdle in
+                let hc = credits_post_pend_present l p.debit_id p.credit_id p.amount post_amt st.accounts cr u hneq ec hcle in
+                (grind (hd.0, hc.0, hpend, hleg), grind (hd.1, hc.1, hpost, hleg))
+
+-- ============================================================================
+-- Theorem 3: Void-Pending Exact Balance Restoration
+-- ============================================================================
+
+pub void_cancels_add_pending : (dr_id cr_id amt : ℕ) (s : LedgerState)
+    → void_pending_accounts dr_id cr_id amt (add_pending_accounts dr_id cr_id amt s) ≡ s
+void_cancels_add_pending dr_id cr_id amt [] = refl
+void_cancels_add_pending dr_id cr_id amt (a ∷ rest) =
+    go_d (void_cancels_add_pending dr_id cr_id amt rest) (eqb a.id dr_id) refl
+  where
+    go_d : void_pending_accounts dr_id cr_id amt (add_pending_accounts dr_id cr_id amt rest) ≡ rest
+        → (bd : Bool) → eqb a.id dr_id ≡ bd
+        → void_pending_accounts dr_id cr_id amt (add_pending_accounts dr_id cr_id amt (a ∷ rest)) ≡ a ∷ rest
+    go_d ih true hbd =
+        let hsub : a.debits_pending + amt - amt ≡ a.debits_pending = omega in
+        simp hbd (λ i. record a { debits_pending = hsub i } ∷ ih i)
+    go_d ih false hbd = go_c (eqb a.id cr_id) refl
+      where
+        go_c : (bc : Bool) → eqb a.id cr_id ≡ bc
+            → void_pending_accounts dr_id cr_id amt (add_pending_accounts dr_id cr_id amt (a ∷ rest)) ≡ a ∷ rest
+        go_c true hbc =
+            let hsub : a.credits_pending + amt - amt ≡ a.credits_pending = omega in
+            simp (hbd, hbc) (λ i. record a { credits_pending = hsub i } ∷ ih i)
+        go_c false hbc = simp (hbd, hbc) (ap (λ xs. a ∷ xs) ih)
+
+pub find_after_add_dr : (dr_id cr_id amt : ℕ) (s : LedgerState) (dr : Account)
+    → find_account dr_id s ≡ some dr
+    → find_account dr_id (add_pending_accounts dr_id cr_id amt s)
+      ≡ some (record dr { debits_pending = dr.debits_pending + amt })
+find_after_add_dr dr_id cr_id amt [] dr e = grind
+find_after_add_dr dr_id cr_id amt (a ∷ rest) dr e =
+    go (λ e'. find_after_add_dr dr_id cr_id amt rest dr e') (eqb a.id dr_id) refl
+  where
+    go : (find_account dr_id rest ≡ some dr
+          → find_account dr_id (add_pending_accounts dr_id cr_id amt rest)
+            ≡ some (record dr { debits_pending = dr.debits_pending + amt }))
+        → (b : Bool) → eqb a.id dr_id ≡ b
+        → find_account dr_id (add_pending_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ some (record dr { debits_pending = dr.debits_pending + amt })
+    go _ true hb =
+        let hadr : a ≡ dr = grind (rw hb at e) in
+        grind (hb, hadr)
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        grind (hb, res)
+
+pub find_after_add_cr : (dr_id cr_id amt : ℕ) (s : LedgerState) (cr : Account)
+    → dr_id ≢ cr_id
+    → find_account cr_id s ≡ some cr
+    → find_account cr_id (add_pending_accounts dr_id cr_id amt s)
+      ≡ some (record cr { credits_pending = cr.credits_pending + amt })
+find_after_add_cr dr_id cr_id amt [] cr neq e = grind
+find_after_add_cr dr_id cr_id amt (a ∷ rest) cr neq e =
+    go (λ e'. find_after_add_cr dr_id cr_id amt rest cr neq e') (eqb a.id cr_id) refl
+  where
+    go : (find_account cr_id rest ≡ some cr
+          → find_account cr_id (add_pending_accounts dr_id cr_id amt rest)
+            ≡ some (record cr { credits_pending = cr.credits_pending + amt }))
+        → (b : Bool) → eqb a.id cr_id ≡ b
+        → find_account cr_id (add_pending_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ some (record cr { credits_pending = cr.credits_pending + amt })
+    go _ true hb =
+        let hacr : a ≡ cr = grind (rw hb at e) in
+        let hnotdr : eqb a.id dr_id ≡ false = grind (hb, neq) in
+        grind (hb, hnotdr, hacr)
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        grind (hb, res)
+
+pub void_pending_restores : (pid dr_id cr_id amt leg : ℕ) (st : TwoPhaseState) (dr cr : Account)
+    → find_account dr_id st.accounts ≡ some dr
+    → find_account cr_id st.accounts ≡ some cr
+    → valid_create_pending dr_id cr_id amt leg dr cr ≡ true
+    → let st1 = (create_pending pid dr_id cr_id amt leg st).1 in
+      let res2 = void_pending pid st1 in
+      (res2.0 ≡ accepted) × (res2.1.accounts ≡ st.accounts)
+void_pending_restores pid dr_id cr_id amt leg st dr cr ed ec hok =
+    let hneq : dr_id ≢ cr_id = grind (hok) in
+    let hleg : dr.ledger ≡ cr.ledger = grind (hok) in
+    let h_eqpid : eqb pid pid ≡ true = grind in
+    let ed1 = find_after_add_dr dr_id cr_id amt st.accounts dr ed in
+    let ec1 = find_after_add_cr dr_id cr_id amt st.accounts cr hneq ec in
+    let p0 : PendingEntry = record {
+      pending_id = pid;
+      debit_id = dr_id;
+      credit_id = cr_id;
+      amount = amt;
+      ledger = leg;
+      status = ps_open;
+    } in
+    let dr1 : Account = record dr { debits_pending = dr.debits_pending + amt } in
+    let cr1 : Account = record cr { credits_pending = cr.credits_pending + amt } in
+    let hv : valid_void_pending p0 dr1 cr1 ≡ true = grind (hneq, hleg) in
+    let hrest = void_cancels_add_pending dr_id cr_id amt st.accounts in
+    rw (ed, ec, hok, h_eqpid, ed1, ec1, hv) (refl, hrest)
+
+-- ============================================================================
+-- Theorem 4: No Double Resolution (Posted or Voided Cannot Be Resolved Again)
+-- ============================================================================
+
+pub find_after_set_status : (pid : ℕ) (new_st : PendingStatus) (ps : List PendingEntry) (p : PendingEntry)
+    → find_pending pid ps ≡ some p
+    → find_pending pid (set_pending_status pid new_st ps) ≡ some (record p { status = new_st })
+find_after_set_status pid new_st [] p e = grind
+find_after_set_status pid new_st (x ∷ rest) p e =
+    go (λ e'. find_after_set_status pid new_st rest p e') (eqb x.pending_id pid) refl
+  where
+    go : (find_pending pid rest ≡ some p
+          → find_pending pid (set_pending_status pid new_st rest) ≡ some (record p { status = new_st }))
+        → (b : Bool) → eqb x.pending_id pid ≡ b
+        → find_pending pid (set_pending_status pid new_st (x ∷ rest)) ≡ some (record p { status = new_st })
+    go _ true hb =
+        let hxp : x ≡ p = grind (rw hb at e) in
+        grind (hb, hxp)
+    go ih false hb =
+        let res = ih (rw hb at e) in
+        grind (hb, res)
+
+pub resolved_post_always_rejected : (pid post_amt : ℕ) (st : TwoPhaseState) (p : PendingEntry)
+    → find_pending pid st.pendings ≡ some p
+    → is_status_open p.status ≡ false
+    → post_pending pid post_amt st ≡ (rejected, st)
+resolved_post_always_rejected pid post_amt st p ep hclosed =
+    rw ep (go (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts))
+  where
+    go : (md mc : Option Account)
+        → post_pending_accts pid post_amt p md mc st ≡ (rejected, st)
+    go none _ = refl
+    go (some _) none = refl
+    go (some dr) (some cr) = rw hclosed refl
+
+pub resolved_void_always_rejected : (pid : ℕ) (st : TwoPhaseState) (p : PendingEntry)
+    → find_pending pid st.pendings ≡ some p
+    → is_status_open p.status ≡ false
+    → void_pending pid st ≡ (rejected, st)
+resolved_void_always_rejected pid st p ep hclosed =
+    rw ep (go (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts))
+  where
+    go : (md mc : Option Account)
+        → void_pending_accts pid p md mc st ≡ (rejected, st)
+    go none _ = refl
+    go (some _) none = refl
+    go (some dr) (some cr) = rw hclosed refl
+
+pub no_double_resolution_after_post : (pid amt1 amt2 : ℕ) (st : TwoPhaseState)
+    → (post_pending pid amt1 st).0 ≡ accepted
+    → let st1 = (post_pending pid amt1 st).1 in
+      (post_pending pid amt2 st1 ≡ (rejected, st1))
+      × (void_pending pid st1 ≡ (rejected, st1))
+no_double_resolution_after_post pid amt1 amt2 st hacc =
+    go_p (find_pending pid st.pendings) refl
+  where
+    go_p : (mp : Option PendingEntry) → find_pending pid st.pendings ≡ mp
+        → let st1 = (post_pending pid amt1 st).1 in
+          (post_pending pid amt2 st1 ≡ (rejected, st1))
+          × (void_pending pid st1 ≡ (rejected, st1))
+    go_p none ep = absurd (grind (ep, hacc))
+    go_p (some p) ep =
+        go_a (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts) refl refl
+      where
+        go_a : (md mc : Option Account)
+            → find_account p.debit_id st.accounts ≡ md
+            → find_account p.credit_id st.accounts ≡ mc
+            → let st1 = (post_pending pid amt1 st).1 in
+              (post_pending pid amt2 st1 ≡ (rejected, st1))
+              × (void_pending pid st1 ≡ (rejected, st1))
+        go_a none _ ed _ = absurd (grind (ep, ed, hacc))
+        go_a (some _) none ed ec = absurd (grind (ep, ed, ec, hacc))
+        go_a (some dr) (some cr) ed ec =
+            let hok : valid_post_pending p amt1 dr cr ≡ true = grind (ep, ed, ec, hacc) in
+            let st1 : TwoPhaseState = record {
+              accounts = post_pending_accounts p.debit_id p.credit_id p.amount amt1 st.accounts;
+              pendings = set_pending_status pid ps_posted st.pendings;
+            } in
+            let heq : (post_pending pid amt1 st).1 ≡ st1 = rw (ep, ed, ec, hok) refl in
+            let ef = find_after_set_status pid ps_posted st.pendings p ep in
+            let hp = resolved_post_always_rejected pid amt2 st1 (record p { status = ps_posted }) ef refl in
+            let hv = resolved_void_always_rejected pid st1 (record p { status = ps_posted }) ef refl in
+            rw heq (hp, hv)
+
+pub no_double_resolution_after_void : (pid amt2 : ℕ) (st : TwoPhaseState)
+    → (void_pending pid st).0 ≡ accepted
+    → let st1 = (void_pending pid st).1 in
+      (post_pending pid amt2 st1 ≡ (rejected, st1))
+      × (void_pending pid st1 ≡ (rejected, st1))
+no_double_resolution_after_void pid amt2 st hacc =
+    go_p (find_pending pid st.pendings) refl
+  where
+    go_p : (mp : Option PendingEntry) → find_pending pid st.pendings ≡ mp
+        → let st1 = (void_pending pid st).1 in
+          (post_pending pid amt2 st1 ≡ (rejected, st1))
+          × (void_pending pid st1 ≡ (rejected, st1))
+    go_p none ep = absurd (grind (ep, hacc))
+    go_p (some p) ep =
+        go_a (find_account p.debit_id st.accounts) (find_account p.credit_id st.accounts) refl refl
+      where
+        go_a : (md mc : Option Account)
+            → find_account p.debit_id st.accounts ≡ md
+            → find_account p.credit_id st.accounts ≡ mc
+            → let st1 = (void_pending pid st).1 in
+              (post_pending pid amt2 st1 ≡ (rejected, st1))
+              × (void_pending pid st1 ≡ (rejected, st1))
+        go_a none _ ed _ = absurd (grind (ep, ed, hacc))
+        go_a (some _) none ed ec = absurd (grind (ep, ed, ec, hacc))
+        go_a (some dr) (some cr) ed ec =
+            let hok : valid_void_pending p dr cr ≡ true = grind (ep, ed, ec, hacc) in
+            let st1 : TwoPhaseState = record {
+              accounts = void_pending_accounts p.debit_id p.credit_id p.amount st.accounts;
+              pendings = set_pending_status pid ps_voided st.pendings;
+            } in
+            let heq : (void_pending pid st).1 ≡ st1 = rw (ep, ed, ec, hok) refl in
+            let ef = find_after_set_status pid ps_voided st.pendings p ep in
+            let hp = resolved_post_always_rejected pid amt2 st1 (record p { status = ps_voided }) ef refl in
+            let hv = resolved_void_always_rejected pid st1 (record p { status = ps_voided }) ef refl in
+            rw heq (hp, hv)
+
+-- Unified no-double-resolution theorem covering both post-then-{post,void} and void-then-{post,void}
+pub no_double_resolution : (pid amt1 amt2 : ℕ) (st : TwoPhaseState)
+    → ((post_pending pid amt1 st).0 ≡ accepted) ⊎ ((void_pending pid st).0 ≡ accepted)
+    → let st1 = (post_pending pid amt1 st).1 in
+      let st2 = (void_pending pid st).1 in
+      ((post_pending pid amt2 st1 ≡ (rejected, st1)) × (void_pending pid st1 ≡ (rejected, st1)))
+      ⊎ ((post_pending pid amt2 st2 ≡ (rejected, st2)) × (void_pending pid st2 ≡ (rejected, st2)))
+no_double_resolution pid amt1 amt2 st (inl hpost) =
+    inl (no_double_resolution_after_post pid amt1 amt2 st hpost)
+no_double_resolution pid amt1 amt2 st (inr hvoid) =
+    inr (no_double_resolution_after_void pid amt2 st hvoid)

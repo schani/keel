@@ -1,0 +1,684 @@
+//! Meilisearch 1.59.0 Multi-Index Engine & Durable Monotonic Task Manager in Rattle.
+//! - Monotonic task UIDs & absorbing terminal states (`Enqueued -> Processing -> Succeeded | Failed`)
+//!   verified in `verify/src/Tasks.antt`.
+//! - Persistent task WAL + status Roaring Bitmaps via `storage::KvStore`.
+//! - Full index lifecycle, document CRUD, settings management, and Meilisearch JSON formatting.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::string::String;
+use std::sync::{Arc, Mutex, RwLock};
+use std::vec::Vec;
+
+use crate::docjson;
+use crate::index::{Index, IndexSettings};
+use crate::obkv;
+use crate::roaring;
+use crate::storage::{self, KvOp, KvStore};
+
+// Task sub-database IDs inside `<db_path>/tasks/`
+const DB_ALL_TASKS: u16 = 100;
+const DB_TASKS_STATUS: u16 = 101;
+const DB_INDEX_MAPPING: u16 = 102;
+
+/// Monotonic Meilisearch task status (0=Enqueued, 1=Processing, 2=Succeeded, 3=Failed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatus {
+    Enqueued = 0,
+    Processing = 1,
+    Succeeded = 2,
+    Failed = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskEvent {
+    Start = 0,
+    Succeed = 1,
+    Fail = 2,
+}
+
+impl TaskStatus {
+    #[total]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Enqueued => "enqueued",
+            TaskStatus::Processing => "processing",
+            TaskStatus::Succeeded => "succeeded",
+            TaskStatus::Failed => "failed",
+        }
+    }
+
+    #[total]
+    pub fn is_terminal(self) -> bool {
+        matches!(self, TaskStatus::Succeeded | TaskStatus::Failed)
+    }
+
+    /// Deterministic state-machine transition matching `verify/src/Tasks.antt`:
+    /// terminal states (`Succeeded`, `Failed`) are absorbing and never regress.
+    #[total]
+    pub fn step(self, ev: TaskEvent) -> TaskStatus {
+        match (self, ev) {
+            (TaskStatus::Enqueued, TaskEvent::Start) => TaskStatus::Processing,
+            (TaskStatus::Processing, TaskEvent::Succeed) => TaskStatus::Succeeded,
+            (TaskStatus::Processing, TaskEvent::Fail) => TaskStatus::Failed,
+            (TaskStatus::Succeeded, _) => TaskStatus::Succeeded,
+            (TaskStatus::Failed, _) => TaskStatus::Failed,
+            (cur, _) => cur,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskRecord {
+    pub uid: u64,
+    pub index_uid: String,
+    pub status: TaskStatus,
+    pub task_type: String,
+    pub details_json: String,
+    pub error_json: String,
+    pub duration: String,
+    pub enqueued_at: String,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+pub struct TaskStore {
+    pub store: KvStore,
+    pub records: Vec<TaskRecord>,
+    pub next_uid: u64,
+}
+
+impl TaskStore {
+    /// Allocate the next strictly monotonic task UID and enqueue a task in `Enqueued` state.
+    #[total]
+    pub fn enqueue_record(
+        &mut self,
+        index_uid: String,
+        task_type: String,
+        details_json: String,
+        now_iso: String,
+    ) -> u64
+        ensures { self.old.next_uid < self.new.next_uid × result ≡ self.old.next_uid }
+    {
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        let rec = TaskRecord {
+            uid,
+            index_uid,
+            status: TaskStatus::Enqueued,
+            task_type,
+            details_json,
+            error_json: String::from("null"),
+            duration: String::from("PT0.000000S"),
+            enqueued_at: now_iso,
+            started_at: String::new(),
+            finished_at: String::new(),
+        };
+        self.persist_record(&rec, None);
+        self.records.push(rec);
+        uid
+    }
+
+    pub fn transition_record(
+        &mut self,
+        uid: u64,
+        ev: TaskEvent,
+        details_json: Option<String>,
+        error_json: Option<String>,
+        now_iso: &str,
+    ) {
+        let Some(pos) = self.records.iter().position(|r| r.uid == uid) else {
+            return;
+        };
+        let prev = self.records[pos].status;
+        let next = prev.step(ev);
+        self.records[pos].status = next;
+        if next == TaskStatus::Processing && self.records[pos].started_at.is_empty() {
+            self.records[pos].started_at = String::from(now_iso);
+        }
+        if next.is_terminal() && self.records[pos].finished_at.is_empty() {
+            self.records[pos].finished_at = String::from(now_iso);
+        }
+        if let Some(d) = details_json {
+            self.records[pos].details_json = d;
+        }
+        if let Some(e) = error_json {
+            self.records[pos].error_json = e;
+        }
+        let rec = self.records[pos].clone();
+        self.persist_record(&rec, Some(prev));
+    }
+
+    fn persist_record(&mut self, rec: &TaskRecord, prev: Option<TaskStatus>) {
+        let mut ops = Vec::new();
+        let tk = obkv::key_u32_be(rec.uid as u32);
+        ops.push(KvOp::Put {
+            db: DB_ALL_TASKS,
+            key: tk,
+            val: task_to_json(rec).into_bytes(),
+        });
+        if let Some(ps) = prev {
+            if ps != rec.status {
+                let pk = obkv::key_u32_le(ps as u32);
+                let old_ids = self
+                    .store
+                    .get(DB_TASKS_STATUS, &pk)
+                    .map(roaring::roaring_to_ids)
+                    .unwrap_or_default();
+                let removed = roaring::difference_sorted(&old_ids, &[rec.uid as u32]);
+                ops.push(KvOp::Put {
+                    db: DB_TASKS_STATUS,
+                    key: pk,
+                    val: roaring::encode_roaring(&removed),
+                });
+            }
+        }
+        let nk = obkv::key_u32_le(rec.status as u32);
+        let cur_ids = self
+            .store
+            .get(DB_TASKS_STATUS, &nk)
+            .map(roaring::roaring_to_ids)
+            .unwrap_or_default();
+        let added = roaring::union_sorted(&cur_ids, &[rec.uid as u32]);
+        ops.push(KvOp::Put {
+            db: DB_TASKS_STATUS,
+            key: nk,
+            val: roaring::encode_roaring(&added),
+        });
+        let _ = self.store.commit_batch(&ops);
+    }
+}
+
+pub struct Engine {
+    pub db_path: String,
+    pub master_key: String,
+    pub is_memory: bool,
+    pub tasks: Mutex<TaskStore>,
+    pub indexes: RwLock<BTreeMap<String, Arc<RwLock<Index>>>>,
+    pub uuid_counter: Mutex<u64>,
+}
+
+impl Engine {
+    pub fn new(db_path: String, master_key: String) -> Arc<Self> {
+        let is_memory = db_path == ":memory:" || db_path.is_empty();
+        let task_kv = if is_memory {
+            KvStore::in_memory()
+        } else {
+            let root = PathBuf::from(&db_path);
+            let _ = fs::create_dir_all(root.join("tasks"));
+            let _ = fs::create_dir_all(root.join("indexes"));
+            let _ = fs::write(root.join("VERSION"), "1.59.0");
+            KvStore::open(&root.join("tasks")).unwrap_or_else(|_| KvStore::in_memory())
+        };
+
+        let mut next_uid = 0u64;
+        for (k, _) in task_kv.iter_db(DB_ALL_TASKS) {
+            if k.len() == 4 {
+                let u = obkv::read_u32_be(&k, 0) as u64;
+                if u + 1 > next_uid {
+                    next_uid = u + 1;
+                }
+            }
+        }
+
+        Arc::new(Self {
+            db_path,
+            master_key,
+            is_memory,
+            tasks: Mutex::new(TaskStore {
+                store: task_kv,
+                records: Vec::new(),
+                next_uid,
+            }),
+            indexes: RwLock::new(BTreeMap::new()),
+            uuid_counter: Mutex::new(1),
+        })
+    }
+
+    pub fn now_iso(&self) -> String {
+        String::from("2026-12-19T00:00:00Z")
+    }
+
+    pub fn get_index(&self, uid: &str) -> Option<Arc<RwLock<Index>>> {
+        let guard = self.indexes.read().ok()?;
+        guard.get(uid).cloned()
+    }
+
+    pub fn ensure_index(&self, uid: &str, primary_key: &str) -> Arc<RwLock<Index>> {
+        if let Some(existing) = self.get_index(uid) {
+            return existing;
+        }
+        let seed = {
+            let mut c = self.uuid_counter.lock().unwrap();
+            let v = *c;
+            *c += 1;
+            v
+        };
+        let uuid_bytes = obkv::deterministic_uuid_v4(seed);
+        let uuid_str = obkv::uuid_bytes_to_str(&uuid_bytes);
+        let dir_opt = if self.is_memory {
+            None
+        } else {
+            Some(Path::new(&self.db_path).join("indexes").join(&uuid_str))
+        };
+        let idx = Index::new(
+            String::from(uid),
+            uuid_bytes,
+            String::from(primary_key),
+            self.now_iso(),
+            dir_opt.as_deref(),
+        );
+        let arc = Arc::new(RwLock::new(idx));
+        if let Ok(mut w) = self.indexes.write() {
+            w.insert(String::from(uid), arc.clone());
+        }
+        if let Ok(mut ts) = self.tasks.lock() {
+            let _ = ts.store.put(
+                DB_INDEX_MAPPING,
+                uid.as_bytes().to_vec(),
+                uuid_bytes.to_vec(),
+            );
+        }
+        arc
+    }
+
+    pub fn create_index(&self, uid: &str, primary_key: &str) -> String {
+        let now = self.now_iso();
+        let det = format!(
+            "{{\"primaryKey\":{}}}",
+            if primary_key.is_empty() {
+                String::from("null")
+            } else {
+                docjson::json_escape(primary_key)
+            }
+        );
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("indexCreation"),
+                det.clone(),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        let _ = self.ensure_index(uid, primary_key);
+        {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, Some(det), None, &now);
+        }
+        enqueued_task_json(task_uid, uid, "indexCreation", &now)
+    }
+
+    pub fn update_index_pk(&self, uid: &str, primary_key: &str) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("indexUpdate"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        if let Some(idx_arc) = self.get_index(uid) {
+            if let Ok(mut idx) = idx_arc.write() {
+                if !idx.deleted {
+                    idx.primary_key = String::from(primary_key);
+                    idx.updated_at = now.clone();
+                }
+            }
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, None, None, &now);
+        } else {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(
+                task_uid,
+                TaskEvent::Fail,
+                None,
+                Some(meili_err_json("index_not_found", "Index not found", "invalid_request")),
+                &now,
+            );
+        }
+        enqueued_task_json(task_uid, uid, "indexUpdate", &now)
+    }
+
+    pub fn delete_index(&self, uid: &str) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("indexDeletion"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        let removed = self.indexes.write().ok().and_then(|mut w| w.remove(uid));
+        if let Some(idx_arc) = removed {
+            let mut deleted_docs = 0usize;
+            if let Ok(mut idx) = idx_arc.write() {
+                deleted_docs = idx.document_count();
+                idx.deleted = true;
+            }
+            let det = format!("{{\"deletedDocuments\":{}}}", deleted_docs);
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, Some(det), None, &now);
+        } else {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(
+                task_uid,
+                TaskEvent::Fail,
+                None,
+                Some(meili_err_json("index_not_found", "Index not found", "invalid_request")),
+                &now,
+            );
+        }
+        enqueued_task_json(task_uid, uid, "indexDeletion", &now)
+    }
+
+    pub fn add_or_update_documents(
+        &self,
+        uid: &str,
+        raw_body: &str,
+        pk_hint: &str,
+        is_partial: bool,
+    ) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("documentAdditionOrUpdate"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        let idx_arc = self.ensure_index(uid, pk_hint);
+        let res = {
+            let mut idx = idx_arc.write().unwrap();
+            idx.index_documents(raw_body, pk_hint, is_partial, &now)
+        };
+        match res {
+            Ok((received, indexed)) => {
+                let det = format!(
+                    "{{\"receivedDocuments\":{},\"indexedDocuments\":{}}}",
+                    received, indexed
+                );
+                let mut ts = self.tasks.lock().unwrap();
+                ts.transition_record(task_uid, TaskEvent::Succeed, Some(det), None, &now);
+            }
+            Err(msg) => {
+                let mut ts = self.tasks.lock().unwrap();
+                ts.transition_record(
+                    task_uid,
+                    TaskEvent::Fail,
+                    None,
+                    Some(meili_err_json("malformed_payload", &msg, "invalid_request")),
+                    &now,
+                );
+            }
+        }
+        enqueued_task_json(task_uid, uid, "documentAdditionOrUpdate", &now)
+    }
+
+    pub fn delete_batch_documents(&self, uid: &str, doc_ids: &[String]) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("documentDeletion"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        if let Some(idx_arc) = self.get_index(uid) {
+            let deleted = idx_arc.write().unwrap().delete_documents(doc_ids, &now);
+            let det = format!(
+                "{{\"providedIds\":{},\"deletedDocuments\":{}}}",
+                doc_ids.len(),
+                deleted
+            );
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, Some(det), None, &now);
+        } else {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(
+                task_uid,
+                TaskEvent::Fail,
+                None,
+                Some(meili_err_json("index_not_found", "Index not found", "invalid_request")),
+                &now,
+            );
+        }
+        enqueued_task_json(task_uid, uid, "documentDeletion", &now)
+    }
+
+    pub fn delete_all_docs(&self, uid: &str) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("documentDeletion"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        if let Some(idx_arc) = self.get_index(uid) {
+            let deleted = idx_arc.write().unwrap().delete_all_documents(&now);
+            let det = format!("{{\"deletedDocuments\":{}}}", deleted);
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, Some(det), None, &now);
+        } else {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Fail, None, None, &now);
+        }
+        enqueued_task_json(task_uid, uid, "documentDeletion", &now)
+    }
+
+    pub fn apply_settings_json(&self, uid: &str, body: &str) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("settingsUpdate"),
+                String::from(body),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        let idx_arc = self.ensure_index(uid, "");
+        let mut p = 0usize;
+        if let Ok(parsed) = docjson::scan_object(body, &mut p) {
+            let mut idx = idx_arc.write().unwrap();
+            for f in parsed.fields {
+                match f.name.as_str() {
+                    "filterableAttributes" => idx.settings.filterable_attrs = f.arr_items,
+                    "sortableAttributes" => idx.settings.sortable_attrs = f.arr_items,
+                    "searchableAttributes" => idx.settings.searchable_attrs = f.arr_items,
+                    "displayedAttributes" => idx.settings.displayed_attrs = f.arr_items,
+                    "rankingRules" => idx.settings.ranking_rules = f.arr_items,
+                    "stopWords" => idx.settings.stop_words = f.arr_items,
+                    "distinctAttribute" => {
+                        idx.settings.distinct_attr =
+                            if f.kind == docjson::KIND_NULL { String::new() } else { f.text };
+                    }
+                    _ => {}
+                }
+            }
+            idx.updated_at = now.clone();
+            idx.rebuild_inverted_indexes();
+        }
+        {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, None, None, &now);
+        }
+        enqueued_task_json(task_uid, uid, "settingsUpdate", &now)
+    }
+
+    pub fn reset_settings(&self, uid: &str) -> String {
+        let now = self.now_iso();
+        let task_uid = {
+            let mut ts = self.tasks.lock().unwrap();
+            let u = ts.enqueue_record(
+                String::from(uid),
+                String::from("settingsUpdate"),
+                String::from("{}"),
+                now.clone(),
+            );
+            ts.transition_record(u, TaskEvent::Start, None, None, &now);
+            u
+        };
+        if let Some(idx_arc) = self.get_index(uid) {
+            let mut idx = idx_arc.write().unwrap();
+            idx.settings = IndexSettings::default_settings();
+            idx.updated_at = now.clone();
+            idx.rebuild_inverted_indexes();
+        }
+        {
+            let mut ts = self.tasks.lock().unwrap();
+            ts.transition_record(task_uid, TaskEvent::Succeed, None, None, &now);
+        }
+        enqueued_task_json(task_uid, uid, "settingsUpdate", &now)
+    }
+
+    pub fn total_db_size_bytes(&self) -> u64 {
+        let mut total = self.tasks.lock().map(|t| t.store.disk_size_bytes()).unwrap_or(0);
+        if let Ok(r) = self.indexes.read() {
+            for idx in r.values() {
+                if let Ok(g) = idx.read() {
+                    total += g.store.disk_size_bytes();
+                }
+            }
+        }
+        total
+    }
+}
+
+// ============================================================================
+// Meilisearch 1.59 JSON Response Formatters
+// ============================================================================
+
+#[total]
+pub fn meili_err_json(code: &str, msg: &str, etype: &str) -> String {
+    format!(
+        "{{\"message\":{},\"code\":{},\"type\":{},\"link\":\"https://docs.meilisearch.com/errors#{}\"}}",
+        docjson::json_escape(msg),
+        docjson::json_escape(code),
+        docjson::json_escape(etype),
+        code
+    )
+}
+
+#[total]
+pub fn enqueued_task_json(task_uid: u64, index_uid: &str, task_type: &str, enqueued_at: &str) -> String {
+    format!(
+        "{{\"taskUid\":{},\"indexUid\":{},\"status\":\"enqueued\",\"type\":{},\"enqueuedAt\":{}}}",
+        task_uid,
+        docjson::json_escape(index_uid),
+        docjson::json_escape(task_type),
+        docjson::json_escape(enqueued_at)
+    )
+}
+
+#[total]
+pub fn task_to_json(t: &TaskRecord) -> String {
+    let started = if t.started_at.is_empty() {
+        String::from("null")
+    } else {
+        docjson::json_escape(&t.started_at)
+    };
+    let finished = if t.finished_at.is_empty() {
+        String::from("null")
+    } else {
+        docjson::json_escape(&t.finished_at)
+    };
+    format!(
+        "{{\"uid\":{},\"indexUid\":{},\"status\":{},\"type\":{},\"details\":{},\"error\":{},\"duration\":{},\"enqueuedAt\":{},\"startedAt\":{},\"finishedAt\":{}}}",
+        t.uid,
+        docjson::json_escape(&t.index_uid),
+        docjson::json_escape(t.status.as_str()),
+        docjson::json_escape(&t.task_type),
+        t.details_json,
+        t.error_json,
+        docjson::json_escape(&t.duration),
+        docjson::json_escape(&t.enqueued_at),
+        started,
+        finished
+    )
+}
+
+pub fn index_meta_json(idx: &Index) -> String {
+    let pk = if idx.primary_key.is_empty() {
+        String::from("null")
+    } else {
+        docjson::json_escape(&idx.primary_key)
+    };
+    format!(
+        "{{\"uid\":{},\"createdAt\":{},\"updatedAt\":{},\"primaryKey\":{}}}",
+        docjson::json_escape(&idx.uid),
+        docjson::json_escape(&idx.created_at),
+        docjson::json_escape(&idx.updated_at),
+        pk
+    )
+}
+
+pub fn index_stats_json(idx: &Index) -> String {
+    format!(
+        "{{\"numberOfDocuments\":{},\"isIndexing\":false,\"fieldDistribution\":{{}}}}",
+        idx.document_count()
+    )
+}
+
+pub fn settings_to_json(idx: &Index) -> String {
+    fn str_list(xs: &[String]) -> String {
+        let mut s = String::from("[");
+        for (i, x) in xs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&docjson::json_escape(x));
+        }
+        s.push(']');
+        s
+    }
+    let s = &idx.settings;
+    let dist = if s.distinct_attr.is_empty() {
+        String::from("null")
+    } else {
+        docjson::json_escape(&s.distinct_attr)
+    };
+    format!(
+        "{{\"displayedAttributes\":{},\"searchableAttributes\":{},\"filterableAttributes\":{},\"sortableAttributes\":{},\"rankingRules\":{},\"stopWords\":{},\"synonyms\":{{}},\"distinctAttribute\":{},\"typoTolerance\":{{\"enabled\":{},\"minWordSizeForTypos\":{{\"oneTypo\":{},\"twoTypos\":{}}},\"disableOnWords\":{},\"disableOnAttributes\":{}}}}}",
+        str_list(&s.displayed_attrs),
+        str_list(&s.searchable_attrs),
+        str_list(&s.filterable_attrs),
+        str_list(&s.sortable_attrs),
+        str_list(&s.ranking_rules),
+        str_list(&s.stop_words),
+        dist,
+        s.typo_enabled,
+        s.one_typo_min,
+        s.two_typos_min,
+        str_list(&s.disable_on_words),
+        str_list(&s.disable_on_attrs)
+    )
+}

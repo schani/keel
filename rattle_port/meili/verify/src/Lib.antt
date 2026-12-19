@@ -1,0 +1,8 @@
+-- Machine-checked AnTT verification suite for the Meilisearch 1.59 Rattle port.
+-- Root module exposing all verified core subsystem specifications and proofs.
+
+pub mod Obkv
+pub mod Roaring
+pub mod Fst
+pub mod Filter
+pub mod Tasks

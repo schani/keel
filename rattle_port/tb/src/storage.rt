@@ -1,0 +1,722 @@
+#![dialect(Rust)]
+//! Crash-safe, bitrot-protected, single-file storage engine ported from `apps/keel_tb/storage.keel`:
+//!   - 4-copy quorum SuperBlock (open quorum >= 2/4, write read-back quorum >= 3/4, parent hash-chain)
+//!   - Independent WAL header + prepare ring (1024 slots)
+//!   - Copy-on-write 16 KiB AEGIS-128L-checksummed Grid blocks with bounded clock eviction cache
+//!   - Crash-safe free-block reclamation (reclaimed only after SuperBlock quorum commit)
+//!   - Paginated on-disk block directory (`PagedBlockDir`)
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+use crate::protocol::{self, aegis128l, aegis128l_parts, VsrHeader};
+use crate::types::{
+    read_u32_le, read_u64_le, read_u128_le, sync_fence_from_u8, sync_fence_to_u8, write_u32_le,
+    write_u64_le, write_u128_le, SyncFence, HEADER_SIZE, JOURNAL_SLOT_COUNT, SECTOR_SIZE,
+};
+
+pub const SUPERBLOCK_COPIES: usize = 4;
+pub const SUPERBLOCK_QUORUM_OPEN: usize = 2;
+pub const SUPERBLOCK_QUORUM_WRITE: usize = 3;
+pub const SUPERBLOCK_COPY_SIZE: u64 = 65_536;
+pub const SUPERBLOCK_SECTOR_SIZE: usize = 4096;
+pub const SUPERBLOCK_MAGIC: u64 = 0x4B54_4253_5550_4552; // "KTBSUPER"
+pub const SUPERBLOCK_VERSION: u32 = 4;
+
+pub const ZONE_SUPERBLOCK_OFF: u64 = 0;
+pub const ZONE_SUPERBLOCK_SIZE: u64 = 262_144;
+pub const ZONE_WAL_HEADERS_OFF: u64 = 262_144;
+pub const ZONE_WAL_HEADERS_SIZE: u64 = 262_144;
+pub const ZONE_WAL_PREPARES_OFF: u64 = 524_288;
+pub const ZONE_WAL_PREPARES_SIZE: u64 = 1_073_741_824;
+pub const ZONE_CLIENT_REPLIES_OFF: u64 = 1_074_266_112;
+pub const ZONE_CLIENT_REPLIES_SIZE: u64 = 67_108_864;
+pub const ZONE_GRID_OFF: u64 = 1_141_374_976;
+pub const DATA_FILE_SIZE_MIN: u64 = 1_141_374_976;
+
+pub const GRID_BLOCK_SIZE: usize = 16_384;
+pub const GRID_BLOCK_HEADER_SIZE: usize = 64;
+pub const GRID_BLOCK_PAYLOAD: usize = 16_320;
+pub const GRID_BLOCK_MAGIC: u64 = 0x4B54_4247_5249_4431; // "KTBGRID1"
+
+pub const BLOCK_KIND_TRANSFERS: u32 = 1;
+pub const BLOCK_KIND_EVENTS: u32 = 2;
+pub const BLOCK_KIND_ACCOUNTS: u32 = 3;
+pub const BLOCK_KIND_PENDING: u32 = 4;
+pub const BLOCK_KIND_SESSIONS: u32 = 6;
+pub const BLOCK_KIND_MANIFEST: u32 = 7;
+pub const BLOCK_KIND_LSM_DATA: u32 = 8;
+pub const BLOCK_KIND_LSM_INDEX: u32 = 9;
+pub const BLOCK_KIND_LSM_BLOOM: u32 = 10;
+pub const BLOCK_KIND_FREELIST: u32 = 11;
+pub const BLOCK_KIND_BLOCKDIR: u32 = 12;
+
+pub const TRANSFERS_PER_BLOCK: usize = 127;
+pub const EVENTS_PER_BLOCK: usize = 97;
+pub const ACCOUNTS_PER_BLOCK: usize = 127;
+pub const EVENT_RECORD_SIZE: usize = 168;
+
+pub const DIR_ENTRY_SIZE: usize = 48;
+pub const DIR_ENTRIES_PER_PAGE: usize = 340;
+
+pub const WAL_EMPTY: u8 = 0;
+pub const WAL_VALID: u8 = 1;
+pub const WAL_CORRUPT: u8 = 2;
+
+pub fn fatal(msg: &str) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
+
+#[total]
+pub fn sector_ceil(n: usize) -> usize {
+    if n == 0 {
+        return SECTOR_SIZE;
+    }
+    ((n + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE
+}
+
+/// Offset-free 128-bit content digest of a 16 KiB Grid block (stamps disk_off = 0).
+pub fn content_hash_grid_block(
+    block: &mut [u8],
+    kind: u32,
+    first_seq: u64,
+    count: u32,
+    min_ts: u64,
+    max_ts: u64,
+) -> (u64, u64) {
+    write_u64_le(block, 16, GRID_BLOCK_MAGIC);
+    write_u32_le(block, 24, kind);
+    write_u32_le(block, 28, count);
+    write_u64_le(block, 32, first_seq);
+    write_u64_le(block, 40, min_ts);
+    write_u64_le(block, 48, max_ts);
+    write_u64_le(block, 56, 0);
+    aegis128l_parts(&block[16..GRID_BLOCK_SIZE])
+}
+
+// ============================================================================
+// SuperBlock Data & Binary Codec
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct SuperBlockData {
+    pub checksum: u128,
+    pub parent: u128,
+    pub cluster: u128,
+    pub sequence: u64,
+    pub replica_index: u8,
+    pub replica_count: u8,
+    pub view: u32,
+    pub log_view: u32,
+    pub sync_needed: SyncFence,
+    pub commit_min: u64,
+    pub commit_max: u64,
+    pub checkpoint_op: u64,
+    pub checkpoint_id: u128,
+    pub manifest_offset: u64,
+    pub manifest_csum_lo: u64,
+    pub manifest_csum_hi: u64,
+    pub free_list_offset: u64,
+    pub free_list_csum_lo: u64,
+    pub free_list_csum_hi: u64,
+    pub grid_cursor: u64,
+    pub commit_timestamp: u64,
+    pub account_count: u64,
+    pub transfer_count: u64,
+    pub event_count: u64,
+    pub pending_count: u64,
+    pub parent_checksum: u128,
+}
+
+pub fn default_superblock(
+    cluster: u128,
+    replica_index: u8,
+    replica_count: u8,
+    sync_needed: SyncFence,
+) -> SuperBlockData {
+    SuperBlockData {
+        checksum: 0,
+        parent: 0,
+        cluster,
+        sequence: 1,
+        replica_index,
+        replica_count,
+        view: 0,
+        log_view: 0,
+        sync_needed,
+        commit_min: 0,
+        commit_max: 0,
+        checkpoint_op: 0,
+        checkpoint_id: 0,
+        manifest_offset: 0,
+        manifest_csum_lo: 0,
+        manifest_csum_hi: 0,
+        free_list_offset: 0,
+        free_list_csum_lo: 0,
+        free_list_csum_hi: 0,
+        grid_cursor: ZONE_GRID_OFF,
+        commit_timestamp: 0,
+        account_count: 0,
+        transfer_count: 0,
+        event_count: 0,
+        pending_count: 0,
+        parent_checksum: protocol::root_prepare_checksum(cluster),
+    }
+}
+
+pub fn encode_superblock(slab: &mut [u8], sb: &SuperBlockData) -> u128 {
+    slab[..SUPERBLOCK_SECTOR_SIZE].fill(0);
+    write_u64_le(slab, 16, SUPERBLOCK_MAGIC);
+    write_u32_le(slab, 24, SUPERBLOCK_VERSION);
+    write_u32_le(slab, 28, sb.view);
+    write_u128_le(slab, 32, sb.cluster);
+    write_u64_le(slab, 48, sb.sequence);
+    slab[56] = sb.replica_index;
+    slab[57] = sb.replica_count;
+    slab[58] = sync_fence_to_u8(sb.sync_needed);
+    write_u32_le(slab, 60, sb.log_view);
+    write_u64_le(slab, 64, sb.commit_min);
+    write_u64_le(slab, 72, sb.checkpoint_op);
+    write_u128_le(slab, 80, sb.checkpoint_id);
+    write_u64_le(slab, 96, sb.manifest_offset);
+    write_u64_le(slab, 104, sb.manifest_csum_lo);
+    write_u64_le(slab, 112, sb.grid_cursor);
+    write_u64_le(slab, 120, sb.commit_timestamp);
+    write_u64_le(slab, 128, sb.account_count);
+    write_u64_le(slab, 136, sb.transfer_count);
+    write_u64_le(slab, 144, sb.event_count);
+    write_u64_le(slab, 152, sb.pending_count);
+    write_u64_le(slab, 160, sb.manifest_csum_hi);
+    write_u128_le(slab, 168, sb.parent_checksum);
+    write_u128_le(slab, 184, sb.parent);
+    write_u64_le(slab, 200, sb.commit_max);
+    write_u64_le(slab, 208, sb.free_list_offset);
+    write_u64_le(slab, 216, sb.free_list_csum_lo);
+    write_u64_le(slab, 224, sb.free_list_csum_hi);
+
+    let csum = aegis128l(&slab[16..SUPERBLOCK_SECTOR_SIZE]);
+    write_u128_le(slab, 0, csum);
+    csum
+}
+
+pub fn decode_superblock_at(slab: &[u8], base: usize) -> Option<SuperBlockData> {
+    if slab.len() < base + SUPERBLOCK_SECTOR_SIZE {
+        return None;
+    }
+    let stored = read_u128_le(slab, base);
+    let calc = aegis128l(&slab[base + 16..base + SUPERBLOCK_SECTOR_SIZE]);
+    if stored != calc {
+        return None;
+    }
+    if read_u64_le(slab, base + 16) != SUPERBLOCK_MAGIC {
+        return None;
+    }
+    if read_u32_le(slab, base + 24) != SUPERBLOCK_VERSION {
+        return None;
+    }
+    Some(SuperBlockData {
+        checksum: stored,
+        parent: read_u128_le(slab, base + 184),
+        cluster: read_u128_le(slab, base + 32),
+        sequence: read_u64_le(slab, base + 48),
+        replica_index: slab[base + 56],
+        replica_count: slab[base + 57],
+        view: read_u32_le(slab, base + 28),
+        log_view: read_u32_le(slab, base + 60),
+        sync_needed: sync_fence_from_u8(slab[base + 58]),
+        commit_min: read_u64_le(slab, base + 64),
+        commit_max: read_u64_le(slab, base + 200),
+        checkpoint_op: read_u64_le(slab, base + 72),
+        checkpoint_id: read_u128_le(slab, base + 80),
+        manifest_offset: read_u64_le(slab, base + 96),
+        manifest_csum_lo: read_u64_le(slab, base + 104),
+        manifest_csum_hi: read_u64_le(slab, base + 160),
+        free_list_offset: read_u64_le(slab, base + 208),
+        free_list_csum_lo: read_u64_le(slab, base + 216),
+        free_list_csum_hi: read_u64_le(slab, base + 224),
+        grid_cursor: read_u64_le(slab, base + 112),
+        commit_timestamp: read_u64_le(slab, base + 120),
+        account_count: read_u64_le(slab, base + 128),
+        transfer_count: read_u64_le(slab, base + 136),
+        event_count: read_u64_le(slab, base + 144),
+        pending_count: read_u64_le(slab, base + 152),
+        parent_checksum: read_u128_le(slab, base + 168),
+    })
+}
+
+// ============================================================================
+// Bounded Clock-Eviction Grid Block Cache & Paginated Block Directory
+// ============================================================================
+
+pub struct BlockCache {
+    pub capacity: usize,
+    pub clock_hand: usize,
+    pub blocks: Vec<Vec<u8>>,
+    pub block_offsets: Vec<u64>,
+    pub ref_bits: Vec<u8>,
+    pub by_offset: HashMap<u64, usize>,
+}
+
+impl BlockCache {
+    pub fn new(cache_bytes: usize) -> Self {
+        let cap = (cache_bytes / GRID_BLOCK_SIZE).clamp(64, 65_536);
+        Self {
+            capacity: cap,
+            clock_hand: 0,
+            blocks: Vec::new(),
+            block_offsets: Vec::new(),
+            ref_bits: Vec::new(),
+            by_offset: HashMap::new(),
+        }
+    }
+
+    pub fn lookup_slot(&mut self, disk_offset: u64) -> Option<usize> {
+        let slot = self.by_offset.get(&disk_offset).copied()?;
+        self.ref_bits[slot] = 1;
+        Some(slot)
+    }
+
+    pub fn insert(&mut self, disk_offset: u64, data: &[u8]) -> usize {
+        if let Some(slot) = self.lookup_slot(disk_offset) {
+            self.blocks[slot].copy_from_slice(&data[..GRID_BLOCK_SIZE]);
+            return slot;
+        }
+        let slot = if self.blocks.len() < self.capacity {
+            let s = self.blocks.len();
+            self.blocks.push(data[..GRID_BLOCK_SIZE].to_vec());
+            self.block_offsets.push(disk_offset);
+            self.ref_bits.push(1);
+            s
+        } else {
+            loop {
+                let h = self.clock_hand;
+                self.clock_hand = (self.clock_hand + 1) % self.capacity;
+                if self.ref_bits[h] == 0 {
+                    let old_off = self.block_offsets[h];
+                    self.by_offset.remove(&old_off);
+                    self.blocks[h].copy_from_slice(&data[..GRID_BLOCK_SIZE]);
+                    self.block_offsets[h] = disk_offset;
+                    self.ref_bits[h] = 1;
+                    break h;
+                }
+                self.ref_bits[h] = 0;
+            }
+        };
+        self.by_offset.insert(disk_offset, slot);
+        slot
+    }
+
+    pub fn invalidate(&mut self, disk_offset: u64) {
+        if let Some(slot) = self.by_offset.remove(&disk_offset) {
+            self.block_offsets[slot] = 0;
+            self.ref_bits[slot] = 0;
+        }
+    }
+
+    pub fn get_u8(&self, slot: usize, off: usize) -> u8 {
+        self.blocks[slot][off]
+    }
+
+    pub fn get_u32_le(&self, slot: usize, off: usize) -> u32 {
+        read_u32_le(&self.blocks[slot], off)
+    }
+
+    pub fn get_u64_le(&self, slot: usize, off: usize) -> u64 {
+        read_u64_le(&self.blocks[slot], off)
+    }
+
+    pub fn copy_slice_to(&self, slot: usize, src_off: usize, dst: &mut [u8], dst_off: usize, len: usize) {
+        dst[dst_off..dst_off + len].copy_from_slice(&self.blocks[slot][src_off..src_off + len]);
+    }
+}
+
+pub struct PagedBlockDir {
+    pub total_blocks: usize,
+    pub page_offsets: Vec<u64>,
+    pub page_clo: Vec<u64>,
+    pub page_chi: Vec<u64>,
+    pub page_min_ts: Vec<u64>,
+    pub page_max_ts: Vec<u64>,
+    pub tail_offsets: Vec<u64>,
+    pub tail_clo: Vec<u64>,
+    pub tail_chi: Vec<u64>,
+    pub tail_min_ts: Vec<u64>,
+    pub tail_max_ts: Vec<u64>,
+    pub tail_counts: Vec<u32>,
+    pub tail_disk_off: u64,
+    pub tail_disk_clo: u64,
+    pub tail_disk_chi: u64,
+    pub tail_dirty: bool,
+}
+
+impl PagedBlockDir {
+    pub fn new() -> Self {
+        Self {
+            total_blocks: 0,
+            page_offsets: Vec::new(),
+            page_clo: Vec::new(),
+            page_chi: Vec::new(),
+            page_min_ts: Vec::new(),
+            page_max_ts: Vec::new(),
+            tail_offsets: Vec::new(),
+            tail_clo: Vec::new(),
+            tail_chi: Vec::new(),
+            tail_min_ts: Vec::new(),
+            tail_max_ts: Vec::new(),
+            tail_counts: Vec::new(),
+            tail_disk_off: 0,
+            tail_disk_clo: 0,
+            tail_disk_chi: 0,
+            tail_dirty: false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.total_blocks
+    }
+
+    pub fn clear(&mut self) {
+        self.total_blocks = 0;
+        self.page_offsets.clear();
+        self.page_clo.clear();
+        self.page_chi.clear();
+        self.page_min_ts.clear();
+        self.page_max_ts.clear();
+        self.tail_offsets.clear();
+        self.tail_clo.clear();
+        self.tail_chi.clear();
+        self.tail_min_ts.clear();
+        self.tail_max_ts.clear();
+        self.tail_counts.clear();
+        self.tail_disk_off = 0;
+        self.tail_disk_clo = 0;
+        self.tail_disk_chi = 0;
+        self.tail_dirty = false;
+    }
+}
+
+// ============================================================================
+// Single-File Crash-Safe DiskStorage Engine
+// ============================================================================
+
+pub struct DiskStorage {
+    pub path: String,
+    pub file: File,
+    pub sb: SuperBlockData,
+    pub cache: BlockCache,
+    pub free_blocks: Vec<u64>,
+    pub pending_free_blocks: Vec<u64>,
+    pub transfer_dir: PagedBlockDir,
+    pub event_dir: PagedBlockDir,
+    pub last_corrupt_off: u64,
+    pub last_corrupt_clo: u64,
+    pub last_corrupt_chi: u64,
+    pub io_buf: Vec<u8>,
+}
+
+fn write_all_at(file: &mut File, off: u64, data: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(off))?;
+    file.write_all(data)
+}
+
+fn read_exact_at(file: &mut File, off: u64, dst: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(off))?;
+    file.read_exact(dst)
+}
+
+pub fn format_datafile(
+    path: &str,
+    cluster: u128,
+    replica_index: u8,
+    replica_count: u8,
+    _direct_io: bool,
+    sync_needed: SyncFence,
+    initial_view: u32,
+) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.set_len(DATA_FILE_SIZE_MIN)?;
+    let mut sb = default_superblock(cluster, replica_index, replica_count, sync_needed);
+    sb.view = initial_view;
+    let mut sb_slab = vec![0u8; SUPERBLOCK_SECTOR_SIZE];
+    let csum = encode_superblock(&mut sb_slab, &sb);
+    let mut verified = 0usize;
+    for copy in 0..SUPERBLOCK_COPIES {
+        let off = ZONE_SUPERBLOCK_OFF + (copy as u64) * SUPERBLOCK_COPY_SIZE;
+        write_all_at(&mut file, off, &sb_slab)?;
+        file.sync_all()?;
+        let mut check = vec![0u8; SUPERBLOCK_SECTOR_SIZE];
+        read_exact_at(&mut file, off, &mut check)?;
+        if let Some(dec) = decode_superblock_at(&check, 0) {
+            if dec.sequence == sb.sequence && dec.checksum == csum {
+                verified += 1;
+            }
+        }
+    }
+    if verified < SUPERBLOCK_QUORUM_WRITE {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "superblock write quorum failed",
+        ));
+    }
+    Ok(())
+}
+
+impl DiskStorage {
+    pub fn open(path: &str, cache_grid_bytes: usize) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut candidates: Vec<SuperBlockData> = Vec::new();
+        let mut buf = vec![0u8; SUPERBLOCK_SECTOR_SIZE];
+        for copy in 0..SUPERBLOCK_COPIES {
+            let off = ZONE_SUPERBLOCK_OFF + (copy as u64) * SUPERBLOCK_COPY_SIZE;
+            if read_exact_at(&mut file, off, &mut buf).is_ok() {
+                if let Some(sb) = decode_superblock_at(&buf, 0) {
+                    candidates.push(sb);
+                }
+            }
+        }
+        // Select highest-sequence superblock reaching open quorum (>= 2/4)
+        let mut winner: Option<SuperBlockData> = None;
+        for c in &candidates {
+            let count = candidates
+                .iter()
+                .filter(|x| x.sequence == c.sequence && x.checksum == c.checksum)
+                .count();
+            if count >= SUPERBLOCK_QUORUM_OPEN {
+                let replace = match &winner {
+                    None => true,
+                    Some(w) => c.sequence > w.sequence,
+                };
+                if replace {
+                    winner = Some(c.clone());
+                }
+            }
+        }
+        let sb = winner.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "no valid superblock quorum")
+        })?;
+        Ok(Self {
+            path: path.to_string(),
+            file,
+            sb,
+            cache: BlockCache::new(cache_grid_bytes),
+            free_blocks: Vec::new(),
+            pending_free_blocks: Vec::new(),
+            transfer_dir: PagedBlockDir::new(),
+            event_dir: PagedBlockDir::new(),
+            last_corrupt_off: 0,
+            last_corrupt_clo: 0,
+            last_corrupt_chi: 0,
+            io_buf: vec![0u8; GRID_BLOCK_SIZE],
+        })
+    }
+
+    pub fn grid_cursor(&self) -> u64 {
+        self.sb.grid_cursor
+    }
+
+    pub fn alloc_grid_offset(&mut self) -> u64 {
+        if let Some(off) = self.free_blocks.pop() {
+            return off;
+        }
+        let off = self.sb.grid_cursor;
+        self.sb.grid_cursor += GRID_BLOCK_SIZE as u64;
+        off
+    }
+
+    pub fn defer_free_block(&mut self, disk_off: u64) {
+        if disk_off >= ZONE_GRID_OFF {
+            self.pending_free_blocks.push(disk_off);
+        }
+    }
+
+    pub fn commit_deferred_frees(&mut self) {
+        self.free_blocks.append(&mut self.pending_free_blocks);
+    }
+
+    pub fn write_grid_block(
+        &mut self,
+        kind: u32,
+        first_seq: u64,
+        count: u32,
+        min_ts: u64,
+        max_ts: u64,
+        block: &mut [u8],
+    ) -> (u64, u64, u64) {
+        let off = self.alloc_grid_offset();
+        write_u64_le(block, 16, GRID_BLOCK_MAGIC);
+        write_u32_le(block, 24, kind);
+        write_u32_le(block, 28, count);
+        write_u64_le(block, 32, first_seq);
+        write_u64_le(block, 40, min_ts);
+        write_u64_le(block, 48, max_ts);
+        write_u64_le(block, 56, off);
+        let (clo, chi) = aegis128l_parts(&block[16..GRID_BLOCK_SIZE]);
+        write_u64_le(block, 0, clo);
+        write_u64_le(block, 8, chi);
+        if write_all_at(&mut self.file, off, &block[..GRID_BLOCK_SIZE]).is_err() {
+            fatal("fatal: failed to write 16 KiB Grid block");
+        }
+        let _ = self.cache.insert(off, block);
+        (off, clo, chi)
+    }
+
+    pub fn try_ensure_grid_block(&mut self, disk_off: u64, expected_lo: u64, expected_hi: u64) -> Option<usize> {
+        if let Some(slot) = self.cache.lookup_slot(disk_off) {
+            return Some(slot);
+        }
+        if read_exact_at(&mut self.file, disk_off, &mut self.io_buf).is_err() {
+            self.last_corrupt_off = disk_off;
+            self.last_corrupt_clo = expected_lo;
+            self.last_corrupt_chi = expected_hi;
+            return None;
+        }
+        let slo = read_u64_le(&self.io_buf, 0);
+        let shi = read_u64_le(&self.io_buf, 8);
+        let (clo, chi) = aegis128l_parts(&self.io_buf[16..GRID_BLOCK_SIZE]);
+        if slo != clo || shi != chi || slo != expected_lo || shi != expected_hi {
+            self.last_corrupt_off = disk_off;
+            self.last_corrupt_clo = expected_lo;
+            self.last_corrupt_chi = expected_hi;
+            return None;
+        }
+        Some(self.cache.insert(disk_off, &self.io_buf))
+    }
+
+    pub fn ensure_grid_block(&mut self, disk_off: u64, expected_lo: u64, expected_hi: u64) -> usize {
+        match self.try_ensure_grid_block(disk_off, expected_lo, expected_hi) {
+            Some(slot) => slot,
+            None => fatal("fatal: Grid block AEGIS-128L bitrot mismatch"),
+        }
+    }
+
+    pub fn persist_superblock(&mut self, next: SuperBlockData) -> bool {
+        if self.file.sync_all().is_err() {
+            return false;
+        }
+        let mut s = next;
+        s.sequence = self.sb.sequence + 1;
+        s.parent = self.sb.checksum;
+        let mut slab = vec![0u8; SUPERBLOCK_SECTOR_SIZE];
+        let csum = encode_superblock(&mut slab, &s);
+        s.checksum = csum;
+        let mut verified = 0usize;
+        for copy in 0..SUPERBLOCK_COPIES {
+            let off = ZONE_SUPERBLOCK_OFF + (copy as u64) * SUPERBLOCK_COPY_SIZE;
+            if write_all_at(&mut self.file, off, &slab).is_err() || self.file.sync_all().is_err() {
+                return false;
+            }
+            let mut chk = vec![0u8; SUPERBLOCK_SECTOR_SIZE];
+            if read_exact_at(&mut self.file, off, &mut chk).is_ok() {
+                if let Some(dec) = decode_superblock_at(&chk, 0) {
+                    if dec.sequence == s.sequence && dec.checksum == csum {
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        if verified >= SUPERBLOCK_QUORUM_WRITE {
+            self.sb = s;
+            self.commit_deferred_frees();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn write_wal_prepare(&mut self, slot: usize, frame: &[u8]) -> bool {
+        let s = slot % JOURNAL_SLOT_COUNT;
+        let h_off = ZONE_WAL_HEADERS_OFF + (s as u64) * (HEADER_SIZE as u64);
+        let p_off = ZONE_WAL_PREPARES_OFF + (s as u64) * 1_048_576;
+        write_all_at(&mut self.file, p_off, frame).is_ok()
+            && write_all_at(&mut self.file, h_off, &frame[..HEADER_SIZE]).is_ok()
+    }
+
+    pub fn read_wal_header(&mut self, slot: usize) -> Option<VsrHeader> {
+        let s = slot % JOURNAL_SLOT_COUNT;
+        let h_off = ZONE_WAL_HEADERS_OFF + (s as u64) * (HEADER_SIZE as u64);
+        let mut hdr = [0u8; HEADER_SIZE];
+        read_exact_at(&mut self.file, h_off, &mut hdr).ok()?;
+        if !protocol::verify_header_checksum(&hdr, 0) {
+            return None;
+        }
+        protocol::parse_header(&hdr, 0)
+    }
+
+    pub fn write_client_reply(&mut self, slot: usize, frame: &[u8]) -> bool {
+        let off = ZONE_CLIENT_REPLIES_OFF + (slot as u64) * 1_048_576;
+        write_all_at(&mut self.file, off, frame).is_ok()
+    }
+
+    pub fn read_client_reply(&mut self, slot: usize, size: usize, expected_ctx: u128, out: &mut [u8]) -> bool {
+        if size < HEADER_SIZE || size > out.len() {
+            return false;
+        }
+        let off = ZONE_CLIENT_REPLIES_OFF + (slot as u64) * 1_048_576;
+        if read_exact_at(&mut self.file, off, &mut out[..size]).is_err() {
+            return false;
+        }
+        if !protocol::verify_header_checksum(out, 0) || !protocol::verify_body_checksum(out, 0, size) {
+            return false;
+        }
+        read_u128_le(out, 160) == expected_ctx
+    }
+
+    pub fn dir_push_transfer_block(
+        &mut self,
+        doff: u64,
+        clo: u64,
+        chi: u64,
+        min_ts: u64,
+        max_ts: u64,
+        cnt: u32,
+    ) {
+        self.transfer_dir.tail_offsets.push(doff);
+        self.transfer_dir.tail_clo.push(clo);
+        self.transfer_dir.tail_chi.push(chi);
+        self.transfer_dir.tail_min_ts.push(min_ts);
+        self.transfer_dir.tail_max_ts.push(max_ts);
+        self.transfer_dir.tail_counts.push(cnt);
+        self.transfer_dir.total_blocks += 1;
+        self.transfer_dir.tail_dirty = true;
+    }
+
+    pub fn dir_get_block(&self, is_transfer: bool, idx: usize) -> (u64, u64, u64, u64, u64, u32) {
+        let dir = if is_transfer {
+            &self.transfer_dir
+        } else {
+            &self.event_dir
+        };
+        let in_p = idx % DIR_ENTRIES_PER_PAGE;
+        (
+            dir.tail_offsets[in_p],
+            dir.tail_clo[in_p],
+            dir.tail_chi[in_p],
+            dir.tail_min_ts[in_p],
+            dir.tail_max_ts[in_p],
+            dir.tail_counts[in_p],
+        )
+    }
+
+    pub fn dir_truncate(&mut self, is_transfer: bool, new_len: usize) {
+        let dir = if is_transfer {
+            &mut self.transfer_dir
+        } else {
+            &mut self.event_dir
+        };
+        dir.total_blocks = new_len;
+        dir.tail_offsets.truncate(new_len);
+        dir.tail_clo.truncate(new_len);
+        dir.tail_chi.truncate(new_len);
+        dir.tail_min_ts.truncate(new_len);
+        dir.tail_max_ts.truncate(new_len);
+        dir.tail_counts.truncate(new_len);
+        dir.tail_dirty = true;
+    }
+}

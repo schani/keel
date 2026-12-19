@@ -1,0 +1,199 @@
+-- Static PIE ELF64 EM_AARCH64 (e_machine = 183) Linux executable generator
+-- and AArch64 Linux syscall runtime stubs, mirroring Rattle's `Linker/Header.antt`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from arm64_backend.Encode use AllWF, encode_list, to_le32
+from arm64_backend.EncodeProof use all_wf_append
+from arm64_backend.Isa use ADD_IMM, FP, Inst, MOVZ, RET, SP, SUB_IMM, SVC, X8
+from native.List use get_or, length, length-append, length-replicate, replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Little-endian integer serializers (16-bit, 32-bit, 64-bit)
+
+abbrev pub to_le16 : ℕ → List ℕ
+to_le16 n = [ n % 256, (n / 256) % 256 ]
+
+abbrev pub to_le64 : ℕ → List ℕ
+to_le64 n = to_le32 (n % 4294967296) ++ to_le32 (n / 4294967296)
+
+abbrev pub flat_map_nat : (ℕ → List ℕ) → List ℕ → List ℕ
+flat_map_nat _ [] = []
+flat_map_nat f (x ∷ xs) = f x ++ flat_map_nat f xs
+
+abbrev pub concat_bytes : List (List ℕ) → List ℕ
+concat_bytes [] = []
+concat_bytes (xs ∷ xss) = xs ++ concat_bytes xss
+
+-- ---- ELF64 constants for AArch64 Linux
+
+abbrev pub ELF_MAGIC : List ℕ
+ELF_MAGIC = [ 0x7f, 69, 76, 70 ]
+
+abbrev pub ET_DYN : ℕ
+ET_DYN = 3
+
+abbrev pub EM_AARCH64 : ℕ
+EM_AARCH64 = 183
+
+-- ---- ELF64 Program Header (56 bytes) & Section Header (64 bytes)
+
+abbrev pub segment : (kind flags start file_size memory_size alignment : ℕ) → List ℕ
+segment kind flags start file_size memory_size alignment =
+    flat_map_nat to_le32 [ kind, flags ]
+    ++ flat_map_nat to_le64 [ start, start, start ]
+    ++ flat_map_nat to_le64 [ file_size, memory_size, alignment ]
+
+abbrev pub elf_header : (entry : ℕ) → List ℕ
+elf_header entry =
+    [ 0x7f, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    ++ flat_map_nat to_le16 [ ET_DYN, EM_AARCH64 ]  -- static PIE, EM_AARCH64 (183)
+    ++ to_le32 1
+    ++ flat_map_nat to_le64 [ entry, 64, 1024 ]
+    ++ to_le32 0
+    ++ flat_map_nat to_le16 [ 64, 56, 7 ]
+    ++ flat_map_nat to_le16 [ 64, 4, 3 ]
+
+abbrev pub headers : (text variables zeros end entry : ℕ) → List ℕ
+headers text variables zeros end entry =
+    elf_header entry
+    ++ concat_bytes
+      [ segment 6 4 64 (456 - 64) (456 - 64) 8,
+        segment 1 4 0 (text - 0) (text - 0) 4096,
+        segment 1 5 text (variables - text) (variables - text) 4096,
+        segment 1 6 variables (zeros - variables) (end - variables) 4096,
+        segment 2 4 520 (680 - 520) (680 - 520) 8,
+        segment 0x6474e551 6 0 0 0 0,
+        segment 4 4 456 (480 - 456) (480 - 456) 4 ]
+
+abbrev pub section : (name kind flags address start size link entry_size : ℕ) → List ℕ
+section name kind flags address start size link entry_size =
+    flat_map_nat to_le32 [ name, kind ]
+    ++ flat_map_nat to_le64 [ flags, address, start, size, link, 1, entry_size ]
+
+-- Padding, 4 section headers (null, .text, .dynamic, .shstrtab), section names, zero pad to 4096.
+abbrev pub after_headers : (text variables : ℕ) → List ℕ
+after_headers text variables =
+    replicate (1024 - 456 + 64) 0
+    ++ section 1 1 6 text text (variables - text) 0 0
+    ++ section 7 6 2 520 520 (680 - 520) 3 16
+    ++ section 16 3 0 0 1280 26 0 0
+    ++ [ 0, 46, 116, 101, 120, 116, 0, 46, 100, 121, 110, 97, 109, 105, 99, 0 ]
+    ++ [ 46, 115, 104, 115, 116, 114, 116, 97, 98, 0 ]
+    ++ replicate (4096 - 1280 - 26) 0
+
+abbrev pub header_page : (text variables zeros end entry : ℕ) → List ℕ
+header_page text variables zeros end entry =
+    headers text variables zeros end entry ++ after_headers text variables
+
+-- ---- AArch64 Linux syscall runtime stubs (syscall number in X8, SVC #0)
+
+abbrev pub SYS_write : ℕ
+SYS_write = 64
+
+abbrev pub SYS_exit_group : ℕ
+SYS_exit_group = 94
+
+abbrev pub stub_exit_group : List Inst
+stub_exit_group = [ MOVZ X8 SYS_exit_group 0, SVC 0 ]
+
+abbrev pub stub_write : List Inst
+stub_write = [ MOVZ X8 SYS_write 0, SVC 0, RET ]
+
+-- `_start` runtime wrapper:
+--   1. Establishes FP (X29) = SP
+--   2. Reserves 2048-byte aligned scratch spill frame below FP (SP = SP - 2048)
+--   3. Executes compiled program body
+--   4. Restores SP = FP
+--   5. Invokes SYS_exit_group (94) with exit code in X0
+abbrev pub stub_start : List Inst → List Inst
+stub_start body =
+    [ ADD_IMM FP SP 0, SUB_IMM SP SP 2048 ]
+    ++ body
+    ++ [ ADD_IMM SP FP 0 ]
+    ++ stub_exit_group
+
+-- Assemble a complete AArch64 static PIE ELF64 image (4096-byte header page + .text)
+abbrev pub build_elf : List Inst → List ℕ
+build_elf body =
+    let code = encode_list (stub_start body) in
+    let text_start : ℕ = 4096 in
+    let text_end = text_start + length code in
+    header_page text_start text_end text_end text_end text_start ++ code
+
+-- ---- Machine-checked ELF64 & runtime stub validity theorems
+
+pub elf_header_length : (entry : ℕ) → length (elf_header entry) ≡ 64
+elf_header_length entry = refl
+
+pub segment_length : (kind flags start fsz msz align : ℕ)
+    → length (segment kind flags start fsz msz align) ≡ 56
+segment_length _ _ _ _ _ _ = refl
+
+pub section_length : (name kind flags addr start size link esz : ℕ)
+    → length (section name kind flags addr start size link esz) ≡ 64
+section_length _ _ _ _ _ _ _ _ = refl
+
+pub headers_length : (text variables bss end entry : ℕ)
+    → length (headers text variables bss end entry) ≡ 456
+headers_length _ _ _ _ _ = refl
+
+pub after_headers_length : (text variables : ℕ)
+    → length (after_headers text variables) ≡ 3640
+after_headers_length text variables =
+    let p1 : List ℕ = replicate 632 0 in
+    let s1 = section 1 1 6 text text (variables - text) 0 0 in
+    let s2 = section 7 6 2 520 520 160 3 16 in
+    let s3 = section 16 3 0 0 1280 26 0 0 in
+    let n1 : List ℕ = [ 0, 46, 116, 101, 120, 116, 0, 46, 100, 121, 110, 97, 109, 105, 99, 0 ] in
+    let n2 : List ℕ = [ 46, 115, 104, 115, 116, 114, 116, 97, 98, 0 ] in
+    let p2 : List ℕ = replicate 2790 0 in
+    let e1 = length-append (p1 ++ s1 ++ s2 ++ s3 ++ n1 ++ n2) p2 in
+    let e2 = length-append (p1 ++ s1 ++ s2 ++ s3 ++ n1) n2 in
+    let e3 = length-append (p1 ++ s1 ++ s2 ++ s3) n1 in
+    let e4 = length-append (p1 ++ s1 ++ s2) s3 in
+    let e5 = length-append (p1 ++ s1) s2 in
+    let e6 = length-append p1 s1 in
+    let r1 = length-replicate {A = ℕ} 632 0 in
+    let r2 = length-replicate {A = ℕ} 2790 0 in
+    omega (e1, e2, e3, e4, e5, e6, r1, r2)
+
+pub header_page_length : (text variables bss end entry : ℕ)
+    → length (header_page text variables bss end entry) ≡ 4096
+header_page_length text variables bss end entry =
+    omega (length-append (headers text variables bss end entry) (after_headers text variables),
+      headers_length text variables bss end entry,
+      after_headers_length text variables)
+
+pub header_magic_valid : (text variables zeros end entry : ℕ)
+    → take 4 (header_page text variables zeros end entry) ≡ ELF_MAGIC
+header_magic_valid _ _ _ _ _ = refl
+
+pub header_type_pie : (text variables zeros end entry : ℕ)
+    → get_or (header_page text variables zeros end entry) 16 0
+      + 256 * get_or (header_page text variables zeros end entry) 17 0
+      ≡ ET_DYN
+header_type_pie _ _ _ _ _ = refl
+
+pub header_machine_aarch64 : (text variables zeros end entry : ℕ)
+    → get_or (header_page text variables zeros end entry) 18 0
+      + 256 * get_or (header_page text variables zeros end entry) 19 0
+      ≡ EM_AARCH64
+header_machine_aarch64 _ _ _ _ _ = refl
+
+pub stub_exit_wf : AllWF stub_exit_group
+stub_exit_wf = ((omega, omega, omega), (omega, omega))
+
+pub stub_write_wf : AllWF stub_write
+stub_write_wf = ((omega, omega, omega), (omega, (omega, omega)))
+
+pub stub_start_wf : (body : List Inst) → AllWF body → AllWF (stub_start body)
+stub_start_wf body hbody =
+    let pre : List Inst = [ ADD_IMM FP SP 0, SUB_IMM SP SP 2048 ] in
+    let post : List Inst = [ ADD_IMM SP FP 0 ] in
+    let wf_pre : AllWF pre = ((omega, omega, omega), ((omega, omega, omega), omega)) in
+    let wf_post : AllWF post = ((omega, omega, omega), omega) in
+    all_wf_append (pre ++ body ++ post) stub_exit_group
+      (all_wf_append (pre ++ body) post
+        (all_wf_append pre body wf_pre hbody) wf_post)
+      stub_exit_wf
