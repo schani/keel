@@ -1,0 +1,212 @@
+-- NATS 2.x Wire Protocol Validation, Client Flag Bitmask, & HMSG Splitting Proofs.
+-- Formalizes `max_payload` enforcement, `HMSG` header/body splitting, and `CONNECT`
+-- client option bitflags (`FLAG_ECHO`..`FLAG_AUTHED`) from `protocol.keel` / `protocol.rt`.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use
+    bit_and-two-pow, test_bit, test_bit-bit_or, test_bit-two-pow, two-pow-pos, zero-test_bit
+from native.Bool use eqb, leb
+from native.List use drop, length, take, length-drop, length-take_of_le, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌++◌
+from std.Logic use ◌↔◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Client Option Bitflags (exact constants from `protocol.keel`)
+-- ============================================================================
+
+abbrev pub FLAG_ECHO : ℕ
+FLAG_ECHO = 1
+
+abbrev pub FLAG_HEADERS : ℕ
+FLAG_HEADERS = 2
+
+abbrev pub FLAG_NO_RESPONDERS : ℕ
+FLAG_NO_RESPONDERS = 4
+
+abbrev pub FLAG_VERBOSE : ℕ
+FLAG_VERBOSE = 8
+
+abbrev pub FLAG_PEDANTIC : ℕ
+FLAG_PEDANTIC = 16
+
+abbrev pub FLAG_AUTHED : ℕ
+FLAG_AUTHED = 32
+
+pub record ClientFlags : Type 0 where
+  pub echo : Bool
+  pub headers : Bool
+  pub no_responders : Bool
+  pub verbose : Bool
+  pub pedantic : Bool
+  pub authed : Bool
+
+abbrev pub bit_if : Bool → ℕ → ℕ
+bit_if b v = cond b v 0
+
+abbrev pub has_flag : ℕ → ℕ → Bool
+has_flag mask flag = not (eqb (bit_and mask flag) 0)
+
+abbrev pub pack_flags : ClientFlags → ℕ
+pack_flags f =
+    bit_or (bit_if f.echo FLAG_ECHO)
+      (bit_or (bit_if f.headers FLAG_HEADERS)
+        (bit_or (bit_if f.no_responders FLAG_NO_RESPONDERS)
+          (bit_or (bit_if f.verbose FLAG_VERBOSE)
+            (bit_or (bit_if f.pedantic FLAG_PEDANTIC)
+              (bit_if f.authed FLAG_AUTHED)))))
+
+abbrev pub unpack_flags : ℕ → ClientFlags
+unpack_flags mask = record {
+  echo = has_flag mask FLAG_ECHO;
+  headers = has_flag mask FLAG_HEADERS;
+  no_responders = has_flag mask FLAG_NO_RESPONDERS;
+  verbose = has_flag mask FLAG_VERBOSE;
+  pedantic = has_flag mask FLAG_PEDANTIC;
+  authed = has_flag mask FLAG_AUTHED;
+}
+
+-- Helper: `test_bit` on a single conditional power-of-two flag bit.
+test_bit_flag : (b : Bool) (k i : ℕ) → test_bit (bit_if b (2 ^ k)) i ≡ (b && eqb i k)
+test_bit_flag true k i = test_bit-two-pow k i
+test_bit_flag false k i = zero-test_bit i
+
+-- Helper: `has_flag mask (2 ^ k)` equals `test_bit mask k`.
+has_flag_pow : (mask k : ℕ) → has_flag mask (2 ^ k) ≡ test_bit mask k
+has_flag_pow mask k = go (test_bit mask k) refl
+  where
+    step : bit_and mask (2 ^ k) ≡ cond (test_bit mask k) (2 ^ k) 0
+    step = bit_and-two-pow k mask
+
+    go : (b : Bool) → test_bit mask k ≡ b → has_flag mask (2 ^ k) ≡ b
+    go true h =
+        let h1 : bit_and mask (2 ^ k) ≡ 2 ^ k = step ∙ ap (λ x. cond x (2 ^ k) 0) h in
+        let pos : 0 < 2 ^ k = two-pow-pos k in
+        grind_qf (h1, pos)
+    go false h =
+        let h1 : bit_and mask (2 ^ k) ≡ 0 = step ∙ ap (λ x. cond x (2 ^ k) 0) h in
+        grind_qf h1
+
+-- Helper: unpack each of the 6 bit positions of `pack_flags f`.
+test_pack_flags :
+    (f : ClientFlags) (i : ℕ)
+    → test_bit (pack_flags f) i
+      ≡ ((f.echo && eqb i 0)
+         || (f.headers && eqb i 1)
+         || (f.no_responders && eqb i 2)
+         || (f.verbose && eqb i 3)
+         || (f.pedantic && eqb i 4)
+         || (f.authed && eqb i 5))
+test_pack_flags f i =
+    let s0 = test_bit-bit_or (bit_if f.echo (2 ^ 0))
+               (bit_or (bit_if f.headers (2 ^ 1))
+                 (bit_or (bit_if f.no_responders (2 ^ 2))
+                   (bit_or (bit_if f.verbose (2 ^ 3))
+                     (bit_or (bit_if f.pedantic (2 ^ 4))
+                       (bit_if f.authed (2 ^ 5)))))) i in
+    let s1 = test_bit-bit_or (bit_if f.headers (2 ^ 1))
+               (bit_or (bit_if f.no_responders (2 ^ 2))
+                 (bit_or (bit_if f.verbose (2 ^ 3))
+                   (bit_or (bit_if f.pedantic (2 ^ 4))
+                     (bit_if f.authed (2 ^ 5))))) i in
+    let s2 = test_bit-bit_or (bit_if f.no_responders (2 ^ 2))
+               (bit_or (bit_if f.verbose (2 ^ 3))
+                 (bit_or (bit_if f.pedantic (2 ^ 4))
+                   (bit_if f.authed (2 ^ 5)))) i in
+    let s3 = test_bit-bit_or (bit_if f.verbose (2 ^ 3))
+               (bit_or (bit_if f.pedantic (2 ^ 4))
+                 (bit_if f.authed (2 ^ 5))) i in
+    let s4 = test_bit-bit_or (bit_if f.pedantic (2 ^ 4))
+               (bit_if f.authed (2 ^ 5)) i in
+    let b0 = test_bit_flag f.echo 0 i in
+    let b1 = test_bit_flag f.headers 1 i in
+    let b2 = test_bit_flag f.no_responders 2 i in
+    let b3 = test_bit_flag f.verbose 3 i in
+    let b4 = test_bit_flag f.pedantic 4 i in
+    let b5 = test_bit_flag f.authed 5 i in
+    grind_qf (s0, s1, s2, s3, s4, b0, b1, b2, b3, b4, b5)
+
+pub unpack_echo : (f : ClientFlags) → has_flag (pack_flags f) FLAG_ECHO ≡ f.echo
+unpack_echo f = grind_qf (has_flag_pow (pack_flags f) 0, test_pack_flags f 0)
+
+pub unpack_headers : (f : ClientFlags) → has_flag (pack_flags f) FLAG_HEADERS ≡ f.headers
+unpack_headers f = grind_qf (has_flag_pow (pack_flags f) 1, test_pack_flags f 1)
+
+pub unpack_no_responders : (f : ClientFlags) → has_flag (pack_flags f) FLAG_NO_RESPONDERS ≡ f.no_responders
+unpack_no_responders f = grind_qf (has_flag_pow (pack_flags f) 2, test_pack_flags f 2)
+
+pub unpack_verbose : (f : ClientFlags) → has_flag (pack_flags f) FLAG_VERBOSE ≡ f.verbose
+unpack_verbose f = grind_qf (has_flag_pow (pack_flags f) 3, test_pack_flags f 3)
+
+pub unpack_pedantic : (f : ClientFlags) → has_flag (pack_flags f) FLAG_PEDANTIC ≡ f.pedantic
+unpack_pedantic f = grind_qf (has_flag_pow (pack_flags f) 4, test_pack_flags f 4)
+
+pub unpack_authed : (f : ClientFlags) → has_flag (pack_flags f) FLAG_AUTHED ≡ f.authed
+unpack_authed f = grind_qf (has_flag_pow (pack_flags f) 5, test_pack_flags f 5)
+
+-- Theorem 1: `flags_roundtrip`
+-- Packing and unpacking client flags preserves every flag bit independently.
+pub flags_roundtrip : (f : ClientFlags) → unpack_flags (pack_flags f) ≡ f
+flags_roundtrip f =
+    let h0 = unpack_echo f in
+    let h1 = unpack_headers f in
+    let h2 = unpack_no_responders f in
+    let h3 = unpack_verbose f in
+    let h4 = unpack_pedantic f in
+    let h5 = unpack_authed f in
+    rw (h0, h1, h2, h3, h4, h5) refl
+
+-- ============================================================================
+-- Payload Limit Enforcement & HMSG Header/Body Splitting
+-- ============================================================================
+
+abbrev pub check_payload : ℕ → ℕ → Bool
+check_payload len max_payload = leb len max_payload
+
+-- Theorem 2: `payload_limit_enforced`
+-- `check_payload` accepts iff `len ≤ max_payload`.
+pub payload_limit_enforced :
+    (len max_payload : ℕ) → (check_payload len max_payload ≡ true) ↔ (len ≤ max_payload)
+payload_limit_enforced len max_payload = grind_qf
+
+-- HMSG header/total validation (matching `handle_hpub` in `main.keel`).
+abbrev pub valid_hmsg_frame : ℕ → ℕ → ℕ → Bool
+valid_hmsg_frame hdr_len total_len max_payload =
+    leb hdr_len total_len && check_payload total_len max_payload
+
+abbrev pub hmsg_header_part : ℕ → List ℕ → List ℕ
+hmsg_header_part hdr_len payload = take hdr_len payload
+
+abbrev pub hmsg_body_part : ℕ → List ℕ → List ℕ
+hmsg_body_part hdr_len payload = drop hdr_len payload
+
+-- Theorem 3: `hmsg_split_sound`
+-- Valid `HMSG` header/body split reconstructs the exact payload
+-- (`take hdr_len payload ++ drop hdr_len payload ≡ payload`) with
+-- `length (take hdr_len payload) ≡ hdr_len` and
+-- `length (drop hdr_len payload) ≡ total_len - hdr_len`.
+pub hmsg_split_sound :
+    (hdr_len total_len max_payload : ℕ) (payload : List ℕ)
+    → valid_hmsg_frame hdr_len total_len max_payload ≡ true
+    → length payload ≡ total_len
+    → (hmsg_header_part hdr_len payload ++ hmsg_body_part hdr_len payload ≡ payload)
+      × (length (hmsg_header_part hdr_len payload) ≡ hdr_len)
+      × (length (hmsg_body_part hdr_len payload) ≡ total_len - hdr_len)
+hmsg_split_sound hdr_len total_len max_payload payload hvalid hlen =
+    let hle : hdr_len ≤ length payload = rw hlen (grind_qf hvalid) in
+    (take-append-drop hdr_len payload,
+     length-take_of_le hdr_len payload hle,
+     length-drop hdr_len payload ∙ ap (λ n. n - hdr_len) hlen)
+
+-- CONNECT option compatibility rule: `no_responders` requires `headers` and `protocol ≤ 1`.
+abbrev pub valid_connect_flags : ClientFlags → ℕ → Bool
+valid_connect_flags f proto =
+    leb proto 1 && (not f.no_responders || f.headers)
+
+pub no_responders_requires_headers :
+    (f : ClientFlags) (proto : ℕ)
+    → valid_connect_flags f proto ≡ true
+    → f.no_responders ≡ true
+    → f.headers ≡ true
+no_responders_requires_headers f proto hv hnr = grind_qf (hv, hnr)

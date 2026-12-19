@@ -1,0 +1,854 @@
+//! Pure Rattle NATS 2.x wire protocol parser, validator, and frame formatters
+//! (ported from `apps/keel_nats/protocol.keel`).
+//!
+//! Pure validators and flag/frame checks carry Rattle contracts (`#[total]`, `requires`, `ensures`)
+//! matching `specs/Lib.antt` and the machine-checked proofs in `verify/src/{Subject,Protocol}.antt`.
+
+#![dialect(Rust)]
+
+pub const CRLF: &str = "\r\n";
+pub const OK_LINE: &str = "+OK\r\n";
+pub const PONG_LINE: &str = "PONG\r\n";
+pub const PING_LINE: &str = "PING\r\n";
+pub const NO_RESPONDERS_HDR: &str = "NATS/1.0 503\r\n\r\n";
+
+// Client option bitflags (verified pairwise independent in `verify/src/Protocol.antt`).
+pub const FLAG_ECHO: u64 = 1;
+pub const FLAG_HEADERS: u64 = 2;
+pub const FLAG_NO_RESPONDERS: u64 = 4;
+pub const FLAG_VERBOSE: u64 = 8;
+pub const FLAG_PEDANTIC: u64 = 16;
+pub const FLAG_AUTHED: u64 = 32;
+
+pub struct ConnectOpts {
+    pub verbose: bool,
+    pub pedantic: bool,
+    pub echo: bool,
+    pub headers: bool,
+    pub no_responders: bool,
+    pub protocol: i64,
+    pub auth_token: String,
+    pub user: String,
+    pub pass: String,
+    pub name: String,
+    pub lang: String,
+    pub version: String,
+}
+
+pub struct PubFast {
+    pub ok: bool,
+    pub subj_start: usize,
+    pub subj_end: usize,
+    pub size_start: usize,
+    pub body_start: usize,
+    pub nbytes: usize,
+}
+
+// ============================================================================
+// Pure Contract-Verified Protocol Logic
+// ============================================================================
+
+/// Packs client option booleans into the 6-bit client flags mask.
+#[total]
+pub fn pack_flags(
+    echo: bool,
+    headers: bool,
+    no_responders: bool,
+    verbose: bool,
+    pedantic: bool,
+    authed: bool,
+) -> u64
+    ensures { result ≡ specs.pack_flags echo headers no_responders verbose pedantic authed }
+{
+    let mut mask: u64 = 0;
+    if echo { mask |= FLAG_ECHO; }
+    if headers { mask |= FLAG_HEADERS; }
+    if no_responders { mask |= FLAG_NO_RESPONDERS; }
+    if verbose { mask |= FLAG_VERBOSE; }
+    if pedantic { mask |= FLAG_PEDANTIC; }
+    if authed { mask |= FLAG_AUTHED; }
+    mask
+}
+
+/// Tests whether a given flag bit is set in `mask`.
+#[total]
+pub fn has_flag(mask: u64, flag: u64) -> bool
+    ensures { result ≡ specs.has_flag mask flag }
+{
+    (mask & flag) != 0
+}
+
+/// Enforces the server `max_payload` limit (`len <= max_payload`).
+#[total]
+pub fn check_payload(len: usize, max_payload: usize) -> bool
+    ensures { result ≡ specs.check_payload len max_payload }
+{
+    len <= max_payload
+}
+
+/// Validates `HPUB` / `HMSG` lengths (`hdr_len <= total_len <= max_payload`).
+#[total]
+pub fn valid_hmsg_lens(hdr_len: usize, total_len: usize, max_payload: usize) -> bool
+    ensures { result ≡ specs.valid_hmsg_lens hdr_len total_len max_payload }
+{
+    hdr_len <= total_len && total_len <= max_payload
+}
+
+/// Validates `CONNECT` protocol version and `no_responders => headers` invariant.
+#[total]
+pub fn valid_connect_opts(proto: u64, headers: bool, no_responders: bool) -> bool
+    ensures { result ≡ specs.valid_connect_opts proto headers no_responders }
+{
+    proto <= 1 && (!no_responders || headers)
+}
+
+/// Fast ASCII uppercase helper for case-insensitive command matching.
+#[total]
+pub fn upper_byte(b: u8) -> u8
+    ensures { result ≡ specs.upper_byte_spec b }
+{
+    if b >= b'a' && b <= b'z' { b - 32 } else { b }
+}
+
+/// Returns true for NATS control-line horizontal whitespace (`' '` or `'\t'`).
+#[total]
+pub fn is_space(b: u8) -> bool
+    ensures { result ≡ specs.is_space_spec b }
+{
+    b == b' ' || b == b'\t'
+}
+
+// ============================================================================
+// Wire Frame Formatters
+// ============================================================================
+
+fn json_escape_into(out: &mut String, s: &str) {
+    out.push('"');
+    for b in s.as_bytes() {
+        match *b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => out.push(c as char),
+        }
+    }
+    out.push('"');
+}
+
+fn push_u64_decimal(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(digits[n] as char);
+    }
+}
+
+pub fn err_line(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len() + 9);
+    out.push_str("-ERR '");
+    out.push_str(msg);
+    out.push_str("'\r\n");
+    out
+}
+
+pub fn info_prefix(
+    server_id: &str,
+    server_name: &str,
+    host: &str,
+    port: u16,
+    max_payload: usize,
+    auth_required: bool,
+) -> String {
+    let mut out = String::with_capacity(192);
+    out.push_str("INFO {\"server_id\":");
+    json_escape_into(&mut out, server_id);
+    out.push_str(",\"server_name\":");
+    json_escape_into(&mut out, server_name);
+    out.push_str(",\"version\":\"2.10.0-rattle\",\"proto\":1,\"host\":");
+    json_escape_into(&mut out, host);
+    out.push_str(",\"port\":");
+    push_u64_decimal(&mut out, port as u64);
+    out.push_str(",\"headers\":true,\"max_payload\":");
+    push_u64_decimal(&mut out, max_payload as u64);
+    if auth_required {
+        out.push_str(",\"auth_required\":true");
+    }
+    out.push_str(",\"client_id\":");
+    out
+}
+
+pub fn info_line(prefix: &str, client_id: u64, connect_info: bool) -> String {
+    let mut out = String::with_capacity(prefix.len() + 48);
+    out.push_str(prefix);
+    push_u64_decimal(&mut out, client_id);
+    if connect_info {
+        out.push_str(",\"connect_info\":true}\r\n");
+    } else {
+        out.push_str("}\r\n");
+    }
+    out
+}
+
+pub fn msg_header(subject: &str, sid: &str, reply: &str, payload_len: usize) -> String {
+    let mut out = String::with_capacity(subject.len() + sid.len() + reply.len() + 24);
+    out.push_str("MSG ");
+    out.push_str(subject);
+    out.push(' ');
+    out.push_str(sid);
+    if !reply.is_empty() {
+        out.push(' ');
+        out.push_str(reply);
+    }
+    out.push(' ');
+    push_u64_decimal(&mut out, payload_len as u64);
+    out.push_str("\r\n");
+    out
+}
+
+pub fn hmsg_header(
+    subject: &str,
+    sid: &str,
+    reply: &str,
+    hdr_len: usize,
+    total_len: usize,
+) -> String {
+    let mut out = String::with_capacity(subject.len() + sid.len() + reply.len() + 36);
+    out.push_str("HMSG ");
+    out.push_str(subject);
+    out.push(' ');
+    out.push_str(sid);
+    if !reply.is_empty() {
+        out.push(' ');
+        out.push_str(reply);
+    }
+    out.push(' ');
+    push_u64_decimal(&mut out, hdr_len as u64);
+    out.push(' ');
+    push_u64_decimal(&mut out, total_len as u64);
+    out.push_str("\r\n");
+    out
+}
+
+pub fn no_responders_frame(reply: &str, sid: &str, orig_subject: &str) -> String {
+    let mut hdr = String::with_capacity(orig_subject.len() + 36);
+    hdr.push_str("NATS/1.0 503\r\nNats-Subject: ");
+    hdr.push_str(orig_subject);
+    hdr.push_str("\r\n\r\n");
+    let hlen = hdr.len();
+
+    let mut out = String::with_capacity(reply.len() + sid.len() + hlen + 32);
+    out.push_str("HMSG ");
+    out.push_str(reply);
+    out.push(' ');
+    out.push_str(sid);
+    out.push(' ');
+    push_u64_decimal(&mut out, hlen as u64);
+    out.push(' ');
+    push_u64_decimal(&mut out, hlen as u64);
+    out.push_str("\r\n");
+    out.push_str(&hdr);
+    out.push_str("\r\n");
+    out
+}
+
+// ============================================================================
+// Control-Line & Fast PUB Parsers
+// ============================================================================
+
+/// Parses a non-negative base-10 integer in `s[start..end]`; returns `None` on invalid input.
+#[total]
+pub fn parse_uint(s: &[u8], start: usize, end: usize) -> Option<usize>
+    requires { end ≤ length s.now }
+{
+    if start >= end {
+        return None;
+    }
+    let mut val: u64 = 0;
+    let mut i = start;
+    while i < end {
+        let ch = s[i];
+        if ch < b'0' || ch > b'9' {
+            return None;
+        }
+        val = val * 10 + (ch - b'0') as u64;
+        if val > 2_147_483_647 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(val as usize)
+}
+
+#[total]
+pub fn skip_spaces(s: &[u8], pos: usize, end: usize) -> usize
+    requires { pos ≤ end × end ≤ length s.now }
+    ensures { pos ≤ result × result ≤ end }
+{
+    let mut i = pos;
+    while i < end && is_space(s[i]) {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+pub fn find_space(s: &[u8], pos: usize, end: usize) -> usize
+    requires { pos ≤ end × end ≤ length s.now }
+    ensures { pos ≤ result × result ≤ end }
+{
+    let mut i = pos;
+    while i < end && !is_space(s[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Matches ASCII command word at `s[start..end]` case-insensitively against uppercase literal.
+#[total]
+pub fn cmd_eq(s: &[u8], start: usize, end: usize, upper_cmd: &[u8]) -> bool
+    requires { start ≤ end × end ≤ length s.now }
+{
+    let n = upper_cmd.len();
+    if end - start != n {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        if upper_byte(s[start + i]) != upper_cmd[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Finds the byte index of `\r\n` starting at `pos` in `buf`, or `None`.
+#[total]
+pub fn find_crlf(buf: &[u8], pos: usize) -> Option<usize> {
+    if buf.len() < 2 || pos + 1 >= buf.len() {
+        return None;
+    }
+    let mut i = pos;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Single-pass fast parser for canonical `"PUB <subject> <bytes>\r\n"` frames (no reply-to).
+#[total]
+pub fn parse_pub_fast(buf: &[u8], pos: usize) -> PubFast {
+    let fail = PubFast {
+        ok: false,
+        subj_start: 0,
+        subj_end: 0,
+        size_start: 0,
+        body_start: 0,
+        nbytes: 0,
+    };
+    let blen = buf.len();
+    if pos + 7 >= blen {
+        return fail;
+    }
+    if buf[pos] != b'P' || buf[pos + 1] != b'U' || buf[pos + 2] != b'B' || buf[pos + 3] != b' ' {
+        return fail;
+    }
+    let s1 = pos + 4;
+    let mut i = s1;
+    while i < blen {
+        let ch = buf[i];
+        if ch <= b' ' {
+            if ch != b' ' || i == s1 {
+                return fail;
+            }
+            break;
+        }
+        i += 1;
+    }
+    if i >= blen {
+        return fail;
+    }
+    let e1 = i;
+    let s2 = i + 1;
+    i = s2;
+    let mut nbytes: u64 = 0;
+    while i < blen {
+        let ch = buf[i];
+        if ch >= b'0' && ch <= b'9' {
+            nbytes = nbytes * 10 + (ch - b'0') as u64;
+            if nbytes > 2_147_483_647 {
+                return fail;
+            }
+            i += 1;
+        } else if ch == b'\r' && i > s2 && i + 1 < blen && buf[i + 1] == b'\n' {
+            return PubFast {
+                ok: true,
+                subj_start: s1,
+                subj_end: e1,
+                size_start: s2,
+                body_start: i + 2,
+                nbytes: nbytes as usize,
+            };
+        } else {
+            return fail;
+        }
+    }
+    fail
+}
+
+// ============================================================================
+// Subject Validation & Wildcard Detection
+// ============================================================================
+
+/// Matches Go nats-server `IsValidLiteralSubject`: non-empty dot-separated tokens with no
+/// whitespace and no standalone `*` or `>` wildcard tokens (embedded `*` / `>` are literal).
+#[total]
+pub fn is_valid_pub_subject(s: &[u8]) -> bool {
+    let n = s.len();
+    if n == 0 {
+        return false;
+    }
+    let mut tok_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let ch = s[i];
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+            return false;
+        }
+        if ch == b'.' {
+            let tlen = i - tok_start;
+            if tlen == 0 {
+                return false;
+            }
+            if tlen == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+                return false;
+            }
+            tok_start = i + 1;
+        }
+        i += 1;
+    }
+    let last_len = n - tok_start;
+    if last_len == 0 {
+        return false;
+    }
+    if last_len == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+        return false;
+    }
+    true
+}
+
+/// Matches Go nats-server `IsValidSubject`: non-empty dot-separated tokens with no whitespace;
+/// standalone `>` is only allowed as the final token; embedded `*` / `>` are literal characters.
+#[total]
+pub fn is_valid_sub_subject(s: &[u8]) -> bool {
+    let n = s.len();
+    if n == 0 {
+        return false;
+    }
+    let mut tok_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let ch = s[i];
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+            return false;
+        }
+        if ch == b'.' {
+            let tlen = i - tok_start;
+            if tlen == 0 {
+                return false;
+            }
+            if tlen == 1 && s[tok_start] == b'>' {
+                return false;
+            }
+            tok_start = i + 1;
+        }
+        i += 1;
+    }
+    let last_len = n - tok_start;
+    last_len > 0
+}
+
+/// True only when subject contains a standalone `*` or `>` wildcard token (delimited by `.` or edges).
+#[total]
+pub fn has_wildcard(s: &[u8]) -> bool {
+    let n = s.len();
+    let mut tok_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if s[i] == b'.' {
+            let tlen = i - tok_start;
+            if tlen == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>') {
+                return true;
+            }
+            tok_start = i + 1;
+        }
+        i += 1;
+    }
+    let last_len = n - tok_start;
+    last_len == 1 && (s[tok_start] == b'*' || s[tok_start] == b'>')
+}
+
+// ============================================================================
+// Strict JSON CONNECT Option Parser (zero external dependencies)
+// ============================================================================
+
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Other,
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        JsonParser {
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.bytes.len() {
+            Some(self.bytes[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        if self.peek() != Some(b'"') {
+            return Err("expected string");
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated escape");
+                }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("short unicode escape");
+                        }
+                        let mut code: u32 = 0;
+                        for k in 0..4 {
+                            let h = self.bytes[self.pos + k];
+                            let d = if h >= b'0' && h <= b'9' {
+                                (h - b'0') as u32
+                            } else if h >= b'a' && h <= b'f' {
+                                (h - b'a' + 10) as u32
+                            } else if h >= b'A' && h <= b'F' {
+                                (h - b'A' + 10) as u32
+                            } else {
+                                return Err("invalid hex digit");
+                            };
+                            code = code * 16 + d;
+                        }
+                        self.pos += 4;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        } else {
+                            return Err("invalid unicode scalar");
+                        }
+                    }
+                    _ => return Err("invalid escape"),
+                }
+            } else {
+                out.push(b as char);
+            }
+        }
+        Err("unterminated string")
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> bool {
+        if self.pos + lit.len() > self.bytes.len() {
+            return false;
+        }
+        for i in 0..lit.len() {
+            if self.bytes[self.pos + i] != lit[i] {
+                return false;
+            }
+        }
+        self.pos += lit.len();
+        true
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, &'static str> {
+        let start = self.pos;
+        let mut neg = false;
+        if self.peek() == Some(b'-') {
+            neg = true;
+            self.pos += 1;
+        }
+        let mut val: i64 = 0;
+        let mut digits = 0usize;
+        let mut is_float = false;
+        while let Some(b) = self.peek() {
+            if b >= b'0' && b <= b'9' {
+                digits += 1;
+                if !is_float {
+                    val = val.saturating_mul(10).saturating_add((b - b'0') as i64);
+                }
+                self.pos += 1;
+            } else if b == b'.' || b == b'e' || b == b'E' || b == b'+' || b == b'-' {
+                if self.pos == start {
+                    return Err("invalid number");
+                }
+                is_float = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return Err("invalid number");
+        }
+        if is_float {
+            Ok(JsonVal::Other)
+        } else if neg {
+            Ok(JsonVal::Int(-val))
+        } else {
+            Ok(JsonVal::Int(val))
+        }
+    }
+
+    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        if depth > 16 {
+            return Err("json nesting too deep");
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
+            Some(b't') if self.consume_lit(b"true") => Ok(JsonVal::Bool(true)),
+            Some(b'f') if self.consume_lit(b"false") => Ok(JsonVal::Bool(false)),
+            Some(b'n') if self.consume_lit(b"null") => Ok(JsonVal::Null),
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Other);
+                }
+                loop {
+                    let _ = self.parse_val(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Other);
+                        }
+                        _ => return Err("expected , or ]"),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Other);
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err("expected :");
+                    }
+                    self.pos += 1;
+                    let _ = self.parse_val(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Other);
+                        }
+                        _ => return Err("expected , or }"),
+                    }
+                }
+            }
+            Some(b) if b == b'-' || (b >= b'0' && b <= b'9') => self.parse_number(),
+            _ => Err("unexpected json token"),
+        }
+    }
+}
+
+/// Strictly parses NATS `CONNECT { ... }` JSON options (matching `protocol.keel` strict types).
+pub fn parse_connect(raw_json: &str) -> Result<ConnectOpts, &'static str> {
+    let mut p = JsonParser::new(raw_json);
+    p.skip_ws();
+    if p.peek() != Some(b'{') {
+        return Err("connect must be JSON object");
+    }
+    p.pos += 1;
+
+    let mut opts = ConnectOpts {
+        verbose: true,
+        pedantic: true,
+        echo: true,
+        headers: false,
+        no_responders: false,
+        protocol: 0,
+        auth_token: String::new(),
+        user: String::new(),
+        pass: String::new(),
+        name: String::new(),
+        lang: String::new(),
+        version: String::new(),
+    };
+
+    p.skip_ws();
+    if p.peek() == Some(b'}') {
+        p.pos += 1;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("trailing characters after JSON");
+        }
+        return Ok(opts);
+    }
+
+    loop {
+        p.skip_ws();
+        let key = p.parse_string()?;
+        p.skip_ws();
+        if p.peek() != Some(b':') {
+            return Err("expected :");
+        }
+        p.pos += 1;
+        let val = p.parse_val(0)?;
+
+        match key.as_str() {
+            "verbose" => match val {
+                JsonVal::Null => opts.verbose = true,
+                JsonVal::Bool(b) => opts.verbose = b,
+                _ => return Err("invalid verbose option"),
+            },
+            "pedantic" => match val {
+                JsonVal::Null => opts.pedantic = true,
+                JsonVal::Bool(b) => opts.pedantic = b,
+                _ => return Err("invalid pedantic option"),
+            },
+            "echo" => match val {
+                JsonVal::Null => opts.echo = true,
+                JsonVal::Bool(b) => opts.echo = b,
+                _ => return Err("invalid echo option"),
+            },
+            "headers" => match val {
+                JsonVal::Null => opts.headers = false,
+                JsonVal::Bool(b) => opts.headers = b,
+                _ => return Err("invalid headers option"),
+            },
+            "no_responders" => match val {
+                JsonVal::Null => opts.no_responders = false,
+                JsonVal::Bool(b) => opts.no_responders = b,
+                _ => return Err("invalid no_responders option"),
+            },
+            "protocol" => match val {
+                JsonVal::Null => opts.protocol = 0,
+                JsonVal::Int(n) => opts.protocol = n,
+                _ => return Err("invalid protocol option"),
+            },
+            "auth_token" => match val {
+                JsonVal::Null => opts.auth_token.clear(),
+                JsonVal::Str(s) => opts.auth_token = s,
+                _ => return Err("invalid auth_token option"),
+            },
+            "user" => match val {
+                JsonVal::Null => opts.user.clear(),
+                JsonVal::Str(s) => opts.user = s,
+                _ => return Err("invalid user option"),
+            },
+            "pass" => match val {
+                JsonVal::Null => opts.pass.clear(),
+                JsonVal::Str(s) => opts.pass = s,
+                _ => return Err("invalid pass option"),
+            },
+            "name" => match val {
+                JsonVal::Null => opts.name.clear(),
+                JsonVal::Str(s) => opts.name = s,
+                _ => return Err("invalid name option"),
+            },
+            "lang" => match val {
+                JsonVal::Null => opts.lang.clear(),
+                JsonVal::Str(s) => opts.lang = s,
+                _ => return Err("invalid lang option"),
+            },
+            "version" => match val {
+                JsonVal::Null => opts.version.clear(),
+                JsonVal::Str(s) => opts.version = s,
+                _ => return Err("invalid version option"),
+            },
+            _ => {}
+        }
+
+        p.skip_ws();
+        match p.peek() {
+            Some(b',') => {
+                p.pos += 1;
+            }
+            Some(b'}') => {
+                p.pos += 1;
+                break;
+            }
+            _ => return Err("expected , or }"),
+        }
+    }
+
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing characters after JSON");
+    }
+    Ok(opts)
+}

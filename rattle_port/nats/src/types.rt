@@ -1,0 +1,220 @@
+//! Core domain types for the Rattle NATS 2.x Server (ported from `apps/keel_nats/types.keel`).
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Buffered, backpressure-enforced outbound socket writer shared across publisher threads.
+/// Mirrors Keel's `net.OutBuf` semantics: bounded pending queue (`max_pending`), atomic close,
+/// batched `append`/`append2` followed by `flush`, and immediate `write_now`.
+pub struct OutBufInner {
+    stream: Option<TcpStream>,
+    buf: Vec<u8>,
+    closed: bool,
+    max_pending: usize,
+}
+
+pub struct OutBuf {
+    inner: Mutex<OutBufInner>,
+    closed: AtomicBool,
+    pending_hint: AtomicUsize,
+}
+
+impl OutBuf {
+    #[unconfined]
+    pub fn new(stream: TcpStream, max_pending: usize) -> Arc<OutBuf> {
+        Arc::new(OutBuf {
+            inner: Mutex::new(OutBufInner {
+                stream: Some(stream),
+                buf: Vec::new(),
+                closed: false,
+                max_pending,
+            }),
+            closed: AtomicBool::new(false),
+            pending_hint: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn closed_stub() -> Arc<OutBuf> {
+        Arc::new(OutBuf {
+            inner: Mutex::new(OutBufInner {
+                stream: None,
+                buf: Vec::new(),
+                closed: true,
+                max_pending: 0,
+            }),
+            closed: AtomicBool::new(true),
+            pending_hint: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn same(a: &Arc<OutBuf>, b: &Arc<OutBuf>) -> bool {
+        Arc::ptr_eq(a, b)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Returns current buffered byte count if open, or `-1` if closed.
+    pub fn pending_if_open(&self) -> i64 {
+        if self.closed.load(Ordering::Relaxed) {
+            return -1;
+        }
+        self.pending_hint.load(Ordering::Relaxed) as i64
+    }
+
+    /// Appends bytes to the outbound queue, enforcing `max_pending` slow-consumer protection.
+    #[unconfined]
+    pub fn append(&self, data: &[u8]) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return false;
+        }
+        if g.max_pending > 0 && g.buf.len() + data.len() > g.max_pending {
+            g.closed = true;
+            g.buf.clear();
+            self.closed.store(true, Ordering::Release);
+            self.pending_hint.store(0, Ordering::Relaxed);
+            if let Some(ref s) = g.stream {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            return false;
+        }
+        g.buf.extend_from_slice(data);
+        self.pending_hint.store(g.buf.len(), Ordering::Relaxed);
+        true
+    }
+
+    /// Appends two slices atomically under one lock acquisition (header + payload).
+    #[unconfined]
+    pub fn append2(&self, a: &[u8], b: &[u8]) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return false;
+        }
+        let total = a.len() + b.len();
+        if g.max_pending > 0 && g.buf.len() + total > g.max_pending {
+            g.closed = true;
+            g.buf.clear();
+            self.closed.store(true, Ordering::Release);
+            self.pending_hint.store(0, Ordering::Relaxed);
+            if let Some(ref s) = g.stream {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            return false;
+        }
+        g.buf.extend_from_slice(a);
+        g.buf.extend_from_slice(b);
+        self.pending_hint.store(g.buf.len(), Ordering::Relaxed);
+        true
+    }
+
+    /// Flushes all queued outbound bytes to the underlying TCP stream.
+    #[unconfined]
+    pub fn flush(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return false;
+        }
+        if g.buf.is_empty() {
+            return true;
+        }
+        let ok = {
+            let OutBufInner { stream, buf, .. } = &mut *g;
+            if let Some(s) = stream.as_mut() {
+                s.write_all(buf.as_slice()).is_ok()
+            } else {
+                false
+            }
+        };
+        g.buf.clear();
+        self.pending_hint.store(0, Ordering::Relaxed);
+        if !ok {
+            g.closed = true;
+            self.closed.store(true, Ordering::Release);
+            if let Some(ref s) = g.stream {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        ok
+    }
+
+    /// Appends `data` and immediately flushes the outbound queue.
+    #[unconfined]
+    pub fn write_now(&self, data: &[u8]) -> bool {
+        if !self.append(data) {
+            return false;
+        }
+        self.flush()
+    }
+
+    /// Marks the writer closed and shuts down the socket.
+    #[unconfined]
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.pending_hint.store(0, Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        g.buf.clear();
+        if let Some(ref s) = g.stream {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Per-client delivery flags, backpressure limit, and outbound counters.
+pub struct Delivery {
+    pub flags: AtomicI64,
+    pub max_pending: usize,
+    pub out_msgs: AtomicI64,
+    pub out_bytes: AtomicI64,
+}
+
+/// Client-owned subscription table, protected by `Client.subs`.
+pub struct ClientSubs {
+    pub subs: Vec<Arc<Sub>>,
+    pub by_sid: HashMap<String, Arc<Sub>>,
+}
+
+/// Connected NATS client session state.
+pub struct Client {
+    pub cid: u64,
+    pub delivery: Arc<Delivery>,
+    pub out: Arc<OutBuf>,
+    pub in_msgs: AtomicI64,
+    pub in_bytes: AtomicI64,
+    pub subs: Mutex<ClientSubs>,
+}
+
+/// Active subscription shared between the Sublist and owning Client.
+pub struct Sub {
+    pub client: Weak<Client>,
+    pub client_id: u64,
+    pub delivery: Arc<Delivery>,
+    pub out: Arc<OutBuf>,
+    pub sid: String,
+    pub subject: String,
+    pub queue: String,
+    /// Pre-built `"MSG <subject> <sid> "` for exact subs (`""` for wildcards).
+    pub prefix: String,
+    pub delivered: AtomicI64,
+    /// `-1` = unlimited; `>= 0` = auto-unsub after `max_msgs` deliveries.
+    pub max_msgs: AtomicI64,
+    /// `1` = active, `0` = unsubscribed/exhausted.
+    pub active: AtomicI64,
+}

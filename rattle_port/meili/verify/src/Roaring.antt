@@ -1,0 +1,405 @@
+-- Formal specification and correctness proofs for Meilisearch Roaring Bitmap
+-- sorted array-container posting-list operations (union, intersect, difference).
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌≡◌
+
+-- ============================================================================
+-- Strict Ascending Order Invariant & Membership
+-- ============================================================================
+
+abbrev pub AllGt : ℕ → List ℕ → Type 0
+AllGt _ [] = Unit
+AllGt m (x ∷ xs) = (m < x) × AllGt m xs
+
+abbrev pub Sorted : List ℕ → Type 0
+Sorted [] = Unit
+Sorted (x ∷ xs) = AllGt x xs × Sorted xs
+
+pub all_gt_weaken :
+    (a b : ℕ) (xs : List ℕ) → a < b → AllGt b xs → AllGt a xs
+all_gt_weaken _ _ [] _ _ = tt
+all_gt_weaken a b (x ∷ xs) hab (hbx, hrest) =
+  (omega (hab, hbx), all_gt_weaken a b xs hab hrest)
+
+pub all_gt_eq :
+    (a b : ℕ) (xs : List ℕ) → a ≡ b → AllGt b xs → AllGt a xs
+all_gt_eq _ _ [] _ _ = tt
+all_gt_eq a b (x ∷ xs) heq (hbx, hrest) =
+  (omega (heq, hbx), all_gt_eq a b xs heq hrest)
+
+pub mem : ℕ → List ℕ → Bool
+mem _ [] = false
+mem x (y ∷ ys) = eqb x y || mem x ys
+
+pub not_mem_of_all_gt :
+    (x m : ℕ) (xs : List ℕ) → x ≤ m → AllGt m xs → mem x xs ≡ false
+unfolding mem
+not_mem_of_all_gt _ _ [] _ _ = refl
+not_mem_of_all_gt x m (y ∷ ys) hxm (hmy, hrest) =
+  let ih = not_mem_of_all_gt x m ys hxm hrest in
+  grind (ih, hxm, hmy)
+
+-- ============================================================================
+-- Sorted Set Union
+-- ============================================================================
+
+pub union_step : ℕ → List ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+union_step x xs _ [] = x ∷ xs
+union_step x xs rec (y ∷ ys) =
+  cond (ltb x y)
+    (x ∷ rec (y ∷ ys))
+    (cond (eqb x y)
+      (x ∷ rec ys)
+      (y ∷ union_step x xs rec ys))
+
+pub union : List ℕ → List ℕ → List ℕ
+union [] ys = ys
+union (x ∷ xs) ys = union_step x xs (union xs) ys
+
+pub all_gt_union_step :
+    (m x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → AllGt m zs → AllGt m (rec zs))
+    (ys : List ℕ) →
+    m < x → AllGt m xs → AllGt m ys → AllGt m (union_step x xs rec ys)
+unfolding union_step
+all_gt_union_step m x xs rec hrec [] hmx hmxs _ = (hmx, hmxs)
+all_gt_union_step m x xs rec hrec (y ∷ ys) hmx hmxs (hmy, hmys) =
+  let ih = all_gt_union_step m x xs rec hrec ys hmx hmxs hmys in
+  elim (ltb x y) as (λ b. AllGt m (cond b (x ∷ rec (y ∷ ys)) (cond (eqb x y) (x ∷ rec ys) (y ∷ union_step x xs rec ys)))) [
+    true ↦ (hmx, hrec (y ∷ ys) (hmy, hmys))
+  | false ↦
+      elim (eqb x y) as (λ b2. AllGt m (cond b2 (x ∷ rec ys) (y ∷ union_step x xs rec ys))) [
+        true ↦ (hmx, hrec ys hmys)
+      | false ↦ (hmy, ih)
+      ]
+  ]
+
+pub all_gt_union :
+    (m : ℕ) (a b : List ℕ) → AllGt m a → AllGt m b → AllGt m (union a b)
+unfolding union
+all_gt_union _ [] _ _ hmb = hmb
+all_gt_union m (x ∷ xs) b (hmx, hmxs) hmb =
+  all_gt_union_step m x xs (union xs) (λ zs hmzs. all_gt_union m xs zs hmxs hmzs) b hmx hmxs hmb
+
+union_sorted_step :
+    (x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec_s : (zs : List ℕ) → Sorted zs → Sorted (rec zs))
+    (hrec_gt : (m : ℕ) (zs : List ℕ) → AllGt m xs → AllGt m zs → AllGt m (rec zs))
+    (ys : List ℕ) →
+    AllGt x xs → Sorted xs → Sorted ys → Sorted (union_step x xs rec ys)
+unfolding union_step
+union_sorted_step x xs rec hrec_s hrec_gt [] hxxs hsxs _ = (hxxs, hsxs)
+union_sorted_step x xs rec hrec_s hrec_gt (y ∷ ys) hxxs hsxs (hyys, hsys) =
+  go (ltb x y) refl (eqb x y) refl (union_sorted_step x xs rec hrec_s hrec_gt ys hxxs hsxs hsys)
+  where
+    go : (b1 : Bool) → ltb x y ≡ b1 → (b2 : Bool) → eqb x y ≡ b2 →
+         Sorted (union_step x xs rec ys) →
+         Sorted (cond b1 (x ∷ rec (y ∷ ys)) (cond b2 (x ∷ rec ys) (y ∷ union_step x xs rec ys)))
+    go true hlt _ _ _ =
+      let hxy : x < y = grind hlt in
+      let hxys : AllGt x ys = all_gt_weaken x y ys hxy hyys in
+      (hrec_gt x (y ∷ ys) hxxs (hxy, hxys), hrec_s (y ∷ ys) (hyys, hsys))
+    go false _ true heq _ =
+      let hxy : x ≡ y = grind heq in
+      let hxys : AllGt x ys = all_gt_eq x y ys hxy hyys in
+      (hrec_gt x ys hxxs hxys, hrec_s ys hsys)
+    go false hlt false heq ih =
+      let hyx : y < x = grind (hlt, heq) in
+      let hyxs : AllGt y xs = all_gt_weaken y x xs hyx hxxs in
+      let hy_step : AllGt y (union_step x xs rec ys) =
+        all_gt_union_step y x xs rec (λ zs hyzs. hrec_gt y zs hyxs hyzs) ys hyx hyxs hyys in
+      (hy_step, ih)
+
+-- Theorem 1: union preserves strict ascending order.
+pub union_sorted : (a b : List ℕ) → Sorted a → Sorted b → Sorted (union a b)
+unfolding union
+union_sorted [] b _ hsb = hsb
+union_sorted (x ∷ xs) b (hxxs, hsxs) hsb =
+  union_sorted_step x xs (union xs)
+    (λ zs hszs. union_sorted xs zs hsxs hszs)
+    (λ m zs hmxs hmzs. all_gt_union m xs zs hmxs hmzs)
+    b hxxs hsxs hsb
+
+mem_union_step :
+    (k x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → Sorted zs → mem k (rec zs) ≡ mem k xs || mem k zs)
+    (ys : List ℕ) →
+    Sorted ys → mem k (union_step x xs rec ys) ≡ eqb k x || mem k xs || mem k ys
+unfolding union_step mem
+mem_union_step k x xs rec hrec [] _ = grind
+mem_union_step k x xs rec hrec (y ∷ ys) (hyys, hsys) =
+  let ih = mem_union_step k x xs rec hrec ys hsys in
+  let h1 = hrec (y ∷ ys) (hyys, hsys) in
+  let h2 = hrec ys hsys in
+  grind (ih, h1, h2)
+
+-- Theorem 2: membership in union equals logical OR of memberships.
+pub mem_union :
+    (a b : List ℕ) → Sorted a → Sorted b → (x : ℕ) →
+    mem x (union a b) ≡ mem x a || mem x b
+unfolding union mem
+mem_union [] b _ _ x = refl
+mem_union (a ∷ xs) b (_, hsxs) hsb x =
+  mem_union_step x a xs (union xs)
+    (λ zs hszs. mem_union xs zs hsxs hszs x)
+    b hsb
+
+-- ============================================================================
+-- Sorted Set Intersection
+-- ============================================================================
+
+pub intersect_step : ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+intersect_step _ _ [] = []
+intersect_step x rec (y ∷ ys) =
+  cond (ltb x y)
+    (rec (y ∷ ys))
+    (cond (eqb x y)
+      (x ∷ rec ys)
+      (intersect_step x rec ys))
+
+pub intersect : List ℕ → List ℕ → List ℕ
+intersect [] _ = []
+intersect (x ∷ xs) ys = intersect_step x (intersect xs) ys
+
+pub intersect_nil_right : (a : List ℕ) → intersect a [] ≡ []
+unfolding intersect intersect_step
+intersect_nil_right [] = refl
+intersect_nil_right (_ ∷ _) = refl
+
+pub all_gt_intersect_step :
+    (m x : ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → AllGt m zs → AllGt m (rec zs))
+    (ys : List ℕ) →
+    m < x → AllGt m ys → AllGt m (intersect_step x rec ys)
+unfolding intersect_step
+all_gt_intersect_step _ _ _ _ [] _ _ = tt
+all_gt_intersect_step m x rec hrec (y ∷ ys) hmx (hmy, hmys) =
+  let ih = all_gt_intersect_step m x rec hrec ys hmx hmys in
+  elim (ltb x y) as (λ b. AllGt m (cond b (rec (y ∷ ys)) (cond (eqb x y) (x ∷ rec ys) (intersect_step x rec ys)))) [
+    true ↦ hrec (y ∷ ys) (hmy, hmys)
+  | false ↦
+      elim (eqb x y) as (λ b2. AllGt m (cond b2 (x ∷ rec ys) (intersect_step x rec ys))) [
+        true ↦ (hmx, hrec ys hmys)
+      | false ↦ ih
+      ]
+  ]
+
+pub all_gt_intersect :
+    (m : ℕ) (a b : List ℕ) → AllGt m a → AllGt m b → AllGt m (intersect a b)
+unfolding intersect
+all_gt_intersect _ [] _ _ _ = tt
+all_gt_intersect m (x ∷ xs) b (hmx, hmxs) hmb =
+  all_gt_intersect_step m x (intersect xs) (λ zs hmzs. all_gt_intersect m xs zs hmxs hmzs) b hmx hmb
+
+intersect_sorted_step :
+    (x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec_s : (zs : List ℕ) → Sorted zs → Sorted (rec zs))
+    (hrec_gt : (m : ℕ) (zs : List ℕ) → AllGt m xs → AllGt m zs → AllGt m (rec zs))
+    (ys : List ℕ) →
+    AllGt x xs → Sorted ys → Sorted (intersect_step x rec ys)
+unfolding intersect_step
+intersect_sorted_step _ _ _ _ _ [] _ _ = tt
+intersect_sorted_step x xs rec hrec_s hrec_gt (y ∷ ys) hxxs (hyys, hsys) =
+  go (ltb x y) refl (eqb x y) refl (intersect_sorted_step x xs rec hrec_s hrec_gt ys hxxs hsys)
+  where
+    go : (b1 : Bool) → ltb x y ≡ b1 → (b2 : Bool) → eqb x y ≡ b2 →
+         Sorted (intersect_step x rec ys) →
+         Sorted (cond b1 (rec (y ∷ ys)) (cond b2 (x ∷ rec ys) (intersect_step x rec ys)))
+    go true _ _ _ _ = hrec_s (y ∷ ys) (hyys, hsys)
+    go false _ true heq _ =
+      let hxy : x ≡ y = grind heq in
+      let hxys : AllGt x ys = all_gt_eq x y ys hxy hyys in
+      (hrec_gt x ys hxxs hxys, hrec_s ys hsys)
+    go false _ false _ ih = ih
+
+-- Theorem 3: intersect preserves strict ascending order.
+pub intersect_sorted : (a b : List ℕ) → Sorted a → Sorted b → Sorted (intersect a b)
+unfolding intersect
+intersect_sorted [] _ _ _ = tt
+intersect_sorted (x ∷ xs) b (hxxs, hsxs) hsb =
+  intersect_sorted_step x xs (intersect xs)
+    (λ zs hszs. intersect_sorted xs zs hsxs hszs)
+    (λ m zs hmxs hmzs. all_gt_intersect m xs zs hmxs hmzs)
+    b hxxs hsb
+
+mem_intersect_step :
+    (k x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → Sorted zs → mem k (rec zs) ≡ mem k xs && mem k zs)
+    (ys : List ℕ) →
+    AllGt x xs → Sorted ys →
+    mem k (intersect_step x rec ys) ≡ (eqb k x || mem k xs) && mem k ys
+unfolding intersect_step mem
+mem_intersect_step k x xs rec hrec [] _ _ = grind
+mem_intersect_step k x xs rec hrec (y ∷ ys) hxxs (hyys, hsys) =
+  go (ltb x y) refl (eqb x y) refl (mem_intersect_step k x xs rec hrec ys hxxs hsys)
+  where
+    go : (b1 : Bool) → ltb x y ≡ b1 → (b2 : Bool) → eqb x y ≡ b2 →
+         mem k (intersect_step x rec ys) ≡ (eqb k x || mem k xs) && mem k ys →
+         mem k (cond b1 (rec (y ∷ ys)) (cond b2 (x ∷ rec ys) (intersect_step x rec ys)))
+         ≡ (eqb k x || mem k xs) && (eqb k y || mem k ys)
+    go true hlt _ _ _ =
+      let hxy : x < y = grind hlt in
+      let h1 = hrec (y ∷ ys) (hyys, hsys) in
+      let hno_y : eqb k x ≡ true → mem k ys ≡ false =
+        λ hkx. not_mem_of_all_gt k y ys (grind (hkx, hxy)) hyys in
+      grind (h1, hxy, hno_y)
+    go false _ true heq _ =
+      let hxy : x ≡ y = grind heq in
+      let h2 = hrec ys hsys in
+      let hno_xs : eqb k x ≡ true → mem k xs ≡ false =
+        λ hkx. not_mem_of_all_gt k x xs (grind hkx) hxxs in
+      let hno_ys : eqb k y ≡ true → mem k ys ≡ false =
+        λ hky. not_mem_of_all_gt k y ys (grind hky) hyys in
+      grind (h2, hxy, hno_xs, hno_ys)
+    go false hlt false heq ih =
+      let hyx : y < x = grind (hlt, heq) in
+      let hno_xs : eqb k y ≡ true → mem k xs ≡ false =
+        λ hky. not_mem_of_all_gt k x xs (grind (hky, hyx)) hxxs in
+      grind (ih, hyx, hno_xs)
+
+-- Theorem 4: membership in intersect equals logical AND of memberships.
+pub mem_intersect :
+    (a b : List ℕ) → Sorted a → Sorted b → (x : ℕ) →
+    mem x (intersect a b) ≡ mem x a && mem x b
+unfolding intersect mem
+mem_intersect [] _ _ _ _ = refl
+mem_intersect (a ∷ xs) b (haxs, hsxs) hsb x =
+  mem_intersect_step x a xs (intersect xs)
+    (λ zs hszs. mem_intersect xs zs hsxs hszs x)
+    b haxs hsb
+
+-- Helper lemmas for connecting Filter.And directly to intersect:
+pub intersect_cons_eq :
+    (x : ℕ) (xs ys : List ℕ) → intersect (x ∷ xs) (x ∷ ys) ≡ x ∷ intersect xs ys
+unfolding intersect intersect_step
+intersect_cons_eq x xs ys = grind
+
+pub intersect_cons_lt :
+    (x : ℕ) (xs ys : List ℕ) → AllGt x ys → intersect (x ∷ xs) ys ≡ intersect xs ys
+unfolding intersect intersect_step
+intersect_cons_lt x xs [] _ = sym (intersect_nil_right xs)
+intersect_cons_lt x xs (y ∷ ys) (hxy, _) = grind hxy
+
+pub intersect_cons_gt :
+    (y : ℕ) (xs ys : List ℕ) → AllGt y xs → intersect xs (y ∷ ys) ≡ intersect xs ys
+unfolding intersect intersect_step
+intersect_cons_gt _ [] _ _ = refl
+intersect_cons_gt y (x ∷ xs) ys (hyx, hyxs) = grind hyx
+
+-- ============================================================================
+-- Sorted Set Difference
+-- ============================================================================
+
+pub diff_step : ℕ → List ℕ → (List ℕ → List ℕ) → List ℕ → List ℕ
+diff_step x xs _ [] = x ∷ xs
+diff_step x xs rec (y ∷ ys) =
+  cond (ltb x y)
+    (x ∷ rec (y ∷ ys))
+    (cond (eqb x y)
+      (rec ys)
+      (diff_step x xs rec ys))
+
+pub difference : List ℕ → List ℕ → List ℕ
+difference [] _ = []
+difference (x ∷ xs) ys = diff_step x xs (difference xs) ys
+
+pub all_gt_diff_step :
+    (m x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → AllGt m (rec zs))
+    (ys : List ℕ) →
+    m < x → AllGt m xs → AllGt m (diff_step x xs rec ys)
+unfolding diff_step
+all_gt_diff_step _ _ _ _ _ [] hmx hmxs = (hmx, hmxs)
+all_gt_diff_step m x xs rec hrec (y ∷ ys) hmx hmxs =
+  let ih = all_gt_diff_step m x xs rec hrec ys hmx hmxs in
+  elim (ltb x y) as (λ b. AllGt m (cond b (x ∷ rec (y ∷ ys)) (cond (eqb x y) (rec ys) (diff_step x xs rec ys)))) [
+    true ↦ (hmx, hrec (y ∷ ys))
+  | false ↦
+      elim (eqb x y) as (λ b2. AllGt m (cond b2 (rec ys) (diff_step x xs rec ys))) [
+        true ↦ hrec ys
+      | false ↦ ih
+      ]
+  ]
+
+pub all_gt_diff :
+    (m : ℕ) (a b : List ℕ) → AllGt m a → AllGt m (difference a b)
+unfolding difference
+all_gt_diff _ [] _ _ = tt
+all_gt_diff m (x ∷ xs) b (hmx, hmxs) =
+  all_gt_diff_step m x xs (difference xs) (λ zs. all_gt_diff m xs zs hmxs) b hmx hmxs
+
+diff_sorted_step :
+    (x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec_s : (zs : List ℕ) → Sorted zs → Sorted (rec zs))
+    (hrec_gt : (m : ℕ) (zs : List ℕ) → AllGt m xs → AllGt m (rec zs))
+    (ys : List ℕ) →
+    AllGt x xs → Sorted xs → Sorted ys → Sorted (diff_step x xs rec ys)
+unfolding diff_step
+diff_sorted_step _ _ _ _ _ [] hxxs hsxs _ = (hxxs, hsxs)
+diff_sorted_step x xs rec hrec_s hrec_gt (y ∷ ys) hxxs hsxs (hyys, hsys) =
+  go (ltb x y) refl (eqb x y) refl (diff_sorted_step x xs rec hrec_s hrec_gt ys hxxs hsxs hsys)
+  where
+    go : (b1 : Bool) → ltb x y ≡ b1 → (b2 : Bool) → eqb x y ≡ b2 →
+         Sorted (diff_step x xs rec ys) →
+         Sorted (cond b1 (x ∷ rec (y ∷ ys)) (cond b2 (rec ys) (diff_step x xs rec ys)))
+    go true _ _ _ _ = (hrec_gt x (y ∷ ys) hxxs, hrec_s (y ∷ ys) (hyys, hsys))
+    go false _ true _ _ = hrec_s ys hsys
+    go false _ false _ ih = ih
+
+-- Theorem 5: difference preserves strict ascending order.
+pub diff_sorted : (a b : List ℕ) → Sorted a → Sorted b → Sorted (difference a b)
+unfolding difference
+diff_sorted [] _ _ _ = tt
+diff_sorted (x ∷ xs) b (hxxs, hsxs) hsb =
+  diff_sorted_step x xs (difference xs)
+    (λ zs hszs. diff_sorted xs zs hsxs hszs)
+    (λ m zs hmxs. all_gt_diff m xs zs hmxs)
+    b hxxs hsxs hsb
+
+mem_diff_step :
+    (k x : ℕ) (xs : List ℕ) (rec : List ℕ → List ℕ)
+    (hrec : (zs : List ℕ) → Sorted zs → mem k (rec zs) ≡ mem k xs && not (mem k zs))
+    (ys : List ℕ) →
+    AllGt x xs → Sorted ys →
+    mem k (diff_step x xs rec ys) ≡ (eqb k x || mem k xs) && not (mem k ys)
+unfolding diff_step mem
+mem_diff_step k x xs rec hrec [] _ _ = grind
+mem_diff_step k x xs rec hrec (y ∷ ys) hxxs (hyys, hsys) =
+  go (ltb x y) refl (eqb x y) refl (mem_diff_step k x xs rec hrec ys hxxs hsys)
+  where
+    go : (b1 : Bool) → ltb x y ≡ b1 → (b2 : Bool) → eqb x y ≡ b2 →
+         mem k (diff_step x xs rec ys) ≡ (eqb k x || mem k xs) && not (mem k ys) →
+         mem k (cond b1 (x ∷ rec (y ∷ ys)) (cond b2 (rec ys) (diff_step x xs rec ys)))
+         ≡ (eqb k x || mem k xs) && not (eqb k y || mem k ys)
+    go true hlt _ _ _ =
+      let hxy : x < y = grind hlt in
+      let h1 = hrec (y ∷ ys) (hyys, hsys) in
+      let hno_y : eqb k x ≡ true → mem k ys ≡ false =
+        λ hkx. not_mem_of_all_gt k y ys (grind (hkx, hxy)) hyys in
+      grind (h1, hxy, hno_y)
+    go false _ true heq _ =
+      let hxy : x ≡ y = grind heq in
+      let h2 = hrec ys hsys in
+      let hno_xs : eqb k x ≡ true → mem k xs ≡ false =
+        λ hkx. not_mem_of_all_gt k x xs (grind hkx) hxxs in
+      grind (h2, hxy, hno_xs)
+    go false hlt false heq ih =
+      let hyx : y < x = grind (hlt, heq) in
+      let hno_xs : eqb k y ≡ true → mem k xs ≡ false =
+        λ hky. not_mem_of_all_gt k x xs (grind (hky, hyx)) hxxs in
+      grind (ih, hyx, hno_xs)
+
+-- Theorem 6: membership in difference equals (mem x a && not (mem x b)).
+pub mem_diff :
+    (a b : List ℕ) → Sorted a → Sorted b → (x : ℕ) →
+    mem x (difference a b) ≡ mem x a && not (mem x b)
+unfolding difference mem
+mem_diff [] _ _ _ _ = refl
+mem_diff (a ∷ xs) b (haxs, hsxs) hsb x =
+  mem_diff_step x a xs (difference xs)
+    (λ zs hszs. mem_diff xs zs hsxs hszs x)
+    b haxs hsb

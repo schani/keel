@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+//! 3-phase VSR View-Change state (`ExitView` -> `JoinView` w/ suffix headers -> `View`)
+//! and verified quorum / monotonic transition kernels ported from `apps/keel_tb/view_change.keel`.
+
+use crate::types::ReplicaStatus;
+
+/// Majority quorum calculation with machine-checked intersection guarantee (`2 * result > n`).
+#[total]
+pub fn calc_majority_quorum(replica_count: u64) -> u64
+    ensures { replica_count < 2 * result }
+{
+    replica_count / 2 + 1
+}
+
+/// Official TigerBeetle flexible replication quorum (`vsr.zig:1278-1282`).
+#[total]
+pub fn calc_quorum_replication(n: u64) -> u64
+    requires { 1 ≤ n ∧ n ≤ 6 }
+{
+    if n <= 2 {
+        return n;
+    }
+    let half = (n + 1) / 2;
+    if half > 3 { 3 } else { half }
+}
+
+/// Official TigerBeetle flexible view-change quorum (`q_rep + q_vc > n`).
+#[total]
+pub fn calc_quorum_view_change(n: u64, q_rep: u64) -> u64
+    requires { 1 ≤ n ∧ n ≤ 6 ∧ q_rep ≡ specs.tb_quorum_replication n }
+    ensures { n < q_rep + result }
+{
+    if n <= 2 {
+        return n;
+    }
+    n - q_rep + 1
+}
+
+/// Pure VSR consensus state core for verified transitions (`commit <= op`, monotonic `view` & `commit`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VsrConsensusState {
+    pub view: u64,
+    pub op: u64,
+    pub commit: u64,
+    pub status: ReplicaStatus,
+    pub replica_count: u64,
+    pub quorum: u64,
+}
+
+#[total]
+pub fn vsr_prepare(s: VsrConsensusState) -> VsrConsensusState
+    requires { s.commit ≤ s.op }
+    ensures { result.commit ≤ result.op ∧ s.view ≤ result.view ∧ s.commit ≤ result.commit }
+{
+    if s.status == ReplicaStatus::Normal {
+        VsrConsensusState {
+            op: s.op + 1,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+#[total]
+pub fn vsr_commit(s: VsrConsensusState, msg_view: u64, target_commit: u64) -> VsrConsensusState
+    requires { s.commit ≤ s.op }
+    ensures { result.commit ≤ result.op ∧ s.view ≤ result.view ∧ s.commit ≤ result.commit }
+{
+    if s.status == ReplicaStatus::Normal && msg_view == s.view && target_commit <= s.op {
+        let next_commit = if target_commit > s.commit {
+            target_commit
+        } else {
+            s.commit
+        };
+        VsrConsensusState {
+            commit: next_commit,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+#[total]
+pub fn vsr_start_view_change(s: VsrConsensusState, new_view: u64) -> VsrConsensusState
+    requires { s.commit ≤ s.op }
+    ensures { result.commit ≤ result.op ∧ s.view ≤ result.view ∧ s.commit ≤ result.commit }
+{
+    if new_view > s.view {
+        VsrConsensusState {
+            view: new_view,
+            status: ReplicaStatus::ViewChange,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+#[total]
+pub fn vsr_do_view_change(
+    s: VsrConsensusState,
+    new_view: u64,
+    win_op: u64,
+    win_commit: u64,
+) -> VsrConsensusState
+    requires { s.commit ≤ s.op }
+    ensures { result.commit ≤ result.op ∧ s.view ≤ result.view ∧ s.commit ≤ result.commit }
+{
+    if new_view >= s.view && win_commit <= win_op && win_commit >= s.commit {
+        let next_op = if win_op > s.op { win_op } else { s.op };
+        VsrConsensusState {
+            view: new_view,
+            op: next_op,
+            commit: win_commit,
+            status: ReplicaStatus::ViewChange,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+#[total]
+pub fn vsr_start_view(
+    s: VsrConsensusState,
+    new_view: u64,
+    new_op: u64,
+    new_commit: u64,
+) -> VsrConsensusState
+    requires { s.commit ≤ s.op }
+    ensures { result.commit ≤ result.op ∧ s.view ≤ result.view ∧ s.commit ≤ result.commit }
+{
+    if new_view >= s.view && new_commit <= new_op && new_commit >= s.commit {
+        VsrConsensusState {
+            view: new_view,
+            op: new_op,
+            commit: new_commit,
+            status: ReplicaStatus::Normal,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+/// Full 3-phase VSR View-Change runtime state (matching `apps/keel_tb/view_change.keel`).
+pub struct ViewChangeState {
+    pub exit_view_mask: u64,
+    pub exit_view_window_start_ns: i64,
+    pub jv_view: i64,
+    pub jv_mask: u64,
+    pub jv_win_log_view: i64,
+    pub jv_win_op: i64,
+    pub jv_win_commit: u64,
+    pub jv_win_ckpt_op: u64,
+    pub jv_win_ckpt_id: u128,
+    pub jv_win_parent: u128,
+    pub jv_win_headers: Vec<u8>,
+    pub jv_replica_ckpt: Vec<i64>,
+    pub target_op: u64,
+    pub target_commit: u64,
+    pub target_ckpt_op: u64,
+    pub target_ckpt_id: u128,
+    pub target_parent: u128,
+    pub target_headers: Vec<u8>,
+    pub repairing: bool,
+    pub repair_last_progress_ns: i64,
+}
+
+impl ViewChangeState {
+    pub fn new(replica_count: usize) -> Self {
+        Self {
+            exit_view_mask: 0,
+            exit_view_window_start_ns: 0,
+            jv_view: -1,
+            jv_mask: 0,
+            jv_win_log_view: -1,
+            jv_win_op: -1,
+            jv_win_commit: 0,
+            jv_win_ckpt_op: 0,
+            jv_win_ckpt_id: 0,
+            jv_win_parent: 0,
+            jv_win_headers: Vec::new(),
+            jv_replica_ckpt: vec![-1; replica_count],
+            target_op: 0,
+            target_commit: 0,
+            target_ckpt_op: 0,
+            target_ckpt_id: 0,
+            target_parent: 0,
+            target_headers: Vec::new(),
+            repairing: false,
+            repair_last_progress_ns: 0,
+        }
+    }
+
+    pub fn reset_exit_window(&mut self) {
+        self.exit_view_mask = 0;
+        self.exit_view_window_start_ns = 0;
+    }
+
+    pub fn reset_for_view(&mut self, target_view: i64, replica_count: usize) {
+        self.exit_view_mask = 0;
+        self.exit_view_window_start_ns = 0;
+        self.jv_view = target_view;
+        self.jv_mask = 0;
+        self.jv_win_log_view = -1;
+        self.jv_win_op = -1;
+        self.jv_win_commit = 0;
+        self.jv_win_ckpt_op = 0;
+        self.jv_win_ckpt_id = 0;
+        self.jv_win_parent = 0;
+        self.jv_win_headers.clear();
+        for p in 0..replica_count {
+            if p < self.jv_replica_ckpt.len() {
+                self.jv_replica_ckpt[p] = -1;
+            }
+        }
+        self.repairing = false;
+        self.target_headers.clear();
+    }
+}

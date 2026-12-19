@@ -1,0 +1,305 @@
+-- Verified AArch64 lowering pass from word-level IR (`Word`, `Command`)
+-- to concrete ARMv8-A instruction lists and little-endian machine-code bytes.
+--
+-- Register discipline:
+--   X0          : expression result / destination pointer
+--   X9, X10     : scratch working registers
+--   X19..X28    : callee-saved (never modified)
+--   X29 (FP)    : frame pointer (never modified)
+--   X30 (LR)    : link register (never modified)
+--   SP          : stack pointer pointing to scratch spill buffer [SP + 8*depth] (never modified)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64_backend.Encode use AllWF, encode_list
+from arm64_backend.EncodeProof use all_wf_append
+from arm64_backend.Isa use
+    ADD_IMM, ADD_REG, AND_REG, B, CBZ, CMP_REG, CSET, EOR_REG, EQ, FP, Inst, LDR64, LDR8, LO,
+    LSL_REG, LSR_REG, LT, MOVK, MOVZ, MUL, ORR_REG, Reg, SP, STR64, STR8, SUB_REG, UDIV, W64_MOD,
+    X0, X10, X9, XZR
+from arm64_backend.Words use
+    Binary, Command, Unary, W64, W8, Width, Word, above, add, and, below, binary, bit_not_64,
+    branch, choose, copy, divide, is_below, is_equal, is_less, load, max_depth_cmd, max_depth_word,
+    multiply, neg_64, number, or, remainder, shift_left, shift_right, skip, store, subtract, then,
+    unary, xor, zero_extend_8
+from native.List use length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- 64-bit immediate materialization (MOVZ + 3 MOVKs)
+
+abbrev pub load_imm64 : Reg → ℕ → List Inst
+load_imm64 rd n =
+    [ MOVZ rd (n % 2 ^ 16) 0,
+      MOVK rd ((n / 2 ^ 16) % 2 ^ 16) 1,
+      MOVK rd ((n / 2 ^ 32) % 2 ^ 16) 2,
+      MOVK rd ((n / 2 ^ 48) % 2 ^ 16) 3 ]
+
+-- ---- Unary and binary operator lowering (operand(s) in X0 [, X9]; result in X0)
+
+abbrev pub lower_unary : Unary → List Inst
+lower_unary zero_extend_8 = load_imm64 X9 255 ++ [ AND_REG X0 X0 X9 ]
+lower_unary bit_not_64 = load_imm64 X9 (W64_MOD - 1) ++ [ EOR_REG X0 X0 X9 ]
+lower_unary neg_64 = [ SUB_REG X0 XZR X0 ]
+
+abbrev pub lower_binary : Binary → List Inst
+lower_binary add = [ ADD_REG X0 X0 X9 ]
+lower_binary subtract = [ SUB_REG X0 X0 X9 ]
+lower_binary multiply = [ MUL X0 X0 X9 ]
+lower_binary divide = [ UDIV X0 X0 X9 ]
+lower_binary remainder = [ UDIV X10 X0 X9, MUL X10 X10 X9, SUB_REG X0 X0 X10 ]
+lower_binary and = [ AND_REG X0 X0 X9 ]
+lower_binary or = [ ORR_REG X0 X0 X9 ]
+lower_binary xor = [ EOR_REG X0 X0 X9 ]
+lower_binary shift_left = [ LSL_REG X0 X0 X9 ]
+lower_binary shift_right = [ LSR_REG X0 X0 X9 ]
+lower_binary is_equal = [ CMP_REG X0 X9, CSET X0 EQ ]
+lower_binary is_below = [ CMP_REG X0 X9, CSET X0 LO ]
+lower_binary is_less = [ CMP_REG X0 X9, CSET X0 LT ]
+
+-- ---- Unrolled byte-copy loop (X0 = dst, X9 = src, X10 = scratch)
+
+abbrev pub lower_copy_bytes : ℕ → List Inst
+lower_copy_bytes zero = []
+lower_copy_bytes (suc n) =
+    [ LDR8 X10 X9 0, STR8 X10 X0 0, ADD_IMM X0 X0 1, ADD_IMM X9 X9 1 ] ++ lower_copy_bytes n
+
+-- ---- Expression (Word) lowering: evaluates into X0 using spill slots >= depth
+
+abbrev pub lower_load : Width → List Inst
+lower_load W8 = [ LDR8 X0 X0 0 ]
+lower_load W64 = [ LDR64 X0 X0 0 ]
+
+abbrev pub lower_store : Width → List Inst
+lower_store W8 = [ STR8 X9 X0 0 ]
+lower_store W64 = [ STR64 X9 X0 0 ]
+
+abbrev pub lower_word : Word → (depth : ℕ) → List Inst
+lower_word (number n) _ = load_imm64 X0 n
+lower_word (below offset) _ = load_imm64 X9 offset ++ [ SUB_REG X0 FP X9 ]
+lower_word (above offset) _ = load_imm64 X9 offset ++ [ ADD_REG X0 FP X9 ]
+lower_word (load w addr) depth = lower_word addr depth ++ lower_load w
+lower_word (unary op a) depth = lower_word a depth ++ lower_unary op
+lower_word (binary op a b) depth =
+    lower_word b depth
+    ++ [ STR64 X0 SP depth ]
+    ++ lower_word a (depth + 1)
+    ++ [ LDR64 X9 SP depth ]
+    ++ lower_binary op
+lower_word (choose test if_nz if_z) depth =
+    let ca = lower_word if_nz depth in
+    let cb = lower_word if_z depth in
+    lower_word test depth
+    ++ [ CBZ X0 (length ca + 2) ]
+    ++ ca
+    ++ [ B (length cb + 1) ]
+    ++ cb
+
+-- ---- Statement (Command) lowering
+
+abbrev pub lower_cmd : Command → (depth : ℕ) → List Inst
+lower_cmd skip _ = []
+lower_cmd (then c1 c2) depth = lower_cmd c1 depth ++ lower_cmd c2 depth
+lower_cmd (branch test c_nz c_z) depth =
+    let ca = lower_cmd c_nz depth in
+    let cb = lower_cmd c_z depth in
+    lower_word test depth
+    ++ [ CBZ X0 (length ca + 2) ]
+    ++ ca
+    ++ [ B (length cb + 1) ]
+    ++ cb
+lower_cmd (store w to val) depth =
+    lower_word val depth
+    ++ [ STR64 X0 SP depth ]
+    ++ lower_word to (depth + 1)
+    ++ [ LDR64 X9 SP depth ]
+    ++ lower_store w
+lower_cmd (copy size to from) depth =
+    lower_word from depth
+    ++ [ STR64 X0 SP depth ]
+    ++ lower_word to (depth + 1)
+    ++ [ LDR64 X9 SP depth ]
+    ++ lower_copy_bytes size
+
+-- ---- Top-level machine-code byte emitter
+
+abbrev pub emit_program : Command → List ℕ
+emit_program c = encode_list (lower_cmd c 0)
+
+-- ---- Well-formedness proofs for all lowered code
+
+pub load_imm64_wf : (rd n : ℕ) → rd < 32 → AllWF (load_imm64 rd n)
+load_imm64_wf rd n h =
+    ((h, omega, omega),
+     ((h, omega, omega),
+      ((h, omega, omega),
+       ((h, omega, omega), omega))))
+
+pub lower_unary_wf : (op : Unary) → AllWF (lower_unary op)
+lower_unary_wf zero_extend_8 =
+    all_wf_append (load_imm64 X9 255) [ AND_REG X0 X0 X9 ]
+      (load_imm64_wf X9 255 omega) ((omega, omega, omega), omega)
+lower_unary_wf bit_not_64 =
+    all_wf_append (load_imm64 X9 (W64_MOD - 1)) [ EOR_REG X0 X0 X9 ]
+      (load_imm64_wf X9 (W64_MOD - 1) omega) ((omega, omega, omega), omega)
+lower_unary_wf neg_64 = ((omega, omega, omega), omega)
+
+pub lower_binary_wf : (op : Binary) → AllWF (lower_binary op)
+lower_binary_wf add = ((omega, omega, omega), omega)
+lower_binary_wf subtract = ((omega, omega, omega), omega)
+lower_binary_wf multiply = ((omega, omega, omega), omega)
+lower_binary_wf divide = ((omega, omega, omega), omega)
+lower_binary_wf remainder =
+    ((omega, omega, omega), ((omega, omega, omega), ((omega, omega, omega), omega)))
+lower_binary_wf and = ((omega, omega, omega), omega)
+lower_binary_wf or = ((omega, omega, omega), omega)
+lower_binary_wf xor = ((omega, omega, omega), omega)
+lower_binary_wf shift_left = ((omega, omega, omega), omega)
+lower_binary_wf shift_right = ((omega, omega, omega), omega)
+lower_binary_wf is_equal = ((omega, omega), (omega, omega))
+lower_binary_wf is_below = ((omega, omega), (omega, omega))
+lower_binary_wf is_less = ((omega, omega), (omega, omega))
+
+pub lower_copy_bytes_wf : (size : ℕ) → AllWF (lower_copy_bytes size)
+lower_copy_bytes_wf zero = omega
+lower_copy_bytes_wf (suc n) =
+    all_wf_append [ LDR8 X10 X9 0, STR8 X10 X0 0, ADD_IMM X0 X0 1, ADD_IMM X9 X9 1 ]
+      (lower_copy_bytes n)
+      ((omega, omega, omega), ((omega, omega, omega),
+       ((omega, omega, omega), ((omega, omega, omega), omega))))
+      (lower_copy_bytes_wf n)
+
+pub lower_load_wf : (w : Width) → AllWF (lower_load w)
+lower_load_wf W8 = ((omega, omega, omega), omega)
+lower_load_wf W64 = ((omega, omega, omega), omega)
+
+pub lower_store_wf : (w : Width) → AllWF (lower_store w)
+lower_store_wf W8 = ((omega, omega, omega), omega)
+lower_store_wf W64 = ((omega, omega, omega), omega)
+
+pub lower_word_wf : (w : Word) (depth : ℕ)
+    → depth + max_depth_word w ≤ 4096
+    → length (lower_word w depth) + 2 < 2 ^ 18
+    → AllWF (lower_word w depth)
+lower_word_wf (number n) depth _ _ = load_imm64_wf X0 n omega
+lower_word_wf (below offset) depth _ _ =
+    all_wf_append (load_imm64 X9 offset) [ SUB_REG X0 FP X9 ]
+      (load_imm64_wf X9 offset omega) ((omega, omega, omega), omega)
+lower_word_wf (above offset) depth _ _ =
+    all_wf_append (load_imm64 X9 offset) [ ADD_REG X0 FP X9 ]
+      (load_imm64_wf X9 offset omega) ((omega, omega, omega), omega)
+lower_word_wf (load w addr) depth hd hlen =
+    let hlen_addr : length (lower_word addr depth) + 2 < 2 ^ 18 =
+      omega (hlen, length-append (lower_word addr depth) (lower_load w)) in
+    all_wf_append (lower_word addr depth) (lower_load w)
+      (lower_word_wf addr depth hd hlen_addr) (lower_load_wf w)
+lower_word_wf (unary op a) depth hd hlen =
+    let hlen_a : length (lower_word a depth) + 2 < 2 ^ 18 =
+      omega (hlen, length-append (lower_word a depth) (lower_unary op)) in
+    all_wf_append (lower_word a depth) (lower_unary op)
+      (lower_word_wf a depth hd hlen_a) (lower_unary_wf op)
+lower_word_wf (binary op a b) depth hd hlen =
+    let p1 = lower_word b depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word a (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_binary op in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let wfb = lower_word_wf b depth omega omega in
+    let wfa = lower_word_wf a (depth + 1) omega omega in
+    let wfs : AllWF p2 = ((omega, omega, omega), omega) in
+    let wfl : AllWF p4 = ((omega, omega, omega), omega) in
+    all_wf_append (p1 ++ p2 ++ p3 ++ p4) p5
+      (all_wf_append (p1 ++ p2 ++ p3) p4
+        (all_wf_append (p1 ++ p2) p3
+          (all_wf_append p1 p2 wfb wfs) wfa) wfl)
+      (lower_binary_wf op)
+lower_word_wf (choose test a b) depth hd hlen =
+    let ct = lower_word test depth in
+    let ca = lower_word a depth in
+    let cb = lower_word b depth in
+    let c_cbz : List Inst = [ CBZ X0 (length ca + 2) ] in
+    let c_b : List Inst = [ B (length cb + 1) ] in
+    let l1 = length-append (ct ++ c_cbz ++ ca ++ c_b) cb in
+    let l2 = length-append (ct ++ c_cbz ++ ca) c_b in
+    let l3 = length-append (ct ++ c_cbz) ca in
+    let l4 = length-append ct c_cbz in
+    let wft = lower_word_wf test depth omega omega in
+    let wfa = lower_word_wf a depth omega omega in
+    let wfb = lower_word_wf b depth omega omega in
+    let wf_cbz : AllWF c_cbz = ((omega, omega), omega) in
+    let wf_b : AllWF c_b = (omega, omega) in
+    all_wf_append (ct ++ c_cbz ++ ca ++ c_b) cb
+      (all_wf_append (ct ++ c_cbz ++ ca) c_b
+        (all_wf_append (ct ++ c_cbz) ca
+          (all_wf_append ct c_cbz wft wf_cbz) wfa) wf_b)
+      wfb
+
+pub lower_cmd_wf : (c : Command) (depth : ℕ)
+    → depth + max_depth_cmd c ≤ 4096
+    → length (lower_cmd c depth) + 2 < 2 ^ 18
+    → AllWF (lower_cmd c depth)
+lower_cmd_wf skip _ _ _ = omega
+lower_cmd_wf (then c1 c2) depth hd hlen =
+    let l = length-append (lower_cmd c1 depth) (lower_cmd c2 depth) in
+    all_wf_append (lower_cmd c1 depth) (lower_cmd c2 depth)
+      (lower_cmd_wf c1 depth omega omega) (lower_cmd_wf c2 depth omega omega)
+lower_cmd_wf (branch test c1 c2) depth hd hlen =
+    let ct = lower_word test depth in
+    let ca = lower_cmd c1 depth in
+    let cb = lower_cmd c2 depth in
+    let c_cbz : List Inst = [ CBZ X0 (length ca + 2) ] in
+    let c_b : List Inst = [ B (length cb + 1) ] in
+    let l1 = length-append (ct ++ c_cbz ++ ca ++ c_b) cb in
+    let l2 = length-append (ct ++ c_cbz ++ ca) c_b in
+    let l3 = length-append (ct ++ c_cbz) ca in
+    let l4 = length-append ct c_cbz in
+    let wft = lower_word_wf test depth omega omega in
+    let wfa = lower_cmd_wf c1 depth omega omega in
+    let wfb = lower_cmd_wf c2 depth omega omega in
+    let wf_cbz : AllWF c_cbz = ((omega, omega), omega) in
+    let wf_b : AllWF c_b = (omega, omega) in
+    all_wf_append (ct ++ c_cbz ++ ca ++ c_b) cb
+      (all_wf_append (ct ++ c_cbz ++ ca) c_b
+        (all_wf_append (ct ++ c_cbz) ca
+          (all_wf_append ct c_cbz wft wf_cbz) wfa) wf_b)
+      wfb
+lower_cmd_wf (store w to val) depth hd hlen =
+    let p1 = lower_word val depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word to (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_store w in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let wfv = lower_word_wf val depth omega omega in
+    let wft = lower_word_wf to (depth + 1) omega omega in
+    let wfs : AllWF p2 = ((omega, omega, omega), omega) in
+    let wfl : AllWF p4 = ((omega, omega, omega), omega) in
+    all_wf_append (p1 ++ p2 ++ p3 ++ p4) p5
+      (all_wf_append (p1 ++ p2 ++ p3) p4
+        (all_wf_append (p1 ++ p2) p3
+          (all_wf_append p1 p2 wfv wfs) wft) wfl)
+      (lower_store_wf w)
+lower_cmd_wf (copy size to from) depth hd hlen =
+    let p1 = lower_word from depth in
+    let p2 : List Inst = [ STR64 X0 SP depth ] in
+    let p3 = lower_word to (depth + 1) in
+    let p4 : List Inst = [ LDR64 X9 SP depth ] in
+    let p5 = lower_copy_bytes size in
+    let l1 = length-append (p1 ++ p2 ++ p3 ++ p4) p5 in
+    let l2 = length-append (p1 ++ p2 ++ p3) p4 in
+    let l3 = length-append (p1 ++ p2) p3 in
+    let l4 = length-append p1 p2 in
+    let wff = lower_word_wf from depth omega omega in
+    let wft = lower_word_wf to (depth + 1) omega omega in
+    let wfs : AllWF p2 = ((omega, omega, omega), omega) in
+    let wfl : AllWF p4 = ((omega, omega, omega), omega) in
+    all_wf_append (p1 ++ p2 ++ p3 ++ p4) p5
+      (all_wf_append (p1 ++ p2 ++ p3) p4
+        (all_wf_append (p1 ++ p2) p3
+          (all_wf_append p1 p2 wff wfs) wft) wfl)
+      (lower_copy_bytes_wf size)

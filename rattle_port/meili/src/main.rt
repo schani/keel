@@ -1,0 +1,687 @@
+//! Rattle Meilisearch 1.59.0 Search Server
+//! Pure Rattle (`#![dialect(Rust)]`) HTTP/1.1 server implementing the Meilisearch v1.59 REST API
+//! over OBKV + Roaring Bitmaps + BurntSushi FST v3 + WAL/snapshot KV persistence.
+
+#![dialect(Rust)]
+
+pub mod docjson;
+pub mod engine;
+pub mod filter;
+pub mod fst;
+pub mod index;
+pub mod obkv;
+pub mod roaring;
+pub mod storage;
+pub mod text;
+
+use std::env;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::string::String;
+use std::sync::Arc;
+use std::thread;
+use std::vec::Vec;
+
+use crate::engine::Engine;
+use crate::index::SearchParams;
+
+// ============================================================================
+// HTTP/1.1 Request / Response Primitives
+// ============================================================================
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    raw_query: String,
+    auth_header: String,
+    body: String,
+    keep_alive: bool,
+}
+
+struct HttpResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+fn ok_json(body: String) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        content_type: "application/json",
+        body,
+    }
+}
+
+fn json_resp(status: u16, body: String) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        body,
+    }
+}
+
+fn meili_err_resp(status: u16, code: &str, msg: &str, etype: &str) -> HttpResponse {
+    json_resp(status, engine::meili_err_json(code, msg, etype))
+}
+
+#[total]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[total]
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param(raw_query: &str, key: &str) -> Option<String> {
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn parse_search_params_body(body: &str) -> Result<SearchParams, String> {
+    let mut p = SearchParams::default_params();
+    if body.trim().is_empty() {
+        return Ok(p);
+    }
+    let mut pos = 0usize;
+    let doc = docjson::scan_object(body, &mut pos)?;
+    for f in doc.fields {
+        match f.name.as_str() {
+            "q" => p.q = f.text,
+            "offset" => p.offset = (f.num_val / docjson::NUM_SCALE).max(0) as usize,
+            "limit" => p.limit = (f.num_val / docjson::NUM_SCALE).max(0) as usize,
+            "page" => p.page = (f.num_val / docjson::NUM_SCALE).max(0) as usize,
+            "hitsPerPage" => p.hits_per_page = (f.num_val / docjson::NUM_SCALE).max(1) as usize,
+            "filter" => {
+                if f.kind == docjson::KIND_STR {
+                    p.filter_str = f.text;
+                } else if f.kind == docjson::KIND_ARR {
+                    p.has_filter_groups = true;
+                    for it in f.arr_items {
+                        p.filter_groups.push(vec![it]);
+                    }
+                }
+            }
+            "sort" => p.sort_specs = f.arr_items,
+            "facets" => p.facets = f.arr_items,
+            "attributesToRetrieve" => p.retrieve_attrs = f.arr_items,
+            "attributesToSearchOn" => p.search_attrs = f.arr_items,
+            "attributesToHighlight" => p.highlight_attrs = f.arr_items,
+            "highlightPreTag" => p.pre_tag = f.text,
+            "highlightPostTag" => p.post_tag = f.text,
+            "attributesToCrop" => p.crop_attrs = f.arr_items,
+            "cropLength" => p.crop_len = (f.num_val / docjson::NUM_SCALE).max(1) as usize,
+            "cropMarker" => p.crop_marker = f.text,
+            "showMatchesPosition" => p.show_positions = f.text == "true",
+            "showRankingScore" => p.show_ranking_score = f.text == "true",
+            "rankingScoreThreshold" => {
+                p.ranking_score_threshold = (f.num_val as f64) / (docjson::NUM_SCALE as f64);
+            }
+            "matchingStrategy" => p.matching_strategy = f.text,
+            "distinct" => p.distinct = f.text,
+            _ => {}
+        }
+    }
+    Ok(p)
+}
+
+fn parse_search_params_query(raw_query: &str) -> SearchParams {
+    let mut p = SearchParams::default_params();
+    if let Some(q) = query_param(raw_query, "q") {
+        p.q = q;
+    }
+    if let Some(v) = query_param(raw_query, "offset").and_then(|s| s.parse().ok()) {
+        p.offset = v;
+    }
+    if let Some(v) = query_param(raw_query, "limit").and_then(|s| s.parse().ok()) {
+        p.limit = v;
+    }
+    if let Some(v) = query_param(raw_query, "page").and_then(|s| s.parse().ok()) {
+        p.page = v;
+    }
+    if let Some(v) = query_param(raw_query, "hitsPerPage").and_then(|s| s.parse().ok()) {
+        p.hits_per_page = v;
+    }
+    if let Some(flt) = query_param(raw_query, "filter") {
+        p.filter_str = flt;
+    }
+    if let Some(srt) = query_param(raw_query, "sort") {
+        p.sort_specs = srt
+            .split(',')
+            .map(|s| String::from(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(fac) = query_param(raw_query, "facets") {
+        p.facets = fac
+            .split(',')
+            .map(|s| String::from(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(ms) = query_param(raw_query, "matchingStrategy") {
+        p.matching_strategy = ms;
+    }
+    p
+}
+
+// ============================================================================
+// Meilisearch v1.59 REST API Router
+// ============================================================================
+
+fn handle_sub_setting(
+    eng: &Engine,
+    uid: &str,
+    method: &str,
+    sub_name: &str,
+    body: &str,
+) -> HttpResponse {
+    let (key, reset_val) = match sub_name {
+        "filterable-attributes" => ("filterableAttributes", "[]"),
+        "sortable-attributes" => ("sortableAttributes", "[]"),
+        "searchable-attributes" => ("searchableAttributes", "[\"*\"]"),
+        "displayed-attributes" => ("displayedAttributes", "[\"*\"]"),
+        "ranking-rules" => (
+            "rankingRules",
+            "[\"words\",\"typo\",\"proximity\",\"attribute\",\"sort\",\"exactness\"]",
+        ),
+        "stop-words" => ("stopWords", "[]"),
+        "synonyms" => ("synonyms", "{}"),
+        "distinct-attribute" => ("distinctAttribute", "null"),
+        "typo-tolerance" => (
+            "typoTolerance",
+            "{\"enabled\":true,\"minWordSizeForTypos\":{\"oneTypo\":5,\"twoTypos\":9},\"disableOnWords\":[],\"disableOnAttributes\":[]}",
+        ),
+        _ => return meili_err_resp(404, "not_found", "unknown setting route", "invalid_request"),
+    };
+
+    if method == "GET" {
+        let Some(idx_arc) = eng.get_index(uid) else {
+            return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+        };
+        let all_j = engine::settings_to_json(&idx_arc.read().unwrap());
+        let mut p = 0usize;
+        if let Ok(doc) = docjson::scan_object(&all_j, &mut p) {
+            if let Some(f) = doc.fields.into_iter().find(|f| f.name == key) {
+                return ok_json(f.raw_val);
+            }
+        }
+        return ok_json(String::from(reset_val));
+    }
+
+    let val_json = if method == "DELETE" { reset_val } else { body.trim() };
+    let wrapped = format!("{{{}:{}}}", docjson::json_escape(key), val_json);
+    json_resp(202, eng.apply_settings_json(uid, &wrapped))
+}
+
+fn dispatch(eng: &Engine, req: &HttpRequest) -> HttpResponse {
+    if req.method == "OPTIONS" {
+        return HttpResponse {
+            status: 204,
+            content_type: "text/plain",
+            body: String::new(),
+        };
+    }
+
+    if req.method == "GET" && req.path == "/health" {
+        return ok_json(String::from("{\"status\":\"available\"}"));
+    }
+
+    if !eng.master_key.is_empty() {
+        let Some(token) = req.auth_header.strip_prefix("Bearer ") else {
+            return meili_err_resp(
+                401,
+                "missing_authorization_header",
+                "The Authorization header is missing.",
+                "auth",
+            );
+        };
+        if !constant_time_eq(token.as_bytes(), eng.master_key.as_bytes()) {
+            return meili_err_resp(
+                403,
+                "invalid_api_key",
+                "The provided API key is invalid.",
+                "auth",
+            );
+        }
+    }
+
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    if method == "GET" && path == "/version" {
+        return ok_json(String::from(
+            "{\"commitSha\":\"rattle\",\"commitDate\":\"2026-12-19\",\"pkgVersion\":\"1.59.0-rattle\"}",
+        ));
+    }
+
+    if method == "GET" && path == "/stats" {
+        let mut idx_json = String::from("{");
+        if let Ok(r) = eng.indexes.read() {
+            for (i, (k, idx_arc)) in r.iter().enumerate() {
+                if i > 0 {
+                    idx_json.push(',');
+                }
+                idx_json.push_str(&docjson::json_escape(k));
+                idx_json.push(':');
+                idx_json.push_str(&engine::index_stats_json(&idx_arc.read().unwrap()));
+            }
+        }
+        idx_json.push('}');
+        let body = format!(
+            "{{\"databaseSize\":{},\"lastUpdate\":null,\"indexes\":{}}}",
+            eng.total_db_size_bytes(),
+            idx_json
+        );
+        return ok_json(body);
+    }
+
+    if method == "GET" && path == "/tasks" {
+        let limit: usize = query_param(&req.raw_query, "limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let ts = eng.tasks.lock().unwrap();
+        let total = ts.records.len();
+        let mut out = String::from("{\"results\":[");
+        for (i, rec) in ts.records.iter().rev().take(limit).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&engine::task_to_json(rec));
+        }
+        out.push_str(&format!(
+            "],\"total\":{},\"limit\":{},\"next\":null}}",
+            total, limit
+        ));
+        return ok_json(out);
+    }
+
+    if method == "GET" && path.starts_with("/tasks/") {
+        let tid_str = &path[7..];
+        let Ok(tid) = tid_str.parse::<u64>() else {
+            return meili_err_resp(404, "task_not_found", "Task not found", "invalid_request");
+        };
+        let ts = eng.tasks.lock().unwrap();
+        if let Some(rec) = ts.records.iter().find(|r| r.uid == tid) {
+            return ok_json(engine::task_to_json(rec));
+        }
+        return meili_err_resp(404, "task_not_found", "Task not found", "invalid_request");
+    }
+
+    if path == "/indexes" {
+        if method == "GET" {
+            let r = eng.indexes.read().unwrap();
+            let mut out = String::from("{\"results\":[");
+            for (i, idx_arc) in r.values().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&engine::index_meta_json(&idx_arc.read().unwrap()));
+            }
+            out.push_str(&format!(
+                "],\"offset\":0,\"limit\":20,\"total\":{}}}",
+                r.len()
+            ));
+            return ok_json(out);
+        }
+        if method == "POST" {
+            let mut p = 0usize;
+            let Ok(doc) = docjson::scan_object(&req.body, &mut p) else {
+                return meili_err_resp(
+                    400,
+                    "malformed_payload",
+                    "invalid index creation JSON",
+                    "invalid_request",
+                );
+            };
+            let uid = doc
+                .fields
+                .iter()
+                .find(|f| f.name == "uid")
+                .map(|f| f.text.clone())
+                .unwrap_or_default();
+            if uid.is_empty() {
+                return meili_err_resp(
+                    400,
+                    "missing_index_uid",
+                    "missing uid field",
+                    "invalid_request",
+                );
+            }
+            let pk = doc
+                .fields
+                .iter()
+                .find(|f| f.name == "primaryKey")
+                .map(|f| f.text.clone())
+                .unwrap_or_default();
+            return json_resp(202, eng.create_index(&uid, &pk));
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/indexes/") {
+        let (uid_raw, sub) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, ""),
+        };
+        let uid = url_decode(uid_raw);
+
+        if sub.is_empty() {
+            if method == "GET" {
+                let Some(idx_arc) = eng.get_index(&uid) else {
+                    return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+                };
+                return ok_json(engine::index_meta_json(&idx_arc.read().unwrap()));
+            }
+            if method == "PATCH" {
+                let mut p = 0usize;
+                let Ok(doc) = docjson::scan_object(&req.body, &mut p) else {
+                    return meili_err_resp(400, "malformed_payload", "invalid JSON", "invalid_request");
+                };
+                let pk = doc
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "primaryKey")
+                    .map(|f| f.text.clone())
+                    .unwrap_or_default();
+                return json_resp(202, eng.update_index_pk(&uid, &pk));
+            }
+            if method == "DELETE" {
+                return json_resp(202, eng.delete_index(&uid));
+            }
+        }
+
+        if sub == "/search" {
+            let Some(idx_arc) = eng.get_index(&uid) else {
+                return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+            };
+            let params = if method == "POST" {
+                match parse_search_params_body(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return meili_err_resp(400, "malformed_payload", &e, "invalid_request"),
+                }
+            } else if method == "GET" {
+                parse_search_params_query(&req.raw_query)
+            } else {
+                return meili_err_resp(405, "method_not_allowed", "method not allowed", "invalid_request");
+            };
+            let idx = idx_arc.read().unwrap();
+            return match idx.search_json(&params) {
+                Ok(j) => ok_json(j),
+                Err(e) => meili_err_resp(400, "invalid_search_filter", &e, "invalid_request"),
+            };
+        }
+
+        if sub == "/stats" && method == "GET" {
+            let Some(idx_arc) = eng.get_index(&uid) else {
+                return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+            };
+            return ok_json(engine::index_stats_json(&idx_arc.read().unwrap()));
+        }
+
+        if sub == "/documents" {
+            if method == "POST" || method == "PUT" {
+                let pk = query_param(&req.raw_query, "primaryKey").unwrap_or_default();
+                return json_resp(
+                    202,
+                    eng.add_or_update_documents(&uid, &req.body, &pk, method == "PUT"),
+                );
+            }
+            if method == "DELETE" {
+                return json_resp(202, eng.delete_all_docs(&uid));
+            }
+            if method == "GET" {
+                let Some(idx_arc) = eng.get_index(&uid) else {
+                    return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+                };
+                let off: usize = query_param(&req.raw_query, "offset")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let lim: usize = query_param(&req.raw_query, "limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(20);
+                return ok_json(idx_arc.read().unwrap().list_documents_json(off, lim));
+            }
+        }
+
+        if sub == "/documents/delete-batch" && method == "POST" {
+            let mut ids = Vec::new();
+            let trimmed = req.body.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                for item in trimmed[1..trimmed.len() - 1].split(',') {
+                    let s = item.trim().trim_matches('"');
+                    if !s.is_empty() {
+                        ids.push(String::from(s));
+                    }
+                }
+            }
+            return json_resp(202, eng.delete_batch_documents(&uid, &ids));
+        }
+
+        if let Some(doc_raw) = sub.strip_prefix("/documents/") {
+            let doc_id = url_decode(doc_raw);
+            if method == "GET" {
+                let Some(idx_arc) = eng.get_index(&uid) else {
+                    return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+                };
+                return match idx_arc.read().unwrap().get_document_json(&doc_id) {
+                    Some(j) => ok_json(j),
+                    None => meili_err_resp(404, "document_not_found", "Document not found", "invalid_request"),
+                };
+            }
+            if method == "DELETE" {
+                return json_resp(202, eng.delete_batch_documents(&uid, &[doc_id]));
+            }
+        }
+
+        if sub == "/settings" {
+            if method == "GET" {
+                let Some(idx_arc) = eng.get_index(&uid) else {
+                    return meili_err_resp(404, "index_not_found", "Index not found", "invalid_request");
+                };
+                return ok_json(engine::settings_to_json(&idx_arc.read().unwrap()));
+            }
+            if method == "PATCH" {
+                return json_resp(202, eng.apply_settings_json(&uid, &req.body));
+            }
+            if method == "DELETE" {
+                return json_resp(202, eng.reset_settings(&uid));
+            }
+        }
+
+        if let Some(sub_name) = sub.strip_prefix("/settings/") {
+            return handle_sub_setting(eng, &uid, method, sub_name, &req.body);
+        }
+    }
+
+    meili_err_resp(404, "not_found", "route not found", "invalid_request")
+}
+
+// ============================================================================
+// TCP HTTP/1.1 Keep-Alive Connection Handler
+// ============================================================================
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 1024 * 1024 {
+            return None;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = String::from(parts.next()?);
+    let target = parts.next()?;
+    let (path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (String::from(p), String::from(q)),
+        None => (String::from(target), String::new()),
+    };
+
+    let mut content_length = 0usize;
+    let mut auth_header = String::new();
+    let mut keep_alive = true;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl == "content-length" {
+                content_length = vt.parse().unwrap_or(0);
+            } else if kl == "authorization" {
+                auth_header = String::from(vt);
+            } else if kl == "connection" && vt.eq_ignore_ascii_case("close") {
+                keep_alive = false;
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_end = (body_start + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
+
+    Some(HttpRequest {
+        method,
+        path,
+        raw_query,
+        auth_header,
+        body,
+        keep_alive,
+    })
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse, keep_alive: bool) -> bool {
+    let reason = match resp.status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len(),
+        conn
+    );
+    stream.write_all(header.as_bytes()).is_ok() && stream.write_all(resp.body.as_bytes()).is_ok()
+}
+
+fn handle_client(eng: Arc<Engine>, mut stream: TcpStream) {
+    while let Some(req) = read_http_request(&mut stream) {
+        let ka = req.keep_alive;
+        let resp = dispatch(&eng, &req);
+        if !write_http_response(&mut stream, &resp, ka) || !ka {
+            break;
+        }
+    }
+}
+
+pub fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut http_addr = String::from("127.0.0.1:7700");
+    let mut db_path = String::from("./data.ms");
+    let mut master_key = String::new();
+    let mut quiet = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-V" | "--version" => {
+                println!("rattle-meili 1.59.0-rattle");
+                return;
+            }
+            "-q" | "--quiet" => quiet = true,
+            "--http-addr" if i + 1 < args.len() => {
+                i += 1;
+                http_addr = args[i].clone();
+            }
+            "--db-path" if i + 1 < args.len() => {
+                i += 1;
+                db_path = args[i].clone();
+            }
+            "--master-key" if i + 1 < args.len() => {
+                i += 1;
+                master_key = args[i].clone();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let eng = Engine::new(db_path.clone(), master_key);
+    let listener = TcpListener::bind(&http_addr).expect("failed to bind HTTP address");
+    if !quiet {
+        println!(
+            "rattle-meili 1.59.0-rattle listening on http://{} (db={})",
+            http_addr, db_path
+        );
+    }
+
+    for conn in listener.incoming() {
+        if let Ok(stream) = conn {
+            let eng_c = eng.clone();
+            let _ = thread::spawn(move || handle_client(eng_c, stream));
+        }
+    }
+}

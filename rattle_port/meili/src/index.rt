@@ -1,0 +1,1121 @@
+//! Meilisearch 1.59.0 Inverted Index, Document Ingestor & Search/Ranking Engine in Rattle.
+//! Supports:
+//! - OBKV document persistence over `storage::KvStore`
+//! - Roaring Bitmap / CboRoaringBitmapCodec inverted postings & proximity pairs
+//! - BurntSushi FST v3 word dictionary (exact, prefix, and Damerau-Levenshtein typo-1/typo-2)
+//! - QueryGraph features: quoted phrases, word splitting, 2-word concatenation, stop words, synonyms
+//! - Full Meilisearch filter evaluation, multi-key sorting, facets, distinct, highlighting & cropping
+//! - Meilisearch bucket ranking rules: `words`, `typo`, `proximity`, `attribute`, `sort`, `exactness`
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::string::String;
+use std::vec::Vec;
+
+use crate::docjson;
+use crate::filter;
+use crate::fst;
+use crate::obkv;
+use crate::roaring;
+use crate::storage::{self, KvOp, KvStore};
+use crate::text;
+
+#[derive(Clone, Debug)]
+pub struct IndexSettings {
+    pub searchable_attrs: Vec<String>,
+    pub displayed_attrs: Vec<String>,
+    pub filterable_attrs: Vec<String>,
+    pub sortable_attrs: Vec<String>,
+    pub ranking_rules: Vec<String>,
+    pub stop_words: Vec<String>,
+    pub synonyms: BTreeMap<String, Vec<String>>,
+    pub distinct_attr: String,
+    pub typo_enabled: bool,
+    pub one_typo_min: usize,
+    pub two_typos_min: usize,
+    pub disable_on_words: Vec<String>,
+    pub disable_on_attrs: Vec<String>,
+}
+
+impl IndexSettings {
+    #[total]
+    pub fn default_settings() -> Self {
+        Self {
+            searchable_attrs: vec![String::from("*")],
+            displayed_attrs: vec![String::from("*")],
+            filterable_attrs: Vec::new(),
+            sortable_attrs: Vec::new(),
+            ranking_rules: vec![
+                String::from("words"),
+                String::from("typo"),
+                String::from("proximity"),
+                String::from("attribute"),
+                String::from("sort"),
+                String::from("exactness"),
+            ],
+            stop_words: Vec::new(),
+            synonyms: BTreeMap::new(),
+            distinct_attr: String::new(),
+            typo_enabled: true,
+            one_typo_min: 5,
+            two_typos_min: 9,
+            disable_on_words: Vec::new(),
+            disable_on_attrs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchParams {
+    pub q: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub page: usize,
+    pub hits_per_page: usize,
+    pub filter_str: String,
+    pub filter_groups: Vec<Vec<String>>,
+    pub has_filter_groups: bool,
+    pub sort_specs: Vec<String>,
+    pub facets: Vec<String>,
+    pub retrieve_attrs: Vec<String>,
+    pub search_attrs: Vec<String>,
+    pub highlight_attrs: Vec<String>,
+    pub pre_tag: String,
+    pub post_tag: String,
+    pub crop_attrs: Vec<String>,
+    pub crop_len: usize,
+    pub crop_marker: String,
+    pub show_positions: bool,
+    pub show_ranking_score: bool,
+    pub ranking_score_threshold: f64,
+    pub matching_strategy: String,
+    pub distinct: String,
+}
+
+impl SearchParams {
+    #[total]
+    pub fn default_params() -> Self {
+        Self {
+            q: String::new(),
+            offset: 0,
+            limit: 20,
+            page: 0,
+            hits_per_page: 20,
+            filter_str: String::new(),
+            filter_groups: Vec::new(),
+            has_filter_groups: false,
+            sort_specs: Vec::new(),
+            facets: Vec::new(),
+            retrieve_attrs: vec![String::from("*")],
+            search_attrs: Vec::new(),
+            highlight_attrs: Vec::new(),
+            pre_tag: String::from("<em>"),
+            post_tag: String::from("</em>"),
+            crop_attrs: Vec::new(),
+            crop_len: 10,
+            crop_marker: String::from("…"),
+            show_positions: false,
+            show_ranking_score: false,
+            ranking_score_threshold: 0.0,
+            matching_strategy: String::from("last"),
+            distinct: String::new(),
+        }
+    }
+}
+
+/// Complete Meilisearch index backed by `storage::KvStore`.
+#[derive(Clone, Debug)]
+pub struct Index {
+    pub uid: String,
+    pub uuid_str: String,
+    pub uuid_bytes: [u8; 16],
+    pub primary_key: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted: bool,
+    pub field_ids: Vec<String>,
+    pub settings: IndexSettings,
+    pub next_doc_id: u32,
+    pub words_fst: Vec<u8>,
+    pub store: KvStore,
+}
+
+#[derive(Clone, Debug)]
+struct DocRankScore {
+    did: u32,
+    matched_words: usize,
+    total_typos: usize,
+    proximity_cost: usize,
+    best_attr_weight: usize,
+    exact_matches: usize,
+    ranking_score: f64,
+}
+
+impl Index {
+    pub fn new(
+        uid: String,
+        uuid_bytes: [u8; 16],
+        primary_key: String,
+        now_iso: String,
+        dir: Option<&Path>,
+    ) -> Self {
+        let store = match dir {
+            Some(p) => KvStore::open(p).unwrap_or_else(|_| KvStore::in_memory()),
+            None => KvStore::in_memory(),
+        };
+        let mut idx = Self {
+            uid,
+            uuid_str: obkv::uuid_bytes_to_str(&uuid_bytes),
+            uuid_bytes,
+            primary_key,
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+            deleted: false,
+            field_ids: Vec::new(),
+            settings: IndexSettings::default_settings(),
+            next_doc_id: 0,
+            words_fst: fst::build_set(&[]),
+            store,
+        };
+        idx.load_meta_from_store();
+        idx
+    }
+
+    fn load_meta_from_store(&mut self) {
+        if let Some(raw) = self.store.get(storage::DB_MAIN, b"fields-ids") {
+            self.field_ids = obkv::decode_bincode_str_vec(raw);
+        }
+        if let Some(raw) = self.store.get(storage::DB_MAIN, b"primary-key") {
+            if let Ok(pk) = String::from_utf8(raw.to_vec()) {
+                if !pk.is_empty() {
+                    self.primary_key = pk;
+                }
+            }
+        }
+        if let Some(raw) = self.store.get(storage::DB_MAIN, b"words-fst") {
+            self.words_fst = raw.to_vec();
+        }
+        let mut max_did = 0u32;
+        for (k, _) in self.store.iter_db(storage::DB_DOCUMENTS) {
+            if k.len() == 4 {
+                let d = obkv::read_u32_be(&k, 0);
+                if d + 1 > max_did {
+                    max_did = d + 1;
+                }
+            }
+        }
+        self.next_doc_id = max_did;
+    }
+
+    pub fn document_count(&self) -> usize {
+        self.store.entry_count(storage::DB_DOCUMENTS)
+    }
+
+    pub fn get_document_json(&self, ext_id: &str) -> Option<String> {
+        if self.deleted {
+            return None;
+        }
+        let did_bytes = self.store.get(storage::DB_EXTERNAL_IDS, ext_id.as_bytes())?;
+        let obkv_raw = self.store.get(storage::DB_DOCUMENTS, did_bytes)?;
+        Some(storage::obkv_to_raw_json(obkv_raw, &self.field_ids))
+    }
+
+    pub fn list_documents_json(&self, offset: usize, limit: usize) -> String {
+        if self.deleted {
+            return String::from("{\"results\":[],\"offset\":0,\"limit\":20,\"total\":0}");
+        }
+        let all = self.store.iter_db(storage::DB_DOCUMENTS);
+        let total = all.len();
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\"results\":[");
+        let mut emitted = 0usize;
+        for (i, (_, v)) in all.iter().enumerate() {
+            if i < offset {
+                continue;
+            }
+            if emitted >= limit {
+                break;
+            }
+            if emitted > 0 {
+                out.push(',');
+            }
+            out.push_str(&storage::obkv_to_raw_json(v, &self.field_ids));
+            emitted += 1;
+        }
+        out.push_str("],\"offset\":");
+        out.push_str(&offset.to_string());
+        out.push_str(",\"limit\":");
+        out.push_str(&limit.to_string());
+        out.push_str(",\"total\":");
+        out.push_str(&total.to_string());
+        out.push('}');
+        out
+    }
+
+    /// Ingest a batch of JSON documents (replace or partial merge), updating OBKV storage,
+    /// Roaring Bitmap inverted postings, proximity pairs, facet indexes, and FST v3 dictionary.
+    pub fn index_documents(
+        &mut self,
+        raw_body: &str,
+        pk_hint: &str,
+        is_partial: bool,
+        now_iso: &str,
+    ) -> Result<(usize, usize), String> {
+        if self.deleted {
+            return Err(String::from("index was deleted"));
+        }
+        let docs = docjson::scan_documents(raw_body)?;
+        let received = docs.len();
+        if received == 0 {
+            return Ok((0, 0));
+        }
+
+        if self.primary_key.is_empty() {
+            if !pk_hint.is_empty() {
+                self.primary_key = String::from(pk_hint);
+            } else {
+                // Auto-infer primary key containing "id" (Meilisearch 1.59 behavior)
+                let mut candidates = Vec::new();
+                for f in &docs[0].fields {
+                    if f.name.to_lowercase().contains("id") {
+                        candidates.push(f.name.clone());
+                    }
+                }
+                if candidates.len() == 1 {
+                    self.primary_key = candidates.remove(0);
+                } else if let Some(exact) = candidates.iter().find(|c| c.as_str() == "id") {
+                    self.primary_key = exact.clone();
+                } else {
+                    return Err(String::from("could not infer primary key for document"));
+                }
+            }
+        }
+
+        let mut ops = Vec::new();
+        let mut indexed = 0usize;
+        for doc in docs {
+            let ext_id = match doc.fields.iter().find(|f| f.name == self.primary_key) {
+                Some(f) if !f.text.is_empty() => f.text.clone(),
+                _ => return Err(String::from("document missing primary key field")),
+            };
+
+            let (did, merged_fields) =
+                if let Some(did_b) = self.store.get(storage::DB_EXTERNAL_IDS, ext_id.as_bytes()) {
+                    let did = obkv::read_u32_be(did_b, 0);
+                    if is_partial {
+                        let existing_raw = self
+                            .store
+                            .get(storage::DB_DOCUMENTS, did_b)
+                            .map(|b| storage::obkv_to_raw_json(b, &self.field_ids))
+                            .unwrap_or_else(|| String::from("{}"));
+                        let mut p = 0usize;
+                        let mut base = docjson::scan_object(&existing_raw, &mut p)
+                            .map(|d| d.fields)
+                            .unwrap_or_default();
+                        for nf in doc.fields {
+                            if let Some(slot) = base.iter_mut().find(|f| f.name == nf.name) {
+                                *slot = nf;
+                            } else {
+                                base.push(nf);
+                            }
+                        }
+                        (did, base)
+                    } else {
+                        (did, doc.fields)
+                    }
+                } else {
+                    let did = self.next_doc_id;
+                    self.next_doc_id += 1;
+                    (did, doc.fields)
+                };
+
+            let obkv_bytes = storage::fields_to_obkv(&merged_fields, &mut self.field_ids);
+            let did_key = obkv::key_u32_be(did);
+            ops.push(KvOp::Put {
+                db: storage::DB_EXTERNAL_IDS,
+                key: ext_id.into_bytes(),
+                val: did_key.clone(),
+            });
+            ops.push(KvOp::Put {
+                db: storage::DB_DOCUMENTS,
+                key: did_key,
+                val: obkv_bytes,
+            });
+            indexed += 1;
+        }
+
+        ops.push(KvOp::Put {
+            db: storage::DB_MAIN,
+            key: b"primary-key".to_vec(),
+            val: self.primary_key.as_bytes().to_vec(),
+        });
+        ops.push(KvOp::Put {
+            db: storage::DB_MAIN,
+            key: b"fields-ids".to_vec(),
+            val: obkv::encode_bincode_str_vec(&self.field_ids),
+        });
+        self.updated_at = String::from(now_iso);
+        let _ = self.store.commit_batch(&ops);
+        self.rebuild_inverted_indexes();
+        Ok((received, indexed))
+    }
+
+    pub fn delete_documents(&mut self, ext_ids: &[String], now_iso: &str) -> usize {
+        if self.deleted {
+            return 0;
+        }
+        let mut ops = Vec::new();
+        let mut deleted = 0usize;
+        for ext in ext_ids {
+            if let Some(did_b) = self.store.get(storage::DB_EXTERNAL_IDS, ext.as_bytes()) {
+                ops.push(KvOp::Delete {
+                    db: storage::DB_DOCUMENTS,
+                    key: did_b.to_vec(),
+                });
+                ops.push(KvOp::Delete {
+                    db: storage::DB_EXTERNAL_IDS,
+                    key: ext.as_bytes().to_vec(),
+                });
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            self.updated_at = String::from(now_iso);
+            let _ = self.store.commit_batch(&ops);
+            self.rebuild_inverted_indexes();
+        }
+        deleted
+    }
+
+    pub fn delete_all_documents(&mut self, now_iso: &str) -> usize {
+        let cnt = self.document_count();
+        let ops = vec![
+            KvOp::ClearDb { db: storage::DB_DOCUMENTS },
+            KvOp::ClearDb { db: storage::DB_EXTERNAL_IDS },
+            KvOp::ClearDb { db: storage::DB_WORD_DOCIDS },
+            KvOp::ClearDb { db: storage::DB_WORD_PAIR_PROX },
+            KvOp::ClearDb { db: storage::DB_FACET_F64 },
+            KvOp::ClearDb { db: storage::DB_FACET_STR },
+        ];
+        self.updated_at = String::from(now_iso);
+        let _ = self.store.commit_batch(&ops);
+        self.words_fst = fst::build_set(&[]);
+        cnt
+    }
+
+    /// Rebuild inverted Roaring Bitmap postings, word-pair proximity tables, facet tables,
+    /// and BurntSushi FST v3 word dictionary from stored OBKV documents.
+    pub fn rebuild_inverted_indexes(&mut self) {
+        let mut word_postings: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut prox_postings: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        let mut facet_str_postings: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        let mut facet_f64_postings: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+
+        let all_docs = self.store.iter_db(storage::DB_DOCUMENTS);
+        for (k, v) in &all_docs {
+            if k.len() != 4 {
+                continue;
+            }
+            let did = obkv::read_u32_be(k, 0);
+            let raw = storage::obkv_to_raw_json(v, &self.field_ids);
+            let mut p = 0usize;
+            let Ok(parsed) = docjson::scan_object(&raw, &mut p) else {
+                continue;
+            };
+            let expanded = docjson::expand_nested_fields(parsed.fields);
+
+            for field in &expanded {
+                let fid = self
+                    .field_ids
+                    .iter()
+                    .position(|n| n == &field.name)
+                    .unwrap_or(0) as u16;
+                if self.is_searchable(&field.name) && !field.text.is_empty() {
+                    let toks = text::tokenize_for_indexing(&field.text);
+                    for (ti, w) in toks.iter().enumerate() {
+                        if w.is_empty() || self.settings.stop_words.contains(w) {
+                            continue;
+                        }
+                        let list = word_postings.entry(w.clone()).or_insert_with(Vec::new);
+                        if list.last() != Some(&did) {
+                            list.push(did);
+                        }
+                        // Record word-pair proximity up to distance 3 (never crossing hard seps `""`)
+                        for dist in 1..=3usize {
+                            if ti + dist >= toks.len() {
+                                break;
+                            }
+                            let w2 = &toks[ti + dist];
+                            if w2.is_empty() {
+                                break;
+                            }
+                            let pk = obkv::key_u8_str_str(dist as u8, w, w2);
+                            let plist = prox_postings.entry(pk).or_insert_with(Vec::new);
+                            if plist.last() != Some(&did) {
+                                plist.push(did);
+                            }
+                        }
+                    }
+                }
+
+                // Facet indexes (string & numeric)
+                if field.has_num {
+                    let fv = (field.num_val as f64) / (docjson::NUM_SCALE as f64);
+                    let fk = obkv::key_facet_f64_group(fid, 0, fv);
+                    let fl = facet_f64_postings.entry(fk).or_insert_with(Vec::new);
+                    if fl.last() != Some(&did) {
+                        fl.push(did);
+                    }
+                }
+                if field.kind == docjson::KIND_ARR {
+                    for it in &field.arr_items {
+                        let norm = text::normalize_str(it);
+                        let fk = obkv::key_facet_str_group(fid, 0, &norm);
+                        let fl = facet_str_postings.entry(fk).or_insert_with(Vec::new);
+                        if fl.last() != Some(&did) {
+                            fl.push(did);
+                        }
+                    }
+                } else if !field.text.is_empty() {
+                    let norm = text::normalize_str(&field.text);
+                    let fk = obkv::key_facet_str_group(fid, 0, &norm);
+                    let fl = facet_str_postings.entry(fk).or_insert_with(Vec::new);
+                    if fl.last() != Some(&did) {
+                        fl.push(did);
+                    }
+                }
+            }
+        }
+
+        let sorted_words: Vec<String> = word_postings.keys().cloned().collect();
+        self.words_fst = fst::build_set(&sorted_words);
+
+        let mut ops = vec![
+            KvOp::ClearDb { db: storage::DB_WORD_DOCIDS },
+            KvOp::ClearDb { db: storage::DB_WORD_PAIR_PROX },
+            KvOp::ClearDb { db: storage::DB_FACET_F64 },
+            KvOp::ClearDb { db: storage::DB_FACET_STR },
+            KvOp::Put {
+                db: storage::DB_MAIN,
+                key: b"words-fst".to_vec(),
+                val: self.words_fst.clone(),
+            },
+        ];
+        for (w, ids) in word_postings {
+            ops.push(KvOp::Put {
+                db: storage::DB_WORD_DOCIDS,
+                key: w.into_bytes(),
+                val: roaring::encode_cbo(&ids),
+            });
+        }
+        for (k, ids) in prox_postings {
+            ops.push(KvOp::Put {
+                db: storage::DB_WORD_PAIR_PROX,
+                key: k,
+                val: roaring::encode_cbo(&ids),
+            });
+        }
+        for (k, ids) in facet_f64_postings {
+            let mut val = vec![1u8];
+            val.extend_from_slice(&roaring::encode_cbo(&ids));
+            ops.push(KvOp::Put {
+                db: storage::DB_FACET_F64,
+                key: k,
+                val,
+            });
+        }
+        for (k, ids) in facet_str_postings {
+            let mut val = vec![1u8];
+            val.extend_from_slice(&roaring::encode_cbo(&ids));
+            ops.push(KvOp::Put {
+                db: storage::DB_FACET_STR,
+                key: k,
+                val,
+            });
+        }
+        let _ = self.store.commit_batch(&ops);
+    }
+
+    #[total]
+    fn is_searchable(&self, field: &str) -> bool {
+        self.settings
+            .searchable_attrs
+            .iter()
+            .any(|a| a == "*" || a == field)
+    }
+
+    #[total]
+    fn attr_weight(&self, field: &str) -> usize {
+        if self.settings.searchable_attrs.iter().any(|a| a == "*") {
+            return self
+                .field_ids
+                .iter()
+                .position(|n| n == field)
+                .unwrap_or(999);
+        }
+        self.settings
+            .searchable_attrs
+            .iter()
+            .position(|a| a == field)
+            .unwrap_or(999)
+    }
+
+    /// Execute a full Meilisearch 1.59 search query and render the JSON response.
+    pub fn search_json(&self, params: &SearchParams) -> Result<String, String> {
+        if self.deleted {
+            return Err(String::from("index was deleted"));
+        }
+
+        // 1. Parse optional filter expression(s)
+        let mut combined_filter = params.filter_str.clone();
+        if params.has_filter_groups && !params.filter_groups.is_empty() {
+            let mut parts = Vec::new();
+            for grp in &params.filter_groups {
+                if grp.len() == 1 {
+                    parts.push(format!("({})", grp[0]));
+                } else if grp.len() > 1 {
+                    parts.push(format!("({})", grp.join(" OR ")));
+                }
+            }
+            if !parts.is_empty() {
+                combined_filter = parts.join(" AND ");
+            }
+        }
+        let filter_plan = if !combined_filter.trim().is_empty() {
+            Some(filter::parse(&combined_filter)?)
+        } else {
+            None
+        };
+
+        // 2. Parse query terms, phrases, word splits, and 2-word concatenations
+        let allow_prefix_last = !text::ends_with_separator(&params.q);
+        let query_words: Vec<String> = text::tokenize_words(&params.q)
+            .into_iter()
+            .filter(|w| !self.settings.stop_words.contains(w))
+            .collect();
+
+        // 3. Resolve candidate doc IDs via FST + Roaring Bitmap inverted postings
+        let all_doc_entries = self.store.iter_db(storage::DB_DOCUMENTS);
+        let mut all_dids: Vec<u32> = all_doc_entries
+            .iter()
+            .filter_map(|(k, _)| if k.len() == 4 { Some(obkv::read_u32_be(k, 0)) } else { None })
+            .collect();
+        all_dids.sort();
+
+        // Pre-resolve each query term's matching dictionary terms via FST
+        let mut term_matches: Vec<Vec<fst::TypoMatch>> = Vec::with_capacity(query_words.len());
+        let mut term_postings: Vec<Vec<u32>> = Vec::with_capacity(query_words.len());
+        for (qi, qw) in query_words.iter().enumerate() {
+            let is_last = qi + 1 == query_words.len();
+            let allow_pref = is_last && allow_prefix_last;
+            let disable_word = self.settings.disable_on_words.contains(qw);
+            let max_t = if disable_word {
+                0
+            } else {
+                text::max_typos_for_word(
+                    qw.chars().count(),
+                    self.settings.typo_enabled,
+                    self.settings.one_typo_min,
+                    self.settings.two_typos_min,
+                )
+            };
+            let mut matches = fst::fuzzy_search(&self.words_fst, qw, max_t, allow_pref, 256);
+            // Expand synonyms
+            if let Some(syns) = self.settings.synonyms.get(qw) {
+                for syn in syns {
+                    if fst::contains(&self.words_fst, syn) {
+                        matches.push(fst::TypoMatch {
+                            word: syn.clone(),
+                            dist: 0,
+                            is_prefix: false,
+                        });
+                    }
+                }
+            }
+            let mut union_ids: Vec<u32> = Vec::new();
+            for m in &matches {
+                if let Some(raw_cbo) = self.store.get(storage::DB_WORD_DOCIDS, m.word.as_bytes()) {
+                    let ids = roaring::cbo_to_ids(raw_cbo);
+                    union_ids = roaring::union_sorted(&union_ids, &ids);
+                }
+            }
+            term_matches.push(matches);
+            term_postings.push(union_ids);
+        }
+
+        // Combine candidate postings according to matchingStrategy ("all" vs "last")
+        let mut candidates = if query_words.is_empty() {
+            all_dids.clone()
+        } else {
+            let mut cur = term_postings[0].clone();
+            for p in &term_postings[1..] {
+                let next = roaring::intersect_sorted(&cur, p);
+                if next.is_empty() && params.matching_strategy != "all" {
+                    break;
+                }
+                cur = next;
+            }
+            // Fallback: 2-word concatenation ("spider man" -> "spiderman") or word split ("darkknight" -> "dark" + "knight")
+            if cur.is_empty() && query_words.len() == 2 {
+                let concat = format!("{}{}", query_words[0], query_words[1]);
+                if let Some(raw_cbo) = self.store.get(storage::DB_WORD_DOCIDS, concat.as_bytes()) {
+                    cur = roaring::cbo_to_ids(raw_cbo);
+                }
+            } else if cur.is_empty() && query_words.len() == 1 && query_words[0].len() >= 4 {
+                let w = &query_words[0];
+                for split in 2..=(w.len() - 2) {
+                    if !w.is_char_boundary(split) {
+                        continue;
+                    }
+                    let (a, b) = (&w[..split], &w[split..]);
+                    if let (Some(ca), Some(cb)) = (
+                        self.store.get(storage::DB_WORD_DOCIDS, a.as_bytes()),
+                        self.store.get(storage::DB_WORD_DOCIDS, b.as_bytes()),
+                    ) {
+                        let inter = roaring::intersect_sorted(
+                            &roaring::cbo_to_ids(ca),
+                            &roaring::cbo_to_ids(cb),
+                        );
+                        if !inter.is_empty() {
+                            cur = roaring::union_sorted(&cur, &inter);
+                        }
+                    }
+                }
+            }
+            cur
+        };
+
+        // 4. Filter candidates and compute Meilisearch ranking metrics
+        let mut scored: Vec<(DocRankScore, Vec<docjson::ParsedField>, String)> = Vec::new();
+        for did in candidates.drain(..) {
+            let did_key = obkv::key_u32_be(did);
+            let Some(obkv_raw) = self.store.get(storage::DB_DOCUMENTS, &did_key) else {
+                continue;
+            };
+            let raw_json = storage::obkv_to_raw_json(obkv_raw, &self.field_ids);
+            let mut p = 0usize;
+            let Ok(parsed) = docjson::scan_object(&raw_json, &mut p) else {
+                continue;
+            };
+            let expanded = docjson::expand_nested_fields(parsed.fields.clone());
+
+            if let Some(ref plan) = filter_plan {
+                if !filter::eval_plan_on_fields(plan, &expanded) {
+                    continue;
+                }
+            }
+
+            // Compute words / typo / proximity / attribute / exactness metrics
+            let mut matched_words = 0usize;
+            let mut total_typos = 0usize;
+            let mut exact_matches = 0usize;
+            let mut best_attr = 999usize;
+
+            for (qi, tm_list) in term_matches.iter().enumerate() {
+                let mut best_d: Option<usize> = None;
+                let mut exact = false;
+                for m in tm_list {
+                    if let Some(raw_cbo) = self.store.get(storage::DB_WORD_DOCIDS, m.word.as_bytes()) {
+                        if roaring::cbo_contains(raw_cbo, did) {
+                            if best_d.map(|d| m.dist < d).unwrap_or(true) {
+                                best_d = Some(m.dist);
+                            }
+                            if m.dist == 0 && !m.is_prefix && m.word == query_words[qi] {
+                                exact = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(d) = best_d {
+                    matched_words += 1;
+                    total_typos += d;
+                    if exact {
+                        exact_matches += 1;
+                    }
+                }
+            }
+
+            for f in &expanded {
+                let w = self.attr_weight(&f.name);
+                if w < best_attr && !query_words.is_empty() {
+                    let norm_f = text::normalize_str(&f.text);
+                    if query_words.iter().any(|qw| norm_f.contains(qw.as_str())) {
+                        best_attr = w;
+                    }
+                }
+            }
+
+            let mut prox_cost = 0usize;
+            for qi in 0..query_words.len().saturating_sub(1) {
+                let mut pair_cost = 8usize;
+                for dist in 1..=3u8 {
+                    let pk = obkv::key_u8_str_str(dist, &query_words[qi], &query_words[qi + 1]);
+                    if let Some(raw_cbo) = self.store.get(storage::DB_WORD_PAIR_PROX, &pk) {
+                        if roaring::cbo_contains(raw_cbo, did) {
+                            pair_cost = dist as usize;
+                            break;
+                        }
+                    }
+                }
+                prox_cost += pair_cost;
+            }
+
+            let rscore = compute_ranking_score(
+                query_words.len(),
+                matched_words,
+                total_typos,
+                prox_cost,
+                exact_matches,
+            );
+            if rscore < params.ranking_score_threshold {
+                continue;
+            }
+
+            scored.push((
+                DocRankScore {
+                    did,
+                    matched_words,
+                    total_typos,
+                    proximity_cost: prox_cost,
+                    best_attr_weight: best_attr,
+                    exact_matches,
+                    ranking_score: rscore,
+                },
+                parsed.fields,
+                raw_json,
+            ));
+        }
+
+        // 5. Sort hits by Meilisearch ranking rules (+ explicit `sort` specs)
+        let sort_specs: Vec<(&str, bool)> = params
+            .sort_specs
+            .iter()
+            .filter_map(|s| {
+                let mut sp = s.splitn(2, ':');
+                let field = sp.next()?;
+                let dir = sp.next().unwrap_or("asc");
+                Some((field, dir.eq_ignore_ascii_case("desc")))
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            for &(sfield, desc) in &sort_specs {
+                let fa = a.1.iter().find(|f| f.name == sfield);
+                let fb = b.1.iter().find(|f| f.name == sfield);
+                let ord = compare_sort_fields(fa, fb, desc);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            b.0.matched_words
+                .cmp(&a.0.matched_words)
+                .then_with(|| a.0.total_typos.cmp(&b.0.total_typos))
+                .then_with(|| a.0.proximity_cost.cmp(&b.0.proximity_cost))
+                .then_with(|| a.0.best_attr_weight.cmp(&b.0.best_attr_weight))
+                .then_with(|| b.0.exact_matches.cmp(&a.0.exact_matches))
+                .then_with(|| a.0.did.cmp(&b.0.did))
+        });
+
+        // 6. Apply distinct attribute deduplication if configured
+        let distinct_field = if !params.distinct.is_empty() {
+            params.distinct.as_str()
+        } else {
+            self.settings.distinct_attr.as_str()
+        };
+        if !distinct_field.is_empty() {
+            let mut seen = BTreeSet::new();
+            scored.retain(|(_, fields, _)| {
+                if let Some(f) = fields.iter().find(|f| f.name == distinct_field) {
+                    seen.insert(text::normalize_str(&f.text))
+                } else {
+                    true
+                }
+            });
+        }
+
+        // 7. Compute facet distribution over all matched hits
+        let facet_dist_json = if !params.facets.is_empty() {
+            Some(compute_facet_distribution(&scored, &params.facets))
+        } else {
+            None
+        };
+
+        // 8. Paginate and render JSON hits
+        let total_hits = scored.len();
+        let (offset, limit) = if params.page > 0 {
+            let hpp = params.hits_per_page.max(1);
+            ((params.page - 1) * hpp, hpp)
+        } else {
+            (params.offset, params.limit)
+        };
+
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\"hits\":[");
+        let mut emitted = 0usize;
+        for (idx_i, (score, fields, raw_json)) in scored.iter().enumerate() {
+            if idx_i < offset {
+                continue;
+            }
+            if emitted >= limit {
+                break;
+            }
+            if emitted > 0 {
+                out.push(',');
+            }
+            out.push_str(&format_hit(
+                raw_json,
+                fields,
+                score,
+                params,
+                &query_words,
+                &self.settings,
+            ));
+            emitted += 1;
+        }
+        out.push_str("],\"query\":");
+        out.push_str(&docjson::json_escape(&params.q));
+        out.push_str(",\"processingTimeMs\":0");
+        if params.page > 0 {
+            let hpp = params.hits_per_page.max(1);
+            let total_pages = (total_hits + hpp - 1) / hpp;
+            out.push_str(",\"hitsPerPage\":");
+            out.push_str(&hpp.to_string());
+            out.push_str(",\"page\":");
+            out.push_str(&params.page.to_string());
+            out.push_str(",\"totalPages\":");
+            out.push_str(&total_pages.to_string());
+            out.push_str(",\"totalHits\":");
+            out.push_str(&total_hits.to_string());
+        } else {
+            out.push_str(",\"limit\":");
+            out.push_str(&limit.to_string());
+            out.push_str(",\"offset\":");
+            out.push_str(&offset.to_string());
+            out.push_str(",\"estimatedTotalHits\":");
+            out.push_str(&total_hits.to_string());
+        }
+        if let Some(fd) = facet_dist_json {
+            out.push_str(",\"facetDistribution\":");
+            out.push_str(&fd);
+        }
+        out.push('}');
+        Ok(out)
+    }
+}
+
+#[total]
+pub fn compute_ranking_score(
+    query_len: usize,
+    matched_words: usize,
+    total_typos: usize,
+    proximity_cost: usize,
+    exact_matches: usize,
+) -> f64 {
+    if query_len == 0 {
+        return 1.0;
+    }
+    let w_ratio = (matched_words as f64) / (query_len as f64);
+    let typo_pen = 1.0 / (1.0 + (total_typos as f64) * 0.25);
+    let prox_pen = 1.0 / (1.0 + (proximity_cost as f64) * 0.05);
+    let exact_bonus = 0.9 + 0.1 * ((exact_matches as f64) / (query_len as f64));
+    (w_ratio * typo_pen * prox_pen * exact_bonus).clamp(0.0, 1.0)
+}
+
+#[total]
+fn compare_sort_fields(
+    fa: Option<&docjson::ParsedField>,
+    fb: Option<&docjson::ParsedField>,
+    desc: bool,
+) -> std::cmp::Ordering {
+    match (fa, fb) {
+        (Some(a), Some(b)) => {
+            let ord = if a.has_num && b.has_num {
+                a.num_val.cmp(&b.num_val)
+            } else {
+                text::normalize_str(&a.text).cmp(&text::normalize_str(&b.text))
+            };
+            if desc { ord.reverse() } else { ord }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn compute_facet_distribution(
+    scored: &[(DocRankScore, Vec<docjson::ParsedField>, String)],
+    facets: &[String],
+) -> String {
+    let mut dist: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let wildcard = facets.iter().any(|f| f == "*");
+    for f in facets {
+        if f != "*" {
+            dist.entry(f.clone()).or_insert_with(BTreeMap::new);
+        }
+    }
+    for (_, fields, _) in scored {
+        for field in fields {
+            if !wildcard && !facets.iter().any(|f| f == &field.name) {
+                continue;
+            }
+            let counts = dist.entry(field.name.clone()).or_insert_with(BTreeMap::new);
+            if field.kind == docjson::KIND_ARR {
+                for it in &field.arr_items {
+                    *counts.entry(it.clone()).or_insert(0) += 1;
+                }
+            } else if !field.text.is_empty() {
+                *counts.entry(field.text.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut out = String::from("{");
+    for (fi, (fname, vals)) in dist.iter().enumerate() {
+        if fi > 0 {
+            out.push(',');
+        }
+        out.push_str(&docjson::json_escape(fname));
+        out.push_str(":{");
+        for (vi, (val, cnt)) in vals.iter().enumerate() {
+            if vi > 0 {
+                out.push(',');
+            }
+            out.push_str(&docjson::json_escape(val));
+            out.push(':');
+            out.push_str(&cnt.to_string());
+        }
+        out.push('}');
+    }
+    out.push('}');
+    out
+}
+
+fn format_hit(
+    raw_json: &str,
+    fields: &[docjson::ParsedField],
+    score: &DocRankScore,
+    params: &SearchParams,
+    query_words: &[String],
+    settings: &IndexSettings,
+) -> String {
+    let need_extra = !params.highlight_attrs.is_empty()
+        || !params.crop_attrs.is_empty()
+        || params.show_positions
+        || params.show_ranking_score;
+    let retrieve_all = params.retrieve_attrs.iter().any(|a| a == "*")
+        && settings.displayed_attrs.iter().any(|a| a == "*");
+
+    if retrieve_all && !need_extra {
+        return String::from(raw_json);
+    }
+
+    let mut out = String::with_capacity(raw_json.len() + 128);
+    out.push('{');
+    let mut emitted = 0usize;
+    for f in fields {
+        let allowed_disp = settings.displayed_attrs.iter().any(|a| a == "*" || a == &f.name);
+        let allowed_ret = params.retrieve_attrs.iter().any(|a| a == "*" || a == &f.name);
+        if !allowed_disp || !allowed_ret {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str(&docjson::json_escape(&f.name));
+        out.push(':');
+        out.push_str(&f.raw_val);
+        emitted += 1;
+    }
+
+    if !params.highlight_attrs.is_empty() || !params.crop_attrs.is_empty() {
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str("\"_formatted\":{");
+        let mut fe = 0usize;
+        for f in fields {
+            let hl = params.highlight_attrs.iter().any(|a| a == "*" || a == &f.name);
+            let cr = params.crop_attrs.iter().any(|a| a == "*" || a == &f.name);
+            if fe > 0 {
+                out.push(',');
+            }
+            out.push_str(&docjson::json_escape(&f.name));
+            out.push(':');
+            if f.kind == docjson::KIND_STR && (hl || cr) {
+                let txt = text::highlight_and_crop(
+                    &f.text,
+                    query_words,
+                    hl,
+                    &params.pre_tag,
+                    &params.post_tag,
+                    cr,
+                    params.crop_len,
+                    &params.crop_marker,
+                    settings.typo_enabled,
+                    settings.one_typo_min,
+                    settings.two_typos_min,
+                );
+                out.push_str(&docjson::json_escape(&txt));
+            } else {
+                out.push_str(&f.raw_val);
+            }
+            fe += 1;
+        }
+        out.push('}');
+        emitted += 1;
+    }
+
+    if params.show_positions {
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str("\"_matchesPosition\":{");
+        let mut pe = 0usize;
+        for f in fields {
+            if f.kind != docjson::KIND_STR {
+                continue;
+            }
+            let spans = text::find_match_spans(
+                &f.text,
+                query_words,
+                settings.typo_enabled,
+                settings.one_typo_min,
+                settings.two_typos_min,
+            );
+            if spans.is_empty() {
+                continue;
+            }
+            if pe > 0 {
+                out.push(',');
+            }
+            out.push_str(&docjson::json_escape(&f.name));
+            out.push_str(":[");
+            for (si, sp) in spans.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"start\":");
+                out.push_str(&sp.start.to_string());
+                out.push_str(",\"length\":");
+                out.push_str(&sp.len.to_string());
+                out.push('}');
+            }
+            out.push(']');
+            pe += 1;
+        }
+        out.push('}');
+        emitted += 1;
+    }
+
+    if params.show_ranking_score {
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str("\"_rankingScore\":");
+        out.push_str(&format!("{:.6}", score.ranking_score));
+    }
+
+    out.push('}');
+    out
+}

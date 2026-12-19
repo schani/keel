@@ -1,0 +1,1172 @@
+#![dialect(Rust)]
+//! Deterministic TigerBeetle 0.18.1 Double-Entry Accounting State Machine
+//! ported from `apps/keel_tb/state_machine.keel`:
+//!   - Verified single-phase double-entry transfer kernel (`apply_posted_transfer_pair`)
+//!     and two-phase (`apply_pending_pair`, `apply_post_pending_pair`, `apply_void_pending_pair`)
+//!     with Rattle `requires`/`ensures`/`#[total]` contracts matching `verify/src/Accounting.antt`
+//!     and `verify/src/TwoPhase.antt`.
+//!   - Full TigerBeetle 0.18.1 validation precedence, linked-chain atomic rollback
+//!     (`scope_open`/`scope_commit`/`scope_discard`), balancing/closing transfers,
+//!     imported timestamp monotonicity, and deterministic min-heap expiration pulse.
+
+use std::collections::BinaryHeap;
+use std::cmp::Reverse;
+
+use crate::accounts::AccountStore;
+use crate::lsm::{LsmIndex64, LsmMap, LSM_NOT_FOUND};
+use crate::storage::{
+    self, DiskStorage, BLOCK_KIND_EVENTS, BLOCK_KIND_TRANSFERS, EVENTS_PER_BLOCK,
+    EVENT_RECORD_SIZE, GRID_BLOCK_HEADER_SIZE, GRID_BLOCK_SIZE, TRANSFERS_PER_BLOCK,
+};
+use crate::types::{
+    self, decode_account, decode_transfer, encode_transfer, multi_batch_decode,
+    multi_batch_finish, write_u32_le, write_u64_le, Account, Transfer, AF_CLOSED,
+    AF_CREDITS_MUST_NOT_EXCEED_DEBITS, AF_DEBITS_MUST_NOT_EXCEED_CREDITS, AF_IMPORTED,
+    AF_LINKED, AF_VALID_MASK, CAS_CODE_MUST_NOT_BE_ZERO, CAS_CREATED,
+    CAS_CREDITS_PENDING_MUST_BE_ZERO, CAS_CREDITS_POSTED_MUST_BE_ZERO,
+    CAS_DEBITS_PENDING_MUST_BE_ZERO, CAS_DEBITS_POSTED_MUST_BE_ZERO, CAS_EXISTS,
+    CAS_EXISTS_WITH_DIFFERENT_CODE, CAS_EXISTS_WITH_DIFFERENT_FLAGS,
+    CAS_EXISTS_WITH_DIFFERENT_LEDGER, CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128,
+    CAS_EXISTS_WITH_DIFFERENT_USER_DATA_32, CAS_EXISTS_WITH_DIFFERENT_USER_DATA_64,
+    CAS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, CAS_ID_MUST_NOT_BE_INT_MAX, CAS_ID_MUST_NOT_BE_ZERO,
+    CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, CAS_LEDGER_MUST_NOT_BE_ZERO,
+    CAS_LINKED_EVENT_CHAIN_OPEN, CAS_LINKED_EVENT_FAILED, CAS_RESERVED_FIELD,
+    CAS_RESERVED_FLAG, CET_SINGLE_PHASE, CET_TWO_PHASE_EXPIRED, CET_TWO_PHASE_PENDING,
+    CET_TWO_PHASE_POSTED, CET_TWO_PHASE_VOIDED, CTS_ACCOUNTS_MUST_BE_DIFFERENT,
+    CTS_ACCOUNTS_MUST_HAVE_THE_SAME_LEDGER, CTS_CLOSING_TRANSFER_MUST_BE_PENDING,
+    CTS_CODE_MUST_NOT_BE_ZERO, CTS_CREATED, CTS_CREDIT_ACCOUNT_ALREADY_CLOSED,
+    CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_ZERO,
+    CTS_CREDIT_ACCOUNT_NOT_FOUND, CTS_DEBIT_ACCOUNT_ALREADY_CLOSED,
+    CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO,
+    CTS_DEBIT_ACCOUNT_NOT_FOUND, CTS_EXCEEDS_CREDITS, CTS_EXCEEDS_DEBITS,
+    CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, CTS_EXISTS, CTS_EXISTS_WITH_DIFFERENT_AMOUNT,
+    CTS_EXISTS_WITH_DIFFERENT_CODE, CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID,
+    CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, CTS_EXISTS_WITH_DIFFERENT_FLAGS,
+    CTS_EXISTS_WITH_DIFFERENT_LEDGER, CTS_EXISTS_WITH_DIFFERENT_PENDING_ID,
+    CTS_EXISTS_WITH_DIFFERENT_TIMEOUT, CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128,
+    CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64,
+    CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, CTS_ID_MUST_NOT_BE_INT_MAX, CTS_ID_MUST_NOT_BE_ZERO,
+    CTS_IMPORTED_EVENT_TIMEOUT_MUST_BE_ZERO,
+    CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS,
+    CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_CREDIT_ACCOUNT,
+    CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_DEBIT_ACCOUNT, CTS_LEDGER_MUST_NOT_BE_ZERO,
+    CTS_LINKED_EVENT_CHAIN_OPEN, CTS_LINKED_EVENT_FAILED, CTS_OVERFLOWS_CREDITS,
+    CTS_OVERFLOWS_CREDITS_PENDING, CTS_OVERFLOWS_CREDITS_POSTED, CTS_OVERFLOWS_DEBITS,
+    CTS_OVERFLOWS_DEBITS_PENDING, CTS_OVERFLOWS_DEBITS_POSTED, CTS_OVERFLOWS_TIMEOUT,
+    CTS_PENDING_ID_MUST_BE_DIFFERENT, CTS_PENDING_ID_MUST_BE_ZERO,
+    CTS_PENDING_ID_MUST_NOT_BE_INT_MAX, CTS_PENDING_ID_MUST_NOT_BE_ZERO,
+    CTS_PENDING_TRANSFER_ALREADY_POSTED, CTS_PENDING_TRANSFER_ALREADY_VOIDED,
+    CTS_PENDING_TRANSFER_EXPIRED, CTS_PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT,
+    CTS_PENDING_TRANSFER_HAS_DIFFERENT_CODE,
+    CTS_PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID,
+    CTS_PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID,
+    CTS_PENDING_TRANSFER_HAS_DIFFERENT_LEDGER, CTS_PENDING_TRANSFER_NOT_FOUND,
+    CTS_PENDING_TRANSFER_NOT_PENDING, CTS_RESERVED_FLAG,
+    CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER,
+    CTS_TRANSFER_MUST_HAVE_THE_SAME_LEDGER_AS_ACCOUNTS, SIZE_ACCOUNT, SIZE_TRANSFER,
+    TF_BALANCING_CREDIT, TF_BALANCING_DEBIT, TF_CLOSING_CREDIT, TF_CLOSING_DEBIT,
+    TF_IMPORTED, TF_LINKED, TF_PENDING, TF_POST_PENDING, TF_VALID_MASK, TF_VOID_PENDING,
+    TPS_EXPIRED, TPS_PENDING, TPS_POSTED, TPS_VOIDED,
+};
+
+pub const MAX_BATCH_EVENTS: usize = 8189;
+pub const NS_PER_SEC: u64 = 1_000_000_000;
+pub const MANIFEST_MAGIC: u64 = 0x4B54_424D_414E_4632; // "KTBMANF2"
+
+// ============================================================================
+// Verified Pure Double-Entry & Two-Phase Accounting Kernels (Rattle Contracts)
+// ============================================================================
+
+/// Single-phase posted transfer execution on a `(debit, credit)` account pair.
+/// Machine-checked in `verify/src/Accounting.antt`:
+///   - Double-entry conservation: `(dr'.debits_posted - dr.debits_posted) ≡ (cr'.credits_posted - cr.credits_posted)`
+///   - Overflow freedom: `dr.debits_posted + amount ≤ u128::MAX` and `cr.credits_posted + amount ≤ u128::MAX`
+///   - Same-ledger enforcement: `dr.ledger ≡ cr.ledger ∧ ledger ≡ dr.ledger`
+///   - Balance constraint preservation on both accounts.
+#[total]
+pub fn apply_posted_transfer_pair(
+    dr: Account,
+    cr: Account,
+    ledger: u32,
+    amount: u128,
+) -> (u32, Account, Account)
+    requires { dr.id ≢ cr.id }
+    ensures {
+        result.0 ≡ types.CTS_CREATED →
+            (dr.ledger ≡ cr.ledger ∧ ledger ≡ dr.ledger
+             ∧ dr.debits_posted + amount ≤ specs.U128_MAX
+             ∧ cr.credits_posted + amount ≤ specs.U128_MAX
+             ∧ result.1.debits_posted ≡ dr.debits_posted + amount
+             ∧ result.2.credits_posted ≡ cr.credits_posted + amount)
+    }
+{
+    if dr.ledger != cr.ledger {
+        return (CTS_ACCOUNTS_MUST_HAVE_THE_SAME_LEDGER, dr, cr);
+    }
+    if ledger != dr.ledger {
+        return (CTS_TRANSFER_MUST_HAVE_THE_SAME_LEDGER_AS_ACCOUNTS, dr, cr);
+    }
+    let Some(dr_dpo_plus) = dr.debits_posted.checked_add(amount) else {
+        return (CTS_OVERFLOWS_DEBITS_POSTED, dr, cr);
+    };
+    let Some(cr_cpo_plus) = cr.credits_posted.checked_add(amount) else {
+        return (CTS_OVERFLOWS_CREDITS_POSTED, dr, cr);
+    };
+    let Some(dr_existing) = dr.debits_pending.checked_add(dr.debits_posted) else {
+        return (CTS_OVERFLOWS_DEBITS, dr, cr);
+    };
+    let Some(dr_total_new) = dr_existing.checked_add(amount) else {
+        return (CTS_OVERFLOWS_DEBITS, dr, cr);
+    };
+    let Some(cr_existing) = cr.credits_pending.checked_add(cr.credits_posted) else {
+        return (CTS_OVERFLOWS_CREDITS, dr, cr);
+    };
+    let Some(cr_total_new) = cr_existing.checked_add(amount) else {
+        return (CTS_OVERFLOWS_CREDITS, dr, cr);
+    };
+    if (dr.flags & AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 && dr_total_new > dr.credits_posted {
+        return (CTS_EXCEEDS_CREDITS, dr, cr);
+    }
+    if (cr.flags & AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 && cr_total_new > cr.debits_posted {
+        return (CTS_EXCEEDS_DEBITS, dr, cr);
+    }
+    let mut dr_new = dr;
+    let mut cr_new = cr;
+    dr_new.debits_posted = dr_dpo_plus;
+    cr_new.credits_posted = cr_cpo_plus;
+    (CTS_CREATED, dr_new, cr_new)
+}
+
+/// Two-phase `PostPending` balance transition preserving BOTH pending and posted conservation.
+#[total]
+pub fn apply_post_pending_pair(
+    dr: Account,
+    cr: Account,
+    pending_amount: u128,
+    post_amount: u128,
+) -> (u32, Account, Account)
+    requires {
+        dr.id ≢ cr.id
+        ∧ pending_amount ≤ dr.debits_pending
+        ∧ pending_amount ≤ cr.credits_pending
+    }
+    ensures {
+        result.0 ≡ types.CTS_CREATED →
+            (post_amount ≤ pending_amount
+             ∧ result.1.debits_pending + pending_amount ≡ dr.debits_pending
+             ∧ result.2.credits_pending + pending_amount ≡ cr.credits_pending
+             ∧ result.1.debits_posted ≡ dr.debits_posted + post_amount
+             ∧ result.2.credits_posted ≡ cr.credits_posted + post_amount)
+    }
+{
+    if post_amount > pending_amount {
+        return (CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, dr, cr);
+    }
+    let Some(dr_posted) = dr.debits_posted.checked_add(post_amount) else {
+        return (CTS_OVERFLOWS_DEBITS_POSTED, dr, cr);
+    };
+    let Some(cr_posted) = cr.credits_posted.checked_add(post_amount) else {
+        return (CTS_OVERFLOWS_CREDITS_POSTED, dr, cr);
+    };
+    let mut dr_new = dr;
+    let mut cr_new = cr;
+    dr_new.debits_pending -= pending_amount;
+    cr_new.credits_pending -= pending_amount;
+    dr_new.debits_posted = dr_posted;
+    cr_new.credits_posted = cr_posted;
+    (CTS_CREATED, dr_new, cr_new)
+}
+
+/// Two-phase `VoidPending` balance transition restoring exact pre-pending balances.
+#[total]
+pub fn apply_void_pending_pair(
+    dr: Account,
+    cr: Account,
+    pending_amount: u128,
+) -> (Account, Account)
+    requires {
+        pending_amount ≤ dr.debits_pending
+        ∧ pending_amount ≤ cr.credits_pending
+    }
+    ensures {
+        result.0.debits_pending + pending_amount ≡ dr.debits_pending
+        ∧ result.1.credits_pending + pending_amount ≡ cr.credits_pending
+        ∧ result.0.debits_posted ≡ dr.debits_posted
+        ∧ result.1.credits_posted ≡ cr.credits_posted
+    }
+{
+    let mut dr_new = dr;
+    let mut cr_new = cr;
+    dr_new.debits_pending -= pending_amount;
+    cr_new.credits_pending -= pending_amount;
+    (dr_new, cr_new)
+}
+
+// ============================================================================
+// Full Deterministic TigerBeetle StateMachine
+// ============================================================================
+
+pub struct StateMachine {
+    pub batch_size_limit: usize,
+    pub prepare_timestamp: u64,
+    pub commit_timestamp: u64,
+    pub last_account_ts: u64,
+    pub last_transfer_ts: u64,
+    pub last_event_ts: u64,
+
+    pub accts: AccountStore,
+
+    // Primary LSM Maps
+    pub pm_acct_id: LsmMap,
+    pub pm_acct_ts: LsmMap,
+    pub pm_tx_id: LsmMap,
+    pub pm_pending: LsmMap,
+
+    // Secondary Range Indexes
+    pub si_tx_acct: LsmIndex64,
+    pub si_ev_acct: LsmIndex64,
+    pub si_tx_ud128: LsmIndex64,
+    pub si_tx_ud64: LsmIndex64,
+    pub si_tx_ud32: LsmIndex64,
+    pub si_tx_ledger: LsmIndex64,
+    pub si_tx_code: LsmIndex64,
+    pub si_a_ud128: LsmIndex64,
+    pub si_a_ud64: LsmIndex64,
+    pub si_a_ud32: LsmIndex64,
+    pub si_a_ledger: LsmIndex64,
+    pub si_a_code: LsmIndex64,
+
+    // Active partial 16 KiB Transfer & Event blocks
+    pub transfer_count: usize,
+    pub tx_active: Vec<u8>,
+    pub tx_active_first_seq: usize,
+    pub tx_active_count: usize,
+    pub tx_active_min_ts: u64,
+    pub tx_active_max_ts: u64,
+
+    pub event_count: usize,
+    pub ev_active: Vec<u8>,
+    pub ev_active_first_seq: usize,
+    pub ev_active_count: usize,
+    pub ev_active_min_ts: u64,
+    pub ev_active_max_ts: u64,
+
+    pub tx_blocks_hash_lo: u64,
+    pub tx_blocks_hash_hi: u64,
+    pub ev_blocks_hash_lo: u64,
+    pub ev_blocks_hash_hi: u64,
+
+    // Pending expiration min-heap: Reverse<(expires_at, seq, orig_ts)>
+    pub pending_active_count: usize,
+    pub exp_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
+
+    // Linked-chain atomic rollback log (bounded to single batch <= 8189 events)
+    pub chain_open: bool,
+    pub undo_commit_ts: u64,
+    pub undo_last_acct_ts: u64,
+    pub undo_last_tx_ts: u64,
+    pub undo_last_ev_ts: u64,
+    pub undo_pending_active_count: usize,
+    pub undo_acct_start: usize,
+    pub undo_tx_start: usize,
+    pub undo_ev_start: usize,
+    pub undo_tx_blocks_len: usize,
+    pub undo_ev_blocks_len: usize,
+    pub undo_si_mlens: [usize; 12],
+    pub undo_acct_ids: Vec<(u64, u64)>,
+    pub undo_acct_tss: Vec<u64>,
+    pub undo_acct_muts: Vec<(usize, Account)>,
+    pub undo_tx_ids: Vec<(u64, u64)>,
+    pub undo_pends: Vec<(usize, i64)>,
+}
+
+impl StateMachine {
+    pub fn new(batch_size_limit: usize, cache_accounts_bytes: usize) -> Self {
+        Self {
+            batch_size_limit,
+            prepare_timestamp: 0,
+            commit_timestamp: 0,
+            last_account_ts: 0,
+            last_transfer_ts: 0,
+            last_event_ts: 0,
+            accts: AccountStore::new(cache_accounts_bytes),
+            pm_acct_id: LsmMap::new(32_768),
+            pm_acct_ts: LsmMap::new(32_768),
+            pm_tx_id: LsmMap::new(262_144),
+            pm_pending: LsmMap::new(131_072),
+            si_tx_acct: LsmIndex64::new(393_216),
+            si_ev_acct: LsmIndex64::new(262_144),
+            si_tx_ud128: LsmIndex64::new(229_376),
+            si_tx_ud64: LsmIndex64::new(262_144),
+            si_tx_ud32: LsmIndex64::new(294_912),
+            si_tx_ledger: LsmIndex64::new(327_680),
+            si_tx_code: LsmIndex64::new(360_448),
+            si_a_ud128: LsmIndex64::new(16_384),
+            si_a_ud64: LsmIndex64::new(16_384),
+            si_a_ud32: LsmIndex64::new(16_384),
+            si_a_ledger: LsmIndex64::new(16_384),
+            si_a_code: LsmIndex64::new(16_384),
+            transfer_count: 0,
+            tx_active: vec![0u8; GRID_BLOCK_SIZE],
+            tx_active_first_seq: 0,
+            tx_active_count: 0,
+            tx_active_min_ts: 0,
+            tx_active_max_ts: 0,
+            event_count: 0,
+            ev_active: vec![0u8; GRID_BLOCK_SIZE],
+            ev_active_first_seq: 0,
+            ev_active_count: 0,
+            ev_active_min_ts: 0,
+            ev_active_max_ts: 0,
+            tx_blocks_hash_lo: 0,
+            tx_blocks_hash_hi: 0,
+            ev_blocks_hash_lo: 0,
+            ev_blocks_hash_hi: 0,
+            pending_active_count: 0,
+            exp_heap: BinaryHeap::new(),
+            chain_open: false,
+            undo_commit_ts: 0,
+            undo_last_acct_ts: 0,
+            undo_last_tx_ts: 0,
+            undo_last_ev_ts: 0,
+            undo_pending_active_count: 0,
+            undo_acct_start: 0,
+            undo_tx_start: 0,
+            undo_ev_start: 0,
+            undo_tx_blocks_len: 0,
+            undo_ev_blocks_len: 0,
+            undo_si_mlens: [0; 12],
+            undo_acct_ids: Vec::new(),
+            undo_acct_tss: Vec::new(),
+            undo_acct_muts: Vec::new(),
+            undo_tx_ids: Vec::new(),
+            undo_pends: Vec::new(),
+        }
+    }
+
+    pub fn advance_prepare_timestamp(&mut self, wall_ns: u64, op: u8, body: &[u8]) -> u64 {
+        let mut count: u64 = 1;
+        if matches!(
+            op,
+            types::OP_CREATE_ACCOUNTS
+                | types::OP_CREATE_TRANSFERS
+                | types::OP_DEP_CREATE_ACCOUNTS_SPARSE
+                | types::OP_DEP_CREATE_TRANSFERS_SPARSE
+        ) {
+            let esz = types::op_event_size(op);
+            let dec = multi_batch_decode(body, esz);
+            if dec.valid && esz > 0 {
+                let n = (dec.payload_len / esz) as u64;
+                if n > 0 {
+                    count = n;
+                }
+            }
+        } else if op == types::OP_PULSE || op == types::OP_PULSE_VSR {
+            count = MAX_BATCH_EVENTS as u64;
+        }
+        let min_ts = self.prepare_timestamp + count;
+        let ts = wall_ns.max(min_ts);
+        self.prepare_timestamp = ts;
+        ts
+    }
+
+    pub fn scope_open(&mut self, disk: &DiskStorage) {
+        self.chain_open = true;
+        self.undo_commit_ts = self.commit_timestamp;
+        self.undo_last_acct_ts = self.last_account_ts;
+        self.undo_last_tx_ts = self.last_transfer_ts;
+        self.undo_last_ev_ts = self.last_event_ts;
+        self.undo_pending_active_count = self.pending_active_count;
+        self.undo_acct_start = self.accts.account_count;
+        self.undo_tx_start = self.transfer_count;
+        self.undo_ev_start = self.event_count;
+        self.undo_tx_blocks_len = disk.transfer_dir.len();
+        self.undo_ev_blocks_len = disk.event_dir.len();
+        self.undo_si_mlens = [
+            self.si_tx_acct.mem_len(),
+            self.si_ev_acct.mem_len(),
+            self.si_tx_ud128.mem_len(),
+            self.si_tx_ud64.mem_len(),
+            self.si_tx_ud32.mem_len(),
+            self.si_tx_ledger.mem_len(),
+            self.si_tx_code.mem_len(),
+            self.si_a_ud128.mem_len(),
+            self.si_a_ud64.mem_len(),
+            self.si_a_ud32.mem_len(),
+            self.si_a_ledger.mem_len(),
+            self.si_a_code.mem_len(),
+        ];
+        self.undo_acct_ids.clear();
+        self.undo_acct_tss.clear();
+        self.undo_acct_muts.clear();
+        self.undo_tx_ids.clear();
+        self.undo_pends.clear();
+    }
+
+    pub fn scope_commit(&mut self) {
+        self.chain_open = false;
+        self.undo_acct_ids.clear();
+        self.undo_acct_tss.clear();
+        self.undo_acct_muts.clear();
+        self.undo_tx_ids.clear();
+        self.undo_pends.clear();
+    }
+
+    pub fn scope_discard(&mut self, disk: &mut DiskStorage) {
+        self.chain_open = false;
+        self.commit_timestamp = self.undo_commit_ts;
+        self.last_account_ts = self.undo_last_acct_ts;
+        self.last_transfer_ts = self.undo_last_tx_ts;
+        self.last_event_ts = self.undo_last_ev_ts;
+
+        for &(lo, hi) in &self.undo_acct_ids {
+            self.pm_acct_id.remove_mem_only(lo, hi);
+        }
+        for &ts in &self.undo_acct_tss {
+            self.pm_acct_ts.remove_mem_only(ts, 0);
+        }
+        self.accts.truncate(disk, self.undo_acct_start);
+
+        for &(slot, old_acct) in self.undo_acct_muts.iter().rev() {
+            self.accts.store(disk, slot, &old_acct);
+        }
+        for &(pseq, old_st) in self.undo_pends.iter().rev() {
+            if old_st == LSM_NOT_FOUND {
+                self.pm_pending.remove_mem_only(pseq as u64, 0);
+            } else {
+                self.pm_pending.put(pseq as u64, 0, old_st);
+            }
+        }
+        self.pending_active_count = self.undo_pending_active_count;
+        for &(lo, hi) in &self.undo_tx_ids {
+            self.pm_tx_id.remove_mem_only(lo, hi);
+        }
+
+        self.si_tx_acct.truncate_mem(self.undo_si_mlens[0]);
+        self.si_ev_acct.truncate_mem(self.undo_si_mlens[1]);
+        self.si_tx_ud128.truncate_mem(self.undo_si_mlens[2]);
+        self.si_tx_ud64.truncate_mem(self.undo_si_mlens[3]);
+        self.si_tx_ud32.truncate_mem(self.undo_si_mlens[4]);
+        self.si_tx_ledger.truncate_mem(self.undo_si_mlens[5]);
+        self.si_tx_code.truncate_mem(self.undo_si_mlens[6]);
+        self.si_a_ud128.truncate_mem(self.undo_si_mlens[7]);
+        self.si_a_ud64.truncate_mem(self.undo_si_mlens[8]);
+        self.si_a_ud32.truncate_mem(self.undo_si_mlens[9]);
+        self.si_a_ledger.truncate_mem(self.undo_si_mlens[10]);
+        self.si_a_code.truncate_mem(self.undo_si_mlens[11]);
+
+        if disk.transfer_dir.len() > self.undo_tx_blocks_len {
+            let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, self.undo_tx_blocks_len);
+            let cslot = disk.ensure_grid_block(doff, clo, chi);
+            disk.cache
+                .copy_slice_to(cslot, 0, &mut self.tx_active, 0, GRID_BLOCK_SIZE);
+            disk.dir_truncate(true, self.undo_tx_blocks_len);
+        }
+        self.transfer_count = self.undo_tx_start;
+        self.tx_active_first_seq = disk.transfer_dir.len() * TRANSFERS_PER_BLOCK;
+        self.tx_active_count = self.transfer_count - self.tx_active_first_seq;
+
+        self.undo_acct_ids.clear();
+        self.undo_acct_tss.clear();
+        self.undo_acct_muts.clear();
+        self.undo_tx_ids.clear();
+        self.undo_pends.clear();
+    }
+
+    pub fn append_transfer_record(&mut self, disk: &mut DiskStorage, t: &Transfer) -> usize {
+        let seq = self.transfer_count;
+        if self.tx_active_count == 0 {
+            self.tx_active_first_seq = seq;
+            self.tx_active_min_ts = t.timestamp;
+        }
+        let off = GRID_BLOCK_HEADER_SIZE + self.tx_active_count * SIZE_TRANSFER;
+        encode_transfer(&mut self.tx_active, off, t);
+        self.tx_active_count += 1;
+        self.tx_active_max_ts = t.timestamp;
+        self.transfer_count += 1;
+        let (lo, hi) = (t.id as u64, (t.id >> 64) as u64);
+        self.pm_tx_id.put(lo, hi, seq as i64);
+        if self.chain_open {
+            self.undo_tx_ids.push((lo, hi));
+        }
+        if self.tx_active_count == TRANSFERS_PER_BLOCK {
+            let (th_lo, th_hi) = storage::content_hash_grid_block(
+                &mut self.tx_active,
+                BLOCK_KIND_TRANSFERS,
+                self.tx_active_first_seq as u64,
+                self.tx_active_count as u32,
+                self.tx_active_min_ts,
+                self.tx_active_max_ts,
+            );
+            self.tx_blocks_hash_lo ^= th_lo;
+            self.tx_blocks_hash_hi ^= th_hi;
+            let (doff, clo, chi) = disk.write_grid_block(
+                BLOCK_KIND_TRANSFERS,
+                self.tx_active_first_seq as u64,
+                self.tx_active_count as u32,
+                self.tx_active_min_ts,
+                self.tx_active_max_ts,
+                &mut self.tx_active,
+            );
+            disk.dir_push_transfer_block(
+                doff,
+                clo,
+                chi,
+                self.tx_active_min_ts,
+                self.tx_active_max_ts,
+                self.tx_active_count as u32,
+            );
+            self.tx_active_count = 0;
+            self.tx_active_first_seq = self.transfer_count;
+        }
+        seq
+    }
+
+    pub fn load_transfer_by_seq(&self, disk: &mut DiskStorage, seq: usize) -> Transfer {
+        let bidx = seq / TRANSFERS_PER_BLOCK;
+        let in_b = seq % TRANSFERS_PER_BLOCK;
+        let off = GRID_BLOCK_HEADER_SIZE + in_b * SIZE_TRANSFER;
+        if bidx == disk.transfer_dir.len() {
+            return decode_transfer(&self.tx_active, off);
+        }
+        let (doff, clo, chi, _, _, _) = disk.dir_get_block(true, bidx);
+        let cslot = disk.ensure_grid_block(doff, clo, chi);
+        decode_transfer(&disk.cache.blocks[cslot], off)
+    }
+
+    fn append_event_record(
+        &mut self,
+        disk: &mut DiskStorage,
+        ts: u64,
+        _dr_slot: usize,
+        _cr_slot: usize,
+        _ev_type: u8,
+    ) {
+        if self.ev_active_count == 0 {
+            self.ev_active_first_seq = self.event_count;
+            self.ev_active_min_ts = ts;
+        }
+        let off = GRID_BLOCK_HEADER_SIZE + self.ev_active_count * EVENT_RECORD_SIZE;
+        write_u64_le(&mut self.ev_active, off, ts);
+        self.ev_active_count += 1;
+        self.ev_active_max_ts = ts;
+        self.event_count += 1;
+        if self.ev_active_count == EVENTS_PER_BLOCK {
+            let (eh_lo, eh_hi) = storage::content_hash_grid_block(
+                &mut self.ev_active,
+                BLOCK_KIND_EVENTS,
+                self.ev_active_first_seq as u64,
+                self.ev_active_count as u32,
+                self.ev_active_min_ts,
+                self.ev_active_max_ts,
+            );
+            self.ev_blocks_hash_lo ^= eh_lo;
+            self.ev_blocks_hash_hi ^= eh_hi;
+            let _ = disk.write_grid_block(
+                BLOCK_KIND_EVENTS,
+                self.ev_active_first_seq as u64,
+                self.ev_active_count as u32,
+                self.ev_active_min_ts,
+                self.ev_active_max_ts,
+                &mut self.ev_active,
+            );
+            self.ev_active_count = 0;
+            self.ev_active_first_seq = self.event_count;
+        }
+    }
+
+    pub fn create_account_one(&mut self, disk: &mut DiskStorage, ts_event: u64, a: Account) -> (u32, u64) {
+        if a.reserved != 0 {
+            return (CAS_RESERVED_FIELD, ts_event);
+        }
+        if (a.flags & !AF_VALID_MASK) != 0 {
+            return (CAS_RESERVED_FLAG, ts_event);
+        }
+        if a.id == 0 {
+            return (CAS_ID_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if a.id == u128::MAX {
+            return (CAS_ID_MUST_NOT_BE_INT_MAX, ts_event);
+        }
+        let (lo, hi) = (a.id as u64, (a.id >> 64) as u64);
+        let existing = self.pm_acct_id.get(disk, lo, hi);
+        if existing >= 0 {
+            let ex = self.accts.load(disk, existing as usize);
+            if ex.flags != a.flags {
+                return (CAS_EXISTS_WITH_DIFFERENT_FLAGS, ts_event);
+            }
+            if ex.user_data_128 != a.user_data_128 {
+                return (CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ts_event);
+            }
+            if ex.user_data_64 != a.user_data_64 {
+                return (CAS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ts_event);
+            }
+            if ex.user_data_32 != a.user_data_32 {
+                return (CAS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ts_event);
+            }
+            if ex.ledger != a.ledger {
+                return (CAS_EXISTS_WITH_DIFFERENT_LEDGER, ts_event);
+            }
+            if ex.code != a.code {
+                return (CAS_EXISTS_WITH_DIFFERENT_CODE, ts_event);
+            }
+            return (CAS_EXISTS, ex.timestamp);
+        }
+        if (a.flags & AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0
+            && (a.flags & AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0
+        {
+            return (CAS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event);
+        }
+        if a.debits_pending != 0 {
+            return (CAS_DEBITS_PENDING_MUST_BE_ZERO, ts_event);
+        }
+        if a.debits_posted != 0 {
+            return (CAS_DEBITS_POSTED_MUST_BE_ZERO, ts_event);
+        }
+        if a.credits_pending != 0 {
+            return (CAS_CREDITS_PENDING_MUST_BE_ZERO, ts_event);
+        }
+        if a.credits_posted != 0 {
+            return (CAS_CREDITS_POSTED_MUST_BE_ZERO, ts_event);
+        }
+        if a.ledger == 0 {
+            return (CAS_LEDGER_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if a.code == 0 {
+            return (CAS_CODE_MUST_NOT_BE_ZERO, ts_event);
+        }
+
+        let imported = (a.flags & AF_IMPORTED) != 0;
+        let ts_actual = if imported {
+            if self.last_account_ts > 0 && a.timestamp <= self.last_account_ts {
+                return (CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, ts_event);
+            }
+            a.timestamp
+        } else {
+            ts_event
+        };
+
+        let stored = Account {
+            debits_pending: 0,
+            debits_posted: 0,
+            credits_pending: 0,
+            credits_posted: 0,
+            reserved: 0,
+            timestamp: ts_actual,
+            ..a
+        };
+        let slot = self.accts.append(disk, &stored);
+        self.pm_acct_id.put(lo, hi, slot as i64);
+        self.pm_acct_ts.put(ts_actual, 0, slot as i64);
+        self.si_a_ledger.push(stored.ledger as u64, ts_actual, slot as i64);
+        self.si_a_code.push(stored.code as u64, ts_actual, slot as i64);
+        if self.chain_open {
+            self.undo_acct_ids.push((lo, hi));
+            self.undo_acct_tss.push(ts_actual);
+        }
+        self.last_account_ts = ts_actual;
+        self.commit_timestamp = ts_actual;
+        (CAS_CREATED, ts_actual)
+    }
+
+    fn post_or_void_pending(&mut self, disk: &mut DiskStorage, ts_event: u64, t: Transfer) -> (u32, u64) {
+        let is_post = (t.flags & TF_POST_PENDING) != 0;
+        let is_void = (t.flags & TF_VOID_PENDING) != 0;
+        if is_post && is_void {
+            return (CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event);
+        }
+        if (t.flags
+            & (TF_PENDING
+                | TF_BALANCING_DEBIT
+                | TF_BALANCING_CREDIT
+                | TF_CLOSING_DEBIT
+                | TF_CLOSING_CREDIT))
+            != 0
+        {
+            return (CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE, ts_event);
+        }
+        if t.pending_id == 0 {
+            return (CTS_PENDING_ID_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if t.pending_id == u128::MAX {
+            return (CTS_PENDING_ID_MUST_NOT_BE_INT_MAX, ts_event);
+        }
+        if t.pending_id == t.id {
+            return (CTS_PENDING_ID_MUST_BE_DIFFERENT, ts_event);
+        }
+        if t.timeout != 0 {
+            return (CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER, ts_event);
+        }
+
+        let p_seq = self
+            .pm_tx_id
+            .get(disk, t.pending_id as u64, (t.pending_id >> 64) as u64);
+        if p_seq < 0 {
+            return (CTS_PENDING_TRANSFER_NOT_FOUND, ts_event);
+        }
+        let p = self.load_transfer_by_seq(disk, p_seq as usize);
+        if (p.flags & TF_PENDING) == 0 {
+            return (CTS_PENDING_TRANSFER_NOT_PENDING, ts_event);
+        }
+        if t.debit_account_id != 0 && t.debit_account_id != p.debit_account_id {
+            return (CTS_PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID, ts_event);
+        }
+        if t.credit_account_id != 0 && t.credit_account_id != p.credit_account_id {
+            return (CTS_PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID, ts_event);
+        }
+        if t.ledger != 0 && t.ledger != p.ledger {
+            return (CTS_PENDING_TRANSFER_HAS_DIFFERENT_LEDGER, ts_event);
+        }
+        if t.code != 0 && t.code != p.code {
+            return (CTS_PENDING_TRANSFER_HAS_DIFFERENT_CODE, ts_event);
+        }
+
+        let amount_actual = if is_void {
+            if t.amount != 0 { t.amount } else { p.amount }
+        } else if t.amount != u128::MAX {
+            t.amount
+        } else {
+            p.amount
+        };
+        if amount_actual > p.amount {
+            return (CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT, ts_event);
+        }
+        if is_void && amount_actual < p.amount {
+            return (CTS_PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT, ts_event);
+        }
+
+        let pstat = self.pm_pending.get(disk, p_seq as u64, 0);
+        if pstat == TPS_POSTED as i64 {
+            return (CTS_PENDING_TRANSFER_ALREADY_POSTED, ts_event);
+        }
+        if pstat == TPS_VOIDED as i64 {
+            return (CTS_PENDING_TRANSFER_ALREADY_VOIDED, ts_event);
+        }
+        if pstat == TPS_EXPIRED as i64 {
+            return (CTS_PENDING_TRANSFER_EXPIRED, ts_event);
+        }
+        if pstat != TPS_PENDING as i64 {
+            return (CTS_PENDING_TRANSFER_NOT_PENDING, ts_event);
+        }
+        if p.timeout > 0 {
+            let exp_at = p.timestamp.saturating_add((p.timeout as u64) * NS_PER_SEC);
+            if ts_event >= exp_at {
+                return (CTS_PENDING_TRANSFER_EXPIRED, ts_event);
+            }
+        }
+
+        let dr_slot = self
+            .pm_acct_id
+            .get(disk, p.debit_account_id as u64, (p.debit_account_id >> 64) as u64) as usize;
+        let cr_slot = self
+            .pm_acct_id
+            .get(disk, p.credit_account_id as u64, (p.credit_account_id >> 64) as u64) as usize;
+        let dr_old = self.accts.load(disk, dr_slot);
+        let cr_old = self.accts.load(disk, cr_slot);
+        if (dr_old.flags & AF_CLOSED) != 0 && !is_void {
+            return (CTS_DEBIT_ACCOUNT_ALREADY_CLOSED, ts_event);
+        }
+        if (cr_old.flags & AF_CLOSED) != 0 && !is_void {
+            return (CTS_CREDIT_ACCOUNT_ALREADY_CLOSED, ts_event);
+        }
+
+        let (mut dr, mut cr) = if is_post {
+            let (st, d, c) = apply_post_pending_pair(dr_old, cr_old, p.amount, amount_actual);
+            if st != CTS_CREATED {
+                return (st, ts_event);
+            }
+            (d, c)
+        } else {
+            let (mut d, mut c) = apply_void_pending_pair(dr_old, cr_old, p.amount);
+            if (p.flags & TF_CLOSING_DEBIT) != 0 {
+                d.flags &= !AF_CLOSED;
+            }
+            if (p.flags & TF_CLOSING_CREDIT) != 0 {
+                c.flags &= !AF_CLOSED;
+            }
+            (d, c)
+        };
+
+        let stored = Transfer {
+            id: t.id,
+            debit_account_id: p.debit_account_id,
+            credit_account_id: p.credit_account_id,
+            amount: amount_actual,
+            pending_id: t.pending_id,
+            user_data_128: if t.user_data_128 != 0 { t.user_data_128 } else { p.user_data_128 },
+            user_data_64: if t.user_data_64 != 0 { t.user_data_64 } else { p.user_data_64 },
+            user_data_32: if t.user_data_32 != 0 { t.user_data_32 } else { p.user_data_32 },
+            timeout: 0,
+            ledger: p.ledger,
+            code: p.code,
+            flags: t.flags,
+            timestamp: ts_event,
+        };
+        let _seq = self.append_transfer_record(disk, &stored);
+        if self.chain_open {
+            self.undo_pends.push((p_seq as usize, pstat));
+            self.undo_acct_muts.push((dr_slot, dr_old));
+            self.undo_acct_muts.push((cr_slot, cr_old));
+        }
+        let new_pstat = if is_post { TPS_POSTED } else { TPS_VOIDED };
+        self.pm_pending.put(p_seq as u64, 0, new_pstat as i64);
+        self.pending_active_count = self.pending_active_count.saturating_sub(1);
+        self.accts.store(disk, dr_slot, &dr);
+        self.accts.store(disk, cr_slot, &cr);
+        let ev_type = if is_post { CET_TWO_PHASE_POSTED } else { CET_TWO_PHASE_VOIDED };
+        self.append_event_record(disk, ts_event, dr_slot, cr_slot, ev_type);
+        self.last_transfer_ts = ts_event;
+        self.last_event_ts = ts_event;
+        self.commit_timestamp = ts_event;
+        (CTS_CREATED, ts_event)
+    }
+
+    pub fn create_transfer_one(&mut self, disk: &mut DiskStorage, ts_event: u64, t: Transfer) -> (u32, u64) {
+        if (t.flags & !TF_VALID_MASK) != 0 {
+            return (CTS_RESERVED_FLAG, ts_event);
+        }
+        if t.id == 0 {
+            return (CTS_ID_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if t.id == u128::MAX {
+            return (CTS_ID_MUST_NOT_BE_INT_MAX, ts_event);
+        }
+        let existing = self.pm_tx_id.get(disk, t.id as u64, (t.id >> 64) as u64);
+        if existing >= 0 {
+            let ex = self.load_transfer_by_seq(disk, existing as usize);
+            if ex.flags != t.flags {
+                return (CTS_EXISTS_WITH_DIFFERENT_FLAGS, ts_event);
+            }
+            if ex.pending_id != t.pending_id {
+                return (CTS_EXISTS_WITH_DIFFERENT_PENDING_ID, ts_event);
+            }
+            if ex.timeout != t.timeout {
+                return (CTS_EXISTS_WITH_DIFFERENT_TIMEOUT, ts_event);
+            }
+            if ex.debit_account_id != t.debit_account_id {
+                return (CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID, ts_event);
+            }
+            if ex.credit_account_id != t.credit_account_id {
+                return (CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID, ts_event);
+            }
+            if ex.amount != t.amount {
+                return (CTS_EXISTS_WITH_DIFFERENT_AMOUNT, ts_event);
+            }
+            if ex.user_data_128 != t.user_data_128 {
+                return (CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128, ts_event);
+            }
+            if ex.user_data_64 != t.user_data_64 {
+                return (CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64, ts_event);
+            }
+            if ex.user_data_32 != t.user_data_32 {
+                return (CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32, ts_event);
+            }
+            if ex.ledger != t.ledger {
+                return (CTS_EXISTS_WITH_DIFFERENT_LEDGER, ts_event);
+            }
+            if ex.code != t.code {
+                return (CTS_EXISTS_WITH_DIFFERENT_CODE, ts_event);
+            }
+            return (CTS_EXISTS, ex.timestamp);
+        }
+
+        if (t.flags & (TF_POST_PENDING | TF_VOID_PENDING)) != 0 {
+            return self.post_or_void_pending(disk, ts_event, t);
+        }
+        if t.debit_account_id == 0 {
+            return (CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if t.debit_account_id == u128::MAX {
+            return (CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event);
+        }
+        if t.credit_account_id == 0 {
+            return (CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if t.credit_account_id == u128::MAX {
+            return (CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX, ts_event);
+        }
+        if t.credit_account_id == t.debit_account_id {
+            return (CTS_ACCOUNTS_MUST_BE_DIFFERENT, ts_event);
+        }
+        if t.pending_id != 0 {
+            return (CTS_PENDING_ID_MUST_BE_ZERO, ts_event);
+        }
+        let is_pending = (t.flags & TF_PENDING) != 0;
+        if !is_pending {
+            if t.timeout != 0 {
+                return (CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER, ts_event);
+            }
+            if (t.flags & (TF_CLOSING_DEBIT | TF_CLOSING_CREDIT)) != 0 {
+                return (CTS_CLOSING_TRANSFER_MUST_BE_PENDING, ts_event);
+            }
+        }
+        if t.ledger == 0 {
+            return (CTS_LEDGER_MUST_NOT_BE_ZERO, ts_event);
+        }
+        if t.code == 0 {
+            return (CTS_CODE_MUST_NOT_BE_ZERO, ts_event);
+        }
+
+        let dr_slot = self
+            .pm_acct_id
+            .get(disk, t.debit_account_id as u64, (t.debit_account_id >> 64) as u64);
+        if dr_slot < 0 {
+            return (CTS_DEBIT_ACCOUNT_NOT_FOUND, ts_event);
+        }
+        let cr_slot = self
+            .pm_acct_id
+            .get(disk, t.credit_account_id as u64, (t.credit_account_id >> 64) as u64);
+        if cr_slot < 0 {
+            return (CTS_CREDIT_ACCOUNT_NOT_FOUND, ts_event);
+        }
+        let dr_old = self.accts.load(disk, dr_slot as usize);
+        let cr_old = self.accts.load(disk, cr_slot as usize);
+
+        let imported = (t.flags & TF_IMPORTED) != 0;
+        let ts_actual = if imported {
+            if self.last_transfer_ts > 0 && t.timestamp <= self.last_transfer_ts {
+                return (CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS, ts_event);
+            }
+            if t.timestamp <= dr_old.timestamp {
+                return (CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_DEBIT_ACCOUNT, ts_event);
+            }
+            if t.timestamp <= cr_old.timestamp {
+                return (CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_CREDIT_ACCOUNT, ts_event);
+            }
+            if t.timeout != 0 {
+                return (CTS_IMPORTED_EVENT_TIMEOUT_MUST_BE_ZERO, ts_event);
+            }
+            t.timestamp
+        } else {
+            ts_event
+        };
+
+        if (dr_old.flags & AF_CLOSED) != 0 {
+            return (CTS_DEBIT_ACCOUNT_ALREADY_CLOSED, ts_event);
+        }
+        if (cr_old.flags & AF_CLOSED) != 0 {
+            return (CTS_CREDIT_ACCOUNT_ALREADY_CLOSED, ts_event);
+        }
+
+        let mut amount_actual = t.amount;
+        if (t.flags & TF_BALANCING_DEBIT) != 0 {
+            let dr_bal = dr_old.debits_posted.saturating_add(dr_old.debits_pending);
+            let avail = dr_old.credits_posted.saturating_sub(dr_bal);
+            if avail < amount_actual {
+                amount_actual = avail;
+            }
+        }
+        if (t.flags & TF_BALANCING_CREDIT) != 0 {
+            let cr_bal = cr_old.credits_posted.saturating_add(cr_old.credits_pending);
+            let avail = cr_old.debits_posted.saturating_sub(cr_bal);
+            if avail < amount_actual {
+                amount_actual = avail;
+            }
+        }
+
+        let mut expires_at = 0u64;
+        if t.timeout > 0 {
+            match ts_actual.checked_add((t.timeout as u64) * NS_PER_SEC) {
+                Some(exp) if exp <= types::TIMESTAMP_MAX => expires_at = exp,
+                _ => return (CTS_OVERFLOWS_TIMEOUT, ts_event),
+            }
+        }
+
+        let (mut dr, mut cr) = if is_pending {
+            if dr_old.ledger != cr_old.ledger {
+                return (CTS_ACCOUNTS_MUST_HAVE_THE_SAME_LEDGER, ts_event);
+            }
+            if t.ledger != dr_old.ledger {
+                return (CTS_TRANSFER_MUST_HAVE_THE_SAME_LEDGER_AS_ACCOUNTS, ts_event);
+            }
+            let Some(dr_dp) = dr_old.debits_pending.checked_add(amount_actual) else {
+                return (CTS_OVERFLOWS_DEBITS_PENDING, ts_event);
+            };
+            let Some(cr_cp) = cr_old.credits_pending.checked_add(amount_actual) else {
+                return (CTS_OVERFLOWS_CREDITS_PENDING, ts_event);
+            };
+            let Some(dr_tot) = dr_dp.checked_add(dr_old.debits_posted) else {
+                return (CTS_OVERFLOWS_DEBITS, ts_event);
+            };
+            let Some(cr_tot) = cr_cp.checked_add(cr_old.credits_posted) else {
+                return (CTS_OVERFLOWS_CREDITS, ts_event);
+            };
+            if (dr_old.flags & AF_DEBITS_MUST_NOT_EXCEED_CREDITS) != 0 && dr_tot > dr_old.credits_posted {
+                return (CTS_EXCEEDS_CREDITS, ts_event);
+            }
+            if (cr_old.flags & AF_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0 && cr_tot > cr_old.debits_posted {
+                return (CTS_EXCEEDS_DEBITS, ts_event);
+            }
+            let mut d = dr_old;
+            let mut c = cr_old;
+            d.debits_pending = dr_dp;
+            c.credits_pending = cr_cp;
+            (d, c)
+        } else {
+            let (st, d, c) = apply_posted_transfer_pair(dr_old, cr_old, t.ledger, amount_actual);
+            if st != CTS_CREATED {
+                return (st, ts_event);
+            }
+            (d, c)
+        };
+
+        let stored = Transfer {
+            amount: amount_actual,
+            timestamp: ts_actual,
+            ..t
+        };
+        let seq = self.append_transfer_record(disk, &stored);
+        if self.chain_open {
+            self.undo_acct_muts.push((dr_slot as usize, dr_old));
+            self.undo_acct_muts.push((cr_slot as usize, cr_old));
+        }
+        if is_pending {
+            if self.chain_open {
+                self.undo_pends.push((seq, LSM_NOT_FOUND));
+            }
+            self.pm_pending.put(seq as u64, 0, TPS_PENDING as i64);
+            self.pending_active_count += 1;
+            if expires_at > 0 {
+                self.exp_heap.push(Reverse((expires_at, seq, ts_actual)));
+            }
+        }
+        if (t.flags & TF_CLOSING_DEBIT) != 0 {
+            dr.flags |= AF_CLOSED;
+        }
+        if (t.flags & TF_CLOSING_CREDIT) != 0 {
+            cr.flags |= AF_CLOSED;
+        }
+        self.accts.store(disk, dr_slot as usize, &dr);
+        self.accts.store(disk, cr_slot as usize, &cr);
+        let ev_type = if is_pending { CET_TWO_PHASE_PENDING } else { CET_SINGLE_PHASE };
+        self.append_event_record(disk, ts_actual, dr_slot as usize, cr_slot as usize, ev_type);
+        self.last_transfer_ts = ts_actual;
+        self.last_event_ts = ts_actual;
+        self.commit_timestamp = ts_actual;
+        (CTS_CREATED, ts_actual)
+    }
+
+    /// Deterministic pending transfer timeout expiration pulse (`O(k log N)`).
+    pub fn execute_pulse(&mut self, disk: &mut DiskStorage, timestamp: u64) -> usize {
+        let mut expired = 0usize;
+        while let Some(&Reverse((exp_at, seq, _orig_ts))) = self.exp_heap.peek() {
+            if exp_at > timestamp || expired >= MAX_BATCH_EVENTS {
+                break;
+            }
+            self.exp_heap.pop();
+            let pstat = self.pm_pending.get(disk, seq as u64, 0);
+            if pstat != TPS_PENDING as i64 {
+                continue;
+            }
+            let p = self.load_transfer_by_seq(disk, seq);
+            let dr_slot = self
+                .pm_acct_id
+                .get(disk, p.debit_account_id as u64, (p.debit_account_id >> 64) as u64) as usize;
+            let cr_slot = self
+                .pm_acct_id
+                .get(disk, p.credit_account_id as u64, (p.credit_account_id >> 64) as u64) as usize;
+            let dr_old = self.accts.load(disk, dr_slot);
+            let cr_old = self.accts.load(disk, cr_slot);
+            let (mut dr, mut cr) = apply_void_pending_pair(dr_old, cr_old, p.amount);
+            if (p.flags & TF_CLOSING_DEBIT) != 0 {
+                dr.flags &= !AF_CLOSED;
+            }
+            if (p.flags & TF_CLOSING_CREDIT) != 0 {
+                cr.flags &= !AF_CLOSED;
+            }
+            self.accts.store(disk, dr_slot, &dr);
+            self.accts.store(disk, cr_slot, &cr);
+            self.pm_pending.put(seq as u64, 0, TPS_EXPIRED as i64);
+            self.pending_active_count = self.pending_active_count.saturating_sub(1);
+            self.append_event_record(disk, exp_at, dr_slot, cr_slot, CET_TWO_PHASE_EXPIRED);
+            expired += 1;
+        }
+        expired
+    }
+
+    /// Execute a committed operation (CreateAccounts / CreateTransfers / Pulse) into `out_slab`.
+    pub fn commit(
+        &mut self,
+        disk: &mut DiskStorage,
+        op: u8,
+        timestamp: u64,
+        body: &[u8],
+        out_slab: &mut [u8],
+        out_start: usize,
+    ) -> usize {
+        if op == types::OP_PULSE || op == types::OP_PULSE_VSR {
+            let _ = self.execute_pulse(disk, timestamp);
+            return 0;
+        }
+        let is_acct = op == types::OP_CREATE_ACCOUNTS;
+        let is_tx = op == types::OP_CREATE_TRANSFERS;
+        if !is_acct && !is_tx {
+            return 0;
+        }
+        let elem_sz = if is_acct { SIZE_ACCOUNT } else { SIZE_TRANSFER };
+        let res_sz = types::op_result_size(op);
+        let dec = multi_batch_decode(body, elem_sz);
+        if !dec.valid {
+            return 0;
+        }
+        let mut payload_off = out_start;
+        let mut counts: Vec<usize> = Vec::with_capacity(dec.batch_count);
+        for bi in 0..dec.batch_count {
+            let boff = dec.batch_offsets[bi];
+            let blen = dec.batch_lens[bi];
+            let n = blen / elem_sz;
+            let mut chain_start: Option<usize> = None;
+            let mut statuses: Vec<(u32, u64)> = Vec::with_capacity(n);
+            for i in 0..n {
+                let ts_i = timestamp.saturating_sub((n - 1 - i) as u64);
+                let linked = if is_acct {
+                    let a = decode_account(body, boff + i * elem_sz);
+                    (a.flags & AF_LINKED) != 0
+                } else {
+                    let t = decode_transfer(body, boff + i * elem_sz);
+                    (t.flags & TF_LINKED) != 0
+                };
+                if linked && chain_start.is_none() {
+                    chain_start = Some(i);
+                    self.scope_open(disk);
+                }
+                let (st, ts_out) = if linked && i + 1 == n {
+                    (
+                        if is_acct { CAS_LINKED_EVENT_CHAIN_OPEN } else { CTS_LINKED_EVENT_CHAIN_OPEN },
+                        ts_i,
+                    )
+                } else if is_acct {
+                    let a = decode_account(body, boff + i * elem_sz);
+                    self.create_account_one(disk, ts_i, a)
+                } else {
+                    let t = decode_transfer(body, boff + i * elem_sz);
+                    self.create_transfer_one(disk, ts_i, t)
+                };
+                let ok_code = if is_acct { CAS_CREATED } else { CTS_CREATED };
+                statuses.push((st, ts_out));
+                if let Some(cs) = chain_start {
+                    if st != ok_code {
+                        self.scope_discard(disk);
+                        let fail_code = if is_acct { CAS_LINKED_EVENT_FAILED } else { CTS_LINKED_EVENT_FAILED };
+                        for prev in cs..i {
+                            statuses[prev].0 = fail_code;
+                        }
+                        chain_start = None;
+                    } else if !linked {
+                        self.scope_commit();
+                        chain_start = None;
+                    }
+                }
+            }
+            for &(st, ts_out) in &statuses {
+                write_u64_le(out_slab, payload_off, ts_out);
+                write_u32_le(out_slab, payload_off + 8, st);
+                write_u32_le(out_slab, payload_off + 12, 0);
+                payload_off += res_sz;
+            }
+            counts.push(statuses.len());
+        }
+        let payload_len = payload_off - out_start;
+        multi_batch_finish(out_slab, out_start, payload_len, res_sz, &counts)
+    }
+}

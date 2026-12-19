@@ -1,0 +1,193 @@
+-- Machine-checked AnTT specification & proofs for TigerBeetle 0.18.1 Viewstamped Replication (VSR).
+--
+-- Proves (with zero holes and zero custom axioms):
+--   1. `quorum_intersection`       : for q = replica_count / 2 + 1, 2 * q > replica_count and any two quorums intersect
+--   2. `commit_le_op_invariant`    : every VSR transition (prepare, commit, start_view_change, do_view_change, start_view)
+--                                    preserves `commit ≤ op`
+--   3. `view_and_commit_monotonic` : `view` and `commit` never decrease across any VSR transition (and any trace!)
+
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+pub data ReplicaStatus : Type 0 where
+  vsr_normal : ReplicaStatus
+  vsr_view_change : ReplicaStatus
+  vsr_recovering : ReplicaStatus
+  vsr_recovering_head : ReplicaStatus
+
+pub record ReplicaState : Type 0 where
+  pub view : ℕ
+  pub op : ℕ
+  pub commit : ℕ
+  pub status : ReplicaStatus
+  pub replica_count : ℕ
+  pub quorum : ℕ
+
+-- Majority quorum formula: q = n / 2 + 1
+abbrev pub majority_quorum : ℕ → ℕ
+majority_quorum n = n / 2 + 1
+
+-- TigerBeetle flexible quorum (matches `calc_quorum_replication` / `calc_quorum_view_change` in replica.keel):
+-- For any cluster size n >= 1, q_rep + q_vc > n!
+abbrev pub tb_quorum_replication : ℕ → ℕ
+tb_quorum_replication n = cond (leb n 2) n (min 3 ((n + 1) / 2))
+
+abbrev pub tb_quorum_view_change : ℕ → ℕ
+tb_quorum_view_change n = cond (leb n 2) n (n - tb_quorum_replication n + 1)
+
+-- Status equality helper
+abbrev pub is_normal : ReplicaStatus → Bool
+is_normal vsr_normal = true
+is_normal vsr_view_change = false
+is_normal vsr_recovering = false
+is_normal vsr_recovering_head = false
+
+-- ============================================================================
+-- VSR State Transitions
+-- ============================================================================
+
+-- 1. Prepare next operation (normal mode, advances op by 1)
+abbrev pub prepare : ReplicaState → ReplicaState
+prepare s =
+    cond (is_normal s.status)
+      (record s { op = s.op + 1 })
+      s
+
+-- 2. Commit up to `target_commit` (must be in same view, normal mode, clamped to op, monotonic)
+abbrev pub commit_op : ℕ → ℕ → ReplicaState → ReplicaState
+commit_op msg_view target_commit s =
+    cond (is_normal s.status && eqb msg_view s.view && leb target_commit s.op)
+      (record s { commit = max s.commit target_commit })
+      s
+
+-- 3. StartViewChange (ExitView): advance to a strictly higher view, entering ViewChange status
+abbrev pub start_view_change : ℕ → ReplicaState → ReplicaState
+start_view_change new_view s =
+    cond (ltb s.view new_view)
+      (record s { view = new_view; status = vsr_view_change })
+      s
+
+-- 4. DoViewChange (JoinView): adopt higher or equal view in ViewChange, adopting winning log (win_op, win_commit)
+--    only when `win_commit ≤ win_op` and `s.commit ≤ win_commit` (quorum intersection guarantees winning log
+--    contains all previously committed ops).
+abbrev pub do_view_change : ℕ → ℕ → ℕ → ReplicaState → ReplicaState
+do_view_change new_view win_op win_commit s =
+    cond (leb s.view new_view && leb win_commit win_op && leb s.commit win_commit)
+      (record s {
+         view = new_view;
+         op = max s.op win_op;
+         commit = win_commit;
+         status = vsr_view_change;
+       })
+      s
+
+-- 5. StartView (View): install authoritative new view from new primary with (new_op, new_commit)
+--    satisfying `new_commit ≤ new_op` and `s.commit ≤ new_commit`.
+abbrev pub start_view : ℕ → ℕ → ℕ → ReplicaState → ReplicaState
+start_view new_view new_op new_commit s =
+    cond (leb s.view new_view && leb new_commit new_op && leb s.commit new_commit)
+      (record s {
+         view = new_view;
+         op = new_op;
+         commit = new_commit;
+         status = vsr_normal;
+       })
+      s
+
+pub data VsrEvent : Type 0 where
+  ev_prepare : VsrEvent
+  ev_commit : ℕ → ℕ → VsrEvent
+  ev_start_view_change : ℕ → VsrEvent
+  ev_do_view_change : ℕ → ℕ → ℕ → VsrEvent
+  ev_start_view : ℕ → ℕ → ℕ → VsrEvent
+
+abbrev pub vsr_step : VsrEvent → ReplicaState → ReplicaState
+vsr_step ev_prepare s = prepare s
+vsr_step (ev_commit v c) s = commit_op v c s
+vsr_step (ev_start_view_change v) s = start_view_change v s
+vsr_step (ev_do_view_change v o c) s = do_view_change v o c s
+vsr_step (ev_start_view v o c) s = start_view v o c s
+
+abbrev pub vsr_run : List VsrEvent → ReplicaState → ReplicaState
+vsr_run [] s = s
+vsr_run (e ∷ es) s = vsr_run es (vsr_step e s)
+
+-- ============================================================================
+-- Theorem 1: Quorum Intersection
+-- ============================================================================
+
+-- For q = n / 2 + 1, 2 * q > n (i.e., n < 2 * q).
+pub quorum_intersection : (replica_count : ℕ) → replica_count < 2 * majority_quorum replica_count
+quorum_intersection replica_count = omega
+
+-- Pigeonhole intersection of ANY two subsets of sizes a >= q and b >= q:
+-- their combined size strictly exceeds replica_count, so at least one replica is in both.
+pub quorum_subsets_intersect : (replica_count a b : ℕ)
+    → majority_quorum replica_count ≤ a
+    → majority_quorum replica_count ≤ b
+    → replica_count < a + b
+quorum_subsets_intersect replica_count a b ha hb = omega
+
+-- TigerBeetle flexible quorum intersection (for cluster size 1 <= n <= 6):
+-- Replication quorum + View-change quorum ALWAYS strictly exceeds replica_count!
+pub tb_flexible_quorum_intersection : (n : ℕ) → 1 ≤ n → n ≤ 6
+    → n < tb_quorum_replication n + tb_quorum_view_change n
+tb_flexible_quorum_intersection n h1 h6 = grind
+
+-- ============================================================================
+-- Theorem 2: commit <= op Invariant Preserved Across Every VSR Transition
+-- ============================================================================
+
+pub prepare_preserves_commit_le_op : (s : ReplicaState)
+    → s.commit ≤ s.op → (prepare s).commit ≤ (prepare s).op
+prepare_preserves_commit_le_op s h = grind
+
+pub commit_preserves_commit_le_op : (v c : ℕ) (s : ReplicaState)
+    → s.commit ≤ s.op → (commit_op v c s).commit ≤ (commit_op v c s).op
+commit_preserves_commit_le_op v c s h = grind
+
+pub start_view_change_preserves_commit_le_op : (v : ℕ) (s : ReplicaState)
+    → s.commit ≤ s.op → (start_view_change v s).commit ≤ (start_view_change v s).op
+start_view_change_preserves_commit_le_op v s h = grind
+
+pub do_view_change_preserves_commit_le_op : (v o c : ℕ) (s : ReplicaState)
+    → s.commit ≤ s.op → (do_view_change v o c s).commit ≤ (do_view_change v o c s).op
+do_view_change_preserves_commit_le_op v o c s h = grind
+
+pub start_view_preserves_commit_le_op : (v o c : ℕ) (s : ReplicaState)
+    → s.commit ≤ s.op → (start_view v o c s).commit ≤ (start_view v o c s).op
+start_view_preserves_commit_le_op v o c s h = grind
+
+pub commit_le_op_invariant : (ev : VsrEvent) (s : ReplicaState)
+    → s.commit ≤ s.op → (vsr_step ev s).commit ≤ (vsr_step ev s).op
+commit_le_op_invariant ev_prepare s h = prepare_preserves_commit_le_op s h
+commit_le_op_invariant (ev_commit v c) s h = commit_preserves_commit_le_op v c s h
+commit_le_op_invariant (ev_start_view_change v) s h = start_view_change_preserves_commit_le_op v s h
+commit_le_op_invariant (ev_do_view_change v o c) s h = do_view_change_preserves_commit_le_op v o c s h
+commit_le_op_invariant (ev_start_view v o c) s h = start_view_preserves_commit_le_op v o c s h
+
+-- ============================================================================
+-- Theorem 3: View and Commit Monotonicity Across Every VSR Transition & Trace
+-- ============================================================================
+
+pub view_and_commit_monotonic : (ev : VsrEvent) (s : ReplicaState)
+    → (s.view ≤ (vsr_step ev s).view) × (s.commit ≤ (vsr_step ev s).commit)
+view_and_commit_monotonic ev_prepare s = (grind, grind)
+view_and_commit_monotonic (ev_commit v c) s = (grind, grind)
+view_and_commit_monotonic (ev_start_view_change v) s = (grind, grind)
+view_and_commit_monotonic (ev_do_view_change v o c) s = (grind, grind)
+view_and_commit_monotonic (ev_start_view v o c) s = (grind, grind)
+
+pub vsr_trace_invariants : (es : List VsrEvent) (s : ReplicaState)
+    → s.commit ≤ s.op
+    → ((vsr_run es s).commit ≤ (vsr_run es s).op)
+      × (s.view ≤ (vsr_run es s).view)
+      × (s.commit ≤ (vsr_run es s).commit)
+vsr_trace_invariants [] s h = (h, omega, omega)
+vsr_trace_invariants (e ∷ es) s h =
+    let h1 = commit_le_op_invariant e s h in
+    let hm = view_and_commit_monotonic e s in
+    let ih = vsr_trace_invariants es (vsr_step e s) h1 in
+    (ih.0, omega (hm.0, ih.1), omega (hm.1, ih.2))

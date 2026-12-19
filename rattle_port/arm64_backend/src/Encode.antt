@@ -1,0 +1,268 @@
+-- Authentic ARMv8-A (AArch64) fixed-width 32-bit binary encoder, exact decoder,
+-- little-endian 4-byte serialization, and machine-code byte-stream execution.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from arm64_backend.Isa use
+    ADD_IMM, ADD_REG, AND_REG, B, BL, BRK, B_COND, CBNZ, CBZ, CMP_IMM, CMP_REG, CSET, Cond,
+    EOR_REG, EQ, GE, HS, Inst, LDR64, LDR8, LO, LSL_REG, LSR_REG, LT, MOV, MOVK, MOVZ, MUL, NE,
+    ORR_REG, RET, STR64, STR8, SUB_IMM, SUB_REG, SVC, State, UDIV, exec_inst
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Condition code encoding (ARMv8-A 4-bit cond field)
+
+abbrev pub cond_code : Cond → ℕ
+cond_code EQ = 0
+cond_code NE = 1
+cond_code HS = 2
+cond_code LO = 3
+cond_code GE = 10
+cond_code LT = 11
+
+abbrev pub decode_cond : ℕ → Option Cond
+decode_cond n =
+    cond (eqb n 0) (some EQ)
+      (cond (eqb n 1) (some NE)
+        (cond (eqb n 2) (some HS)
+          (cond (eqb n 3) (some LO)
+            (cond (eqb n 10) (some GE)
+              (cond (eqb n 11) (some LT) none)))))
+
+-- Inverted condition code used by CSET (= CSINC Xd, XZR, XZR, invert(cond))
+abbrev pub inv_cond_code : Cond → ℕ
+inv_cond_code EQ = 1
+inv_cond_code NE = 0
+inv_cond_code HS = 3
+inv_cond_code LO = 2
+inv_cond_code GE = 11
+inv_cond_code LT = 10
+
+abbrev pub decode_inv_cond : ℕ → Option Cond
+decode_inv_cond n =
+    cond (eqb n 1) (some EQ)
+      (cond (eqb n 0) (some NE)
+        (cond (eqb n 3) (some HS)
+          (cond (eqb n 2) (some LO)
+            (cond (eqb n 11) (some GE)
+              (cond (eqb n 10) (some LT) none)))))
+
+-- ---- Well-formedness of instruction operands (exact ARMv8-A field widths)
+-- Note: in ARMv8-A, `ORR Xd, XZR, Xm` (rn = 31) is canonically `MOV Xd, Xm`,
+-- so `ORR_REG` requires `rn < 31` for canonical round-trip decoding.
+
+abbrev pub WellFormed : Inst → Type 0
+WellFormed (MOVZ rd imm16 hw) = (rd < 32) × (imm16 < 2 ^ 16) × (hw < 4)
+WellFormed (MOVK rd imm16 hw) = (rd < 32) × (imm16 < 2 ^ 16) × (hw < 4)
+WellFormed (MOV rd rm) = (rd < 32) × (rm < 32)
+WellFormed (ADD_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (SUB_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (ADD_IMM rd rn imm12) = (rd < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (SUB_IMM rd rn imm12) = (rd < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (MUL rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (UDIV rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (AND_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (ORR_REG rd rn rm) = (rd < 32) × (rn < 31) × (rm < 32)
+WellFormed (EOR_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (LSL_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (LSR_REG rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+WellFormed (CMP_REG rn rm) = (rn < 32) × (rm < 32)
+WellFormed (CMP_IMM rn imm12) = (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (CSET rd _) = rd < 32
+WellFormed (LDR64 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (STR64 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (LDR8 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (STR8 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+WellFormed (B imm26) = imm26 < 2 ^ 26
+WellFormed (B_COND _ imm19) = imm19 < 2 ^ 19
+WellFormed (CBZ rt imm19) = (rt < 32) × (imm19 < 2 ^ 19)
+WellFormed (CBNZ rt imm19) = (rt < 32) × (imm19 < 2 ^ 19)
+WellFormed (BL imm26) = imm26 < 2 ^ 26
+WellFormed RET = 0 ≤ 0
+WellFormed (SVC imm16) = imm16 < 2 ^ 16
+WellFormed (BRK imm16) = imm16 < 2 ^ 16
+
+-- ---- Authentic 32-bit ARMv8-A Binary Encoder
+-- Every operand field is masked to its architectural bit width, guaranteeing `encode i < 2 ^ 32`.
+
+abbrev pub encode : Inst → ℕ
+encode (MOVZ rd imm16 hw) =
+    0xD2800000 + (hw % 4) * 2 ^ 21 + (imm16 % 2 ^ 16) * 2 ^ 5 + (rd % 32)
+encode (MOVK rd imm16 hw) =
+    0xF2800000 + (hw % 4) * 2 ^ 21 + (imm16 % 2 ^ 16) * 2 ^ 5 + (rd % 32)
+encode (MOV rd rm) =
+    0xAA0003E0 + (rm % 32) * 2 ^ 16 + (rd % 32)
+encode (ADD_REG rd rn rm) =
+    0x8B000000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (SUB_REG rd rn rm) =
+    0xCB000000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (ADD_IMM rd rn imm12) =
+    0x91000000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (SUB_IMM rd rn imm12) =
+    0xD1000000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (MUL rd rn rm) =
+    0x9B007C00 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (UDIV rd rn rm) =
+    0x9AC00800 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (AND_REG rd rn rm) =
+    0x8A000000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (ORR_REG rd rn rm) =
+    0xAA000000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (EOR_REG rd rn rm) =
+    0xCA000000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (LSL_REG rd rn rm) =
+    0x9AC02000 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (LSR_REG rd rn rm) =
+    0x9AC02400 + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5 + (rd % 32)
+encode (CMP_REG rn rm) =
+    0xEB00001F + (rm % 32) * 2 ^ 16 + (rn % 32) * 2 ^ 5
+encode (CMP_IMM rn imm12) =
+    0xF100001F + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5
+encode (CSET rd cc) =
+    0x9A9F07E0 + inv_cond_code cc * 2 ^ 12 + (rd % 32)
+encode (LDR64 rt rn imm12) =
+    0xF9400000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rt % 32)
+encode (STR64 rt rn imm12) =
+    0xF9000000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rt % 32)
+encode (LDR8 rt rn imm12) =
+    0x39400000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rt % 32)
+encode (STR8 rt rn imm12) =
+    0x39000000 + (imm12 % 2 ^ 12) * 2 ^ 10 + (rn % 32) * 2 ^ 5 + (rt % 32)
+encode (B imm26) =
+    0x14000000 + (imm26 % 2 ^ 26)
+encode (B_COND cc imm19) =
+    0x54000000 + (imm19 % 2 ^ 19) * 2 ^ 5 + cond_code cc
+encode (CBZ rt imm19) =
+    0xB4000000 + (imm19 % 2 ^ 19) * 2 ^ 5 + (rt % 32)
+encode (CBNZ rt imm19) =
+    0xB5000000 + (imm19 % 2 ^ 19) * 2 ^ 5 + (rt % 32)
+encode (BL imm26) =
+    0x94000000 + (imm26 % 2 ^ 26)
+encode RET =
+    0xD65F03C0
+encode (SVC imm16) =
+    0xD4000001 + (imm16 % 2 ^ 16) * 2 ^ 5
+encode (BRK imm16) =
+    0xD4200000 + (imm16 % 2 ^ 16) * 2 ^ 5
+
+-- ---- Exact 32-bit ARMv8-A Binary Decoder
+
+abbrev pub decode : ℕ → Option Inst
+decode w =
+    let rd = w % 32 in
+    let rn = (w / 2 ^ 5) % 32 in
+    let sh6 = (w / 2 ^ 10) % 64 in
+    let imm12 = (w / 2 ^ 10) % 2 ^ 12 in
+    let rm = (w / 2 ^ 16) % 32 in
+    let imm16 = (w / 2 ^ 5) % 2 ^ 16 in
+    let hw = (w / 2 ^ 21) % 4 in
+    let imm19 = (w / 2 ^ 5) % 2 ^ 19 in
+    let imm26 = w % 2 ^ 26 in
+    let top6 = w / 2 ^ 26 in
+    let top8 = w / 2 ^ 24 in
+    let top9 = w / 2 ^ 23 in
+    let top10 = w / 2 ^ 22 in
+    let top11 = w / 2 ^ 21 in
+    -- Exact 32-bit RET
+    cond (eqb w 0xD65F03C0) (some RET)
+    -- 6-bit opcodes: B, BL
+    (cond (eqb top6 0x05) (some (B imm26))
+    (cond (eqb top6 0x25) (some (BL imm26))
+    -- 8-bit opcodes: B_COND, CBZ, CBNZ
+    (cond (eqb top8 0x54 && eqb ((w / 16) % 2) 0)
+      (elim (decode_cond (w % 16)) [ some cc ↦ some (B_COND cc imm19) | none ↦ none ])
+    (cond (eqb top8 0xB4) (some (CBZ rd imm19))
+    (cond (eqb top8 0xB5) (some (CBNZ rd imm19))
+    -- 9-bit opcodes: MOVZ, MOVK
+    (cond (eqb top9 0x1A5) (some (MOVZ rd imm16 hw))
+    (cond (eqb top9 0x1E5) (some (MOVK rd imm16 hw))
+    -- 10-bit opcodes: ADD_IMM, SUB_IMM, CMP_IMM, LDR64, STR64, LDR8, STR8
+    (cond (eqb top10 0x244) (some (ADD_IMM rd rn imm12))
+    (cond (eqb top10 0x344) (some (SUB_IMM rd rn imm12))
+    (cond (eqb top10 0x3C4 && eqb rd 31) (some (CMP_IMM rn imm12))
+    (cond (eqb top10 0x3E5) (some (LDR64 rd rn imm12))
+    (cond (eqb top10 0x3E4) (some (STR64 rd rn imm12))
+    (cond (eqb top10 0x0E5) (some (LDR8 rd rn imm12))
+    (cond (eqb top10 0x0E4) (some (STR8 rd rn imm12))
+    -- 11-bit opcodes: register ALU, shifts, MUL, UDIV, CMP_REG, CSET, SVC, BRK
+    (cond (eqb top11 0x458 && eqb sh6 0) (some (ADD_REG rd rn rm))
+    (cond (eqb top11 0x658 && eqb sh6 0) (some (SUB_REG rd rn rm))
+    (cond (eqb top11 0x4D8 && eqb sh6 0x1F) (some (MUL rd rn rm))
+    (cond (eqb top11 0x4D6 && eqb sh6 0x02) (some (UDIV rd rn rm))
+    (cond (eqb top11 0x4D6 && eqb sh6 0x08) (some (LSL_REG rd rn rm))
+    (cond (eqb top11 0x4D6 && eqb sh6 0x09) (some (LSR_REG rd rn rm))
+    (cond (eqb top11 0x450 && eqb sh6 0) (some (AND_REG rd rn rm))
+    (cond (eqb top11 0x550 && eqb sh6 0)
+      (cond (eqb rn 31) (some (MOV rd rm)) (some (ORR_REG rd rn rm)))
+    (cond (eqb top11 0x650 && eqb sh6 0) (some (EOR_REG rd rn rm))
+    (cond (eqb top11 0x758 && eqb sh6 0 && eqb rd 31) (some (CMP_REG rn rm))
+    (cond (eqb top11 0x4D4 && eqb rm 31 && eqb ((w / 2 ^ 5) % 128) 0x3F)
+      (elim (decode_inv_cond ((w / 2 ^ 12) % 16)) [ some cc ↦ some (CSET rd cc) | none ↦ none ])
+    (cond (eqb top11 0x6A0 && eqb rd 1) (some (SVC imm16))
+    (cond (eqb top11 0x6A1 && eqb rd 0) (some (BRK imm16))
+      none)))))))))))))))))))))))))))
+
+-- ---- Little-endian 32-bit serialization
+
+abbrev pub to_le32 : ℕ → List ℕ
+to_le32 w = [ w % 256, (w / 256) % 256, (w / 65536) % 256, (w / 16777216) % 256 ]
+
+abbrev pub from_le32 : ℕ → ℕ → ℕ → ℕ → ℕ
+from_le32 b0 b1 b2 b3 =
+    (b0 % 256) + 256 * (b1 % 256) + 65536 * (b2 % 256) + 16777216 * (b3 % 256)
+
+abbrev pub from_le32_list : List ℕ → Option ℕ
+from_le32_list (b0 ∷ b1 ∷ b2 ∷ b3 ∷ []) = some (from_le32 b0 b1 b2 b3)
+from_le32_list _ = none
+
+abbrev pub encode_list : List Inst → List ℕ
+encode_list [] = []
+encode_list (i ∷ is) = to_le32 (encode i) ++ encode_list is
+
+-- ---- Machine-code byte-stream fetch / decode / execute
+
+abbrev pub fetch_word_bytes : (base : ℕ) → List ℕ → (pc : ℕ) → Option ℕ
+fetch_word_bytes base bytes pc =
+    cond (leb base pc && eqb ((pc - base) % 4) 0)
+      (let off = pc - base in
+       elim (get_elem? bytes off) [
+         | some b0 ↦
+             elim (get_elem? bytes (off + 1)) [
+               | some b1 ↦
+                   elim (get_elem? bytes (off + 2)) [
+                     | some b2 ↦
+                         elim (get_elem? bytes (off + 3)) [
+                           | some b3 ↦ some (from_le32 b0 b1 b2 b3)
+                           | none ↦ none
+                         ]
+                     | none ↦ none
+                   ]
+               | none ↦ none
+             ]
+         | none ↦ none
+       ])
+      none
+
+abbrev pub step_bytes : (base : ℕ) → List ℕ → State → State
+step_bytes base bytes s =
+    cond s.halted s
+      (elim (fetch_word_bytes base bytes s.pc) [
+        | some w ↦
+            elim (decode w) [
+              | some inst ↦ exec_inst inst s
+              | none ↦ s
+            ]
+        | none ↦ s
+      ])
+
+abbrev pub run_bytes : (fuel base : ℕ) → List ℕ → State → State
+run_bytes zero base bytes s = s
+run_bytes (suc k) base bytes s = run_bytes k base bytes (step_bytes base bytes s)
+
+-- ---- All instructions in a list are well-formed
+
+abbrev pub AllWF : List Inst → Type 0
+AllWF [] = 0 ≤ 0
+AllWF (i ∷ is) = WellFormed i × AllWF is

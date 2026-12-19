@@ -1,0 +1,804 @@
+#![dialect(Rust)]
+//! Exact TigerBeetle 0.18.1 wire types, constants, flags, status codes,
+//! binary wire codecs, typed state enums, and MultiBatchDecoder / MultiBatchEncoder
+//! ported from `apps/keel_tb/types.keel` (matching `tigerbeetle.zig` & `multi_batch.zig`).
+
+// ============================================================================
+// Typed Replica & Recovery State Enums
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ReplicaStatus {
+    Normal = 0,
+    ViewChange = 1,
+    Recovering = 2,
+    RecoveringHead = 3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum SyncFence {
+    Clean = 0,
+    BitrotSync = 1,
+    NonVotingHead = 2,
+    ViewRepair = 3,
+    VotingSync = 4,
+    VotingPostSyncHead = 5,
+    VotingSyncRecovered = 6,
+    VotingPostSyncRecovered = 7,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum WalTruncMode {
+    None = 0,
+    RecoveringHead = 1,
+    ViewChange = 2,
+}
+
+#[total]
+pub fn sync_fence_from_u8(v: u8) -> SyncFence {
+    match v {
+        1 => SyncFence::BitrotSync,
+        2 => SyncFence::NonVotingHead,
+        3 => SyncFence::ViewRepair,
+        4 => SyncFence::VotingSync,
+        5 => SyncFence::VotingPostSyncHead,
+        6 => SyncFence::VotingSyncRecovered,
+        7 => SyncFence::VotingPostSyncRecovered,
+        _ => SyncFence::Clean,
+    }
+}
+
+#[total]
+pub fn sync_fence_to_u8(f: SyncFence) -> u8 {
+    f as u8
+}
+
+#[total]
+pub fn sync_fence_needs_sync(f: SyncFence) -> bool {
+    matches!(
+        f,
+        SyncFence::BitrotSync | SyncFence::VotingSync | SyncFence::VotingSyncRecovered
+    )
+}
+
+#[total]
+pub fn sync_fence_is_post_sync_head(f: SyncFence) -> bool {
+    matches!(
+        f,
+        SyncFence::VotingPostSyncHead | SyncFence::VotingPostSyncRecovered
+    )
+}
+
+#[total]
+pub fn sync_fence_is_voting_sync(f: SyncFence) -> bool {
+    matches!(
+        f,
+        SyncFence::VotingSync | SyncFence::VotingSyncRecovered
+    )
+}
+
+// ============================================================================
+// Core Protocol & Cluster Constants
+// ============================================================================
+
+pub const HEADER_SIZE: usize = 256;
+pub const MESSAGE_SIZE_MAX: usize = 1_048_576;
+pub const MESSAGE_BODY_SIZE_MAX: usize = 1_048_320;
+pub const SECTOR_SIZE: usize = 4096;
+pub const CLIENTS_MAX: usize = 64;
+pub const REPLICAS_MAX: usize = 6;
+pub const JOURNAL_SLOT_COUNT: usize = 1024;
+pub const PIPELINE_PREPARE_QUEUE_MAX: usize = 8;
+pub const VSR_CHECKPOINT_OPS: u64 = 960;
+pub const VSR_VERSION: u16 = 0;
+
+/// Release 0.18.1 -> extern struct { patch: u8, minor: u8, major: u16 } = 0x00001201
+pub const RELEASE_CURRENT: u32 = (0 << 16) | (18 << 8) | 1;
+/// Minimum client release 0.16.4
+pub const RELEASE_CLIENT_MIN: u32 = (0 << 16) | (16 << 8) | 4;
+
+/// AEGIS-128L("") = 0x49F174618255402DE6E7E3C40D60CC83
+pub const EMPTY_CHECKSUM: u128 = 0x49F1_7461_8255_402D_E6E7_E3C4_0D60_CC83;
+
+// Element byte sizes (matching extern structs in tigerbeetle.zig)
+pub const SIZE_ACCOUNT: usize = 128;
+pub const SIZE_TRANSFER: usize = 128;
+pub const SIZE_ACCOUNT_BALANCE: usize = 128;
+pub const SIZE_ACCOUNT_FILTER: usize = 128;
+pub const SIZE_QUERY_FILTER: usize = 64;
+pub const SIZE_CHANGE_EVENTS_FILTER: usize = 64;
+pub const SIZE_CHANGE_EVENT: usize = 384;
+pub const SIZE_CREATE_ACCOUNT_RESULT: usize = 16;
+pub const SIZE_CREATE_TRANSFER_RESULT: usize = 16;
+pub const SIZE_CREATE_ERROR_RESULT: usize = 8;
+pub const SIZE_REGISTER_REQUEST: usize = 256;
+pub const SIZE_REGISTER_RESULT: usize = 64;
+
+/// Timestamp range (u63: 1 .. (1 << 63) - 1)
+pub const TIMESTAMP_MIN: u64 = 1;
+pub const TIMESTAMP_MAX: u64 = 9_223_372_036_854_775_807;
+
+// ============================================================================
+// VSR Commands (vsr.Command)
+// ============================================================================
+
+pub const CMD_RESERVED: u8 = 0;
+pub const CMD_PING: u8 = 1;
+pub const CMD_PONG: u8 = 2;
+pub const CMD_PING_CLIENT: u8 = 3;
+pub const CMD_PONG_CLIENT: u8 = 4;
+pub const CMD_REQUEST: u8 = 5;
+pub const CMD_PREPARE: u8 = 6;
+pub const CMD_PREPARE_OK: u8 = 7;
+pub const CMD_REPLY: u8 = 8;
+pub const CMD_COMMIT: u8 = 9;
+pub const CMD_EXIT_VIEW: u8 = 10;
+pub const CMD_JOIN_VIEW: u8 = 11;
+pub const CMD_GET_VIEW: u8 = 13;
+pub const CMD_GET_HEADERS: u8 = 14;
+pub const CMD_GET_PREPARE: u8 = 15;
+pub const CMD_GET_REPLY: u8 = 16;
+pub const CMD_HEADERS: u8 = 17;
+pub const CMD_EVICTION: u8 = 18;
+pub const CMD_GET_BLOCKS: u8 = 19;
+pub const CMD_BLOCK: u8 = 20;
+pub const CMD_VIEW: u8 = 24;
+
+// Eviction reasons
+pub const EVICT_NO_SESSION: u8 = 1;
+pub const EVICT_CLIENT_RELEASE_TOO_LOW: u8 = 2;
+pub const EVICT_CLIENT_RELEASE_TOO_HIGH: u8 = 3;
+pub const EVICT_INVALID_REQUEST_OPERATION: u8 = 4;
+pub const EVICT_INVALID_REQUEST_BODY: u8 = 5;
+pub const EVICT_INVALID_REQUEST_BODY_SIZE: u8 = 6;
+pub const EVICT_SESSION_TOO_LOW: u8 = 7;
+pub const EVICT_SESSION_RELEASE_MISMATCH: u8 = 8;
+
+// ============================================================================
+// VSR & State Machine Operations
+// ============================================================================
+
+pub const OP_RESERVED: u8 = 0;
+pub const OP_ROOT: u8 = 1;
+pub const OP_REGISTER: u8 = 2;
+pub const OP_RECONFIGURE: u8 = 3;
+pub const OP_PULSE_VSR: u8 = 4;
+pub const OP_UPGRADE: u8 = 5;
+pub const OP_NOOP: u8 = 6;
+
+pub const VSR_OPERATIONS_RESERVED: u8 = 128;
+
+pub const OP_PULSE: u8 = 128;
+pub const OP_DEP_CREATE_ACCOUNTS_UNBATCHED: u8 = 129;
+pub const OP_DEP_CREATE_TRANSFERS_UNBATCHED: u8 = 130;
+pub const OP_DEP_LOOKUP_ACCOUNTS_UNBATCHED: u8 = 131;
+pub const OP_DEP_LOOKUP_TRANSFERS_UNBATCHED: u8 = 132;
+pub const OP_DEP_GET_ACCOUNT_TRANSFERS_UNBATCHED: u8 = 133;
+pub const OP_DEP_GET_ACCOUNT_BALANCES_UNBATCHED: u8 = 134;
+pub const OP_DEP_QUERY_ACCOUNTS_UNBATCHED: u8 = 135;
+pub const OP_DEP_QUERY_TRANSFERS_UNBATCHED: u8 = 136;
+pub const OP_GET_CHANGE_EVENTS: u8 = 137;
+pub const OP_DEP_CREATE_ACCOUNTS_SPARSE: u8 = 138;
+pub const OP_DEP_CREATE_TRANSFERS_SPARSE: u8 = 139;
+pub const OP_LOOKUP_ACCOUNTS: u8 = 140;
+pub const OP_LOOKUP_TRANSFERS: u8 = 141;
+pub const OP_GET_ACCOUNT_TRANSFERS: u8 = 142;
+pub const OP_GET_ACCOUNT_BALANCES: u8 = 143;
+pub const OP_QUERY_ACCOUNTS: u8 = 144;
+pub const OP_QUERY_TRANSFERS: u8 = 145;
+pub const OP_CREATE_ACCOUNTS: u8 = 146;
+pub const OP_CREATE_TRANSFERS: u8 = 147;
+
+#[total]
+pub fn op_is_valid(op: u8) -> bool {
+    op == OP_REGISTER
+        || op == OP_PULSE_VSR
+        || op == OP_NOOP
+        || (op >= OP_PULSE && op <= OP_CREATE_TRANSFERS)
+}
+
+#[total]
+pub fn op_is_multi_batch(op: u8) -> bool {
+    op >= OP_DEP_CREATE_ACCOUNTS_SPARSE && op <= OP_CREATE_TRANSFERS
+}
+
+#[total]
+pub fn op_is_batchable(op: u8) -> bool {
+    matches!(
+        op,
+        OP_CREATE_ACCOUNTS
+            | OP_CREATE_TRANSFERS
+            | OP_LOOKUP_ACCOUNTS
+            | OP_LOOKUP_TRANSFERS
+            | OP_DEP_CREATE_ACCOUNTS_SPARSE
+            | OP_DEP_CREATE_TRANSFERS_SPARSE
+            | OP_DEP_CREATE_ACCOUNTS_UNBATCHED
+            | OP_DEP_CREATE_TRANSFERS_UNBATCHED
+            | OP_DEP_LOOKUP_ACCOUNTS_UNBATCHED
+            | OP_DEP_LOOKUP_TRANSFERS_UNBATCHED
+    )
+}
+
+#[total]
+pub fn op_result_size(op: u8) -> usize {
+    match op {
+        OP_CREATE_ACCOUNTS => SIZE_CREATE_ACCOUNT_RESULT,
+        OP_CREATE_TRANSFERS => SIZE_CREATE_TRANSFER_RESULT,
+        OP_DEP_CREATE_ACCOUNTS_SPARSE
+        | OP_DEP_CREATE_TRANSFERS_SPARSE
+        | OP_DEP_CREATE_ACCOUNTS_UNBATCHED
+        | OP_DEP_CREATE_TRANSFERS_UNBATCHED => SIZE_CREATE_ERROR_RESULT,
+        OP_LOOKUP_ACCOUNTS
+        | OP_DEP_LOOKUP_ACCOUNTS_UNBATCHED
+        | OP_QUERY_ACCOUNTS
+        | OP_DEP_QUERY_ACCOUNTS_UNBATCHED => SIZE_ACCOUNT,
+        OP_LOOKUP_TRANSFERS
+        | OP_DEP_LOOKUP_TRANSFERS_UNBATCHED
+        | OP_GET_ACCOUNT_TRANSFERS
+        | OP_DEP_GET_ACCOUNT_TRANSFERS_UNBATCHED
+        | OP_QUERY_TRANSFERS
+        | OP_DEP_QUERY_TRANSFERS_UNBATCHED => SIZE_TRANSFER,
+        OP_GET_ACCOUNT_BALANCES | OP_DEP_GET_ACCOUNT_BALANCES_UNBATCHED => SIZE_ACCOUNT_BALANCE,
+        OP_GET_CHANGE_EVENTS => SIZE_CHANGE_EVENT,
+        _ => 0,
+    }
+}
+
+#[total]
+pub fn op_event_size(op: u8) -> usize {
+    match op {
+        OP_CREATE_ACCOUNTS
+        | OP_DEP_CREATE_ACCOUNTS_SPARSE
+        | OP_DEP_CREATE_ACCOUNTS_UNBATCHED => SIZE_ACCOUNT,
+        OP_CREATE_TRANSFERS
+        | OP_DEP_CREATE_TRANSFERS_SPARSE
+        | OP_DEP_CREATE_TRANSFERS_UNBATCHED => SIZE_TRANSFER,
+        OP_LOOKUP_ACCOUNTS
+        | OP_LOOKUP_TRANSFERS
+        | OP_DEP_LOOKUP_ACCOUNTS_UNBATCHED
+        | OP_DEP_LOOKUP_TRANSFERS_UNBATCHED => 16,
+        OP_GET_ACCOUNT_TRANSFERS
+        | OP_GET_ACCOUNT_BALANCES
+        | OP_DEP_GET_ACCOUNT_TRANSFERS_UNBATCHED
+        | OP_DEP_GET_ACCOUNT_BALANCES_UNBATCHED => SIZE_ACCOUNT_FILTER,
+        OP_QUERY_ACCOUNTS
+        | OP_QUERY_TRANSFERS
+        | OP_DEP_QUERY_ACCOUNTS_UNBATCHED
+        | OP_DEP_QUERY_TRANSFERS_UNBATCHED => SIZE_QUERY_FILTER,
+        OP_GET_CHANGE_EVENTS => SIZE_CHANGE_EVENTS_FILTER,
+        _ => 0,
+    }
+}
+
+// ============================================================================
+// AccountFlags (u16 bitfield) & TransferFlags (u16 bitfield)
+// ============================================================================
+
+pub const AF_LINKED: u16 = 1;
+pub const AF_DEBITS_MUST_NOT_EXCEED_CREDITS: u16 = 2;
+pub const AF_CREDITS_MUST_NOT_EXCEED_DEBITS: u16 = 4;
+pub const AF_HISTORY: u16 = 8;
+pub const AF_IMPORTED: u16 = 16;
+pub const AF_CLOSED: u16 = 32;
+pub const AF_VALID_MASK: u16 = 63;
+
+pub const TF_LINKED: u16 = 1;
+pub const TF_PENDING: u16 = 2;
+pub const TF_POST_PENDING: u16 = 4;
+pub const TF_VOID_PENDING: u16 = 8;
+pub const TF_BALANCING_DEBIT: u16 = 16;
+pub const TF_BALANCING_CREDIT: u16 = 32;
+pub const TF_CLOSING_DEBIT: u16 = 64;
+pub const TF_CLOSING_CREDIT: u16 = 128;
+pub const TF_IMPORTED: u16 = 256;
+pub const TF_VALID_MASK: u16 = 511;
+
+// TransferPendingStatus & ChangeEventType
+pub const TPS_NONE: u8 = 0;
+pub const TPS_PENDING: u8 = 1;
+pub const TPS_POSTED: u8 = 2;
+pub const TPS_VOIDED: u8 = 3;
+pub const TPS_EXPIRED: u8 = 4;
+
+pub const CET_SINGLE_PHASE: u8 = 0;
+pub const CET_TWO_PHASE_PENDING: u8 = 1;
+pub const CET_TWO_PHASE_POSTED: u8 = 2;
+pub const CET_TWO_PHASE_VOIDED: u8 = 3;
+pub const CET_TWO_PHASE_EXPIRED: u8 = 4;
+
+// Filter flags
+pub const AFF_DEBITS: u32 = 1;
+pub const AFF_CREDITS: u32 = 2;
+pub const AFF_REVERSED: u32 = 4;
+pub const AFF_VALID_MASK: u32 = 7;
+
+pub const QFF_REVERSED: u32 = 1;
+pub const QFF_VALID_MASK: u32 = 1;
+
+// ============================================================================
+// CreateAccountStatus (u32, exact TigerBeetle 0.18.1 ordinals)
+// ============================================================================
+
+pub const CAS_CREATED: u32 = 0xFFFF_FFFF;
+pub const CAS_LINKED_EVENT_FAILED: u32 = 1;
+pub const CAS_LINKED_EVENT_CHAIN_OPEN: u32 = 2;
+pub const CAS_TIMESTAMP_MUST_BE_ZERO: u32 = 3;
+pub const CAS_RESERVED_FIELD: u32 = 4;
+pub const CAS_RESERVED_FLAG: u32 = 5;
+pub const CAS_ID_MUST_NOT_BE_ZERO: u32 = 6;
+pub const CAS_ID_MUST_NOT_BE_INT_MAX: u32 = 7;
+pub const CAS_FLAGS_ARE_MUTUALLY_EXCLUSIVE: u32 = 8;
+pub const CAS_DEBITS_PENDING_MUST_BE_ZERO: u32 = 9;
+pub const CAS_DEBITS_POSTED_MUST_BE_ZERO: u32 = 10;
+pub const CAS_CREDITS_PENDING_MUST_BE_ZERO: u32 = 11;
+pub const CAS_CREDITS_POSTED_MUST_BE_ZERO: u32 = 12;
+pub const CAS_LEDGER_MUST_NOT_BE_ZERO: u32 = 13;
+pub const CAS_CODE_MUST_NOT_BE_ZERO: u32 = 14;
+pub const CAS_EXISTS_WITH_DIFFERENT_FLAGS: u32 = 15;
+pub const CAS_EXISTS_WITH_DIFFERENT_USER_DATA_128: u32 = 16;
+pub const CAS_EXISTS_WITH_DIFFERENT_USER_DATA_64: u32 = 17;
+pub const CAS_EXISTS_WITH_DIFFERENT_USER_DATA_32: u32 = 18;
+pub const CAS_EXISTS_WITH_DIFFERENT_LEDGER: u32 = 19;
+pub const CAS_EXISTS_WITH_DIFFERENT_CODE: u32 = 20;
+pub const CAS_EXISTS: u32 = 21;
+pub const CAS_IMPORTED_EVENT_EXPECTED: u32 = 22;
+pub const CAS_IMPORTED_EVENT_NOT_EXPECTED: u32 = 23;
+pub const CAS_IMPORTED_EVENT_TIMESTAMP_OUT_OF_RANGE: u32 = 24;
+pub const CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_ADVANCE: u32 = 25;
+pub const CAS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS: u32 = 26;
+
+// ============================================================================
+// CreateTransferStatus (u32, exact TigerBeetle 0.18.1 ordinals)
+// ============================================================================
+
+pub const CTS_CREATED: u32 = 0xFFFF_FFFF;
+pub const CTS_LINKED_EVENT_FAILED: u32 = 1;
+pub const CTS_LINKED_EVENT_CHAIN_OPEN: u32 = 2;
+pub const CTS_TIMESTAMP_MUST_BE_ZERO: u32 = 3;
+pub const CTS_RESERVED_FLAG: u32 = 4;
+pub const CTS_ID_MUST_NOT_BE_ZERO: u32 = 5;
+pub const CTS_ID_MUST_NOT_BE_INT_MAX: u32 = 6;
+pub const CTS_FLAGS_ARE_MUTUALLY_EXCLUSIVE: u32 = 7;
+pub const CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO: u32 = 8;
+pub const CTS_DEBIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX: u32 = 9;
+pub const CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_ZERO: u32 = 10;
+pub const CTS_CREDIT_ACCOUNT_ID_MUST_NOT_BE_INT_MAX: u32 = 11;
+pub const CTS_ACCOUNTS_MUST_BE_DIFFERENT: u32 = 12;
+pub const CTS_PENDING_ID_MUST_BE_ZERO: u32 = 13;
+pub const CTS_PENDING_ID_MUST_NOT_BE_ZERO: u32 = 14;
+pub const CTS_PENDING_ID_MUST_NOT_BE_INT_MAX: u32 = 15;
+pub const CTS_PENDING_ID_MUST_BE_DIFFERENT: u32 = 16;
+pub const CTS_TIMEOUT_RESERVED_FOR_PENDING_TRANSFER: u32 = 17;
+pub const CTS_LEDGER_MUST_NOT_BE_ZERO: u32 = 19;
+pub const CTS_CODE_MUST_NOT_BE_ZERO: u32 = 20;
+pub const CTS_DEBIT_ACCOUNT_NOT_FOUND: u32 = 21;
+pub const CTS_CREDIT_ACCOUNT_NOT_FOUND: u32 = 22;
+pub const CTS_ACCOUNTS_MUST_HAVE_THE_SAME_LEDGER: u32 = 23;
+pub const CTS_TRANSFER_MUST_HAVE_THE_SAME_LEDGER_AS_ACCOUNTS: u32 = 24;
+pub const CTS_PENDING_TRANSFER_NOT_FOUND: u32 = 25;
+pub const CTS_PENDING_TRANSFER_NOT_PENDING: u32 = 26;
+pub const CTS_PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID: u32 = 27;
+pub const CTS_PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID: u32 = 28;
+pub const CTS_PENDING_TRANSFER_HAS_DIFFERENT_LEDGER: u32 = 29;
+pub const CTS_PENDING_TRANSFER_HAS_DIFFERENT_CODE: u32 = 30;
+pub const CTS_EXCEEDS_PENDING_TRANSFER_AMOUNT: u32 = 31;
+pub const CTS_PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT: u32 = 32;
+pub const CTS_PENDING_TRANSFER_ALREADY_POSTED: u32 = 33;
+pub const CTS_PENDING_TRANSFER_ALREADY_VOIDED: u32 = 34;
+pub const CTS_PENDING_TRANSFER_EXPIRED: u32 = 35;
+pub const CTS_EXISTS_WITH_DIFFERENT_FLAGS: u32 = 36;
+pub const CTS_EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID: u32 = 37;
+pub const CTS_EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID: u32 = 38;
+pub const CTS_EXISTS_WITH_DIFFERENT_AMOUNT: u32 = 39;
+pub const CTS_EXISTS_WITH_DIFFERENT_PENDING_ID: u32 = 40;
+pub const CTS_EXISTS_WITH_DIFFERENT_USER_DATA_128: u32 = 41;
+pub const CTS_EXISTS_WITH_DIFFERENT_USER_DATA_64: u32 = 42;
+pub const CTS_EXISTS_WITH_DIFFERENT_USER_DATA_32: u32 = 43;
+pub const CTS_EXISTS_WITH_DIFFERENT_TIMEOUT: u32 = 44;
+pub const CTS_EXISTS_WITH_DIFFERENT_CODE: u32 = 45;
+pub const CTS_EXISTS: u32 = 46;
+pub const CTS_OVERFLOWS_DEBITS_PENDING: u32 = 47;
+pub const CTS_OVERFLOWS_CREDITS_PENDING: u32 = 48;
+pub const CTS_OVERFLOWS_DEBITS_POSTED: u32 = 49;
+pub const CTS_OVERFLOWS_CREDITS_POSTED: u32 = 50;
+pub const CTS_OVERFLOWS_DEBITS: u32 = 51;
+pub const CTS_OVERFLOWS_CREDITS: u32 = 52;
+pub const CTS_OVERFLOWS_TIMEOUT: u32 = 53;
+pub const CTS_EXCEEDS_CREDITS: u32 = 54;
+pub const CTS_EXCEEDS_DEBITS: u32 = 55;
+pub const CTS_IMPORTED_EVENT_EXPECTED: u32 = 56;
+pub const CTS_IMPORTED_EVENT_NOT_EXPECTED: u32 = 57;
+pub const CTS_IMPORTED_EVENT_TIMESTAMP_OUT_OF_RANGE: u32 = 58;
+pub const CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_ADVANCE: u32 = 59;
+pub const CTS_IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS: u32 = 60;
+pub const CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_DEBIT_ACCOUNT: u32 = 61;
+pub const CTS_IMPORTED_EVENT_TIMESTAMP_MUST_POSTDATE_CREDIT_ACCOUNT: u32 = 62;
+pub const CTS_IMPORTED_EVENT_TIMEOUT_MUST_BE_ZERO: u32 = 63;
+pub const CTS_CLOSING_TRANSFER_MUST_BE_PENDING: u32 = 64;
+pub const CTS_DEBIT_ACCOUNT_ALREADY_CLOSED: u32 = 65;
+pub const CTS_CREDIT_ACCOUNT_ALREADY_CLOSED: u32 = 66;
+pub const CTS_EXISTS_WITH_DIFFERENT_LEDGER: u32 = 67;
+pub const CTS_ID_ALREADY_FAILED: u32 = 68;
+
+#[total]
+pub fn transfer_status_is_transient(status: u32) -> bool {
+    matches!(
+        status,
+        CTS_DEBIT_ACCOUNT_NOT_FOUND
+            | CTS_CREDIT_ACCOUNT_NOT_FOUND
+            | CTS_PENDING_TRANSFER_NOT_FOUND
+            | CTS_EXCEEDS_CREDITS
+            | CTS_EXCEEDS_DEBITS
+            | CTS_DEBIT_ACCOUNT_ALREADY_CLOSED
+            | CTS_CREDIT_ACCOUNT_ALREADY_CLOSED
+    )
+}
+
+// ============================================================================
+// Wire Record Structs (exact 128B / 64B little-endian layouts)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Account {
+    pub id: u128,
+    pub debits_pending: u128,
+    pub debits_posted: u128,
+    pub credits_pending: u128,
+    pub credits_posted: u128,
+    pub user_data_128: u128,
+    pub user_data_64: u64,
+    pub user_data_32: u32,
+    pub reserved: u32,
+    pub ledger: u32,
+    pub code: u16,
+    pub flags: u16,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Transfer {
+    pub id: u128,
+    pub debit_account_id: u128,
+    pub credit_account_id: u128,
+    pub amount: u128,
+    pub pending_id: u128,
+    pub user_data_128: u128,
+    pub user_data_64: u64,
+    pub user_data_32: u32,
+    pub timeout: u32,
+    pub ledger: u32,
+    pub code: u16,
+    pub flags: u16,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AccountFilter {
+    pub account_id: u128,
+    pub user_data_128: u128,
+    pub user_data_64: u64,
+    pub user_data_32: u32,
+    pub code: u16,
+    pub timestamp_min: u64,
+    pub timestamp_max: u64,
+    pub limit: u32,
+    pub flags: u32,
+    pub reserved_ok: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct QueryFilter {
+    pub user_data_128: u128,
+    pub user_data_64: u64,
+    pub user_data_32: u32,
+    pub ledger: u32,
+    pub code: u16,
+    pub timestamp_min: u64,
+    pub timestamp_max: u64,
+    pub limit: u32,
+    pub flags: u32,
+    pub reserved_ok: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ChangeEventsFilter {
+    pub timestamp_min: u64,
+    pub timestamp_max: u64,
+    pub limit: u32,
+    pub reserved_ok: bool,
+}
+
+// ============================================================================
+// Little-Endian Binary Helpers & Record Codecs
+// ============================================================================
+
+#[inline]
+pub fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+pub fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+pub fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+pub fn read_u128_le(buf: &[u8], off: usize) -> u128 {
+    let lo = read_u64_le(buf, off) as u128;
+    let hi = read_u64_le(buf, off + 8) as u128;
+    lo | (hi << 64)
+}
+
+#[inline]
+pub fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    let b = v.to_le_bytes();
+    buf[off..off + 2].copy_from_slice(&b);
+}
+
+#[inline]
+pub fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    buf[off..off + 4].copy_from_slice(&b);
+}
+
+#[inline]
+pub fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    let b = v.to_le_bytes();
+    buf[off..off + 8].copy_from_slice(&b);
+}
+
+#[inline]
+pub fn write_u128_le(buf: &mut [u8], off: usize, v: u128) {
+    write_u64_le(buf, off, v as u64);
+    write_u64_le(buf, off + 8, (v >> 64) as u64);
+}
+
+pub fn decode_account(buf: &[u8], off: usize) -> Account {
+    Account {
+        id: read_u128_le(buf, off),
+        debits_pending: read_u128_le(buf, off + 16),
+        debits_posted: read_u128_le(buf, off + 32),
+        credits_pending: read_u128_le(buf, off + 48),
+        credits_posted: read_u128_le(buf, off + 64),
+        user_data_128: read_u128_le(buf, off + 80),
+        user_data_64: read_u64_le(buf, off + 96),
+        user_data_32: read_u32_le(buf, off + 104),
+        reserved: read_u32_le(buf, off + 108),
+        ledger: read_u32_le(buf, off + 112),
+        code: read_u16_le(buf, off + 116),
+        flags: read_u16_le(buf, off + 118),
+        timestamp: read_u64_le(buf, off + 120),
+    }
+}
+
+pub fn encode_account(buf: &mut [u8], off: usize, a: &Account) {
+    write_u128_le(buf, off, a.id);
+    write_u128_le(buf, off + 16, a.debits_pending);
+    write_u128_le(buf, off + 32, a.debits_posted);
+    write_u128_le(buf, off + 48, a.credits_pending);
+    write_u128_le(buf, off + 64, a.credits_posted);
+    write_u128_le(buf, off + 80, a.user_data_128);
+    write_u64_le(buf, off + 96, a.user_data_64);
+    write_u32_le(buf, off + 104, a.user_data_32);
+    write_u32_le(buf, off + 108, a.reserved);
+    write_u32_le(buf, off + 112, a.ledger);
+    write_u16_le(buf, off + 116, a.code);
+    write_u16_le(buf, off + 118, a.flags);
+    write_u64_le(buf, off + 120, a.timestamp);
+}
+
+pub fn decode_transfer(buf: &[u8], off: usize) -> Transfer {
+    Transfer {
+        id: read_u128_le(buf, off),
+        debit_account_id: read_u128_le(buf, off + 16),
+        credit_account_id: read_u128_le(buf, off + 32),
+        amount: read_u128_le(buf, off + 48),
+        pending_id: read_u128_le(buf, off + 64),
+        user_data_128: read_u128_le(buf, off + 80),
+        user_data_64: read_u64_le(buf, off + 96),
+        user_data_32: read_u32_le(buf, off + 104),
+        timeout: read_u32_le(buf, off + 108),
+        ledger: read_u32_le(buf, off + 112),
+        code: read_u16_le(buf, off + 116),
+        flags: read_u16_le(buf, off + 118),
+        timestamp: read_u64_le(buf, off + 120),
+    }
+}
+
+pub fn encode_transfer(buf: &mut [u8], off: usize, t: &Transfer) {
+    write_u128_le(buf, off, t.id);
+    write_u128_le(buf, off + 16, t.debit_account_id);
+    write_u128_le(buf, off + 32, t.credit_account_id);
+    write_u128_le(buf, off + 48, t.amount);
+    write_u128_le(buf, off + 64, t.pending_id);
+    write_u128_le(buf, off + 80, t.user_data_128);
+    write_u64_le(buf, off + 96, t.user_data_64);
+    write_u32_le(buf, off + 104, t.user_data_32);
+    write_u32_le(buf, off + 108, t.timeout);
+    write_u32_le(buf, off + 112, t.ledger);
+    write_u16_le(buf, off + 116, t.code);
+    write_u16_le(buf, off + 118, t.flags);
+    write_u64_le(buf, off + 120, t.timestamp);
+}
+
+pub fn decode_account_filter(buf: &[u8], off: usize) -> AccountFilter {
+    let res0 = read_u16_le(buf, off + 46);
+    let res1 = read_u64_le(buf, off + 48);
+    let res2 = read_u128_le(buf, off + 56);
+    let res3 = read_u128_le(buf, off + 72);
+    let res4 = read_u128_le(buf, off + 88);
+    AccountFilter {
+        account_id: read_u128_le(buf, off),
+        user_data_128: read_u128_le(buf, off + 16),
+        user_data_64: read_u64_le(buf, off + 32),
+        user_data_32: read_u32_le(buf, off + 40),
+        code: read_u16_le(buf, off + 44),
+        timestamp_min: read_u64_le(buf, off + 104),
+        timestamp_max: read_u64_le(buf, off + 112),
+        limit: read_u32_le(buf, off + 120),
+        flags: read_u32_le(buf, off + 124),
+        reserved_ok: res0 == 0 && res1 == 0 && res2 == 0 && res3 == 0 && res4 == 0,
+    }
+}
+
+pub fn decode_query_filter(buf: &[u8], off: usize) -> QueryFilter {
+    let res0 = read_u16_le(buf, off + 34);
+    let res1 = read_u32_le(buf, off + 36);
+    QueryFilter {
+        user_data_128: read_u128_le(buf, off),
+        user_data_64: read_u64_le(buf, off + 16),
+        user_data_32: read_u32_le(buf, off + 24),
+        ledger: read_u32_le(buf, off + 28),
+        code: read_u16_le(buf, off + 32),
+        timestamp_min: read_u64_le(buf, off + 40),
+        timestamp_max: read_u64_le(buf, off + 48),
+        limit: read_u32_le(buf, off + 56),
+        flags: read_u32_le(buf, off + 60),
+        reserved_ok: res0 == 0 && res1 == 0,
+    }
+}
+
+pub fn decode_change_events_filter(buf: &[u8], off: usize) -> ChangeEventsFilter {
+    let res0 = read_u32_le(buf, off + 20);
+    let res1 = read_u64_le(buf, off + 24);
+    let res2 = read_u128_le(buf, off + 32);
+    let res3 = read_u128_le(buf, off + 48);
+    ChangeEventsFilter {
+        timestamp_min: read_u64_le(buf, off),
+        timestamp_max: read_u64_le(buf, off + 8),
+        limit: read_u32_le(buf, off + 16),
+        reserved_ok: res0 == 0 && res1 == 0 && res2 == 0 && res3 == 0,
+    }
+}
+
+// ============================================================================
+// Multi-Batch Wire Codec (exact match for src/vsr/multi_batch.zig)
+// ============================================================================
+
+pub const POSTAMBLE_BATCH_COUNT_MAX: usize = 65_534;
+
+#[total]
+pub fn trailer_total_size(element_size: usize, batch_count: usize) -> usize
+    requires { batch_count ≤ POSTAMBLE_BATCH_COUNT_MAX }
+{
+    let unpadded = (batch_count * 2) + 2;
+    if element_size == 0 {
+        return unpadded;
+    }
+    ((unpadded + element_size - 1) / element_size) * element_size
+}
+
+pub struct MultiBatchDecoded {
+    pub valid: bool,
+    pub batch_count: usize,
+    pub payload_len: usize,
+    pub batch_offsets: Vec<usize>,
+    pub batch_lens: Vec<usize>,
+}
+
+impl MultiBatchDecoded {
+    fn invalid() -> Self {
+        Self {
+            valid: false,
+            batch_count: 0,
+            payload_len: 0,
+            batch_offsets: Vec::new(),
+            batch_lens: Vec::new(),
+        }
+    }
+}
+
+pub fn multi_batch_decode(body: &[u8], element_size: usize) -> MultiBatchDecoded {
+    let blen = body.len();
+    if blen < 2 {
+        return MultiBatchDecoded::invalid();
+    }
+    let batch_count = read_u16_le(body, blen - 2) as usize;
+    if batch_count == 0 || batch_count > POSTAMBLE_BATCH_COUNT_MAX {
+        return MultiBatchDecoded::invalid();
+    }
+    let trailer_size = trailer_total_size(element_size, batch_count);
+    if trailer_size > blen {
+        return MultiBatchDecoded::invalid();
+    }
+    let items_start = blen - 2 - (batch_count * 2);
+    let pad_start = blen - trailer_size;
+    for p in pad_start..items_start {
+        if body[p] != 0xFF {
+            return MultiBatchDecoded::invalid();
+        }
+    }
+    let mut offsets = Vec::with_capacity(batch_count);
+    let mut lens = Vec::with_capacity(batch_count);
+    let mut cur_off = 0usize;
+    for bi in 0..batch_count {
+        let ti_pos = blen - 4 - (bi * 2);
+        let elem_cnt = read_u16_le(body, ti_pos) as usize;
+        if element_size == 0 && elem_cnt != 0 {
+            return MultiBatchDecoded::invalid();
+        }
+        let bsize = elem_cnt * element_size;
+        offsets.push(cur_off);
+        lens.push(bsize);
+        cur_off += bsize;
+    }
+    let trailer_pad = cur_off & 1;
+    if cur_off + trailer_pad + trailer_size != blen {
+        return MultiBatchDecoded::invalid();
+    }
+    if trailer_pad == 1 && body[cur_off] != 0xFF {
+        return MultiBatchDecoded::invalid();
+    }
+    MultiBatchDecoded {
+        valid: true,
+        batch_count,
+        payload_len: cur_off,
+        batch_offsets: offsets,
+        batch_lens: lens,
+    }
+}
+
+pub fn multi_batch_finish(
+    slab: &mut [u8],
+    body_start: usize,
+    payload_len: usize,
+    element_size: usize,
+    batch_elem_counts: &[usize],
+) -> usize {
+    let bc = batch_elem_counts.len();
+    let trailer_pad = payload_len & 1;
+    if trailer_pad == 1 {
+        slab[body_start + payload_len] = 0xFF;
+    }
+    let trailer_size = trailer_total_size(element_size, bc);
+    let total_len = payload_len + trailer_pad + trailer_size;
+    let trailer_start = body_start + payload_len + trailer_pad;
+    let items_bytes = bc * 2;
+    let pad_bytes = trailer_size - items_bytes - 2;
+    for i in 0..pad_bytes {
+        slab[trailer_start + i] = 0xFF;
+    }
+    let postamble_off = body_start + total_len - 2;
+    for bi in 0..bc {
+        write_u16_le(slab, postamble_off - 2 - (bi * 2), batch_elem_counts[bi] as u16);
+    }
+    write_u16_le(slab, postamble_off, bc as u16);
+    total_len
+}

@@ -1,0 +1,206 @@
+-- Formal specification and correctness proofs for Meilisearch 1.59 OBKV codec
+-- (KvWriterU16 / KvReaderU16: big-endian u16 field ID + unsigned LEB128 varint length + bytes).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- OBKV Data Model
+-- ============================================================================
+
+pub record ObkvEntry : Type 0 where
+  pub fid : ℕ
+  pub val : List ℕ
+
+-- Valid entry bounds matching u16 field IDs and 28-bit unsigned LEB128 payload lengths.
+abbrev pub ValidEntry : ObkvEntry → Type 0
+ValidEntry e = (e.fid < 65536) × (length e.val < 268435456)
+
+abbrev pub ValidObkv : List ObkvEntry → Type 0
+ValidObkv [] = Unit
+ValidObkv (e ∷ es) = ValidEntry e × ValidObkv es
+
+-- ============================================================================
+-- Unsigned LEB128 Varint Codec (matches Meilisearch obkv / bytes.put_uvarint)
+-- ============================================================================
+
+abbrev pub encode_varint : ℕ → List ℕ
+encode_varint n =
+  cond (ltb n 128)
+    [ n ]
+    (cond (ltb n 16384)
+      [ 128 + n % 128, n / 128 ]
+      (cond (ltb n 2097152)
+        [ 128 + n % 128, 128 + (n / 128) % 128, n / 16384 ]
+        [ 128 + n % 128, 128 + (n / 128) % 128, 128 + (n / 16384) % 128, n / 2097152 ]))
+
+abbrev pub decode_varint : List ℕ → Option (ℕ × List ℕ)
+decode_varint [] = none
+decode_varint (b0 ∷ r0) =
+  cond (ltb b0 128)
+    (some (b0, r0))
+    (elim r0 [
+      [] ↦ none
+    | b1 ∷ r1 ↦
+        cond (ltb b1 128)
+          (some ((b0 - 128) + b1 * 128, r1))
+          (elim r1 [
+            [] ↦ none
+          | b2 ∷ r2 ↦
+              cond (ltb b2 128)
+                (some ((b0 - 128) + (b1 - 128) * 128 + b2 * 16384, r2))
+                (elim r2 [
+                  [] ↦ none
+                | b3 ∷ r3 ↦
+                    cond (ltb b3 128)
+                      (some ((b0 - 128) + (b1 - 128) * 128 + (b2 - 128) * 16384 + b3 * 2097152, r3))
+                      none
+                ])
+          ])
+    ])
+
+pub decode_encode_varint :
+    (n : ℕ) (rest : List ℕ) → n < 268435456 →
+    decode_varint (encode_varint n ++ rest) ≡ some (n, rest)
+decode_encode_varint n rest h = grind
+
+-- ============================================================================
+-- Exact Byte-Slice Splitting Helper
+-- ============================================================================
+
+pub split_exact : ℕ → List ℕ → Option (List ℕ × List ℕ)
+split_exact zero xs = some ([], xs)
+split_exact (suc n) [] = none
+split_exact (suc n) (b ∷ bs) =
+  elim (split_exact n bs) [
+    none ↦ none
+  | some p ↦ some (b ∷ p.0, p.1)
+  ]
+
+pub split_exact_append :
+    (xs ys : List ℕ) → split_exact (length xs) (xs ++ ys) ≡ some (xs, ys)
+unfolding split_exact
+split_exact_append [] ys = refl
+split_exact_append (x ∷ xs) ys = rw (split_exact_append xs ys) refl
+
+-- ============================================================================
+-- OBKV Encoder & Decoder
+-- ============================================================================
+
+abbrev pub encode_entry : ObkvEntry → List ℕ
+encode_entry e = (e.fid / 256) ∷ (e.fid % 256) ∷ (encode_varint (length e.val) ++ e.val)
+
+pub encode_obkv : List ObkvEntry → List ℕ
+encode_obkv [] = []
+encode_obkv (e ∷ es) = encode_entry e ++ encode_obkv es
+
+pub decode_obkv_fuel : ℕ → List ℕ → Option (List ObkvEntry)
+decode_obkv_fuel _ [] = some []
+decode_obkv_fuel zero (_ ∷ _) = none
+decode_obkv_fuel (suc fuel) (hi ∷ lo ∷ rest) =
+  elim (decode_varint rest) [
+    none ↦ none
+  | some p ↦
+      elim (split_exact p.0 p.1) [
+        none ↦ none
+      | some sp ↦
+          elim (decode_obkv_fuel fuel sp.1) [
+            none ↦ none
+          | some tail ↦ some (record { fid = hi * 256 + lo; val = sp.0 } ∷ tail)
+          ]
+      ]
+  ]
+decode_obkv_fuel (suc _) (_ ∷ []) = none
+
+abbrev pub decode_obkv : List ℕ → Option (List ObkvEntry)
+decode_obkv raw = decode_obkv_fuel (length raw) raw
+
+-- Helper: decoding with enough fuel (>= length entries) recovers entries exactly.
+pub obkv_roundtrip_fuel :
+    (entries : List ObkvEntry) (fuel : ℕ) →
+    ValidObkv entries → length entries ≤ fuel →
+    decode_obkv_fuel fuel (encode_obkv entries) ≡ some entries
+unfolding encode_obkv decode_obkv_fuel
+obkv_roundtrip_fuel [] fuel _ _ = refl
+obkv_roundtrip_fuel (e ∷ es) zero _ hlen = absurd omega
+obkv_roundtrip_fuel (e ∷ es) (suc fuel) ((hfid, hvlen), hrest) hlen =
+  let fid_eq : (e.fid / 256) * 256 + e.fid % 256 ≡ e.fid = omega in
+  let step1 :
+      (encode_varint (length e.val) ++ e.val) ++ encode_obkv es
+      ≡ encode_varint (length e.val) ++ (e.val ++ encode_obkv es) =
+    append_assoc (encode_varint (length e.val)) e.val (encode_obkv es) in
+  let vdec = decode_encode_varint (length e.val) (e.val ++ encode_obkv es) hvlen in
+  let sdec = split_exact_append e.val (encode_obkv es) in
+  let ih = obkv_roundtrip_fuel es fuel hrest omega in
+  rw (step1, vdec, sdec, ih, fid_eq) refl
+
+-- Helper: encoded byte length is at least the number of entries (each entry >= 3 bytes).
+pub encode_obkv_len_ge : (entries : List ObkvEntry) → length entries ≤ length (encode_obkv entries)
+unfolding encode_obkv
+encode_obkv_len_ge [] = omega
+encode_obkv_len_ge (e ∷ es) =
+  let ih = encode_obkv_len_ge es in
+  let hlen : length (encode_entry e ++ encode_obkv es) ≡ length (encode_entry e) + length (encode_obkv es) =
+    native.List.length-append (encode_entry e) (encode_obkv es) in
+  omega (ih, hlen)
+
+-- Main Theorem 1: Decoding an encoded OBKV record recovers the exact entries.
+pub obkv_roundtrip :
+    (entries : List ObkvEntry) → ValidObkv entries →
+    decode_obkv (encode_obkv entries) ≡ some entries
+obkv_roundtrip entries hv =
+  obkv_roundtrip_fuel entries (length (encode_obkv entries)) hv (encode_obkv_len_ge entries)
+
+-- ============================================================================
+-- Field Lookup (get_field) and Update/Insert (set_field)
+-- ============================================================================
+
+pub get_field : ℕ → List ObkvEntry → Option (List ℕ)
+get_field _ [] = none
+get_field k (e ∷ es) = cond (eqb e.fid k) (some e.val) (get_field k es)
+
+pub set_field : ℕ → List ℕ → List ObkvEntry → List ObkvEntry
+set_field k v [] = [ record { fid = k; val = v } ]
+set_field k v (e ∷ es) =
+  cond (eqb e.fid k)
+    (record { fid = k; val = v } ∷ es)
+    (e ∷ set_field k v es)
+
+-- Main Theorem 2: Setting a field and looking it up returns the exact value.
+pub obkv_get_insert_same :
+    (fid : ℕ) (val : List ℕ) (entries : List ObkvEntry) →
+    get_field fid (set_field fid val entries) ≡ some val
+unfolding get_field set_field
+obkv_get_insert_same fid val [] = grind
+obkv_get_insert_same fid val (e ∷ es) =
+  grind (obkv_get_insert_same fid val es)
+
+-- Main Theorem 3: Setting a field leaves lookups of all other fields untouched.
+pub obkv_get_insert_other :
+    (fid1 fid2 : ℕ) (val : List ℕ) (entries : List ObkvEntry) →
+    fid1 ≢ fid2 →
+    get_field fid1 (set_field fid2 val entries) ≡ get_field fid1 entries
+unfolding get_field set_field
+obkv_get_insert_other fid1 fid2 val [] hneq = grind
+obkv_get_insert_other fid1 fid2 val (e ∷ es) hneq =
+  grind (obkv_get_insert_other fid1 fid2 val es hneq)
+
+-- Bonus Theorem: set_field preserves OBKV validity.
+pub set_field_valid :
+    (fid : ℕ) (val : List ℕ) (entries : List ObkvEntry) →
+    fid < 65536 → length val < 268435456 → ValidObkv entries →
+    ValidObkv (set_field fid val entries)
+unfolding set_field
+set_field_valid fid val [] hfid hvlen _ = ((hfid, hvlen), tt)
+set_field_valid fid val (e ∷ es) hfid hvlen (he, hes) =
+  let ih = set_field_valid fid val es hfid hvlen hes in
+  elim (eqb e.fid fid) as (λ b. ValidObkv (cond b (record { fid = fid; val = val } ∷ es) (e ∷ set_field fid val es))) [
+    true ↦ ((hfid, hvlen), hes)
+  | false ↦ (he, ih)
+  ]

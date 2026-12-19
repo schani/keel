@@ -1,0 +1,15 @@
+-- TigerBeetle 0.18.1 Replica — Machine-Checked AnTT Verification Suite Root Module.
+-- Exports all four verified subsystems with zero holes and zero custom axioms:
+--   - `Accounting`: double-entry conservation (single & batch), U128 overflow freedom,
+--                   balance constraints, same-ledger enforcement
+--   - `TwoPhase`  : pending conservation, post-pending dual conservation, void-pending
+--                   exact balance restoration, no double resolution
+--   - `Vsr`       : majority & flexible quorum intersection, commit <= op invariant,
+--                   view & commit monotonicity over arbitrary event traces
+--   - `Lsm`       : sorted-run merge preserves strict sorting, newest-wins lookup
+--                   semantics (including tombstones), exact key membership equivalence
+
+pub mod Accounting
+pub mod TwoPhase
+pub mod Vsr
+pub mod Lsm

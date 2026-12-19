@@ -1,0 +1,544 @@
+//! Streaming zero-AST JSON document scanner & fast JSON serializer for Meilisearch.
+//! Supports fixed-point scaled numeric parsing (`NUM_SCALE = 10000`), recursive nested
+//! object flattening (`user.name` up to depth 16), and canonical JSON reconstruction.
+
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const NUM_SCALE: i64 = 10_000;
+pub const KIND_NULL: u8 = 0;
+pub const KIND_BOOL: u8 = 1;
+pub const KIND_NUM: u8 = 2;
+pub const KIND_STR: u8 = 3;
+pub const KIND_ARR: u8 = 4;
+pub const KIND_OBJ: u8 = 5;
+
+#[derive(Clone, Debug)]
+pub struct ParsedField {
+    pub name: String,
+    pub kind: u8,
+    pub text: String,
+    pub raw_val: String,
+    pub num_val: i64,
+    pub has_num: bool,
+    pub is_empty: bool,
+    pub arr_items: Vec<String>,
+    pub arr_is_num: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedDoc {
+    pub raw_json: String,
+    pub fields: Vec<ParsedField>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledNum {
+    pub ok: bool,
+    pub val: i64,
+}
+
+// ============================================================================
+// JSON Escaping & Primitive Scanning
+// ============================================================================
+
+#[total]
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[((code >> 4) & 0xF) as usize] as char);
+                out.push(HEX[(code & 0xF) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[total]
+pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize
+    ensures { pos ≤ result × result ≤ length bytes.now }
+{
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\n' | b'\r' => pos += 1,
+            _ => break,
+        }
+    }
+    pos
+}
+
+#[total]
+pub fn scan_string(s: &str, start: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if start >= b.len() || b[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            has_escape = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"' {
+            if !has_escape {
+                return Some((String::from(&s[start + 1..i]), i + 1));
+            }
+            break;
+        }
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(i - start);
+    let mut p = start + 1;
+    while p < b.len() {
+        if b[p] == b'"' {
+            return Some((out, p + 1));
+        }
+        if b[p] == b'\\' && p + 1 < b.len() {
+            p += 1;
+            match b[p] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                other => out.push(other as char),
+            }
+            p += 1;
+        } else {
+            let rest = &s[p..];
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                p += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[total]
+pub fn skip_value(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let pos = skip_ws(b, start);
+    if pos >= b.len() {
+        return None;
+    }
+    match b[pos] {
+        b'"' => scan_string(s, pos).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = pos;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        let (_, next) = scan_string(s, i)?;
+                        i = next;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = pos;
+            while i < b.len() {
+                match b[i] {
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r' => break,
+                    _ => i += 1,
+                }
+            }
+            if i == pos { None } else { Some(i) }
+        }
+    }
+}
+
+/// Parse JSON number into fixed-point scaled `i64` (`val * 10000`).
+#[total]
+pub fn parse_scaled_num(s: &str) -> ScaledNum {
+    let b = s.as_bytes();
+    let n = b.len();
+    if n == 0 {
+        return ScaledNum { ok: false, val: 0 };
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if b[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if b[i] == b'+' {
+        i += 1;
+    }
+    if i >= n {
+        return ScaledNum { ok: false, val: 0 };
+    }
+    let mut int_part: i64 = 0;
+    let mut digits = 0usize;
+    while i < n && b[i] >= b'0' && b[i] <= b'9' {
+        int_part = int_part.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        digits += 1;
+        i += 1;
+    }
+    let mut frac_part: i64 = 0;
+    let mut frac_digits = 0usize;
+    if i < n && b[i] == b'.' {
+        i += 1;
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            if frac_digits < 4 {
+                frac_part = frac_part * 10 + (b[i] - b'0') as i64;
+                frac_digits += 1;
+            }
+            digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return ScaledNum { ok: false, val: 0 };
+    }
+    while frac_digits < 4 {
+        frac_part *= 10;
+        frac_digits += 1;
+    }
+    let mut scaled = int_part.saturating_mul(NUM_SCALE).saturating_add(frac_part);
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < n && b[i] == b'-' {
+            eneg = true;
+            i += 1;
+        } else if i < n && b[i] == b'+' {
+            i += 1;
+        }
+        let mut exp_v = 0u32;
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            exp_v = exp_v.saturating_mul(10).saturating_add((b[i] - b'0') as u32);
+            i += 1;
+        }
+        for _ in 0..exp_v.min(18) {
+            scaled = if eneg { scaled / 10 } else { scaled.saturating_mul(10) };
+        }
+    }
+    if i != n {
+        return ScaledNum { ok: false, val: 0 };
+    }
+    if neg {
+        scaled = scaled.saturating_neg();
+    }
+    ScaledNum { ok: true, val: scaled }
+}
+
+// ============================================================================
+// Streaming Object & Document Array Scanner
+// ============================================================================
+
+pub fn scan_object(s: &str, pos: &mut usize) -> Result<ParsedDoc, String> {
+    let b = s.as_bytes();
+    let n = b.len();
+    *pos = skip_ws(b, *pos);
+    if *pos >= n || b[*pos] != b'{' {
+        return Err(String::from("expected JSON object"));
+    }
+    let obj_start = *pos;
+    *pos = skip_ws(b, *pos + 1);
+    let mut fields = Vec::new();
+
+    if *pos < n && b[*pos] == b'}' {
+        *pos += 1;
+        return Ok(ParsedDoc {
+            raw_json: String::from(&s[obj_start..*pos]),
+            fields,
+        });
+    }
+
+    while *pos < n {
+        *pos = skip_ws(b, *pos);
+        let Some((fname, next_k)) = scan_string(s, *pos) else {
+            return Err(String::from("expected string key in document object"));
+        };
+        *pos = skip_ws(b, next_k);
+        if *pos >= n || b[*pos] != b':' {
+            return Err(String::from("expected ':' after field key"));
+        }
+        *pos = skip_ws(b, *pos + 1);
+        if *pos >= n {
+            return Err(String::from("unexpected end of document object"));
+        }
+
+        let vstart = *pos;
+        let vch = b[*pos];
+        if vch == b'"' {
+            let Some((val, next_v)) = scan_string(s, *pos) else {
+                return Err(String::from("unterminated string value"));
+            };
+            *pos = next_v;
+            let is_empty = val.is_empty();
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_STR,
+                text: val,
+                raw_val: String::from(&s[vstart..*pos]),
+                num_val: 0,
+                has_num: false,
+                is_empty,
+                arr_items: Vec::new(),
+                arr_is_num: Vec::new(),
+            });
+        } else if vch == b'[' {
+            let mut arr_items = Vec::new();
+            let mut arr_is_num = Vec::new();
+            let mut cur = skip_ws(b, *pos + 1);
+            let mut is_emp = false;
+            if cur < n && b[cur] == b']' {
+                is_emp = true;
+                cur += 1;
+            } else {
+                while cur < n {
+                    cur = skip_ws(b, cur);
+                    if cur >= n {
+                        return Err(String::from("unterminated array"));
+                    }
+                    let ec = b[cur];
+                    if ec == b'"' {
+                        let Some((es, next_e)) = scan_string(s, cur) else {
+                            return Err(String::from("unterminated string in array"));
+                        };
+                        arr_items.push(es);
+                        arr_is_num.push(false);
+                        cur = next_e;
+                    } else {
+                        let Some(vend) = skip_value(s, cur) else {
+                            return Err(String::from("invalid element in array"));
+                        };
+                        let elem_raw = &s[cur..vend];
+                        if ec != b'{' && ec != b'[' && elem_raw != "null" {
+                            arr_items.push(String::from(elem_raw));
+                            arr_is_num.push((ec >= b'0' && ec <= b'9') || ec == b'-');
+                        }
+                        cur = vend;
+                    }
+                    cur = skip_ws(b, cur);
+                    if cur < n && b[cur] == b',' {
+                        cur += 1;
+                    } else if cur < n && b[cur] == b']' {
+                        cur += 1;
+                        break;
+                    } else {
+                        return Err(String::from("expected ',' or ']' in array"));
+                    }
+                }
+            }
+            *pos = cur;
+            let arr_text = arr_items.join(" ");
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_ARR,
+                text: arr_text,
+                raw_val: String::from(&s[vstart..*pos]),
+                num_val: 0,
+                has_num: false,
+                is_empty: is_emp,
+                arr_items,
+                arr_is_num,
+            });
+        } else if vch == b'{' {
+            let Some(vend) = skip_value(s, *pos) else {
+                return Err(String::from("unterminated nested object"));
+            };
+            let raw_v = String::from(&s[vstart..vend]);
+            let inner = skip_ws(b, vstart + 1);
+            let is_emp = inner < vend && b[inner] == b'}';
+            *pos = vend;
+            fields.push(ParsedField {
+                name: fname,
+                kind: KIND_OBJ,
+                text: String::new(),
+                raw_val: raw_v,
+                num_val: 0,
+                has_num: false,
+                is_empty: is_emp,
+                arr_items: Vec::new(),
+                arr_is_num: Vec::new(),
+            });
+        } else {
+            let Some(vend) = skip_value(s, *pos) else {
+                return Err(String::from("invalid field value"));
+            };
+            let raw_v = &s[vstart..vend];
+            *pos = vend;
+            if raw_v == "null" {
+                fields.push(ParsedField {
+                    name: fname,
+                    kind: KIND_NULL,
+                    text: String::new(),
+                    raw_val: String::from(raw_v),
+                    num_val: 0,
+                    has_num: false,
+                    is_empty: false,
+                    arr_items: Vec::new(),
+                    arr_is_num: Vec::new(),
+                });
+            } else if raw_v == "true" || raw_v == "false" {
+                fields.push(ParsedField {
+                    name: fname,
+                    kind: KIND_BOOL,
+                    text: String::from(raw_v),
+                    raw_val: String::from(raw_v),
+                    num_val: if raw_v == "true" { NUM_SCALE } else { 0 },
+                    has_num: false,
+                    is_empty: false,
+                    arr_items: Vec::new(),
+                    arr_is_num: Vec::new(),
+                });
+            } else {
+                let sn = parse_scaled_num(raw_v);
+                fields.push(ParsedField {
+                    name: fname,
+                    kind: KIND_NUM,
+                    text: String::from(raw_v),
+                    raw_val: String::from(raw_v),
+                    num_val: sn.val,
+                    has_num: sn.ok,
+                    is_empty: false,
+                    arr_items: Vec::new(),
+                    arr_is_num: Vec::new(),
+                });
+            }
+        }
+
+        *pos = skip_ws(b, *pos);
+        if *pos < n && b[*pos] == b',' {
+            *pos += 1;
+        } else if *pos < n && b[*pos] == b'}' {
+            *pos += 1;
+            return Ok(ParsedDoc {
+                raw_json: String::from(&s[obj_start..*pos]),
+                fields,
+            });
+        } else {
+            return Err(String::from("expected ',' or '}' in document object"));
+        }
+    }
+    Err(String::from("unterminated document object"))
+}
+
+pub fn scan_documents(raw: &str) -> Result<Vec<ParsedDoc>, String> {
+    let b = raw.as_bytes();
+    let n = b.len();
+    let mut pos = skip_ws(b, 0);
+    let mut docs = Vec::new();
+    if pos >= n {
+        return Ok(docs);
+    }
+    if b[pos] == b'{' {
+        docs.push(scan_object(raw, &mut pos)?);
+        return Ok(docs);
+    }
+    if b[pos] != b'[' {
+        return Err(String::from("expected JSON array or object of documents"));
+    }
+    pos = skip_ws(b, pos + 1);
+    if pos < n && b[pos] == b']' {
+        return Ok(docs);
+    }
+    while pos < n {
+        docs.push(scan_object(raw, &mut pos)?);
+        pos = skip_ws(b, pos);
+        if pos < n && b[pos] == b',' {
+            pos += 1;
+        } else if pos < n && b[pos] == b']' {
+            return Ok(docs);
+        } else {
+            return Err(String::from("expected ',' or ']' in document array"));
+        }
+    }
+    Err(String::from("unterminated document array"))
+}
+
+#[total]
+pub fn build_doc_json(fields: &[ParsedField]) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(&f.name));
+        out.push(':');
+        out.push_str(&f.raw_val);
+    }
+    out.push('}');
+    out
+}
+
+pub fn expand_nested_fields(fields: Vec<ParsedField>) -> Vec<ParsedField> {
+    fn flatten_rec(prefix: &str, raw_obj: &str, depth: usize, out: &mut Vec<ParsedField>) {
+        if depth >= 16 {
+            return;
+        }
+        let mut p = 0usize;
+        let Ok(doc) = scan_object(raw_obj, &mut p) else {
+            return;
+        };
+        for cf in doc.fields {
+            let mut full = String::with_capacity(prefix.len() + 1 + cf.name.len());
+            full.push_str(prefix);
+            full.push('.');
+            full.push_str(&cf.name);
+            if cf.kind == KIND_OBJ && !cf.is_empty {
+                flatten_rec(&full, &cf.raw_val, depth + 1, out);
+            } else {
+                out.push(ParsedField {
+                    name: full,
+                    ..cf
+                });
+            }
+        }
+    }
+
+    if !fields.iter().any(|f| f.kind == KIND_OBJ && !f.is_empty) {
+        return fields;
+    }
+    let mut out = Vec::with_capacity(fields.len() + 4);
+    for f in fields {
+        let recurse = f.kind == KIND_OBJ && !f.is_empty;
+        let name_copy = f.name.clone();
+        let raw_copy = f.raw_val.clone();
+        out.push(f);
+        if recurse {
+            flatten_rec(&name_copy, &raw_copy, 0, &mut out);
+        }
+    }
+    out
+}

@@ -1,0 +1,83 @@
+-- Concrete compiled example program demonstrating end-to-end AArch64 lowering,
+-- machine-code byte emission, and static PIE ELF64 EM_AARCH64 executable generation.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from arm64_backend.Elf use ELF_MAGIC, EM_AARCH64, build_elf, header_magic_valid, stub_start
+from arm64_backend.Encode use AllWF, encode_list
+from arm64_backend.Isa use Inst, State
+from arm64_backend.Lower use emit_program, lower_cmd, lower_cmd_wf
+from arm64_backend.Theorem use EncodedRefinement, ValidFrameState, encoded_bytes_refine
+from arm64_backend.Words use
+    Command, Frame, SafeCmd, W64, W8, Word, add, below, binary, branch, choose, copy, is_below,
+    is_equal, load, max_depth_cmd, multiply, number, remainder, store, ◌⨾◌
+from native.List use drop, length, take
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Example program:
+--   1. Store (6 * 7) = 42 at frame slot [FP - 16]
+--   2. Load [FP - 16], add 100 (= 142), take remainder mod 100 (= 42),
+--      conditionally pick (if 42 < 50 then 42 else 0), and store at [FP - 8]
+--   3. Branch on ([FP - 8] == 42):
+--        nonzero -> copy 8 bytes from [FP - 8] to [FP - 24]
+--        zero    -> store byte 0 at [FP - 24]
+abbrev pub demo_expr : Word
+demo_expr =
+    let loaded = load W64 (below 16) in
+    let val = binary remainder (binary add loaded (number 100)) (number 100) in
+    choose (binary is_below val (number 50)) val (number 0)
+
+abbrev pub demo_prog : Command
+demo_prog =
+    store W64 (below 16) (binary multiply (number 6) (number 7))
+    ⨾ store W64 (below 8) demo_expr
+    ⨾ branch (binary is_equal (load W64 (below 8)) (number 42))
+        (copy 8 (below 24) (below 8))
+        (store W8 (below 24) (number 0))
+
+-- Lowered AArch64 instructions and encoded machine code bytes
+abbrev pub demo_insts : List Inst
+demo_insts = lower_cmd demo_prog 0
+
+abbrev pub demo_inst_count : ℕ
+demo_inst_count = length demo_insts
+
+abbrev pub demo_code : List ℕ
+demo_code = emit_program demo_prog
+
+abbrev pub demo_code_len : ℕ
+demo_code_len = length demo_code
+
+-- Complete static PIE ELF64 EM_AARCH64 Linux executable image
+abbrev pub demo_elf : List ℕ
+demo_elf = build_elf demo_insts
+
+-- First 64 bytes (ELF64 header: 7f 45 4c 46 ..., e_type = 3, e_machine = 183 = 0xb7 0x00)
+abbrev pub demo_elf_header : List ℕ
+demo_elf_header = take 64 demo_elf
+
+-- First 32 bytes of `.text` (starts at offset 4096: `_start` prologue + body)
+abbrev pub demo_text_prefix : List ℕ
+demo_text_prefix = take 32 (encode_list (stub_start demo_insts))
+
+abbrev pub demo_elf_length : ℕ
+demo_elf_length = length demo_elf
+
+-- Concrete machine-checked checks on `demo_prog` and its ELF image
+pub demo_insts_wf : AllWF demo_insts
+demo_insts_wf = lower_cmd_wf demo_prog 0 omega omega
+
+pub demo_elf_magic : take 4 demo_elf ≡ ELF_MAGIC
+demo_elf_magic = header_magic_valid 4096 (4096 + length (encode_list (stub_start demo_insts)))
+    (4096 + length (encode_list (stub_start demo_insts)))
+    (4096 + length (encode_list (stub_start demo_insts))) 4096
+
+pub demo_elf_machine : take 2 (drop 18 demo_elf) ≡ [ EM_AARCH64, 0 ]
+demo_elf_machine = refl
+
+pub demo_prog_refines : (frame : Frame) (base : ℕ) (s : State)
+    → ValidFrameState frame s base 0 (max_depth_cmd demo_prog)
+    → SafeCmd frame s.sp s.mem demo_prog
+    → EncodedRefinement frame base demo_prog s
+demo_prog_refines frame base s hv hsafe =
+    encoded_bytes_refine frame base demo_prog s hv hsafe omega

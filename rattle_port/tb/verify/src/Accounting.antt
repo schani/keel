@@ -1,0 +1,485 @@
+-- Machine-checked AnTT specification & proofs for TigerBeetle 0.18.1 Double-Entry Accounting.
+--
+-- Proves (with zero holes and zero custom axioms):
+--   1. `double_entry_conservation`       : every posted transfer preserves total_debits_posted ≡ total_credits_posted per ledger
+--   2. `batch_double_entry_conservation` : any batch of transfers preserves conservation by induction
+--   3. `no_overflow_on_accept`           : every accepted transfer respects U128_MAX bounds on both accounts
+--   4. `balance_constraints_preserved`   : debits_must_not_exceed_credits & credits_must_not_exceed_debits are invariant
+--   5. `same_ledger_enforced`            : cross-ledger transfers are always rejected with state unchanged
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- TigerBeetle 128-bit unsigned balance upper bound: 2^128 - 1
+abbrev pub U128_MAX : ℕ
+U128_MAX = 2 ^ 128 - 1
+
+pub record Account : Type 0 where
+  pub id : ℕ
+  pub debits_pending : ℕ
+  pub debits_posted : ℕ
+  pub credits_pending : ℕ
+  pub credits_posted : ℕ
+  pub ledger : ℕ
+  pub debits_must_not_exceed_credits : Bool
+  pub credits_must_not_exceed_debits : Bool
+
+pub record Transfer : Type 0 where
+  pub id : ℕ
+  pub debit_id : ℕ
+  pub credit_id : ℕ
+  pub amount : ℕ
+  pub ledger : ℕ
+
+pub data TransferOutcome : Type 0 where
+  accepted : TransferOutcome
+  rejected : TransferOutcome
+
+abbrev pub LedgerState : Type 0
+LedgerState = List Account
+
+-- Account lookup by unique ID
+abbrev pub find_account : ℕ → LedgerState → Option Account
+find_account _ [] = none
+find_account aid (a ∷ rest) = cond (eqb a.id aid) (some a) (find_account aid rest)
+
+-- Uniqueness of account IDs in the ledger state
+abbrev pub HasId : ℕ → LedgerState → Bool
+HasId _ [] = false
+HasId aid (a ∷ rest) = eqb a.id aid || HasId aid rest
+
+abbrev pub UniqueIds : LedgerState → Type 0
+UniqueIds [] = Unit
+UniqueIds (a ∷ rest) = (HasId a.id rest ≡ false) × UniqueIds rest
+
+-- Total posted debits and credits for a specific ledger
+abbrev pub total_debits_posted : ℕ → LedgerState → ℕ
+total_debits_posted _ [] = 0
+total_debits_posted l (a ∷ rest) =
+    cond (eqb a.ledger l) a.debits_posted 0 + total_debits_posted l rest
+
+abbrev pub total_credits_posted : ℕ → LedgerState → ℕ
+total_credits_posted _ [] = 0
+total_credits_posted l (a ∷ rest) =
+    cond (eqb a.ledger l) a.credits_posted 0 + total_credits_posted l rest
+
+-- Per-account balance constraint invariant (matches TigerBeetle state_machine.zig)
+abbrev pub account_balance_ok : Account → Type 0
+account_balance_ok a =
+    (a.debits_must_not_exceed_credits ≡ true → a.debits_pending + a.debits_posted ≤ a.credits_posted)
+    × (a.credits_must_not_exceed_debits ≡ true → a.credits_pending + a.credits_posted ≤ a.debits_posted)
+
+abbrev pub all_balances_ok : LedgerState → Type 0
+all_balances_ok [] = Unit
+all_balances_ok (a ∷ rest) = account_balance_ok a × all_balances_ok rest
+
+-- Exact TigerBeetle single-phase posted transfer validity predicate
+abbrev pub valid_posted_transfer : Transfer → Account → Account → Bool
+valid_posted_transfer t dr cr =
+    not (eqb t.debit_id t.credit_id)
+    && eqb dr.ledger cr.ledger
+    && eqb t.ledger dr.ledger
+    && leb (dr.debits_posted + t.amount) U128_MAX
+    && leb (cr.credits_posted + t.amount) U128_MAX
+    && leb (dr.debits_pending + dr.debits_posted + t.amount) U128_MAX
+    && leb (cr.credits_pending + cr.credits_posted + t.amount) U128_MAX
+    && (not dr.debits_must_not_exceed_credits
+        || leb (dr.debits_pending + dr.debits_posted + t.amount) dr.credits_posted)
+    && (not cr.credits_must_not_exceed_debits
+        || leb (cr.credits_pending + cr.credits_posted + t.amount) cr.debits_posted)
+
+-- Update debit and credit accounts in place across the ledger
+abbrev pub post_debit_account : Account → ℕ → Account
+post_debit_account a amt = record a { debits_posted = a.debits_posted + amt }
+
+abbrev pub post_credit_account : Account → ℕ → Account
+post_credit_account a amt = record a { credits_posted = a.credits_posted + amt }
+
+abbrev pub update_accounts : ℕ → ℕ → ℕ → LedgerState → LedgerState
+update_accounts _ _ _ [] = []
+update_accounts dr_id cr_id amt (a ∷ rest) =
+    cond (eqb a.id dr_id)
+      (post_debit_account a amt ∷ update_accounts dr_id cr_id amt rest)
+      (cond (eqb a.id cr_id)
+        (post_credit_account a amt ∷ update_accounts dr_id cr_id amt rest)
+        (a ∷ update_accounts dr_id cr_id amt rest))
+
+-- Single-phase transfer execution
+abbrev pub apply_transfer_with :
+    Transfer → Option Account → Option Account → LedgerState → TransferOutcome × LedgerState
+apply_transfer_with _ none _ s = (rejected, s)
+apply_transfer_with _ (some _) none s = (rejected, s)
+apply_transfer_with t (some dr) (some cr) s =
+    cond {A = TransferOutcome × LedgerState} (valid_posted_transfer t dr cr)
+      (accepted, update_accounts t.debit_id t.credit_id t.amount s)
+      (rejected, s)
+
+abbrev pub apply_transfer : Transfer → LedgerState → TransferOutcome × LedgerState
+apply_transfer t s = apply_transfer_with t (find_account t.debit_id s) (find_account t.credit_id s) s
+
+-- Batch execution over a list of transfers
+abbrev pub apply_batch : List Transfer → LedgerState → LedgerState
+apply_batch [] s = s
+apply_batch (t ∷ ts) s = apply_batch ts (apply_transfer t s).1
+
+-- ============================================================================
+-- Helper Lemmas
+-- ============================================================================
+
+pub find_some_has_id : (aid : ℕ) (s : LedgerState) (a : Account)
+    → find_account aid s ≡ some a → (a.id ≡ aid) × (HasId aid s ≡ true)
+find_some_has_id aid [] a e = grind
+find_some_has_id aid (x ∷ rest) a e =
+    go (λ e'. find_some_has_id aid rest a e') (eqb x.id aid) refl
+  where
+    go : (find_account aid rest ≡ some a → (a.id ≡ aid) × (HasId aid rest ≡ true))
+        → (b : Bool) → eqb x.id aid ≡ b → (a.id ≡ aid) × (HasId aid (x ∷ rest) ≡ true)
+    go _ true hb =
+        let hx : x.id ≡ aid = grind (hb) in
+        let ha : some x ≡ some a = rw hb at e in
+        let hxa : x ≡ a = grind (ha) in
+        (grind (hxa, hx), rw hb refl)
+    go ih false hb =
+        let e' : find_account aid rest ≡ some a = rw hb at e in
+        let res = ih e' in
+        (res.0, rw (hb, res.1) refl)
+
+pub has_id_update : (aid dr_id cr_id amt : ℕ) (s : LedgerState)
+    → HasId aid (update_accounts dr_id cr_id amt s) ≡ HasId aid s
+has_id_update aid dr_id cr_id amt [] = refl
+has_id_update aid dr_id cr_id amt (a ∷ rest) =
+    let ih = has_id_update aid dr_id cr_id amt rest in
+    grind (ih)
+
+pub unique_ids_update : (dr_id cr_id amt : ℕ) (s : LedgerState)
+    → UniqueIds s → UniqueIds (update_accounts dr_id cr_id amt s)
+unique_ids_update dr_id cr_id amt [] u = tt
+unique_ids_update dr_id cr_id amt (a ∷ rest) u =
+    let ih = unique_ids_update dr_id cr_id amt rest u.1 in
+    let h = has_id_update a.id dr_id cr_id amt rest in
+    grind (u.0, ih, h)
+
+pub unique_ids_apply_transfer : (t : Transfer) (s : LedgerState)
+    → UniqueIds s → UniqueIds (apply_transfer t s).1
+unique_ids_apply_transfer t s u = go (find_account t.debit_id s) (find_account t.credit_id s) refl refl
+  where
+    go : (md mc : Option Account) → find_account t.debit_id s ≡ md → find_account t.credit_id s ≡ mc
+        → UniqueIds (apply_transfer_with t md mc s).1
+    go none _ _ _ = u
+    go (some _) none _ _ = u
+    go (some dr) (some cr) _ _ =
+        let hu = unique_ids_update t.debit_id t.credit_id t.amount s u in
+        grind (hu, u)
+
+-- Effect of `update_accounts` on `total_debits_posted` when `dr` is absent vs present
+pub debits_update_absent : (l dr_id cr_id amt : ℕ) (s : LedgerState)
+    → HasId dr_id s ≡ false
+    → total_debits_posted l (update_accounts dr_id cr_id amt s) ≡ total_debits_posted l s
+debits_update_absent l dr_id cr_id amt [] h = refl
+debits_update_absent l dr_id cr_id amt (a ∷ rest) h =
+    let h1 : eqb a.id dr_id ≡ false = grind (h) in
+    let h2 : HasId dr_id rest ≡ false = grind (h) in
+    let ih = debits_update_absent l dr_id cr_id amt rest h2 in
+    grind (h1, ih)
+
+pub credits_update_absent : (l dr_id cr_id amt : ℕ) (s : LedgerState)
+    → HasId cr_id s ≡ false
+    → total_credits_posted l (update_accounts dr_id cr_id amt s) ≡ total_credits_posted l s
+credits_update_absent l dr_id cr_id amt [] h = refl
+credits_update_absent l dr_id cr_id amt (a ∷ rest) h =
+    let h1 : eqb a.id cr_id ≡ false = grind (h) in
+    let h2 : HasId cr_id rest ≡ false = grind (h) in
+    let ih = credits_update_absent l dr_id cr_id amt rest h2 in
+    grind (h1, ih)
+
+pub debits_update_present : (l dr_id cr_id amt : ℕ) (s : LedgerState) (dr : Account)
+    → UniqueIds s
+    → find_account dr_id s ≡ some dr
+    → total_debits_posted l (update_accounts dr_id cr_id amt s)
+      ≡ total_debits_posted l s + cond (eqb dr.ledger l) amt 0
+debits_update_present l dr_id cr_id amt [] dr u e = grind
+debits_update_present l dr_id cr_id amt (a ∷ rest) dr u e =
+    go (λ e'. debits_update_present l dr_id cr_id amt rest dr u.1 e') (eqb a.id dr_id) refl
+  where
+    go : (find_account dr_id rest ≡ some dr
+          → total_debits_posted l (update_accounts dr_id cr_id amt rest)
+            ≡ total_debits_posted l rest + cond (eqb dr.ledger l) amt 0)
+        → (b : Bool) → eqb a.id dr_id ≡ b
+        → total_debits_posted l (update_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ total_debits_posted l (a ∷ rest) + cond (eqb dr.ledger l) amt 0
+    go _ true hb =
+        let ha : some a ≡ some dr = rw hb at e in
+        let hadr : a ≡ dr = grind (ha) in
+        let haid : a.id ≡ dr_id = grind (hb) in
+        let habs : HasId dr_id rest ≡ false = rw haid at u.0 in
+        let hrest = debits_update_absent l dr_id cr_id amt rest habs in
+        grind (hb, hadr, hrest)
+    go ih false hb =
+        let e' : find_account dr_id rest ≡ some dr = rw hb at e in
+        let res = ih e' in
+        grind (hb, res)
+
+pub credits_update_present : (l dr_id cr_id amt : ℕ) (s : LedgerState) (cr : Account)
+    → UniqueIds s
+    → dr_id ≢ cr_id
+    → find_account cr_id s ≡ some cr
+    → total_credits_posted l (update_accounts dr_id cr_id amt s)
+      ≡ total_credits_posted l s + cond (eqb cr.ledger l) amt 0
+credits_update_present l dr_id cr_id amt [] cr u neq e = grind
+credits_update_present l dr_id cr_id amt (a ∷ rest) cr u neq e =
+    go (λ e'. credits_update_present l dr_id cr_id amt rest cr u.1 neq e') (eqb a.id cr_id) refl
+  where
+    go : (find_account cr_id rest ≡ some cr
+          → total_credits_posted l (update_accounts dr_id cr_id amt rest)
+            ≡ total_credits_posted l rest + cond (eqb cr.ledger l) amt 0)
+        → (b : Bool) → eqb a.id cr_id ≡ b
+        → total_credits_posted l (update_accounts dr_id cr_id amt (a ∷ rest))
+          ≡ total_credits_posted l (a ∷ rest) + cond (eqb cr.ledger l) amt 0
+    go _ true hb =
+        let ha : some a ≡ some cr = rw hb at e in
+        let hacr : a ≡ cr = grind (ha) in
+        let haid : a.id ≡ cr_id = grind (hb) in
+        let hnotdr : eqb a.id dr_id ≡ false = grind (haid, neq) in
+        let habs : HasId cr_id rest ≡ false = rw haid at u.0 in
+        let hrest = credits_update_absent l dr_id cr_id amt rest habs in
+        grind (hb, hnotdr, hacr, hrest)
+    go ih false hb =
+        let e' : find_account cr_id rest ≡ some cr = rw hb at e in
+        let res = ih e' in
+        grind (hb, res)
+
+-- ============================================================================
+-- Theorem 1: Double-Entry Conservation (Single Transfer & Arbitrary Batch)
+-- ============================================================================
+
+pub double_entry_conservation : (l : ℕ) (t : Transfer) (s : LedgerState)
+    → UniqueIds s
+    → total_debits_posted l s ≡ total_credits_posted l s
+    → total_debits_posted l (apply_transfer t s).1 ≡ total_credits_posted l (apply_transfer t s).1
+double_entry_conservation l t s u hbal =
+    go (find_account t.debit_id s) (find_account t.credit_id s) refl refl
+  where
+    go : (md mc : Option Account)
+        → find_account t.debit_id s ≡ md
+        → find_account t.credit_id s ≡ mc
+        → total_debits_posted l (apply_transfer_with t md mc s).1
+          ≡ total_credits_posted l (apply_transfer_with t md mc s).1
+    go none _ _ _ = hbal
+    go (some _) none _ _ = hbal
+    go (some dr) (some cr) ed ec = go_val (valid_posted_transfer t dr cr) refl
+      where
+        go_val : (ok : Bool) → valid_posted_transfer t dr cr ≡ ok
+            → total_debits_posted l (cond {A = TransferOutcome × LedgerState} ok
+                (accepted, update_accounts t.debit_id t.credit_id t.amount s) (rejected, s)).1
+              ≡ total_credits_posted l (cond {A = TransferOutcome × LedgerState} ok
+                (accepted, update_accounts t.debit_id t.credit_id t.amount s) (rejected, s)).1
+        go_val false _ = hbal
+        go_val true hok =
+            let hneq : t.debit_id ≢ t.credit_id = grind (hok) in
+            let hleg : dr.ledger ≡ cr.ledger = grind (hok) in
+            let hd = debits_update_present l t.debit_id t.credit_id t.amount s dr u ed in
+            let hc = credits_update_present l t.debit_id t.credit_id t.amount s cr u hneq ec in
+            grind (hd, hc, hbal, hleg)
+
+pub batch_double_entry_conservation : (l : ℕ) (ts : List Transfer) (s : LedgerState)
+    → UniqueIds s
+    → total_debits_posted l s ≡ total_credits_posted l s
+    → total_debits_posted l (apply_batch ts s) ≡ total_credits_posted l (apply_batch ts s)
+batch_double_entry_conservation l [] s u hbal = hbal
+batch_double_entry_conservation l (t ∷ ts) s u hbal =
+    batch_double_entry_conservation l ts (apply_transfer t s).1
+      (unique_ids_apply_transfer t s u)
+      (double_entry_conservation l t s u hbal)
+
+-- ============================================================================
+-- Theorem 2: No U128 Overflow on Accept
+-- ============================================================================
+
+pub no_overflow_on_accept : (t : Transfer) (s : LedgerState) (dr cr : Account)
+    → find_account t.debit_id s ≡ some dr
+    → find_account t.credit_id s ≡ some cr
+    → (apply_transfer t s).0 ≡ accepted
+    → (dr.debits_posted + t.amount ≤ U128_MAX)
+      × (cr.credits_posted + t.amount ≤ U128_MAX)
+      × (dr.debits_pending + dr.debits_posted + t.amount ≤ U128_MAX)
+      × (cr.credits_pending + cr.credits_posted + t.amount ≤ U128_MAX)
+no_overflow_on_accept t s dr cr ed ec hacc =
+    let hval : valid_posted_transfer t dr cr ≡ true = grind (ed, ec, hacc) in
+    (grind (hval), grind (hval), grind (hval), grind (hval))
+
+-- ============================================================================
+-- Theorem 3: Balance Constraints Preserved
+-- ============================================================================
+
+pub update_none_balances : (dr_id cr_id amt : ℕ) (ys : LedgerState)
+    → HasId dr_id ys ≡ false → HasId cr_id ys ≡ false
+    → all_balances_ok ys → all_balances_ok (update_accounts dr_id cr_id amt ys)
+update_none_balances dr_id cr_id amt [] _ _ _ = tt
+update_none_balances dr_id cr_id amt (y ∷ ys) hd0 hc0 hby =
+    let hyd : eqb y.id dr_id ≡ false = grind (hd0) in
+    let hyc : eqb y.id cr_id ≡ false = grind (hc0) in
+    let hd0' : HasId dr_id ys ≡ false = grind (hd0) in
+    let hc0' : HasId cr_id ys ≡ false = grind (hc0) in
+    rw (hyd, hyc) (hby.0, update_none_balances dr_id cr_id amt ys hd0' hc0' hby.1)
+
+pub update_cr_only_balances : (t : Transfer) (dr cr : Account) (xs : LedgerState)
+    → UniqueIds xs → HasId t.debit_id xs ≡ false
+    → find_account t.credit_id xs ≡ some cr
+    → valid_posted_transfer t dr cr ≡ true
+    → all_balances_ok xs
+    → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount xs)
+update_cr_only_balances t dr cr [] _ _ _ _ _ = tt
+update_cr_only_balances t dr cr (x ∷ xs) ux hnodr ecx hok hbx =
+    let hxd : eqb x.id t.debit_id ≡ false = grind (hnodr) in
+    let hnodr' : HasId t.debit_id xs ≡ false = grind (hnodr) in
+    go_cr hxd hnodr' (λ ecx'. update_cr_only_balances t dr cr xs ux.1 hnodr' ecx' hok hbx.1) (eqb x.id t.credit_id) refl
+  where
+    go_cr : eqb x.id t.debit_id ≡ false
+        → HasId t.debit_id xs ≡ false
+        → (find_account t.credit_id xs ≡ some cr → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount xs))
+        → (bc : Bool) → eqb x.id t.credit_id ≡ bc
+        → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount (x ∷ xs))
+    go_cr hxd hnodr' _ true hbc =
+        let hx : some x ≡ some cr = rw hbc at ecx in
+        let hxcr : x ≡ cr = grind (hx) in
+        let hxid : x.id ≡ t.credit_id = grind (hbc) in
+        let hnocr : HasId t.credit_id xs ≡ false = rw hxid at ux.0 in
+        let hhead : account_balance_ok (post_credit_account x t.amount) =
+            (λ hd. grind (hbx.0.0 hd), λ hc. grind (hxcr, hok, hc)) in
+        let htail = update_none_balances t.debit_id t.credit_id t.amount xs hnodr' hnocr hbx.1 in
+        rw (hxd, hbc) (hhead, htail)
+    go_cr hxd _ ih false hbc =
+        let ecx' : find_account t.credit_id xs ≡ some cr = rw hbc at ecx in
+        rw (hxd, hbc) (hbx.0, ih ecx')
+
+pub update_dr_only_balances : (t : Transfer) (dr cr : Account) (xs : LedgerState)
+    → UniqueIds xs → HasId t.credit_id xs ≡ false
+    → find_account t.debit_id xs ≡ some dr
+    → valid_posted_transfer t dr cr ≡ true
+    → all_balances_ok xs
+    → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount xs)
+update_dr_only_balances t dr cr [] _ _ _ _ _ = tt
+update_dr_only_balances t dr cr (x ∷ xs) ux hnocr edx hok hbx =
+    let hxc : eqb x.id t.credit_id ≡ false = grind (hnocr) in
+    let hnocr' : HasId t.credit_id xs ≡ false = grind (hnocr) in
+    go_d2 hxc hnocr' (λ edx'. update_dr_only_balances t dr cr xs ux.1 hnocr' edx' hok hbx.1) (eqb x.id t.debit_id) refl
+  where
+    go_d2 : eqb x.id t.credit_id ≡ false
+        → HasId t.credit_id xs ≡ false
+        → (find_account t.debit_id xs ≡ some dr → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount xs))
+        → (bd2 : Bool) → eqb x.id t.debit_id ≡ bd2
+        → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount (x ∷ xs))
+    go_d2 _ hnocr' _ true hbd2 =
+        let hx : some x ≡ some dr = rw hbd2 at edx in
+        let hxdr : x ≡ dr = grind (hx) in
+        let hxid : x.id ≡ t.debit_id = grind (hbd2) in
+        let hnodr : HasId t.debit_id xs ≡ false = rw hxid at ux.0 in
+        let hhead : account_balance_ok (post_debit_account x t.amount) =
+            (λ hd. grind (hxdr, hok, hd), λ hc. grind (hbx.0.1 hc)) in
+        let htail = update_none_balances t.debit_id t.credit_id t.amount xs hnodr hnocr' hbx.1 in
+        rw hbd2 (hhead, htail)
+    go_d2 hxc _ ih false hbd2 =
+        let edx' : find_account t.debit_id xs ≡ some dr = rw hbd2 at edx in
+        rw (hbd2, hxc) (hbx.0, ih edx')
+
+pub update_preserves_balances : (t : Transfer) (dr cr : Account) (s : LedgerState)
+    → UniqueIds s
+    → find_account t.debit_id s ≡ some dr
+    → find_account t.credit_id s ≡ some cr
+    → valid_posted_transfer t dr cr ≡ true
+    → all_balances_ok s
+    → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount s)
+update_preserves_balances t dr cr [] u ed ec hok hbal = tt
+update_preserves_balances t dr cr (a ∷ rest) u ed ec hok hbal =
+    go_dr (λ ed' ec'. update_preserves_balances t dr cr rest u.1 ed' ec' hok hbal.1) (eqb a.id t.debit_id) refl
+  where
+    go_dr : (find_account t.debit_id rest ≡ some dr → find_account t.credit_id rest ≡ some cr
+             → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount rest))
+        → (bd : Bool) → eqb a.id t.debit_id ≡ bd
+        → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount (a ∷ rest))
+    go_dr _ true hbd =
+        let ha : some a ≡ some dr = rw hbd at ed in
+        let hadr : a ≡ dr = grind (ha) in
+        let haid : a.id ≡ t.debit_id = grind (hbd) in
+        let hneq : t.debit_id ≢ t.credit_id = grind (hok) in
+        let hncr : eqb a.id t.credit_id ≡ false = grind (haid, hneq) in
+        let ec' : find_account t.credit_id rest ≡ some cr = rw hncr at ec in
+        let hrest = update_cr_only_balances t dr cr rest u.1 (rw haid at u.0) ec' hok hbal.1 in
+        let hhead : account_balance_ok (post_debit_account a t.amount) =
+            (λ hd. grind (hadr, hok, hd), λ hc. grind (hbal.0.1 hc)) in
+        rw hbd (hhead, hrest)
+    go_dr ih false hbd =
+        let ed' : find_account t.debit_id rest ≡ some dr = rw hbd at ed in
+        go_cr ed' (eqb a.id t.credit_id) refl
+      where
+        go_cr : find_account t.debit_id rest ≡ some dr
+            → (bc : Bool) → eqb a.id t.credit_id ≡ bc
+            → all_balances_ok (update_accounts t.debit_id t.credit_id t.amount (a ∷ rest))
+        go_cr ed' true hbc =
+            let ha : some a ≡ some cr = rw hbc at ec in
+            let hacr : a ≡ cr = grind (ha) in
+            let haid : a.id ≡ t.credit_id = grind (hbc) in
+            let hnocr : HasId t.credit_id rest ≡ false = rw haid at u.0 in
+            let hhead : account_balance_ok (post_credit_account a t.amount) =
+                (λ hd. grind (hbal.0.0 hd), λ hc. grind (hacr, hok, hc)) in
+            let htail = update_dr_only_balances t dr cr rest u.1 hnocr ed' hok hbal.1 in
+            rw (hbd, hbc) (hhead, htail)
+        go_cr ed' false hbc =
+            let ec' : find_account t.credit_id rest ≡ some cr = rw hbc at ec in
+            rw (hbd, hbc) (hbal.0, ih ed' ec')
+
+pub balance_constraints_preserved : (t : Transfer) (s : LedgerState)
+    → UniqueIds s
+    → all_balances_ok s
+    → all_balances_ok (apply_transfer t s).1
+balance_constraints_preserved t s u hbal =
+    go (find_account t.debit_id s) (find_account t.credit_id s) refl refl
+  where
+    go : (md mc : Option Account)
+        → find_account t.debit_id s ≡ md
+        → find_account t.credit_id s ≡ mc
+        → all_balances_ok (apply_transfer_with t md mc s).1
+    go none _ _ _ = hbal
+    go (some _) none _ _ = hbal
+    go (some dr) (some cr) ed ec = go_v (valid_posted_transfer t dr cr) refl
+      where
+        go_v : (ok : Bool) → valid_posted_transfer t dr cr ≡ ok
+            → all_balances_ok (cond {A = TransferOutcome × LedgerState} ok
+                (accepted, update_accounts t.debit_id t.credit_id t.amount s) (rejected, s)).1
+        go_v false _ = hbal
+        go_v true hok = update_preserves_balances t dr cr s u ed ec hok hbal
+
+-- ============================================================================
+-- Theorem 4: Same-Ledger Enforcement
+-- ============================================================================
+
+pub same_ledger_enforced_accounts : (t : Transfer) (s : LedgerState) (dr cr : Account)
+    → find_account t.debit_id s ≡ some dr
+    → find_account t.credit_id s ≡ some cr
+    → dr.ledger ≢ cr.ledger
+    → apply_transfer t s ≡ (rejected, s)
+same_ledger_enforced_accounts t s dr cr ed ec hneq =
+    let hval : valid_posted_transfer t dr cr ≡ false = grind (hneq) in
+    rw (ed, ec, hval) refl
+
+pub same_ledger_enforced_transfer : (t : Transfer) (s : LedgerState) (dr cr : Account)
+    → find_account t.debit_id s ≡ some dr
+    → find_account t.credit_id s ≡ some cr
+    → t.ledger ≢ dr.ledger
+    → apply_transfer t s ≡ (rejected, s)
+same_ledger_enforced_transfer t s dr cr ed ec hneq =
+    let hval : valid_posted_transfer t dr cr ≡ false = grind (hneq) in
+    rw (ed, ec, hval) refl
+
+pub same_ledger_enforced : (t : Transfer) (s : LedgerState) (dr cr : Account)
+    → find_account t.debit_id s ≡ some dr
+    → find_account t.credit_id s ≡ some cr
+    → (dr.ledger ≢ cr.ledger) ⊎ (t.ledger ≢ dr.ledger)
+    → apply_transfer t s ≡ (rejected, s)
+same_ledger_enforced t s dr cr ed ec (inl h) = same_ledger_enforced_accounts t s dr cr ed ec h
+same_ledger_enforced t s dr cr ed ec (inr h) = same_ledger_enforced_transfer t s dr cr ed ec h

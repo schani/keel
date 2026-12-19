@@ -1,0 +1,307 @@
+-- NATS 2.x Broker Subscription Delivery, Auto-Unsub, Echo Suppression & Queue Group Proofs.
+-- Formalizes the subscription delivery state machine from `broker.keel` / `broker.rt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from nats_verify.Sublist use In, in_append
+
+-- ============================================================================
+-- Subscription Runtime State Machine
+-- ============================================================================
+
+pub record SubState : Type 0 where
+  pub cid : ℕ
+  pub sid : ℕ
+  pub queue : ℕ
+  pub delivered : ℕ
+  pub max_msgs : Option ℕ
+  pub active : Bool
+
+-- Checks whether `delivered` is strictly below `max_msgs` (always true if unlimited).
+abbrev pub under_limit : ℕ → Option ℕ → Bool
+under_limit _ none = true
+under_limit d (some k) = ltb d k
+
+-- Delivery eligibility (matches `is_sub_eligible_rlocked` / `deliver_sub_rlocked` in `broker.keel`):
+-- active, echo allowed (or publisher != subscriber), and under `max_msgs`.
+abbrev pub can_deliver : SubState → ℕ → Bool → Bool
+can_deliver s pub_cid pub_echo =
+    s.active
+    && (pub_echo || not (eqb s.cid pub_cid))
+    && under_limit s.delivered s.max_msgs
+
+-- Single delivery step: delivers iff `can_deliver`, increments `delivered`,
+-- and deactivates (`active = false`) once `delivered` reaches `max_msgs`.
+abbrev pub deliver_step : SubState → ℕ → Bool → SubState × Bool
+deliver_step s pub_cid pub_echo =
+    cond (can_deliver s pub_cid pub_echo)
+      (let next_d = suc s.delivered in
+       let still_active = under_limit next_d s.max_msgs in
+       (record s { delivered = next_d; active = still_active }, true))
+      (s, false)
+
+-- Multi-step delivery simulation over `n` publish attempts, returning `(final_state, total_delivered)`.
+abbrev pub deliver_n : ℕ → SubState → ℕ → Bool → SubState × ℕ
+deliver_n zero s _ _ = (s, 0)
+deliver_n (suc n) s pub_cid pub_echo =
+    let step = deliver_step s pub_cid pub_echo in
+    let rest = deliver_n n step.0 pub_cid pub_echo in
+    (rest.0, cond step.1 (suc rest.1) rest.1)
+
+-- ============================================================================
+-- Theorem 1: `auto_unsub_terminates`
+-- A subscription with `max_msgs = some k` delivers at most `k` messages total
+-- and transitions to `active = false` on the `k`-th delivery.
+-- ============================================================================
+
+-- On the `k`-th delivery (`s.delivered + 1 ≡ k`), delivery succeeds and transitions `active` to `false`.
+pub auto_unsub_kth_deactivates :
+    (s : SubState) (k pub_cid : ℕ) (pub_echo : Bool)
+    → s.max_msgs ≡ some k
+    → s.delivered + 1 ≡ k
+    → can_deliver s pub_cid pub_echo ≡ true
+    → ((deliver_step s pub_cid pub_echo).1 ≡ true)
+      × (((deliver_step s pub_cid pub_echo).0).delivered ≡ k)
+      × (((deliver_step s pub_cid pub_echo).0).active ≡ false)
+auto_unsub_kth_deactivates s k pub_cid pub_echo hmax hnext hcan =
+    (grind_qf hcan,
+     grind_qf (hnext, hcan),
+     grind_qf (hmax, hnext, hcan))
+
+-- Once `s.delivered ≥ k` (or `active = false`), no further delivery can ever succeed.
+pub auto_unsub_stopped_after_k :
+    (s : SubState) (k pub_cid : ℕ) (pub_echo : Bool)
+    → s.max_msgs ≡ some k
+    → k ≤ s.delivered
+    → ((deliver_step s pub_cid pub_echo).1 ≡ false)
+      × ((deliver_step s pub_cid pub_echo).0 ≡ s)
+auto_unsub_stopped_after_k s k pub_cid pub_echo hmax hge =
+    let hno : can_deliver s pub_cid pub_echo ≡ false = grind_qf (hmax, hge) in
+    (grind_qf hno, grind_qf hno)
+
+-- Inductive bound across arbitrary `n` publish attempts:
+-- Total deliveries made is at most `k - s.delivered`, final `delivered ≤ k`,
+-- and whenever `final.delivered ≡ k`, `final.active ≡ false`.
+pub auto_unsub_bound :
+    (n : ℕ) (s : SubState) (k pub_cid : ℕ) (pub_echo : Bool)
+    → s.max_msgs ≡ some k
+    → s.delivered ≤ k
+    → (s.delivered ≡ k → s.active ≡ false)
+    → let res = deliver_n n s pub_cid pub_echo in
+      (res.1 ≤ k - s.delivered)
+      × (res.0.delivered ≡ s.delivered + res.1)
+      × (res.0.delivered ≤ k)
+      × (res.0.delivered ≡ k → res.0.active ≡ false)
+auto_unsub_bound zero s k pub_cid pub_echo hmax hle hact =
+    (omega, omega, hle, hact)
+auto_unsub_bound (suc n) s k pub_cid pub_echo hmax hle hact =
+    go (can_deliver s pub_cid pub_echo) refl (λ s' hmax' hle' hact'. auto_unsub_bound n s' k pub_cid pub_echo hmax' hle' hact')
+  where
+    go : (c : Bool) → can_deliver s pub_cid pub_echo ≡ c
+         → ((s' : SubState) → s'.max_msgs ≡ some k → s'.delivered ≤ k → (s'.delivered ≡ k → s'.active ≡ false)
+             → let res = deliver_n n s' pub_cid pub_echo in
+               (res.1 ≤ k - s'.delivered)
+               × (res.0.delivered ≡ s'.delivered + res.1)
+               × (res.0.delivered ≤ k)
+               × (res.0.delivered ≡ k → res.0.active ≡ false))
+         → let step = deliver_step s pub_cid pub_echo in
+           let rest = deliver_n n step.0 pub_cid pub_echo in
+           let count = cond step.1 (suc rest.1) rest.1 in
+           (count ≤ k - s.delivered)
+           × (rest.0.delivered ≡ s.delivered + count)
+           × (rest.0.delivered ≤ k)
+           × (rest.0.delivered ≡ k → rest.0.active ≡ false)
+    go true hc rec =
+        let hlt : s.delivered < k = grind_qf (hc, hmax) in
+        let s' = record s { delivered = suc s.delivered; active = under_limit (suc s.delivered) s.max_msgs } in
+        let hact' : s'.delivered ≡ k → s'.active ≡ false =
+            λ heq. grind_qf (hmax, heq) in
+        let ih = rec s' hmax omega hact' in
+        let hs : (deliver_step s pub_cid pub_echo).0 ≡ s' = grind_qf hc in
+        let hb : (deliver_step s pub_cid pub_echo).1 ≡ true = grind_qf hc in
+        (grind_qf (ih.0, hlt, hs, hb),
+         grind_qf (ih.1, hs, hb),
+         rw hs ih.2,
+         rw hs ih.3)
+    go false hc rec =
+        let ih = rec s hmax hle hact in
+        let hs : (deliver_step s pub_cid pub_echo).0 ≡ s = grind_qf hc in
+        let hb : (deliver_step s pub_cid pub_echo).1 ≡ false = grind_qf hc in
+        (grind_qf (ih.0, hs, hb),
+         grind_qf (ih.1, hs, hb),
+         rw hs ih.2,
+         rw hs ih.3)
+
+-- Exact termination theorem starting from `delivered = 0`, `max_msgs = some k`:
+-- 1. Across any `n` attempts, at most `k` messages are ever delivered.
+-- 2. If `k > 0`, `s.active = true`, and echo/cid permits delivery, then after `k` attempts
+--    exactly `k` messages are delivered and `active` becomes `false`.
+pub auto_unsub_exact_k :
+    (rem : ℕ) (s : SubState) (k pub_cid : ℕ) (pub_echo : Bool)
+    → s.max_msgs ≡ some k
+    → s.active ≡ true
+    → (pub_echo || not (eqb s.cid pub_cid)) ≡ true
+    → s.delivered + rem ≡ k
+    → 0 < rem
+    → let res = deliver_n rem s pub_cid pub_echo in
+      (res.1 ≡ rem) × (res.0.delivered ≡ k) × (res.0.active ≡ false)
+auto_unsub_exact_k zero _ _ _ _ _ _ _ _ hpos = absurd omega
+auto_unsub_exact_k (suc zero) s k pub_cid pub_echo hmax hact hech hsum _ =
+    let hcan : can_deliver s pub_cid pub_echo ≡ true = grind_qf (hmax, hact, hech, hsum) in
+    let kth = auto_unsub_kth_deactivates s k pub_cid pub_echo hmax omega hcan in
+    (grind_qf hcan, kth.1, kth.2)
+auto_unsub_exact_k (suc (suc r)) s k pub_cid pub_echo hmax hact hech hsum _ =
+    let hcan : can_deliver s pub_cid pub_echo ≡ true = grind_qf (hmax, hact, hech, hsum) in
+    let s' = record s { delivered = suc s.delivered; active = under_limit (suc s.delivered) s.max_msgs } in
+    let hact' : s'.active ≡ true = grind_qf (hmax, hsum) in
+    let ih = auto_unsub_exact_k (suc r) s' k pub_cid pub_echo hmax hact' hech omega omega in
+    let hs : (deliver_step s pub_cid pub_echo).0 ≡ s' = grind_qf hcan in
+    let hb : (deliver_step s pub_cid pub_echo).1 ≡ true = grind_qf hcan in
+    (grind_qf (ih.0, hs, hb),
+     rw hs ih.1,
+     rw hs ih.2)
+
+pub auto_unsub_terminates :
+    (s : SubState) (k pub_cid : ℕ) (pub_echo : Bool)
+    → s.max_msgs ≡ some k
+    → s.delivered ≡ 0
+    → (k ≡ 0 → s.active ≡ false)
+    → ((n : ℕ) → (deliver_n n s pub_cid pub_echo).1 ≤ k)
+      × (0 < k → s.active ≡ true → (pub_echo || not (eqb s.cid pub_cid)) ≡ true
+          → ((deliver_n k s pub_cid pub_echo).1 ≡ k)
+            × (((deliver_n k s pub_cid pub_echo).0).active ≡ false))
+auto_unsub_terminates s k pub_cid pub_echo hmax hd0 hzero =
+    (λ n.
+       let b = auto_unsub_bound n s k pub_cid pub_echo hmax omega (λ hk. hzero (sym hk ∙ hd0)) in
+       omega (b.0, hd0),
+     λ hpos hact hech.
+       let ex = auto_unsub_exact_k k s k pub_cid pub_echo hmax hact hech omega hpos in
+       (ex.0, ex.2))
+
+-- ============================================================================
+-- Theorem 2: `echo_suppression_sound`
+-- When `echo = false`, a publisher never receives its own published message.
+-- ============================================================================
+
+pub echo_suppression_sound :
+    (s : SubState) (pub_cid : ℕ)
+    → s.cid ≡ pub_cid
+    → (can_deliver s pub_cid false ≡ false)
+      × ((deliver_step s pub_cid false).1 ≡ false)
+      × ((deliver_step s pub_cid false).0 ≡ s)
+echo_suppression_sound s pub_cid hcid =
+    let hno : can_deliver s pub_cid false ≡ false = grind_qf hcid in
+    (hno, grind_qf hno, grind_qf hno)
+
+-- ============================================================================
+-- Theorem 3: `queue_group_single_delivery`
+-- Within each queue group, at most one active eligible member is selected and
+-- delivered per published message.
+-- ============================================================================
+
+-- Rotate a queue-group member list by `start % length xs` (models `fast_rand_range` start offset).
+abbrev pub rotate_list : {A : Type 0} → ℕ → List A → List A
+rotate_list _ [] = []
+rotate_list start (x ∷ xs) =
+    let ys = x ∷ xs in
+    let idx = start % length ys in
+    drop idx ys ++ take idx ys
+
+-- Helper: any element of `take n xs` or `drop n xs` is in `xs`.
+pub in_take : {A : Type 0} (n : ℕ) (a : A) (xs : List A) → In a (take n xs) → In a xs
+in_take zero _ _ h = absurd h
+in_take (suc _) _ [] h = absurd h
+in_take (suc n) a (x ∷ xs) h =
+    elim h [ inl eq ↦ inl eq | inr m ↦ inr (in_take n a xs m) ]
+
+pub in_drop : {A : Type 0} (n : ℕ) (a : A) (xs : List A) → In a (drop n xs) → In a xs
+in_drop zero _ _ h = h
+in_drop (suc _) _ [] h = absurd h
+in_drop (suc n) a (x ∷ xs) h = inr (in_drop n a xs h)
+
+pub in_rotate : {A : Type 0} (start : ℕ) (a : A) (xs : List A) → In a (rotate_list start xs) → In a xs
+in_rotate _ _ [] h = absurd h
+in_rotate start a (x ∷ xs) h =
+    let ys = x ∷ xs in
+    let idx = start % length ys in
+    elim ((in_append a (drop idx ys) (take idx ys)).0 h)
+      [ inl m1 ↦ in_drop idx a ys m1
+      | inr m2 ↦ in_take idx a ys m2 ]
+
+-- Scan a rotated queue group and select at most one eligible active member.
+abbrev pub select_queue_member : List SubState → ℕ → Bool → Option SubState
+select_queue_member [] _ _ = none
+select_queue_member (s ∷ rest) pub_cid pub_echo =
+    cond (can_deliver s pub_cid pub_echo) (some s) (select_queue_member rest pub_cid pub_echo)
+
+-- Queue-group delivery pass over a list of members: updates at most the first eligible member
+-- and returns `(updated_members, delivered_count)`.
+abbrev pub deliver_queue_group : List SubState → ℕ → Bool → List SubState × ℕ
+deliver_queue_group [] _ _ = ([], 0)
+deliver_queue_group (s ∷ rest) pub_cid pub_echo =
+    let step = deliver_step s pub_cid pub_echo in
+    cond step.1
+      (step.0 ∷ rest, 1)
+      (let tail = deliver_queue_group rest pub_cid pub_echo in
+       (s ∷ tail.0, tail.1))
+
+-- Selected member from `select_queue_member` is always an active, eligible member of the list.
+pub select_queue_member_sound :
+    (members : List SubState) (pub_cid : ℕ) (pub_echo : Bool) (chosen : SubState)
+    → select_queue_member members pub_cid pub_echo ≡ some chosen
+    → In chosen members × (chosen.active ≡ true) × (can_deliver chosen pub_cid pub_echo ≡ true)
+select_queue_member_sound [] _ _ _ h = absurd (grind_qf h)
+select_queue_member_sound (s ∷ rest) pub_cid pub_echo chosen h =
+    go (can_deliver s pub_cid pub_echo) refl (select_queue_member_sound rest pub_cid pub_echo chosen) h
+  where
+    go : (c : Bool) → can_deliver s pub_cid pub_echo ≡ c
+         → (select_queue_member rest pub_cid pub_echo ≡ some chosen
+             → In chosen rest × (chosen.active ≡ true) × (can_deliver chosen pub_cid pub_echo ≡ true))
+         → cond c (some s) (select_queue_member rest pub_cid pub_echo) ≡ some chosen
+         → In chosen (s ∷ rest) × (chosen.active ≡ true) × (can_deliver chosen pub_cid pub_echo ≡ true)
+    go true hc _ hsome =
+        let eq : chosen ≡ s = grind_qf hsome in
+        (inl eq, rw eq (grind_qf hc), rw eq hc)
+    go false _ ih hsome =
+        let r = ih hsome in
+        (inr r.0, r.1, r.2)
+
+-- Queue-group delivery pass delivers to AT MOST 1 member (and preserves group size).
+pub deliver_queue_group_at_most_one :
+    (members : List SubState) (pub_cid : ℕ) (pub_echo : Bool)
+    → let res = deliver_queue_group members pub_cid pub_echo in
+      (res.1 ≤ 1) × (length res.0 ≡ length members)
+deliver_queue_group_at_most_one [] _ _ = (omega, refl)
+deliver_queue_group_at_most_one (s ∷ rest) pub_cid pub_echo =
+    go ((deliver_step s pub_cid pub_echo).1) refl (deliver_queue_group_at_most_one rest pub_cid pub_echo)
+  where
+    go : (b : Bool) → (deliver_step s pub_cid pub_echo).1 ≡ b
+         → (let res = deliver_queue_group rest pub_cid pub_echo in
+            (res.1 ≤ 1) × (length res.0 ≡ length rest))
+         → let res = cond {A = List SubState × ℕ} b ((deliver_step s pub_cid pub_echo).0 ∷ rest, 1)
+                       (let tail = deliver_queue_group rest pub_cid pub_echo in (s ∷ tail.0, tail.1)) in
+           (res.1 ≤ 1) × (length res.0 ≡ suc (length rest))
+    go true _ _ = (omega, refl)
+    go false _ ih = (ih.0, omega ih.1)
+
+-- Combined Theorem 3: `queue_group_single_delivery`
+-- For any queue group and random start rotation `start`:
+-- 1. Delivery count is at most 1;
+-- 2. Any selected member belongs to `members`, is active (`active ≡ true`), and passes `can_deliver`.
+pub queue_group_single_delivery :
+    (members : List SubState) (start pub_cid : ℕ) (pub_echo : Bool)
+    → ((deliver_queue_group (rotate_list start members) pub_cid pub_echo).1 ≤ 1)
+      × ((chosen : SubState)
+          → select_queue_member (rotate_list start members) pub_cid pub_echo ≡ some chosen
+          → In chosen members × (chosen.active ≡ true) × (can_deliver chosen pub_cid pub_echo ≡ true))
+queue_group_single_delivery members start pub_cid pub_echo =
+    ((deliver_queue_group_at_most_one (rotate_list start members) pub_cid pub_echo).0,
+     λ chosen h.
+       let r = select_queue_member_sound (rotate_list start members) pub_cid pub_echo chosen h in
+       (in_rotate start chosen members r.0, r.1, r.2))

@@ -1,0 +1,111 @@
+-- Rattle crate specifications for the NATS 2.x server (`rattle_port/nats`).
+-- Mirrors the machine-checked formal models in `verify/src/{Subject,Sublist,Protocol,Broker}.antt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- ============================================================================
+-- Protocol Flag & Frame Specifications
+-- ============================================================================
+
+abbrev pub FLAG_ECHO : ℕ
+FLAG_ECHO = 1
+
+abbrev pub FLAG_HEADERS : ℕ
+FLAG_HEADERS = 2
+
+abbrev pub FLAG_NO_RESPONDERS : ℕ
+FLAG_NO_RESPONDERS = 4
+
+abbrev pub FLAG_VERBOSE : ℕ
+FLAG_VERBOSE = 8
+
+abbrev pub FLAG_PEDANTIC : ℕ
+FLAG_PEDANTIC = 16
+
+abbrev pub FLAG_AUTHED : ℕ
+FLAG_AUTHED = 32
+
+abbrev pub bit_if : Bool → ℕ → ℕ
+bit_if b v = cond b v 0
+
+abbrev pub pack_flags : Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+pack_flags echo headers no_responders verbose pedantic authed =
+    bit_or (bit_if echo FLAG_ECHO)
+      (bit_or (bit_if headers FLAG_HEADERS)
+        (bit_or (bit_if no_responders FLAG_NO_RESPONDERS)
+          (bit_or (bit_if verbose FLAG_VERBOSE)
+            (bit_or (bit_if pedantic FLAG_PEDANTIC)
+              (bit_if authed FLAG_AUTHED)))))
+
+abbrev pub has_flag : ℕ → ℕ → Bool
+has_flag mask flag = not (eqb (bit_and mask flag) 0)
+
+abbrev pub check_payload : ℕ → ℕ → Bool
+check_payload len max_payload = leb len max_payload
+
+abbrev pub valid_hmsg_lens : ℕ → ℕ → ℕ → Bool
+valid_hmsg_lens hdr_len total_len max_payload =
+    leb hdr_len total_len && leb total_len max_payload
+
+abbrev pub valid_connect_opts : ℕ → Bool → Bool → Bool
+valid_connect_opts proto headers no_responders =
+    leb proto 1 && (not no_responders || headers)
+
+abbrev pub upper_byte_spec : ℕ → ℕ
+upper_byte_spec b = cond (leb 97 b && leb b 122) (b - 32) b
+
+abbrev pub is_space_spec : ℕ → Bool
+is_space_spec b = eqb b 32 || eqb b 9
+
+-- ============================================================================
+-- Subject Token & Wildcard Matching Specifications
+-- ============================================================================
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes [] [] = true
+eq_bytes [] (_ ∷ _) = false
+eq_bytes (_ ∷ _) [] = false
+eq_bytes (x ∷ xs) (y ∷ ys) = eqb x y && eq_bytes xs ys
+
+abbrev pub is_star_tok : List ℕ → Bool
+is_star_tok (42 ∷ []) = true
+is_star_tok _ = false
+
+abbrev pub is_gt_tok : List ℕ → Bool
+is_gt_tok (62 ∷ []) = true
+is_gt_tok _ = false
+
+abbrev pub has_wildcard_tokens : List (List ℕ) → Bool
+has_wildcard_tokens [] = false
+has_wildcard_tokens (t ∷ rest) =
+    is_star_tok t || is_gt_tok t || has_wildcard_tokens rest
+
+abbrev pub matches_subject_tokens : List (List ℕ) → List (List ℕ) → Bool
+matches_subject_tokens [] [] = true
+matches_subject_tokens [] (_ ∷ _) = false
+matches_subject_tokens (p ∷ ps) ss =
+    cond (is_gt_tok p)
+      (cond (eqb (length ps) 0) (ltb 0 (length ss)) false)
+      (elim ss
+        [ [] ↦ false
+        | s ∷ srest ↦
+            cond (is_star_tok p)
+              (matches_subject_tokens ps srest)
+              (eq_bytes p s && matches_subject_tokens ps srest) ])
+
+-- ============================================================================
+-- Broker Delivery, Auto-Unsub & Echo-Suppression Specifications
+-- ============================================================================
+
+abbrev pub can_deliver_spec : Bool → ℕ → ℕ → Bool → ℕ → Option ℕ → Bool
+can_deliver_spec active sub_cid pub_cid pub_echo delivered max_msgs =
+    active
+    && (pub_echo || not (eqb sub_cid pub_cid))
+    && elim max_msgs [ None ↦ true | Some k ↦ ltb delivered k ]
+
+abbrev pub still_active_after_delivery : ℕ → Option ℕ → Bool
+still_active_after_delivery next_delivered max_msgs =
+    elim max_msgs [ None ↦ true | Some k ↦ ltb next_delivered k ]

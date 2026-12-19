@@ -1,0 +1,51 @@
+-- Rattle crate-level AnTT specifications (`specs/Lib.antt`) for the TigerBeetle 0.18.1 Replica crate.
+-- Wired for Bazel (`rattle_binary(name = "tb", ...)`). Mirrors the standalone machine-checked
+-- verification suite in `verify/src/{Accounting,TwoPhase,Vsr,Lsm}.antt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, min, not, true, ℕ,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- 128-bit unsigned balance upper bound
+abbrev pub U128_MAX : ℕ
+U128_MAX = 2 ^ 128 - 1
+
+-- TigerBeetle flexible replication quorum (`view_change.rt`)
+abbrev pub tb_quorum_replication : ℕ → ℕ
+tb_quorum_replication n = cond (leb n 2) n (min 3 ((n + 1) / 2))
+
+abbrev pub tb_quorum_view_change : ℕ → ℕ
+tb_quorum_view_change n = cond (leb n 2) n (n - tb_quorum_replication n + 1)
+
+-- LSM sorted-run specifications (`lsm.rt`)
+pub data LsmValSpec : Type 0 where
+  present : ℕ → LsmValSpec
+  tombstone : LsmValSpec
+
+pub record SortedEntrySpec : Type 0 where
+  pub key : ℕ
+  pub val : LsmValSpec
+
+abbrev pub AllAbove : ℕ → List SortedEntrySpec → Type 0
+AllAbove _ [] = Unit
+AllAbove k (e ∷ rest) = (k < e.key) × AllAbove k rest
+
+abbrev pub StrictlySorted : List SortedEntrySpec → Type 0
+StrictlySorted [] = Unit
+StrictlySorted (e ∷ rest) = AllAbove e.key rest × StrictlySorted rest
+
+abbrev pub merge_cons :
+    SortedEntrySpec → List SortedEntrySpec → (List SortedEntrySpec → List SortedEntrySpec)
+    → List SortedEntrySpec → List SortedEntrySpec
+merge_cons x xs _ [] = x ∷ xs
+merge_cons x xs merge_tail (y ∷ ys) =
+    cond (ltb x.key y.key)
+      (x ∷ merge_tail (y ∷ ys))
+      (cond (eqb x.key y.key)
+        (x ∷ merge_tail ys)
+        (y ∷ merge_cons x xs merge_tail ys))
+
+abbrev pub merge_runs : List SortedEntrySpec → List SortedEntrySpec → List SortedEntrySpec
+merge_runs [] older = older
+merge_runs (x ∷ xs) older = merge_cons x xs (merge_runs xs) older

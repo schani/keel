@@ -1,0 +1,21 @@
+-- Rattle crate proofs wiring the default tactic and core inductive lemmas.
+-- Standalone machine-checked proofs of every theorem reside in `verify/src/`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.meili.specs use
+    AllGt, Sorted, difference_sorted, intersect_sorted, is_prefix, is_terminal_status, mem,
+    next_task_status, union_sorted
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, ltb, not, refl, true, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.List use append-nil, append_assoc
+
+pub is_prefix_nil : (s : List ℕ) → is_prefix [] s ≡ true
+is_prefix_nil _ = refl
+
+pub terminal_status_fixed : (s ev : ℕ) → is_terminal_status s ≡ true → next_task_status s ev ≡ s
+terminal_status_fixed s ev ht = grind
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, is_prefix_nil, terminal_status_fixed)

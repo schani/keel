@@ -1,0 +1,494 @@
+//! Binary codecs matching Meilisearch 1.59.0 (milli) on-disk format:
+//! - Big-endian / little-endian integer encoding & key builders
+//! - OBKV (KvWriterU16 / KvReaderU16) with unsigned LEB128 varint lengths
+//! - OrderedF64Codec (16-byte globally-ordered BE + raw IEEE-754 BE f64)
+//! - Bincode Vec<String> & BTreeMap<String, Vec<String>>
+//! - 16-byte raw UUID <-> canonical hyphenated string
+
+#![dialect(Rust)]
+
+use std::vec::Vec;
+use std::string::String;
+
+/// Decoded OBKV `(field_id, raw_json_bytes)` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObkvEntry {
+    pub fid: u16,
+    pub val: Vec<u8>,
+}
+
+// ============================================================================
+// Big-Endian & Little-Endian Integer Helpers
+// ============================================================================
+
+#[total]
+pub fn push_u16_be(buf: &mut Vec<u8>, v: u16)
+    ensures { length buf.new ≡ length buf.old + 2 }
+{
+    buf.push((v >> 8) as u8);
+    buf.push((v & 0xFF) as u8);
+}
+
+#[total]
+pub fn push_u32_be(buf: &mut Vec<u8>, v: u32)
+    ensures { length buf.new ≡ length buf.old + 4 }
+{
+    buf.push(((v >> 24) & 0xFF) as u8);
+    buf.push(((v >> 16) & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+    buf.push((v & 0xFF) as u8);
+}
+
+#[total]
+pub fn push_u64_be(buf: &mut Vec<u8>, v: u64)
+    ensures { length buf.new ≡ length buf.old + 8 }
+{
+    for shift in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+        buf.push(((v >> shift) & 0xFF) as u8);
+    }
+}
+
+#[total]
+pub fn push_u16_le(buf: &mut Vec<u8>, v: u16)
+    ensures { length buf.new ≡ length buf.old + 2 }
+{
+    buf.push((v & 0xFF) as u8);
+    buf.push((v >> 8) as u8);
+}
+
+#[total]
+pub fn push_u32_le(buf: &mut Vec<u8>, v: u32)
+    ensures { length buf.new ≡ length buf.old + 4 }
+{
+    buf.push((v & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+    buf.push(((v >> 16) & 0xFF) as u8);
+    buf.push(((v >> 24) & 0xFF) as u8);
+}
+
+#[total]
+pub fn push_u64_le(buf: &mut Vec<u8>, v: u64)
+    ensures { length buf.new ≡ length buf.old + 8 }
+{
+    for shift in [0u32, 8, 16, 24, 32, 40, 48, 56] {
+        buf.push(((v >> shift) & 0xFF) as u8);
+    }
+}
+
+#[total]
+pub fn read_u16_be(bytes: &[u8], off: usize) -> u16
+    requires { off + 2 ≤ length bytes.now }
+{
+    ((bytes[off] as u16) << 8) | (bytes[off + 1] as u16)
+}
+
+#[total]
+pub fn read_u32_be(bytes: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length bytes.now }
+{
+    ((bytes[off] as u32) << 24)
+        | ((bytes[off + 1] as u32) << 16)
+        | ((bytes[off + 2] as u32) << 8)
+        | (bytes[off + 3] as u32)
+}
+
+#[total]
+pub fn read_u64_be(bytes: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length bytes.now }
+{
+    let mut v: u64 = 0;
+    for i in 0..8 {
+        v = (v << 8) | (bytes[off + i] as u64);
+    }
+    v
+}
+
+#[total]
+pub fn read_u16_le(bytes: &[u8], off: usize) -> u16
+    requires { off + 2 ≤ length bytes.now }
+{
+    (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8)
+}
+
+#[total]
+pub fn read_u32_le(bytes: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length bytes.now }
+{
+    (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24)
+}
+
+#[total]
+pub fn read_u64_le(bytes: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length bytes.now }
+{
+    let mut v: u64 = 0;
+    for i in 0..8 {
+        v |= (bytes[off + i] as u64) << (i * 8);
+    }
+    v
+}
+
+// ============================================================================
+// Composite Key Builders (milli LMDB / KV key layout)
+// ============================================================================
+
+#[total]
+pub fn key_u16_be(v: u16) -> Vec<u8>
+    ensures { length result ≡ 2 }
+{
+    let mut b = Vec::with_capacity(2);
+    push_u16_be(&mut b, v);
+    b
+}
+
+#[total]
+pub fn key_u32_be(v: u32) -> Vec<u8>
+    ensures { length result ≡ 4 }
+{
+    let mut b = Vec::with_capacity(4);
+    push_u32_be(&mut b, v);
+    b
+}
+
+#[total]
+pub fn key_u32_le(v: u32) -> Vec<u8>
+    ensures { length result ≡ 4 }
+{
+    let mut b = Vec::with_capacity(4);
+    push_u32_le(&mut b, v);
+    b
+}
+
+#[total]
+pub fn key_str_u16_be(s: &str, v: u16) -> Vec<u8> {
+    let mut b = Vec::with_capacity(s.len() + 3);
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+    push_u16_be(&mut b, v);
+    b
+}
+
+#[total]
+pub fn key_u8_str_str(d: u8, w1: &str, w2: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(w1.len() + w2.len() + 2);
+    b.push(d);
+    b.extend_from_slice(w1.as_bytes());
+    b.push(0);
+    b.extend_from_slice(w2.as_bytes());
+    b
+}
+
+#[total]
+pub fn key_u16_be_u8(fid: u16, wc: u8) -> Vec<u8>
+    ensures { length result ≡ 3 }
+{
+    let mut b = Vec::with_capacity(3);
+    push_u16_be(&mut b, fid);
+    b.push(wc);
+    b
+}
+
+// ============================================================================
+// Unsigned LEB128 Varint & OBKV (KvWriterU16 / KvReaderU16)
+// ============================================================================
+
+#[total]
+pub fn push_uvarint(buf: &mut Vec<u8>, mut v: u32)
+    ensures { length buf.old < length buf.new }
+{
+    loop {
+        if v < 128 {
+            buf.push(v as u8);
+            break;
+        }
+        buf.push(((v & 0x7F) as u8) | 0x80);
+        v >>= 7;
+    }
+}
+
+#[total]
+pub fn read_uvarint(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut val: u32 = 0;
+    let mut shift: u32 = 0;
+    let mut i = start;
+    while i < bytes.len() && shift <= 28 {
+        let b = bytes[i];
+        val |= ((b & 0x7F) as u32) << shift;
+        i += 1;
+        if (b & 0x80) == 0 {
+            return Some((val, i));
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[total]
+pub fn obkv_push(buf: &mut Vec<u8>, fid: u16, val_bytes: &[u8])
+    requires { length val_bytes.now < 268435456 }
+    ensures { length buf.old + 3 + length val_bytes.now ≤ length buf.new }
+{
+    push_u16_be(buf, fid);
+    push_uvarint(buf, val_bytes.len() as u32);
+    buf.extend_from_slice(val_bytes);
+}
+
+#[total]
+pub fn obkv_encode(entries: &[ObkvEntry]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for e in entries {
+        if e.val.len() < 268435456 {
+            obkv_push(&mut buf, e.fid, &e.val);
+        }
+    }
+    buf
+}
+
+#[total]
+pub fn obkv_decode(raw: &[u8]) -> Vec<ObkvEntry> {
+    let mut out = Vec::new();
+    let n = raw.len();
+    let mut i = 0usize;
+    while i + 2 < n {
+        let fid = read_u16_be(raw, i);
+        let Some((vlen_u32, next_i)) = read_uvarint(raw, i + 2) else {
+            break;
+        };
+        let vlen = vlen_u32 as usize;
+        i = next_i;
+        if i + vlen > n {
+            break;
+        }
+        out.push(ObkvEntry {
+            fid,
+            val: raw[i..i + vlen].to_vec(),
+        });
+        i += vlen;
+    }
+    out
+}
+
+#[total]
+pub fn obkv_get_field<'a>(entries: &'a [ObkvEntry], fid: u16) -> Option<&'a [u8]> {
+    for e in entries {
+        if e.fid == fid {
+            return Some(&e.val);
+        }
+    }
+    None
+}
+
+#[total]
+pub fn obkv_set_field(entries: &mut Vec<ObkvEntry>, fid: u16, val: Vec<u8>) {
+    for e in entries.iter_mut() {
+        if e.fid == fid {
+            e.val = val;
+            return;
+        }
+    }
+    entries.push(ObkvEntry { fid, val });
+}
+
+// ============================================================================
+// OrderedF64Codec (16 bytes: 8-byte globally-ordered BE + 8-byte raw BE f64)
+// ============================================================================
+
+#[total]
+pub fn push_ordered_f64(buf: &mut Vec<u8>, v: f64)
+    ensures { length buf.new ≡ length buf.old + 16 }
+{
+    let bits: u64 = if v == 0.0 { 0 } else { v.to_bits() };
+    let sign_mask: u64 = 1u64 << 63;
+    let ord: u64 = if (bits & sign_mask) != 0 {
+        !bits
+    } else {
+        bits ^ sign_mask
+    };
+    push_u64_be(buf, ord);
+    push_u64_be(buf, bits);
+}
+
+#[total]
+pub fn decode_ordered_f64(raw: &[u8], off: usize) -> f64
+    requires { off + 16 ≤ length raw.now }
+{
+    f64::from_bits(read_u64_be(raw, off + 8))
+}
+
+#[total]
+pub fn key_facet_f64_group(fid: u16, level: u8, v: f64) -> Vec<u8>
+    ensures { length result ≡ 19 }
+{
+    let mut b = Vec::with_capacity(19);
+    push_u16_be(&mut b, fid);
+    b.push(level);
+    push_ordered_f64(&mut b, v);
+    b
+}
+
+#[total]
+pub fn key_facet_str_group(fid: u16, level: u8, norm_val: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(3 + norm_val.len());
+    push_u16_be(&mut b, fid);
+    b.push(level);
+    b.extend_from_slice(norm_val.as_bytes());
+    b
+}
+
+// ============================================================================
+// Bincode Vec<String> & Synonyms Codecs
+// ============================================================================
+
+#[total]
+pub fn encode_bincode_str_vec(items: &[String]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + items.len() * 16);
+    push_u64_le(&mut b, items.len() as u64);
+    for s in items {
+        push_u64_le(&mut b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    }
+    b
+}
+
+#[total]
+pub fn decode_bincode_str_vec(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if raw.len() < 8 {
+        return out;
+    }
+    let count = read_u64_le(raw, 0) as usize;
+    let mut pos = 8usize;
+    for _ in 0..count {
+        if pos + 8 > raw.len() {
+            break;
+        }
+        let slen = read_u64_le(raw, pos) as usize;
+        pos += 8;
+        if pos + slen > raw.len() {
+            break;
+        }
+        if let Ok(s) = String::from_utf8(raw[pos..pos + slen].to_vec()) {
+            out.push(s);
+        }
+        pos += slen;
+    }
+    out
+}
+
+#[total]
+pub fn encode_bincode_synonyms(keys: &[String], vals: &[Vec<String>]) -> Vec<u8> {
+    let n = keys.len().min(vals.len());
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    let mut b = Vec::with_capacity(8 + n * 48);
+    push_u64_le(&mut b, n as u64);
+    for idx in order {
+        let k = &keys[idx];
+        let vs = &vals[idx];
+        push_u64_le(&mut b, k.len() as u64);
+        b.extend_from_slice(k.as_bytes());
+        push_u64_le(&mut b, vs.len() as u64);
+        for s in vs {
+            push_u64_le(&mut b, s.len() as u64);
+            b.extend_from_slice(s.as_bytes());
+        }
+    }
+    b
+}
+
+#[total]
+pub fn decode_bincode_synonyms(raw: &[u8]) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    if raw.len() < 8 {
+        return (keys, vals);
+    }
+    let count = read_u64_le(raw, 0) as usize;
+    let mut pos = 8usize;
+    for _ in 0..count {
+        if pos + 8 > raw.len() {
+            break;
+        }
+        let klen = read_u64_le(raw, pos) as usize;
+        pos += 8;
+        if pos + klen > raw.len() {
+            break;
+        }
+        let k = String::from_utf8_lossy(&raw[pos..pos + klen]).into_owned();
+        pos += klen;
+        if pos + 8 > raw.len() {
+            break;
+        }
+        let vcnt = read_u64_le(raw, pos) as usize;
+        pos += 8;
+        let mut vs = Vec::with_capacity(vcnt);
+        for _ in 0..vcnt {
+            if pos + 8 > raw.len() {
+                break;
+            }
+            let slen = read_u64_le(raw, pos) as usize;
+            pos += 8;
+            if pos + slen > raw.len() {
+                break;
+            }
+            vs.push(String::from_utf8_lossy(&raw[pos..pos + slen]).into_owned());
+            pos += slen;
+        }
+        keys.push(k);
+        vals.push(vs);
+    }
+    (keys, vals)
+}
+
+// ============================================================================
+// UUID Formatting & Version Header
+// ============================================================================
+
+#[total]
+pub fn uuid_bytes_to_str(raw: &[u8]) -> String {
+    if raw.len() < 16 {
+        return String::from("00000000-0000-0000-0000-000000000000");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (i, &b) in raw[..16].iter().enumerate() {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push('-');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[total]
+pub fn deterministic_uuid_v4(seed: u64) -> [u8; 16] {
+    let mut x = seed ^ 0x9E3779B97F4A7C15u64;
+    let mut bytes = [0u8; 16];
+    for chunk in 0..2 {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let w = x.wrapping_mul(0x2545F4914F6CDD1Du64);
+        for j in 0..8 {
+            bytes[chunk * 8 + j] = ((w >> (j * 8)) & 0xFF) as u8;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // RFC 4122 variant
+    bytes
+}
+
+#[total]
+pub fn encode_version_be(major: u32, minor: u32, patch: u32) -> Vec<u8>
+    ensures { length result ≡ 12 }
+{
+    let mut b = Vec::with_capacity(12);
+    push_u32_be(&mut b, major);
+    push_u32_be(&mut b, minor);
+    push_u32_be(&mut b, patch);
+    b
+}
